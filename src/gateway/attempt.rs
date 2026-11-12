@@ -1,0 +1,727 @@
+//! One client request, tried on each candidate account in turn until one answers.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Json;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use super::routing::{Attempt, Tries, transient};
+use super::stream::{Collected, Health, Refusal, StreamState, collect};
+use super::{Gateway, MAX_RESPONSE};
+use crate::auth::oauth::read_body;
+use crate::auth::{Account, Credentials};
+use crate::formats;
+use crate::ir::{self, Aggregate, Event, Format, Upstream};
+use crate::observability::{AttemptTrace, Outcome, Trace};
+use crate::providers::{Failure, Operation, Provider, Restore};
+use crate::thinking::Thinking;
+use crate::{Error, Result};
+
+const MAX_ERROR_BODY: usize = 256 * 1024;
+const MAX_ERROR_MESSAGE: usize = 4096;
+/// The pause before trying the only account again after a server error.
+const RETRY_ALONE_DELAY: Duration = Duration::from_millis(500);
+
+/// One provider's upstream request, built once and reused for each of its accounts.
+pub(super) struct Plan {
+    provider: &'static str,
+    pub(super) target: Upstream,
+    /// What this provider is asked to do. A compaction trigger becomes `Compact` on an upstream that does not compact
+    /// by itself.
+    requested: Operation,
+    /// The provider answers a trigger with a separate compaction instead of a generated turn.
+    separate_compaction: bool,
+    /// What is sent upstream for it.
+    operation: Operation,
+    pub(super) model: String,
+    pub(super) native: bool,
+    body: Value,
+    pub(super) request: ir::Request,
+    stream: bool,
+}
+
+impl Plan {
+    fn new(provider: &dyn Provider, call: &Call<'_>, thinking: Option<Thinking>) -> Result<Self> {
+        let source = call.source;
+        let target = provider.format();
+        let separate_compaction = call.compaction_trigger && !provider.compacts_inline();
+        let requested = if separate_compaction { Operation::Compact } else { call.operation };
+        let upstream_operation = provider.upstream_operation(requested);
+        let model = call.model.to_string();
+        let input = provider.input(source, requested, call.body.clone())?;
+        let native = target.format() == Some(source);
+        let (mut body, request) =
+            if native || !matches!(upstream_operation, Operation::Generate | Operation::CountTokens) {
+                // Native fields pass through. Only a model suffix replaces their reasoning settings.
+                let mut body = input;
+                if let Some(thinking) = thinking {
+                    crate::thinking::apply(target, &mut body, thinking, &model);
+                }
+                (body, ir::Request::default())
+            } else {
+                formats::translate(source, target, &input, &model, thinking)?
+            };
+        if !native
+            && target == Upstream::Responses
+            && upstream_operation == Operation::Generate
+            && body["prompt_cache_key"].is_null()
+            && let Some(key) = prompt_cache_key(source, call.headers, call.body, &model)
+        {
+            body["prompt_cache_key"] = key.into();
+        }
+        let relay = call.stream && !separate_compaction;
+        let stream =
+            streams(upstream_operation) && (relay || !native || provider.requires_stream(upstream_operation, &model));
+        Ok(Self {
+            provider: provider.id(),
+            target,
+            requested,
+            separate_compaction,
+            operation: upstream_operation,
+            model,
+            native,
+            body,
+            request,
+            stream,
+        })
+    }
+}
+
+/// A stable cache key for a translated conversation, so the upstream reuses its prompt cache across turns. Claude
+/// Code's subagents share one session, so each agent gets its own key. Reference: CLIProxyAPI
+/// ClaudeCodePromptCache.
+fn prompt_cache_key(source: Format, headers: &HeaderMap, body: &Value, model: &str) -> Option<String> {
+    let scope = if source == Format::Claude {
+        let session = crate::providers::header(headers, "x-claude-code-session-id")
+            .or_else(|| metadata_session(body))
+            .or_else(|| session_identity(headers, body))?;
+        let agent = crate::providers::header(headers, "x-claude-code-agent-id").unwrap_or_else(|| "main".into());
+        format!("claude:{session}:agent:{agent}")
+    } else {
+        session_identity(headers, body)?
+    };
+    let name = format!("proxi:prompt-cache\0{model}\0{scope}");
+    Some(uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()).to_string())
+}
+
+/// The session in a Claude client's `metadata.user_id`: a JSON object, or the older `..._session_<id>` form.
+fn metadata_session(body: &Value) -> Option<String> {
+    let user = body["metadata"]["user_id"].as_str()?;
+    if user.starts_with('{') {
+        let value: Value = serde_json::from_str(user).ok()?;
+        return value["session_id"].as_str().map(str::trim).filter(|id| !id.is_empty()).map(String::from);
+    }
+    let (_, session) = user.rsplit_once("_session_")?;
+    (!session.is_empty() && session.bytes().all(|byte| byte.is_ascii_hexdigit() || byte == b'-'))
+        .then(|| session.to_string())
+}
+
+pub(crate) fn session_identity(headers: &HeaderMap, body: &Value) -> Option<String> {
+    fn valid(id: &str) -> Option<&str> {
+        let id = id.trim();
+        (!id.is_empty() && id.len() <= 4096 && !id.chars().any(char::is_control)).then_some(id)
+    }
+    let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok()).and_then(valid);
+    let metadata = metadata_session(body);
+    // Reference: CLIProxyAPI ExtractSessionInfo at 9717e325. Request IDs are deliberately excluded: clients
+    // can change them on every turn, which would split a conversation's cache across accounts.
+    let session = header("x-claude-code-session-id")
+        .or_else(|| metadata.as_deref().and_then(valid))
+        .or_else(|| {
+            [
+                "session_id",
+                "session-id",
+                "x-http-session-id",
+                "x-session-id",
+                "x-session-affinity",
+                "x-slot-session-id",
+                "x-conversation-id",
+                "x-thread-id",
+                "thread-id",
+            ]
+            .into_iter()
+            .find_map(header)
+        })
+        .or_else(|| {
+            ["thread_id", "session_id", "sessionId", "prompt_cache_key", "conversation", "conversation_id", "chat_id"]
+                .into_iter()
+                .find_map(|field| body[field].as_str().and_then(valid))
+        })
+        .or_else(|| body["conversation"]["id"].as_str().and_then(valid))?;
+    Some(format!("{:x}", Sha256::digest(session.as_bytes())))
+}
+
+/// Whether the request comes from an official Codex client, by its user agent or originator. Reference: CLIProxyAPI
+/// ae65e26d, isCodexResponsesClientRequest and IsCodexClientUserAgent.
+pub(crate) fn codex_client(headers: &HeaderMap) -> bool {
+    let value = |name: &str| headers.get(name).and_then(|value| value.to_str().ok()).map(str::trim).unwrap_or_default();
+    let agent = value("user-agent");
+    if agent.starts_with("Codex Desktop/")
+        || agent.starts_with("codex-tui/")
+        || agent == "codex_cli_rs"
+        || agent.starts_with("codex_cli_rs/")
+        || agent.starts_with("codex_exec/")
+    {
+        return true;
+    }
+    let originator = value("originator").to_ascii_lowercase();
+    ["codex desktop", "codex-tui", "codex_cli_rs"]
+        .iter()
+        .any(|name| originator == *name || originator.strip_prefix(name).is_some_and(|rest| rest.starts_with('/')))
+}
+
+/// The thread a Codex auto-review reviews, identified like a session.
+pub(crate) fn review_parent(headers: &HeaderMap) -> Option<String> {
+    let value = |name: &str| headers.get(name).and_then(|value| value.to_str().ok()).map(str::trim);
+    if !value("x-openai-subagent").is_some_and(|agent| agent.eq_ignore_ascii_case("guardian")) {
+        return None;
+    }
+    let parent = value("x-codex-parent-thread-id").filter(|parent| !parent.is_empty() && parent.len() <= 4096)?;
+    Some(format!("{:x}", Sha256::digest(parent.as_bytes())))
+}
+
+/// One client request, shared by every account attempt.
+struct Call<'a> {
+    source: Format,
+    operation: Operation,
+    headers: &'a HeaderMap,
+    /// The client body, after continuation history is resolved.
+    body: &'a Value,
+    /// The model without its provider prefix.
+    model: &'a str,
+    stream: bool,
+    /// A Responses request whose input asks for the conversation to be compacted.
+    compaction_trigger: bool,
+    session: &'a str,
+    binding: Option<&'a str>,
+    capture: Option<&'a crate::history::Capture>,
+    trace: &'a Trace,
+    /// No other account can take the request.
+    alone: bool,
+}
+
+/// Whether a server error leaves the account in use: when no other account can take the request, or when the request
+/// is a side one such as compaction or token counting, whose failure says nothing about generating on the account.
+/// The request still moves to another account if there is one. Reference: CLIProxyAPI
+/// isResponsesCompactAvailabilityNeutralError.
+fn keeps(call: &Call<'_>, plan: &Plan) -> bool {
+    call.alone || plan.operation != Operation::Generate
+}
+
+/// The model a client named, without its reasoning suffix and with any alias resolved, and the suffix's reasoning.
+/// Routing, session bindings, and response history all key on it.
+pub(crate) fn routed(requested: &str) -> (String, Option<crate::thinking::Thinking>) {
+    let (model, thinking) = crate::thinking::split_suffix(requested);
+    (crate::models::client::unalias(&model).unwrap_or(model), thinking)
+}
+
+fn streams(operation: Operation) -> bool {
+    operation == Operation::Generate
+}
+
+/// The upstream's error text, bounded.
+pub(crate) fn upstream_message(body: &Value) -> Option<String> {
+    let text = crate::providers::error_message(body)?;
+    let mut end = text.len().min(MAX_ERROR_MESSAGE);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(text[..end].to_string())
+}
+
+impl Gateway {
+    /// The account's token. A failed refresh cools the account down so requests do not keep spending time on it:
+    /// 30 minutes when the token endpoint rejected it, one minute for a temporary failure.
+    pub(crate) async fn credentials(
+        &self,
+        account: &Account,
+        client: &wreq::Client,
+        rejected: Option<&str>,
+    ) -> std::result::Result<Credentials, Attempt> {
+        account.credentials(client, rejected).await.map_err(|error| {
+            tracing::warn!(account = %account.id, "credentials unavailable: {error}");
+            let rejected = matches!(error, Error::Authentication(_));
+            let failure = Failure::account(
+                if rejected { 401 } else { 503 },
+                Some(Duration::from_secs(if rejected { 30 * 60 } else { 60 })),
+            );
+            self.credentials_unavailable(account, &failure);
+            Attempt::Next(error)
+        })
+    }
+
+    /// The provider could not build a request from the account's credentials, as when a Google account has no
+    /// project yet. Nothing was sent, so the account rests a minute and another one takes the request. Any other
+    /// error is about the request itself. Reference: CLIProxyAPI 33130f18, which moves to the next auth.
+    pub(crate) fn unprepared(&self, account: &Account, error: Error) -> Attempt {
+        if !matches!(error, Error::Authentication(_)) {
+            return Attempt::Stop(error);
+        }
+        tracing::warn!(account = %account.id, "credentials cannot serve the request: {error}");
+        self.credentials_unavailable(account, &Failure::account(401, Some(Duration::from_secs(60))));
+        Attempt::Next(error)
+    }
+
+    /// Sends the plan with this account's token, refreshing it once if the upstream rejects it.
+    async fn send(
+        &self,
+        account: &Account,
+        client: &wreq::Client,
+        plan: &Plan,
+        body: &Value,
+        call: &Call<'_>,
+    ) -> std::result::Result<(wreq::Response, u64, AttemptTrace, Option<Restore>), Attempt> {
+        let mut credentials = self.credentials(account, client, None).await?;
+        let mut refreshed = false;
+        loop {
+            let prepared = account
+                .provider
+                .prepare(
+                    crate::providers::Request {
+                        model: &plan.model,
+                        headers: call.headers,
+                        body: body.clone(),
+                        stream: plan.stream,
+                        operation: plan.operation,
+                        session_id: call.session,
+                        native: plan.native,
+                    },
+                    &credentials,
+                )
+                .map_err(|error| self.unprepared(account, error))?;
+            let body =
+                account.provider.finalize(plan.operation, serde_json::to_vec(&prepared.body).map_err(Error::from)?)?;
+            let restore = prepared.restore;
+            let mut headers = prepared.headers;
+            if !headers.contains_key("content-type") {
+                headers.insert("content-type", HeaderValue::from_static("application/json"));
+            }
+            let dispatch = self.dispatch();
+            let attempt = call.trace.attempt(account, &plan.model, &prepared.body);
+            let response = match client.post(prepared.url).headers(headers).body(body).send().await {
+                Ok(response) => response,
+                // No connection means nothing was sent, so another account can take the request.
+                Err(error) if error.is_connect() => {
+                    attempt.finish(Outcome::ConnectError);
+                    tracing::warn!(account = %account.id, "connection failed: {error}; trying another account");
+                    return Err(Attempt::Next(Error::Transport(error)));
+                }
+                // A later transport error can follow an accepted request. Never replay it automatically.
+                Err(error) => {
+                    attempt.finish(Outcome::TransportError);
+                    return Err(Attempt::Stop(Error::Transport(error)));
+                }
+            };
+            attempt.headers(response.status().as_u16(), response.headers());
+            // An API key has no refresh token, so its rejection goes straight to the client.
+            if response.status() == StatusCode::UNAUTHORIZED && !refreshed && credentials.refresh_token.is_some() {
+                attempt.finish(Outcome::TokenRefresh);
+                call.trace.event("retry", json!({"reason":"token_refresh", "account":account.id}));
+                refreshed = true;
+                let rejected = credentials.access_token.expose().to_string();
+                credentials = self.credentials(account, client, Some(&rejected)).await?;
+                continue;
+            }
+            return Ok((response, dispatch, attempt, restore));
+        }
+    }
+
+    /// Keeps the upstream's error message. A native client receives the upstream error body unchanged.
+    fn rejected(
+        &self,
+        account: &Account,
+        call: &Call<'_>,
+        plan: &Plan,
+        (status, headers, body): (u16, HeaderMap, Value),
+    ) -> Attempt {
+        let native = plan.native;
+        let failure = account.provider.classify(status, &headers, &body);
+        let message =
+            upstream_message(&body).unwrap_or_else(|| format!("{} returned HTTP {status}", account.provider.id()));
+        let retry_after = failure.retry_after;
+        let error = if native && body.is_object() {
+            Error::Relayed { status: failure.status, message, body: Box::new(body), retry_after }
+        } else {
+            Error::Upstream { status: failure.status, message, retry_after }
+        };
+        self.failed(account, call.model, &failure, error, keeps(call, plan))
+    }
+
+    /// An error event arrived before any output, so the client has received nothing yet.
+    fn refused(&self, account: &Account, call: &Call<'_>, plan: &Plan, refusal: Refusal) -> Attempt {
+        // An in-stream error has no headers of its own. The response's headers came with its HTTP 200.
+        let failure = account.provider.classify(refusal.status, &HeaderMap::new(), &refusal.body);
+        let error =
+            Error::Upstream { status: failure.status, message: refusal.message, retry_after: failure.retry_after };
+        self.failed(account, call.model, &failure, error, keeps(call, plan))
+    }
+
+    /// Serves one client request. `session_key` is the request's [`session_identity`], which the caller has already
+    /// recorded.
+    pub(crate) async fn execute(
+        self: &Arc<Self>,
+        source: Format,
+        headers: HeaderMap,
+        mut body: Value,
+        operation: Operation,
+        session_key: Option<String>,
+        trace: &Trace,
+    ) -> Result<Response> {
+        let requested_model = body["model"]
+            .as_str()
+            .filter(|model| !model.is_empty() && model.len() <= 256)
+            .ok_or_else(|| Error::InvalidRequest("model must be a nonempty string of at most 256 bytes".into()))?;
+        let (routed_model, thinking) = routed(requested_model);
+        let model = self.route_model(&routed_model)?.1.to_string();
+        if model.is_empty() {
+            return Err(Error::InvalidRequest("model name is missing after the provider prefix".into()));
+        }
+        let stream = body["stream"].as_bool().unwrap_or(false);
+        if operation != Operation::Generate && stream {
+            return Err(Error::InvalidRequest("this operation does not support streaming".into()));
+        }
+        let binding = session_key.as_ref().map(|session| format!("{routed_model}:{session}"));
+        let history_scope = session_key.clone().unwrap_or_default();
+        let session = session_key.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let records_history = source == Format::Responses && operation == Operation::Generate;
+        let compaction_trigger = records_history && crate::compaction::triggered(&body);
+        if records_history {
+            self.history.lock().map_err(|_| Error::Configuration("response history is unavailable".into()))?.resolve(
+                &mut body,
+                &history_scope,
+                &routed_model,
+            )?;
+        }
+        let capture = records_history.then(|| crate::history::Capture {
+            history: self.history.clone(),
+            scope: history_scope,
+            model: routed_model.clone(),
+            input: crate::history::input(&body).unwrap_or_default(),
+        });
+        if let (Some(binding), Some(parent)) = (&binding, review_parent(&headers)) {
+            self.inherit(binding, &parent);
+        }
+        let writer = self.compacted_on(binding.as_deref(), &body);
+        let candidates = self
+            .select(&routed_model, binding.as_deref(), writer.as_deref(), operation, trace)
+            .await
+            .inspect_err(|error| tracing::warn!(model = %routed_model, "{error}"))?;
+        let call = Call {
+            source,
+            operation,
+            headers: &headers,
+            body: &body,
+            model: &model,
+            stream,
+            compaction_trigger,
+            session: &session,
+            binding: binding.as_deref(),
+            capture: capture.as_ref(),
+            trace,
+            alone: candidates.len() == 1,
+        };
+        let mut plans: Vec<Plan> = Vec::new();
+        let mut last_error =
+            Error::Upstream { status: 503, message: "no available accounts".into(), retry_after: None };
+        let mut tries = Tries::default();
+        let mut attempted = false;
+        for (candidate_index, account) in candidates.into_iter().enumerate() {
+            if !self.admits(&mut tries, &account, &model, trace) {
+                continue;
+            }
+            let index = match plans.iter().position(|plan| plan.provider == account.provider.id()) {
+                Some(index) => index,
+                None => match Plan::new(account.provider.as_ref(), &call, thinking) {
+                    Ok(plan) => {
+                        plans.push(plan);
+                        plans.len() - 1
+                    }
+                    // This provider cannot take the request, but another may. An upstream's error from an account
+                    // already tried says more than this one, so it is the one kept.
+                    Err(error) => {
+                        tracing::info!(account = %account.id, "{error}; trying another account");
+                        if !attempted {
+                            last_error = error;
+                        }
+                        continue;
+                    }
+                },
+            };
+            if candidate_index > 0 && operation == Operation::Generate {
+                self.reserve(binding.as_deref(), &account, trace);
+            }
+            attempted = true;
+            let mut retried = false;
+            loop {
+                match self.attempt(&account, &plans[index], &call).await {
+                    Ok(response) => return Ok(response),
+                    // With no other account to fail over to, a server error gets one more try after a pause.
+                    Err(Attempt::Next(error)) if call.alone && !retried && transient(error.status()) => {
+                        tracing::info!(account = %account.id, model = %model, "trying the only account again");
+                        trace.event("retry", json!({"reason":"server_error", "account":account.id}));
+                        retried = true;
+                        tokio::time::sleep(RETRY_ALONE_DELAY).await;
+                    }
+                    Err(Attempt::Next(error)) => {
+                        trace.event("failover", json!({"account":account.id,"status":error.status(),"retry_after_seconds":error.retry_after().map(|d|d.as_secs())}));
+                        last_error = error;
+                        break;
+                    }
+                    Err(Attempt::Stop(error)) => return Err(error),
+                }
+            }
+        }
+        Err(last_error)
+    }
+
+    /// One account's try at a request: send it, then relay, collect, or translate the answer.
+    async fn attempt(
+        self: &Arc<Self>,
+        account: &Arc<Account>,
+        plan: &Plan,
+        call: &Call<'_>,
+    ) -> std::result::Result<Response, Attempt> {
+        let provider = account.provider.as_ref();
+        if let Some(value) = provider.local_response(plan.operation, &plan.body, &plan.model)? {
+            return Ok(Json(value).into_response());
+        }
+        let busy = self.busy(account);
+        let client = self.clients.get(provider.http_profile());
+        let mut repaired = None;
+        let (response, dispatch, attempt, restore) = loop {
+            let body = repaired.as_ref().unwrap_or(&plan.body);
+            let (response, dispatch, attempt, restore) = self.send(account, client, plan, body, call).await?;
+            self.observe(account, provider.usage_from_headers(response.headers()));
+            if response.status().is_success() {
+                break (response, dispatch, attempt, restore);
+            }
+            let rejection = rejection(response).await;
+            attempt.value(plan.target, &rejection.2);
+            if repaired.is_none()
+                && let Some(body) = provider.repair(rejection.0, &rejection.2, &plan.body)
+            {
+                tracing::info!(account = %account.id, "upstream refused part of the request; retrying without it");
+                repaired = Some(body);
+                attempt.finish(Outcome::Repair);
+                call.trace.event("retry", json!({"reason":"repair", "account":account.id}));
+                continue;
+            }
+            attempt.finish(Outcome::Rejected);
+            return Err(self.rejected(account, call, plan, rejection));
+        };
+        if !streams(plan.operation) {
+            let mut value = json_body(response).await?;
+            if let Some(restore) = &restore {
+                restore(&mut value);
+            }
+            attempt.value(plan.target, &value);
+            let value = provider.output(plan.requested, value, &plan.model, call.body)?;
+            attempt.terminal(Outcome::Completed);
+            self.succeeded(account, call.model, call.binding, dispatch);
+            return Ok(respond(plan, call, value));
+        }
+        let is_sse = response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            // Some subscription responses omit Content-Type even after accepting a stream request.
+            .map_or(plan.stream, |value| value.starts_with("text/event-stream"));
+        if call.stream && !plan.separate_compaction && is_sse {
+            let health =
+                Health { gateway: self.clone(), account: account.clone(), model: call.model.into(), alone: call.alone };
+            let attempt = call.trace.enabled().then_some(attempt);
+            let mut state = StreamState::new(response, plan, call.source, call.capture.cloned(), attempt, health, busy)
+                .restoring(restore)
+                .filtering(codex_client(call.headers));
+            if let Some(refusal) = state.bootstrap().await {
+                return Err(self.refused(account, call, plan, refusal));
+            }
+            self.succeeded(account, call.model, call.binding, dispatch);
+            return Ok(state.into_response());
+        }
+        let value = if is_sse {
+            match collect(response, plan, call.source, attempt, restore).await? {
+                Collected::Done(value) => value,
+                Collected::Refused(refusal) => return Err(self.refused(account, call, plan, refusal)),
+                Collected::Failed(refusal) => {
+                    return Err(Attempt::Stop(self.failed_late(account, call.model, refusal, call.alone)));
+                }
+            }
+        } else {
+            let mut value = json_body(response).await?;
+            if let Some(restore) = &restore {
+                restore(&mut value);
+            }
+            attempt.value(plan.target, &value);
+            let events = formats::full_to_events(plan.target, &value);
+            attempt.events(&events);
+            if let Some((status, message)) = events.iter().find_map(|event| match event {
+                Event::Error { status, message } => Some((*status, message.clone())),
+                _ => None,
+            }) {
+                attempt.finish(Outcome::UpstreamError);
+                let body = if value["response"].is_object() { &value["response"] } else { &value };
+                let refusal = Refusal { status, message, body: json!({"error": body["error"]}) };
+                // A failed response with output stops here, as a stream would after its first output: the upstream
+                // already did that work, and a server-side tool it ran would run again on another account.
+                return Err(if produced(&value) || events.iter().any(is_output) {
+                    Attempt::Stop(self.failed_late(account, call.model, refusal, call.alone))
+                } else {
+                    self.refused(account, call, plan, refusal)
+                });
+            }
+            let value = if plan.native {
+                value
+            } else {
+                let mut aggregate = Aggregate::default();
+                for event in &events {
+                    aggregate.push(event);
+                }
+                formats::render_full(call.source, &aggregate, &plan.model, &plan.request)
+            };
+            // A translated reply can be a failed response, as when the context window is exceeded, which Codex
+            // compacts on. A collected stream has already recorded how it ended.
+            attempt.terminal(match value["status"].as_str() {
+                Some("incomplete") => Outcome::Incomplete,
+                Some("failed") => Outcome::UpstreamError,
+                _ => Outcome::Completed,
+            });
+            value
+        };
+        let value = provider.output(plan.requested, value, &plan.model, call.body)?;
+        self.succeeded(account, call.model, call.binding, dispatch);
+        if let Some(capture) = call.capture.filter(|_| !plan.separate_compaction) {
+            capture.save(&value);
+        }
+        Ok(respond(plan, call, value))
+    }
+}
+
+/// The client's answer. A compaction trigger the provider answered with a separate compaction is streamed as one,
+/// when the client asked for a stream.
+fn respond(plan: &Plan, call: &Call<'_>, value: Value) -> Response {
+    if call.stream && plan.separate_compaction {
+        let model = call.body["model"].as_str().unwrap_or_default();
+        return (
+            [("content-type", "text/event-stream"), ("cache-control", "no-cache")],
+            crate::compaction::stream(value, model),
+        )
+            .into_response();
+    }
+    Json(value).into_response()
+}
+
+/// An error response's status, headers, and JSON body, or null when the body is not JSON.
+async fn rejection(response: wreq::Response) -> (u16, HeaderMap, Value) {
+    let status = response.status().as_u16();
+    let headers = response.headers().clone();
+    let body = read_body(response, MAX_ERROR_BODY)
+        .await
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .unwrap_or(Value::Null);
+    (status, headers, body)
+}
+
+/// A successful response's JSON body. A body that does not decode is the upstream's fault, so it is a bad gateway,
+/// unlike invalid JSON from the client.
+async fn json_body(response: wreq::Response) -> Result<Value> {
+    serde_json::from_slice(&read_body(response, MAX_RESPONSE).await?).map_err(|error| Error::Upstream {
+        status: 502,
+        message: format!("upstream returned invalid JSON: {error}"),
+        retry_after: None,
+    })
+}
+
+/// Whether a complete response carries output, counting items such as server-side tool calls that the IR does not
+/// model.
+fn produced(value: &Value) -> bool {
+    let response = if value["response"].is_object() { &value["response"] } else { value };
+    ["output", "content"].iter().any(|field| response[*field].as_array().is_some_and(|items| !items.is_empty()))
+}
+
+/// Content the client would see, as opposed to stream bookkeeping.
+fn is_output(event: &Event) -> bool {
+    !matches!(event, Event::Start | Event::Usage(_) | Event::Finish(_) | Event::Error { .. })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Settings;
+    use crate::auth::{Secret, Store};
+    use crate::observability::Caller;
+    use crate::providers::Registry;
+
+    fn fixture() -> (Arc<Gateway>, Arc<Account>, Plan, Trace, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("auth"));
+        store
+            .insert(
+                "openai-api",
+                Credentials { access_token: Secret::new("local-key"), ..Default::default() },
+                Some("test"),
+            )
+            .unwrap();
+        let gateway = Gateway::load(Registry::builtins(), store, Settings::default()).unwrap();
+        let account = gateway.accounts().pop().unwrap();
+        let trace = Trace::new(None, Caller::default(), "/v1/responses".into(), None);
+        let headers = HeaderMap::new();
+        let body = json!({"model":"gpt-5.4","input":"hello","stream":true});
+        let call = Call {
+            source: Format::Responses,
+            operation: Operation::Generate,
+            headers: &headers,
+            body: &body,
+            model: "gpt-5.4",
+            stream: true,
+            compaction_trigger: false,
+            session: "test",
+            binding: None,
+            capture: None,
+            trace: &trace,
+            alone: true,
+        };
+        let plan = Plan::new(account.provider.as_ref(), &call, None).unwrap();
+        (gateway, account, plan, trace, dir)
+    }
+
+    fn silent() -> wreq::Response {
+        let body = wreq::Body::wrap_stream(futures_util::stream::pending::<std::io::Result<axum::body::Bytes>>());
+        axum::http::Response::builder().header("content-type", "text/event-stream").body(body).unwrap().into()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn streaming_bootstrap_refuses_a_silent_upstream_before_committing_output() {
+        let (gateway, account, plan, trace, _dir) = fixture();
+        let attempt = trace.attempt(&account, &plan.model, &plan.body);
+        let busy = gateway.busy(&account);
+        let health = Health { gateway, account, model: plan.model.clone(), alone: true };
+        let mut state = StreamState::new(silent(), &plan, Format::Responses, None, Some(attempt), health, busy);
+        let start = tokio::time::Instant::now();
+        let refusal = tokio::time::timeout(Duration::from_secs(121), state.bootstrap()).await.unwrap().unwrap();
+        assert_eq!(refusal.status, 504);
+        assert!(refusal.message.contains("120 seconds"));
+        assert_eq!(tokio::time::Instant::now() - start, Duration::from_secs(120));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn buffered_collection_refuses_a_silent_upstream_before_committing_output() {
+        let (_gateway, account, plan, trace, _dir) = fixture();
+        let attempt = trace.attempt(&account, &plan.model, &plan.body);
+        let start = tokio::time::Instant::now();
+        let result =
+            tokio::time::timeout(Duration::from_secs(121), collect(silent(), &plan, Format::Responses, attempt, None))
+                .await
+                .unwrap()
+                .unwrap();
+        let Collected::Refused(refusal) = result else { panic!("silent upstream must permit failover") };
+        assert_eq!(refusal.status, 504);
+        assert!(refusal.message.contains("120 seconds"));
+        assert_eq!(tokio::time::Instant::now() - start, Duration::from_secs(120));
+    }
+}

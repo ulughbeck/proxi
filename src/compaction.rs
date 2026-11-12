@@ -1,0 +1,192 @@
+//! CLIProxyAPI-compatible context capsules. The fixed key is a wire encoding, not a user secret.
+
+use crate::{Error, Result};
+use aes_gcm::{
+    Aes256Gcm, Nonce,
+    aead::{Aead, KeyInit},
+};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+const PREFIX: &str = "cpa-ag-compact-v1:";
+const PROMPT: &str = "Please provide a concise and comprehensive summary of the preceding conversation and task progress so far, including user goals, key findings, actions taken, and current status, so that work can continue smoothly.";
+
+/// Whether the Responses input asks the provider to compact the conversation.
+pub(crate) fn triggered(body: &Value) -> bool {
+    body["input"].as_array().into_iter().flatten().any(|item| item["type"] == "compaction_trigger")
+}
+
+fn cipher() -> Aes256Gcm {
+    Aes256Gcm::new(&Sha256::digest(b"CLIProxyAPI"))
+}
+fn invalid() -> Error {
+    Error::InvalidRequest("invalid compaction capsule".into())
+}
+
+pub fn seal(summary: &str, model: &str) -> Result<String> {
+    let nonce = rand::random::<[u8; 12]>();
+    let data =
+        serde_json::to_vec(&json!({"summary":summary,"model":model,"created_at":chrono::Utc::now().timestamp()}))?;
+    let ciphertext = cipher().encrypt(Nonce::from_slice(&nonce), data.as_slice()).map_err(|_| invalid())?;
+    let mut encoded = nonce.to_vec();
+    encoded.extend(ciphertext);
+    Ok(format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(encoded)))
+}
+
+pub fn unseal(value: &str) -> Result<String> {
+    let raw = value.strip_prefix(PREFIX).ok_or_else(invalid)?;
+    let data = URL_SAFE_NO_PAD.decode(raw).map_err(|_| invalid())?;
+    if data.len() < 28 {
+        return Err(invalid());
+    }
+    let plaintext = cipher().decrypt(Nonce::from_slice(&data[..12]), &data[12..]).map_err(|_| invalid())?;
+    let value: Value = serde_json::from_slice(&plaintext).map_err(|_| invalid())?;
+    value["summary"].as_str().map(String::from).ok_or_else(invalid)
+}
+
+/// Turns proxi's capsules into the summaries they hold, for an upstream other than OpenAI's, which can't read
+/// OpenAI's own compactions either; those are left out.
+pub fn expand(body: &mut Value) -> Result<()> {
+    expand_capsules(body, false)
+}
+
+/// Turns proxi's capsules into the summaries they hold, for OpenAI's backends, which read their own compactions but
+/// not proxi's: a conversation compacted on Claude can move to ChatGPT.
+pub fn expand_own(body: &mut Value) -> Result<()> {
+    expand_capsules(body, true)
+}
+
+/// A compaction only OpenAI can read, as `encrypted_content` that is not one of proxi's capsules.
+pub fn sealed(item: &Value) -> Option<&str> {
+    let content = item["encrypted_content"].as_str().filter(|content| !content.trim().is_empty())?;
+    (item["type"] == "compaction" && !content.trim().starts_with(PREFIX)).then_some(content)
+}
+
+fn expand_capsules(body: &mut Value, keep_foreign: bool) -> Result<()> {
+    let Some(input) = body["input"].as_array_mut() else { return Ok(()) };
+    if !input.iter().any(|item| item["type"] == "compaction") {
+        return Ok(());
+    }
+    let mut expanded = Vec::with_capacity(input.len());
+    for item in std::mem::take(input) {
+        if item["type"] == "compaction" {
+            let capsule = item["encrypted_content"].as_str().unwrap_or_default().trim();
+            if !capsule.starts_with(PREFIX) {
+                if keep_foreign {
+                    expanded.push(item);
+                }
+                continue;
+            }
+            expanded.push(json!({"type":"message","role":"developer","content":[{"type":"input_text","text":format!("Context summary from previous turns:\n{}",unseal(capsule)?)}]}));
+        } else {
+            expanded.push(item);
+        }
+    }
+    *input = expanded;
+    Ok(())
+}
+
+pub fn summary(mut body: Value) -> Result<Value> {
+    expand(&mut body)?;
+    let mut input = crate::history::input(&body)?;
+    input.retain(|item| item["type"] != "compaction_trigger" && item["type"] != "configuration_update");
+    input.push(json!({"type":"message","role":"user","content":[{"type":"input_text","text":PROMPT}]}));
+    body["input"] = input.into();
+    // A client's `text.format` schema would shape the summary as that JSON instead of prose.
+    // Reference: CLIProxyAPI PrepareAntigravityCompactionSummaryPayloadDoc, commit d576416a.
+    if let Some(body) = body.as_object_mut() {
+        for field in
+            ["stream", "tool_choice", "previous_response_id", "parallel_tool_calls", "truncation", "metadata", "text"]
+        {
+            body.remove(field);
+        }
+    }
+    let has_tools = body["tools"].as_array().is_some_and(|v| !v.is_empty())
+        || body["input"].as_array().into_iter().flatten().any(|item| item["type"] == "additional_tools");
+    if has_tools {
+        body["tool_choice"] = "none".into();
+    } else {
+        for item in body["input"].as_array_mut().into_iter().flatten() {
+            let (role, text) = match item["type"].as_str() {
+                Some("function_call" | "custom_tool_call") => (
+                    "assistant",
+                    format!(
+                        "Tool call {}: {}",
+                        item["name"].as_str().unwrap_or_default(),
+                        item["arguments"].as_str().unwrap_or_default()
+                    ),
+                ),
+                Some("function_call_output" | "custom_tool_call_output") => (
+                    "user",
+                    format!(
+                        "Tool result: {}",
+                        item["output"].as_str().map(String::from).unwrap_or_else(|| item["output"].to_string())
+                    ),
+                ),
+                _ => continue,
+            };
+            *item = json!({"type":"message","role":role,"content":[{"type":"input_text","text":text}]});
+        }
+    }
+    body["stream"] = false.into();
+    Ok(body)
+}
+
+pub fn finish(value: Value, model: &str) -> Result<Value> {
+    // A summary cut off by the token limit would silently lose the rest of the conversation.
+    if let Some(status) = value["status"].as_str().filter(|status| *status != "completed") {
+        return Err(Error::Upstream {
+            status: 502,
+            message: format!("compaction summary is {status}, not complete"),
+            retry_after: None,
+        });
+    }
+    let text = value["output"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item["type"] == "message")
+        .flat_map(|item| item["content"].as_array().into_iter().flatten())
+        .filter_map(|block| block["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if text.trim().is_empty() {
+        return Err(Error::Upstream {
+            status: 502,
+            message: "compaction returned no text summary".into(),
+            retry_after: None,
+        });
+    }
+    let capsule = seal(&text, model)?;
+    Ok(
+        json!({"id":format!("cmp_{}",uuid::Uuid::new_v4()),"object":"response.compaction","created_at":chrono::Utc::now().timestamp(),
+        "output":[{"id":format!("cmp_{}",uuid::Uuid::new_v4()),"type":"compaction","encrypted_content":capsule}],"usage":value["usage"]}),
+    )
+}
+
+pub fn stream(mut response: Value, model: &str) -> Vec<u8> {
+    response["object"] = "response".into();
+    response["model"] = model.into();
+    response["status"] = "completed".into();
+    let item = response["output"][0].clone();
+    let mut started = response.clone();
+    started["status"] = "in_progress".into();
+    started["output"] = json!([]);
+    let values = [
+        json!({"type":"response.created","response":started}),
+        json!({"type":"response.in_progress","response":started}),
+        json!({"type":"response.output_item.added","output_index":0,"item":item}),
+        json!({"type":"response.output_item.done","output_index":0,"item":item}),
+        json!({"type":"response.completed","response":response}),
+    ];
+    values
+        .into_iter()
+        .enumerate()
+        .map(|(index, mut value)| {
+            value["sequence_number"] = index.into();
+            crate::sse::frame(value["type"].as_str(), &value.to_string())
+        })
+        .collect::<String>()
+        .into_bytes()
+}

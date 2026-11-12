@@ -1,0 +1,52 @@
+## How we work
+
+- Leave your changes uncommitted. The developer reviews the working tree and commits it.
+- Read a file right before you edit it. If it changed underneath you, build on the current state instead of reverting it; changes you don't recognize are probably another session's work in progress.
+- proxi is pre-release, so the best design wins. When a config key, flag, log schema, or file format would be better shaped differently, replace it outright: no aliases, fallbacks, migrations, or upgrade notes. Claude Code, Codex, the upstream APIs, and the credential files proxi shares with those clients are fixed points you adapt to.
+- Keep the product small: one command that checks everything over per-account flags, `config.toml` settings over new flags or environment variables, inline `inquire` menus over full-screen interfaces, and short `--help` text.
+- The README is a public page for users. Development notes belong here, and what a reader can learn from `--help` or the code belongs in neither.
+- Match the surrounding code's naming, idioms, and comment density. Comments explain why, in plain sentences.
+
+## Invariants
+
+- Formats (`src/formats/`) and providers (`src/providers/`) stay independent. The gateway makes every upstream-specific decision through the `Provider` trait.
+- Output that has started streaming to a client is never replayed on another account.
+- The request log never slows a request: a full queue drops records rather than blocking.
+
+## Checking your work
+
+```sh
+mise run check            # fmt, clippy with warnings denied, and the tests
+mise exec -- cargo ...    # direct cargo commands, with the pinned CMake on PATH
+```
+
+Run `mise run check` before you report a change as done, and report its result faithfully. Add a test with a mock upstream in `tests/` when you change behavior a client or upstream can observe.
+
+On Ulugbek's Mac, install each substantial completed batch after checks pass: update `~/.local/bin/proxi`, restart the `proxi` launchd service, and verify its health and embedded web files. The user authorizes these installs and restarts. Small edits can wait until the batch is complete.
+
+## Real accounts
+
+Mistakes here are expensive, so follow these exactly.
+
+- The developer's real accounts live in `~/.proxi`. Run proxi with `mise run proxi ...`, which uses this project's `.proxi` folder, or with `PROXI_HOME` set to a temporary directory. Ask before running `up`, `down`, or `doctor` against `~/.proxi`.
+- An account imported from Codex or Claude Code shares its refresh token with that client. Refreshing it rotates the token and can sign the developer out of their client, so never force refreshes on imported accounts.
+- Never print the contents of credential files in `~/.proxi`, `~/.codex`, `~/.claude`, or `~/.pi`.
+- Redeeming a banked reset spends it for good. Ask before anything could redeem one.
+- The developer's own gateway usually runs on port 7769. Start test servers on another port with a temporary `PROXI_HOME`, and stop them by PID or with `down` in that home. `mise run proxi down` stops the developer's gateway, and `pkill -f "proxi up"` kills it and the shell running the command.
+- `up --keep-alive` installs the machine's one service named `proxi`, whatever `PROXI_HOME` is, so running it with a test home replaces the developer's service.
+
+## Unproven paths
+
+These have not been exercised against real accounts. Say so when your change depends on one: requests with a real OpenAI API key, token rotation, logins shared with Codex and Claude Code, request signing for Claude subscriptions, Claude's reset-grant endpoint, redeeming a reset on either vendor, Sign in with ChatGPT's registration, refresh, accepted request fields, and error codes, and OpenAI compaction, which returned 404 at the endpoint CLIProxyAPI also uses.
+
+Gemini API-key model discovery, generation, and tool calls through the Responses route, including JSON and failed tool results, have been checked with a real account and the Pi extension. Antigravity sign-in, project discovery, token rotation, private schemas, token counts, search, and signature replay still have mock coverage only. Gemini OAuth uses the current Antigravity flow, not the retired Gemini CLI consumer login. It never starts paid-tier onboarding or retries with paid credits.
+
+OpenRouter key checks, model discovery, browser sign-in, generation, and reasoning replay have mock coverage only. Browser sign-in creates a paid API key, so it uses API-key routing and billing rules.
+
+## CLIProxyAPI parity
+
+[CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) is the behavioral reference for subscription authentication, upstream request preparation, and protocol mappings. Claude usage and reset grants follow [CLIProxyAPI Management Center](https://github.com/router-for-me/Cli-Proxy-API-Management-Center) (`src/services/api/claudeUsage.ts`, `claudeResetGrants.ts`).
+
+When proxi's behavior toward an upstream is in doubt or a gap turns up, port what these do instead of inventing a fix, and cite the function or commit in a `Reference:` comment. If they have no fix, say so, then propose proxi's own. Deviate only where their behavior would risk the developer's shared logins or money, and name each deviation.
+
+The CLIProxyAPI quota hub adapter follows `ListAuthFiles` and `APICall` at `9717e325`, and T3 Code's `apps/server/src/usage/cliproxyApi.ts`. It deliberately uses configured client Bearer keys, permits only Claude/Codex quota GETs with provider-built headers, and shares five-minute quota snapshots to limit vendor polling. It does not proxy arbitrary URLs or spend resets. Raw vendor quota reports are separate from routing windows, so Claude model-scoped limits never cool the entire account. Hub compatibility has mock coverage only; no live T3 hub connection has been checked.

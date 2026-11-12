@@ -1,0 +1,44 @@
+[tools]
+cmake = "3.31.6"
+rust = { version = "stable", components = "rustfmt,clippy" }
+
+[vars]
+# Key the clients started here send. Proxi checks it only when it is in .proxi/config.toml's [clients.keys].
+local_key = "proxi-local"
+
+[tasks.fmt]
+description = "Format Rust code"
+run = "cargo fmt"
+
+[tasks.lint]
+description = "Check formatting and Clippy warnings"
+run = ["cargo fmt --check", "cargo clippy --locked --all-targets -- -D warnings"]
+
+[tasks.test]
+description = "Run local tests"
+run = "cargo test --locked"
+
+[tasks.check]
+description = "Run all project checks"
+depends = ["lint", "test"]
+
+[tasks.build]
+description = "Build the release binary"
+run = "cargo build --release --locked"
+
+[tasks.clean]
+description = "Remove this project's .proxi folder and the build output"
+run = ["rm -rf '{{config_root}}/.proxi'", "cargo clean"]
+
+[tasks.proxi]
+alias = "run"
+description = "Run the proxi CLI with this project's .proxi folder as its home"
+run = "cargo run --locked --"
+raw = true
+env = { PROXI_HOME = "{{config_root}}/.proxi" }
+
+[tasks.claude]
+description = "Run Claude Code through the proxi started by `mise run proxi up`"
+run = "claude"
+raw = true
+env = { ANTHROPIC_BASE_URL = "http://127.0.0.1:7769", ANTHROPIC_AUTH_TOKEN = "{{vars.local_key}}", CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY = "1" }

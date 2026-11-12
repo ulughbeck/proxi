@@ -1,0 +1,57 @@
+[package]
+name = "proxi"
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.88"
+description = "A local proxy for all your AI providers"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+clap = { version = "4", features = ["derive"] }
+fs2 = "0.4"
+futures-util = "0.3"
+rand = "0.9"
+regex = "1"
+wreq = { version = "=0.15.3", default-features = false, features = ["webpki-roots", "stream", "json", "websocket", "gzip", "brotli", "zstd", "deflate", "socks"] }
+boring2 = "4.15.11"
+aes-gcm = "0.10"
+tiktoken-rs = "0.12"
+tower-http = { version = "0.6", features = ["decompression-full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "process", "signal", "sync", "time"] }
+tracing = "0.1"
+url = "2"
+uuid = { version = "1", features = ["v4", "v5"] }
+inquire = { version = "0.9", default-features = false, features = ["crossterm"] }
+ipnet = { version = "2", features = ["serde"] }
+rusqlite = { version = "0.38", features = ["bundled"] }
+http-body = "1"
+toml = { version = "0.9", default-features = false, features = ["parse", "serde"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi", "std", "registry"] }
+twox-hash = { version = "2", default-features = false, features = ["xxhash64"] }
+toml_edit = "0.25.17"
+if-addrs = "0.15"
+
+[dev-dependencies]
+http-body-util = "0.1"
+tokio = { version = "1", features = ["test-util", "io-util"] }
+tower = { version = "0.5", features = ["util"] }
+
+[profile.release]
+lto = "thin"
+strip = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"

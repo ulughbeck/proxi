@@ -1,0 +1,613 @@
+//! Upstream SSE responses. A streaming client and a collected response read them through the same [`Reader`], so the
+//! rule that decides when an upstream error can still go to another account exists once.
+
+use std::collections::VecDeque;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::{Body, Bytes};
+use axum::response::{IntoResponse, Response};
+use futures_util::{Stream, StreamExt};
+use serde_json::{Value, json};
+
+use super::attempt::Plan;
+use super::routing::Busy;
+use super::{Gateway, MAX_RESPONSE};
+use crate::auth::Account;
+use crate::formats::{self, End, StreamParser, StreamRenderer};
+use crate::ir::{Aggregate, Event, Format, Upstream};
+use crate::observability::{AttemptTrace, Outcome};
+use crate::sse::{SseDecoder, SseEvent};
+use crate::{Error, Result};
+
+const MAX_FRAME: usize = 32 * 1024 * 1024;
+/// Stream output is held at most this long, or for this many upstream events and bytes, while waiting for the first
+/// content. Reference: CLIProxyAPI codexBootstrapMaxBufferedBytes.
+pub(super) const BOOTSTRAP_WAIT: Duration = Duration::from_secs(10);
+pub(super) const BOOTSTRAP_EVENTS: usize = 32;
+pub(super) const BOOTSTRAP_BYTES: usize = 1024 * 1024;
+/// An upstream that accepted a request sends its first event at once, before any generating. One silent this long
+/// has stalled, and since the client has seen nothing, another account can take the request.
+pub(super) const STALL_WAIT: Duration = Duration::from_secs(120);
+
+type UpstreamStream = Pin<Box<dyn Stream<Item = std::result::Result<Bytes, wreq::Error>> + Send>>;
+
+/// The upstream failed before any output, so another account can still take the request.
+pub(super) struct Refusal {
+    pub(super) status: u16,
+    pub(super) message: String,
+    /// The error event, shaped as an error response body, for the provider's classification.
+    pub(super) body: Value,
+}
+
+impl Refusal {
+    fn disconnected(message: &str) -> Self {
+        Self { status: 502, message: message.into(), body: Value::Null }
+    }
+
+    pub(super) fn stalled() -> Self {
+        let message = format!("upstream sent nothing for {} seconds after accepting the request", STALL_WAIT.as_secs());
+        Self { status: 504, message, body: Value::Null }
+    }
+}
+
+/// An error event as an error response body: `{"error": {...}}`, where a Responses failure nests it in `response` and
+/// a WebSocket error frame in `body`.
+pub(crate) fn event_error(data: &str) -> Value {
+    let value: Value = serde_json::from_str(data).unwrap_or_default();
+    if value["error"].is_object() {
+        value
+    } else if let Some(error) =
+        [&value["response"]["error"], &value["body"]["error"]].into_iter().find(|e| e.is_object())
+    {
+        json!({"error": error})
+    } else {
+        Value::Null
+    }
+}
+
+/// Why an upstream stream ended before its final event.
+enum Break {
+    Disconnected(wreq::Error),
+    Oversized,
+    Invalid(Error),
+    Unterminated,
+}
+
+impl Break {
+    fn message(&self) -> String {
+        match self {
+            Self::Disconnected(_) => "upstream stream disconnected".into(),
+            Self::Oversized => "upstream stream frame exceeds 32 MiB".into(),
+            Self::Invalid(error) => error.to_string(),
+            Self::Unterminated => "upstream stream ended without a terminal event".into(),
+        }
+    }
+}
+
+/// What one upstream event, or the stream's end, means for the attempt.
+enum Step {
+    /// An upstream event and the IR events it carries. `error` is one it reported after the commit, when the client
+    /// may already have output, so the request is not tried elsewhere.
+    Event { raw: SseEvent, events: Vec<Event>, end: Option<End>, error: Option<Refusal> },
+    /// The upstream reported an error before the commit. The stream ends, and another account can take the request.
+    Refused(Refusal),
+    /// The stream ended before its final event.
+    Broken(Break),
+}
+
+/// One upstream SSE response, decoded into IR events.
+struct Reader {
+    upstream: UpstreamStream,
+    decoder: SseDecoder,
+    parser: Box<dyn StreamParser>,
+    target: Upstream,
+    /// Every event's IR events are needed. Without this, events after the commit are relayed as they came, and only
+    /// the final one is decoded, since it may be an error that routing should know about.
+    decode_all: bool,
+    /// Held events are released past the bootstrap bounds even when all of them are harmless. Only a streaming client
+    /// waits on them.
+    bounded: bool,
+    /// The upstream has produced output, or done work such as a server-side tool call that another account would
+    /// repeat. Before this, an upstream error can still become an HTTP error or fail over.
+    committed: bool,
+    /// Upstream events, and their bytes, held before the commit.
+    held_events: usize,
+    held_bytes: usize,
+    /// Any of the body has arrived.
+    received: bool,
+    /// Gives each event back the names the client knows, after the provider renamed them in the request.
+    restore: Option<crate::providers::Restore>,
+    /// An event reported an error, so the attempt failed even if a normal final event follows.
+    errored: bool,
+    done: bool,
+    attempt: Option<AttemptTrace>,
+}
+
+impl Reader {
+    /// Waits for the first body chunk after the upstream accepted the request. No output has been committed yet.
+    async fn first_chunk(
+        &mut self,
+        until: tokio::time::Instant,
+    ) -> std::result::Result<Option<std::result::Result<Bytes, wreq::Error>>, Refusal> {
+        match tokio::time::timeout_at(until, self.upstream.next()).await {
+            Ok(chunk) => Ok(chunk),
+            Err(_) => {
+                self.done = true;
+                self.finish(Outcome::TransportError);
+                Err(Refusal::stalled())
+            }
+        }
+    }
+
+    fn new(
+        response: wreq::Response,
+        target: Upstream,
+        decode_all: bool,
+        bounded: bool,
+        attempt: Option<AttemptTrace>,
+        restore: Option<crate::providers::Restore>,
+    ) -> Self {
+        Self {
+            upstream: Box::pin(response.bytes_stream()),
+            decoder: SseDecoder::default(),
+            parser: formats::parser(target),
+            target,
+            decode_all,
+            bounded,
+            committed: false,
+            held_events: 0,
+            held_bytes: 0,
+            received: false,
+            restore,
+            errored: false,
+            done: false,
+            attempt,
+        }
+    }
+
+    /// Decodes a chunk of the upstream body, or its end when `chunk` is `None`.
+    fn receive(&mut self, chunk: Option<std::result::Result<Bytes, wreq::Error>>) -> Vec<Step> {
+        let mut steps = Vec::new();
+        match chunk {
+            Some(Ok(chunk)) => {
+                self.received |= !chunk.is_empty();
+                let events = self.decoder.push(&chunk);
+                if self.decoder.pending_len() > MAX_FRAME || events.iter().any(|event| event.data.len() > MAX_FRAME) {
+                    steps.extend(self.broken(Break::Oversized));
+                    return steps;
+                }
+                for event in events {
+                    steps.extend(self.event(event));
+                }
+            }
+            Some(Err(error)) => steps.extend(self.broken(Break::Disconnected(error))),
+            None => {
+                for event in self.decoder.finish() {
+                    steps.extend(self.event(event));
+                }
+                if !self.done
+                    && let Some(end) = self.parser.eof()
+                {
+                    self.committed = true;
+                    self.terminal(end);
+                    steps.push(Step::Event {
+                        raw: SseEvent::default(),
+                        events: Vec::new(),
+                        end: Some(end),
+                        error: None,
+                    });
+                } else {
+                    steps.extend(self.broken(Break::Unterminated));
+                }
+            }
+        }
+        steps
+    }
+
+    fn event(&mut self, mut raw: SseEvent) -> Option<Step> {
+        if self.done {
+            return None;
+        }
+        if let Err(error) = self.parser.normalize(&mut raw) {
+            return self.broken(Break::Invalid(error));
+        }
+        // Both the relayed event and what is decoded from it name tools as the client does.
+        if let Some(restore) = &self.restore
+            && raw.data.contains("tool_")
+            && let Ok(mut value) = serde_json::from_str::<Value>(&raw.data)
+            && restore(&mut value)
+        {
+            raw.data = value.to_string();
+        }
+        let end = self.parser.end(&raw);
+        let events = if self.decode_all || !self.committed || end.is_some() { self.parse(&raw) } else { Vec::new() };
+        if let Some(attempt) = &self.attempt {
+            attempt.events(&events);
+            // After the commit, only usage and the final event still change the attempt's record.
+            if (!self.committed || end.is_some() || raw.data.contains("\"usage\""))
+                && let Ok(value) = serde_json::from_str::<Value>(&raw.data)
+            {
+                attempt.value(self.target, &value);
+            }
+        }
+        let error = events.iter().find_map(|event| match event {
+            Event::Error { status, message } => {
+                Some(Refusal { status: *status, message: message.clone(), body: event_error(&raw.data) })
+            }
+            _ => None,
+        });
+        self.errored |= error.is_some();
+        if !self.committed {
+            if let Some(refusal) = error {
+                self.done = true;
+                self.finish(Outcome::Refused);
+                return Some(Step::Refused(refusal));
+            }
+            self.held_events += 1;
+            self.held_bytes += raw.data.len();
+            self.committed = end.is_some()
+                || !self.parser.holdable(&raw)
+                || self.bounded && (self.held_events > BOOTSTRAP_EVENTS || self.held_bytes > BOOTSTRAP_BYTES);
+        }
+        if let Some(end) = end {
+            self.terminal(end);
+        }
+        Some(Step::Event { raw, events, end, error })
+    }
+
+    fn terminal(&mut self, end: End) {
+        self.done = true;
+        if let Some(attempt) = &self.attempt {
+            attempt.terminal(match end {
+                _ if self.errored => Outcome::UpstreamError,
+                End::Failed => Outcome::UpstreamError,
+                End::Incomplete => Outcome::Incomplete,
+                End::Completed => Outcome::Completed,
+            });
+        }
+    }
+
+    /// Decodes one upstream event, adding a generic error when a failure event carries none the parser recognizes.
+    fn parse(&mut self, event: &SseEvent) -> Vec<Event> {
+        let mut events = Vec::new();
+        self.parser.feed(event, &mut events);
+        if self.parser.failed(event) && !events.iter().any(|event| matches!(event, Event::Error { .. })) {
+            events.push(Event::Error { status: 502, message: "upstream generation failed".into() });
+        }
+        events
+    }
+
+    fn broken(&mut self, cause: Break) -> Option<Step> {
+        if self.done {
+            return None;
+        }
+        self.done = true;
+        if let Some(attempt) = &self.attempt {
+            attempt.terminal(Outcome::UpstreamError);
+        }
+        Some(Step::Broken(cause))
+    }
+
+    fn finish(&self, outcome: Outcome) {
+        if let Some(attempt) = &self.attempt {
+            attempt.finish(outcome);
+        }
+    }
+}
+
+/// Where a stream reports an upstream error that arrives after the commit.
+pub(super) struct Health {
+    pub(super) gateway: Arc<Gateway>,
+    pub(super) account: Arc<Account>,
+    pub(super) model: String,
+    pub(super) alone: bool,
+}
+
+/// An upstream stream relayed to a streaming client, rendered in the client's format unless it is native.
+pub(super) struct StreamState {
+    reader: Reader,
+    renderer: Option<Box<dyn StreamRenderer>>,
+    source: Format,
+    pending: VecDeque<Bytes>,
+    refused: Option<Refusal>,
+    capture: Option<crate::history::Capture>,
+    /// Set for a native Responses relay: whether the client is Codex, which decides what private Codex events it
+    /// receives. See [`formats::responses::private_event`].
+    codex_client: Option<bool>,
+    /// Taken by the first error after the commit, so one stream cools its account down once.
+    health: Option<Health>,
+    /// Counts the stream on its account until the client has it all or goes away.
+    _busy: Busy,
+}
+
+impl StreamState {
+    pub(super) fn new(
+        response: wreq::Response,
+        plan: &Plan,
+        source: Format,
+        capture: Option<crate::history::Capture>,
+        attempt: Option<AttemptTrace>,
+        health: Health,
+        busy: Busy,
+    ) -> Self {
+        Self {
+            // Chat's finish reason arrives before [DONE], so its parser must see every event.
+            reader: Reader::new(
+                response,
+                plan.target,
+                !plan.native || plan.target == Upstream::Chat,
+                true,
+                attempt,
+                None,
+            ),
+            renderer: (!plan.native).then(|| formats::renderer(source, &plan.model, &plan.request)),
+            source,
+            pending: VecDeque::new(),
+            refused: None,
+            capture,
+            codex_client: None,
+            health: Some(health),
+            _busy: busy,
+        }
+    }
+
+    /// Gives each upstream event back the names the client knows. See [`crate::providers::PreparedRequest::restore`].
+    pub(super) fn restoring(mut self, restore: Option<crate::providers::Restore>) -> Self {
+        self.reader.restore = restore;
+        self
+    }
+
+    /// Keeps the Codex backend's private events from a client that does not use them. `codex_client` is whether
+    /// this one does.
+    pub(super) fn filtering(mut self, codex_client: bool) -> Self {
+        self.codex_client =
+            (self.renderer.is_none() && self.reader.target == Upstream::Responses).then_some(codex_client);
+        self
+    }
+
+    /// Whether a native event is one the client must not see.
+    fn private(&self, raw: &SseEvent) -> bool {
+        let Some(codex_client) = self.codex_client else { return false };
+        if raw.event.as_deref().is_some_and(|kind| formats::responses::private_event(kind, codex_client)) {
+            return true;
+        }
+        // Most events are text deltas, so the type is only read from events that could name a private one.
+        ["codex.", "responsesapi.", "response.metadata", "response.subscription_usage"]
+            .iter()
+            .any(|name| raw.data.contains(name))
+            && serde_json::from_str::<Value>(&raw.data).is_ok_and(|value| {
+                value["type"].as_str().is_some_and(|kind| formats::responses::private_event(kind, codex_client))
+            })
+    }
+
+    fn receive(&mut self, chunk: Option<std::result::Result<Bytes, wreq::Error>>) {
+        for step in self.reader.receive(chunk) {
+            match step {
+                Step::Event { raw, events, end, error } => self.relay(raw, &events, end.is_some(), error),
+                Step::Refused(refusal) => self.refused = Some(refusal),
+                Step::Broken(cause) => self.fail(&cause.message()),
+            }
+        }
+    }
+
+    fn relay(&mut self, raw: SseEvent, events: &[Event], end: bool, error: Option<Refusal>) {
+        let failed = error.is_some();
+        if let Some(refusal) = error
+            && let Some(health) = self.health.take()
+        {
+            health.gateway.failed_late(&health.account, &health.model, refusal, health.alone);
+        }
+        if let Some(renderer) = &mut self.renderer {
+            let mut frames = Vec::new();
+            for event in events {
+                renderer.push(event, &mut frames);
+            }
+            if end && !failed {
+                renderer.finish(&mut frames);
+            }
+            for frame in frames {
+                if let Some(capture) = &self.capture {
+                    capture.event(&frame.data);
+                }
+                self.pending.push_back(Bytes::from(frame.to_sse()));
+            }
+        } else if !self.private(&raw) {
+            if let Some(capture) = &self.capture {
+                capture.event(&raw.data);
+            }
+            self.pending.push_back(Bytes::from(crate::sse::frame(raw.event.as_deref(), &raw.data)));
+        }
+    }
+
+    /// Ends the stream with an error. Before the commit, this is a refusal that another account can take. After it,
+    /// routing is left as it is: unlike an error event, a dropped stream says little about the account.
+    fn fail(&mut self, message: &str) {
+        if !self.reader.committed {
+            self.refused = Some(Refusal::disconnected(message));
+            return;
+        }
+        self.pending.push_back(Bytes::from(crate::sse::frame(
+            Some("error"),
+            &formats::error_body(self.source, 502, message).to_string(),
+        )));
+    }
+
+    /// Holds harmless events until the first one that is not, a terminal or error event, or a bound. Returns an
+    /// error that arrived first.
+    pub(super) async fn bootstrap(&mut self) -> Option<Refusal> {
+        let start = tokio::time::Instant::now();
+        while !self.reader.committed
+            && !self.reader.done
+            && self.reader.held_bytes + self.reader.decoder.pending_len() <= BOOTSTRAP_BYTES
+        {
+            if !self.reader.received {
+                match self.reader.first_chunk(start + STALL_WAIT).await {
+                    Ok(chunk) => self.receive(chunk),
+                    Err(refusal) => return Some(refusal),
+                }
+                continue;
+            }
+            match tokio::time::timeout_at(start + BOOTSTRAP_WAIT, self.reader.upstream.next()).await {
+                Ok(chunk) => self.receive(chunk),
+                Err(_) => break,
+            }
+        }
+        self.reader.committed = true;
+        self.refused.take()
+    }
+
+    async fn next(&mut self) -> Option<Bytes> {
+        loop {
+            if let Some(frame) = self.pending.pop_front() {
+                return Some(frame);
+            }
+            if self.reader.done {
+                return None;
+            }
+            match tokio::time::timeout(Duration::from_secs(15), self.reader.upstream.next()).await {
+                Err(_) => return Some(Bytes::from_static(b": keepalive\n\n")),
+                Ok(chunk) => self.receive(chunk),
+            }
+        }
+    }
+
+    pub(super) fn into_response(self) -> Response {
+        let stream = futures_util::stream::unfold(self, |mut state| async move {
+            state.next().await.map(|frame| (Ok::<_, std::convert::Infallible>(frame), state))
+        });
+        (
+            [("content-type", "text/event-stream"), ("cache-control", "no-cache"), ("x-accel-buffering", "no")],
+            Body::from_stream(stream),
+        )
+            .into_response()
+    }
+}
+
+fn too_large(message: &str) -> Error {
+    Error::Upstream { status: 502, message: message.into(), retry_after: None }
+}
+
+pub(super) enum Collected {
+    Done(Value),
+    /// The upstream failed before any output, so another account can take the request.
+    Refused(Refusal),
+    /// The upstream failed after output began.
+    Failed(Refusal),
+}
+
+/// Reads a whole upstream stream into one response in the client's format. The client sees nothing until the end,
+/// but once the upstream has produced output or started a server-side tool, the request is not replayed elsewhere,
+/// as for a stream: that work would be repeated.
+pub(super) async fn collect(
+    response: wreq::Response,
+    plan: &Plan,
+    source: Format,
+    attempt: AttemptTrace,
+    restore: Option<crate::providers::Restore>,
+) -> Result<Collected> {
+    let mut reader = Reader::new(response, plan.target, true, false, Some(attempt), restore);
+    let mut aggregate = Aggregate::default();
+    let mut total = 0usize;
+    loop {
+        let chunk = if reader.received {
+            reader.upstream.next().await
+        } else {
+            match reader.first_chunk(tokio::time::Instant::now() + STALL_WAIT).await {
+                Ok(chunk) => chunk,
+                Err(refusal) => return Ok(Collected::Refused(refusal)),
+            }
+        };
+        if let Some(Ok(chunk)) = &chunk {
+            total = total.saturating_add(chunk.len());
+            if total > MAX_RESPONSE {
+                return Err(too_large("upstream response exceeds 64 MiB"));
+            }
+        }
+        for step in reader.receive(chunk) {
+            match step {
+                Step::Event { raw, events, end, error } => {
+                    if let Some(refusal) = error {
+                        reader.finish(Outcome::UpstreamError);
+                        return Ok(Collected::Failed(refusal));
+                    }
+                    for event in &events {
+                        aggregate.push(event);
+                    }
+                    if end.is_none() {
+                        continue;
+                    }
+                    // A native client gets the upstream's own final response, with fields the IR does not model.
+                    if plan.native
+                        && let Some(finished) = reader.parser.response(&raw)
+                    {
+                        return Ok(Collected::Done(finished));
+                    }
+                    return Ok(Collected::Done(formats::render_full(source, &aggregate, &plan.model, &plan.request)));
+                }
+                Step::Refused(refusal) => return Ok(Collected::Refused(refusal)),
+                // As for a stream, any break before the commit leaves the request to another account.
+                Step::Broken(cause) if !reader.committed => {
+                    return Ok(Collected::Refused(Refusal::disconnected(&cause.message())));
+                }
+                Step::Broken(cause) => {
+                    let message = cause.message();
+                    return match cause {
+                        Break::Disconnected(error) => Err(Error::Transport(error)),
+                        Break::Invalid(error) => Err(error),
+                        Break::Oversized | Break::Unterminated => Err(too_large(&message)),
+                    };
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn response(body: wreq::Body) -> wreq::Response {
+        axum::http::Response::builder().header("content-type", "text/event-stream").body(body).unwrap().into()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_accepted_upstream_silent_before_its_first_event_times_out() {
+        // Fake time controls only the body stream, so connection setup cannot consume the timeout.
+        let body = wreq::Body::wrap_stream(futures_util::stream::pending::<std::io::Result<Bytes>>());
+        let mut reader = Reader::new(response(body), Upstream::Responses, true, false, None, None);
+        let start = tokio::time::Instant::now();
+        let refusal = reader.first_chunk(start + STALL_WAIT).await.err().unwrap();
+        assert_eq!(tokio::time::Instant::now() - start, STALL_WAIT);
+        assert_eq!(refusal.status, 504);
+        assert!(refusal.message.contains("120 seconds"));
+        assert!(reader.done && !reader.committed && !reader.received);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_first_upstream_event_does_not_wait_for_the_stall_deadline() {
+        let mut reader = Reader::new(response("data: hello\n\n".into()), Upstream::Responses, true, false, None, None);
+        let start = tokio::time::Instant::now();
+        let chunk = reader.first_chunk(start + STALL_WAIT).await.ok().flatten().unwrap().unwrap();
+        assert_eq!(chunk, "data: hello\n\n");
+        assert_eq!(tokio::time::Instant::now(), start);
+        assert!(!reader.done);
+    }
+
+    #[tokio::test]
+    async fn a_gemini_tool_call_does_not_turn_a_transport_error_into_clean_eof() {
+        let chunks = vec![Ok(Bytes::from_static(b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"lookup\",\"args\":{}}}]}}]}\n\n")),
+            Err(std::io::Error::other("disconnected"))];
+        let body = wreq::Body::wrap_stream(futures_util::stream::iter(chunks));
+        let mut reader = Reader::new(response(body), Upstream::Gemini, true, false, None, None);
+        let chunk = reader.upstream.next().await;
+        reader.receive(chunk);
+        assert_eq!(reader.parser.eof(), Some(End::Completed));
+        let chunk = reader.upstream.next().await;
+        let steps = reader.receive(chunk);
+        assert!(matches!(&steps[..], [Step::Broken(Break::Disconnected(_))]));
+        let mut empty = Reader::new(response("".into()), Upstream::Gemini, true, false, None, None);
+        assert!(matches!(&empty.receive(None)[..], [Step::Broken(Break::Unterminated)]));
+    }
+}

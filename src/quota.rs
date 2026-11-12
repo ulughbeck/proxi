@@ -1,0 +1,498 @@
+//! Measured subscription capacity and estimates based on recent quota readings.
+
+use std::collections::{BTreeMap, HashMap};
+
+use serde::{Deserialize, Serialize};
+
+const HOUR: i64 = 3_600_000;
+pub(crate) const HISTORY: i64 = 7 * 24 * HOUR;
+const MAX_AGE: i64 = 20 * 60_000;
+/// Some vendors report the time left rather than the reset time, so readings of one window differ by this much
+/// at most.
+const RESET_DRIFT: i64 = 10 * 60_000;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Window {
+    pub used: f64,
+    pub length_seconds: u64,
+    pub resets_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Sample {
+    pub account: String,
+    pub provider: String,
+    pub at: i64,
+    pub windows: Vec<Window>,
+}
+
+impl Sample {
+    pub fn from_usage(account: &str, provider: &str, usage: &crate::usage::Usage) -> Option<Self> {
+        let at = usage.observed?.timestamp_millis();
+        if usage
+            .windows
+            .iter()
+            .any(|window| !window.used.is_finite() || window.used < 0.0 || window.length.as_secs() == 0)
+        {
+            return None;
+        }
+        Some(Self {
+            account: account.into(),
+            provider: provider.into(),
+            at,
+            windows: usage
+                .windows
+                .iter()
+                .map(|window| Window {
+                    used: window.used,
+                    length_seconds: window.length.as_secs(),
+                    resets_at: window.resets_at.timestamp_millis(),
+                })
+                .collect(),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Period {
+    Week,
+    Session,
+}
+
+impl Period {
+    fn window(self, sample: &Sample) -> Option<&Window> {
+        sample
+            .windows
+            .iter()
+            .filter(|window| {
+                window.used.is_finite()
+                    && window.used >= 0.0
+                    && window.resets_at > sample.at
+                    && match self {
+                        Self::Week => window.length_seconds >= 6 * 86_400,
+                        Self::Session => window.length_seconds == 18_000,
+                    }
+            })
+            .max_by_key(|window| window.length_seconds)
+    }
+}
+
+pub(crate) struct Account {
+    pub id: String,
+    pub provider: String,
+    pub label: String,
+    pub weight: f64,
+    pub current: Option<Sample>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Point {
+    at: i64,
+    remaining: Option<f64>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Group {
+    provider: String,
+    label: String,
+    accounts: usize,
+    missing_accounts: usize,
+    capacity: f64,
+    remaining: Option<f64>,
+    burn_per_hour: Option<f64>,
+    next_reset: Option<i64>,
+    empty_at: Option<i64>,
+    recorded: Vec<Point>,
+    projected: Vec<Point>,
+}
+
+/// A quota window that reset before now, with the last usage read before its reset.
+#[derive(Serialize)]
+pub(crate) struct Ended {
+    account: String,
+    length_seconds: u64,
+    resets_at: i64,
+    used: f64,
+}
+
+#[derive(Serialize)]
+pub(crate) struct History {
+    pub available: bool,
+    /// The oldest stored reading, so a client knows whether an earlier range has data.
+    pub earliest: Option<i64>,
+    generated_at: i64,
+    from: i64,
+    hours: u32,
+    groups: Vec<Group>,
+    ended: Vec<Ended>,
+}
+
+/// Recorded readings start at `from`. The forecast always covers the next week.
+pub(crate) fn history(
+    accounts: &[Account],
+    samples: &[Sample],
+    period: Period,
+    hours: u32,
+    from: i64,
+    now: i64,
+) -> History {
+    let to = now + HISTORY;
+    let mut providers = BTreeMap::<&str, Vec<&Account>>::new();
+    for account in accounts {
+        providers.entry(&account.provider).or_default().push(account);
+    }
+    let groups = providers
+        .into_iter()
+        .map(|(provider, accounts)| {
+            let capacity = accounts.iter().map(|account| 100.0 * account.weight).sum();
+            let current = accounts
+                .iter()
+                .map(|account| {
+                    let sample = account.current.as_ref()?;
+                    let window = period.window(sample)?;
+                    (sample.at <= now && now - sample.at <= MAX_AGE && window.resets_at > now).then_some(window)
+                })
+                .collect::<Vec<_>>();
+            let missing_accounts = current.iter().filter(|window| window.is_none()).count();
+            let remaining = current
+                .iter()
+                .zip(&accounts)
+                .map(|(window, account)| window.map(|window| left(window.used, account.weight)))
+                .sum::<Option<f64>>();
+            let rates = accounts
+                .iter()
+                .zip(&current)
+                .map(|(account, window)| {
+                    let window = window.as_ref()?;
+                    burn(account, samples, period, window, hours, now)
+                })
+                .collect::<Vec<_>>();
+            let burn_per_hour = rates.iter().copied().sum::<Option<f64>>();
+            let next_reset = current.iter().flatten().map(|window| window.resets_at).min();
+            let projected =
+                if burn_per_hour.is_some() { project(&accounts, &current, &rates, now, to) } else { Vec::new() };
+            let empty_at = projected
+                .iter()
+                .find(|point| point.remaining.is_some_and(|left| left <= 0.000_001))
+                .map(|point| point.at);
+            Group {
+                provider: provider.into(),
+                label: accounts[0].label.clone(),
+                accounts: accounts.len(),
+                missing_accounts,
+                capacity,
+                remaining,
+                burn_per_hour,
+                next_reset,
+                empty_at,
+                recorded: recorded(&accounts, samples, period, from, now),
+                projected,
+            }
+        })
+        .collect();
+    let ended = ended(samples, period, from, now);
+    History { available: true, earliest: None, generated_at: now, from, hours, groups, ended }
+}
+
+fn ended(samples: &[Sample], period: Period, from: i64, now: i64) -> Vec<Ended> {
+    let mut readings = samples
+        .iter()
+        .filter_map(|sample| period.window(sample).map(|window| (sample, window)))
+        .filter(|(_, window)| window.resets_at > from && window.resets_at <= now)
+        .collect::<Vec<_>>();
+    readings
+        .sort_by(|(a, x), (b, y)| a.account.cmp(&b.account).then(x.resets_at.cmp(&y.resets_at)).then(a.at.cmp(&b.at)));
+    let mut ended = Vec::<Ended>::new();
+    for (sample, window) in readings {
+        if let Some(last) = ended.last_mut()
+            && last.account == sample.account
+            && window.resets_at - last.resets_at <= RESET_DRIFT
+        {
+            last.resets_at = window.resets_at;
+            last.used = window.used;
+            continue;
+        }
+        ended.push(Ended {
+            account: sample.account.clone(),
+            length_seconds: window.length_seconds,
+            resets_at: window.resets_at,
+            used: window.used,
+        });
+    }
+    ended
+}
+
+fn left(used: f64, weight: f64) -> f64 {
+    (1.0 - used).clamp(0.0, 1.0) * 100.0 * weight
+}
+
+fn burn(account: &Account, samples: &[Sample], period: Period, window: &Window, hours: u32, now: i64) -> Option<f64> {
+    let current = account.current.as_ref()?;
+    let mut readings = samples
+        .iter()
+        .chain(std::iter::once(current))
+        .filter(|sample| {
+            sample.account == account.id
+                && sample.provider == account.provider
+                && sample.at >= now - i64::from(hours) * HOUR
+                && sample.at <= current.at
+        })
+        .filter_map(|sample| {
+            period
+                .window(sample)
+                .filter(|past| (past.resets_at - window.resets_at).abs() <= RESET_DRIFT)
+                .map(|window| (sample.at, window.used))
+        })
+        .collect::<Vec<_>>();
+    readings.sort_by_key(|(at, _)| *at);
+    readings.dedup_by_key(|(at, _)| *at);
+    let mut baseline = *readings.first()?;
+    let mut previous = baseline;
+    for reading in readings.into_iter().skip(1) {
+        // Refunds or a manually spent reset do not count as negative consumption.
+        if reading.1 + 0.000_001 < previous.1 {
+            baseline = reading;
+        }
+        previous = reading;
+    }
+    let elapsed = current.at - baseline.0;
+    (elapsed >= 60_000)
+        .then(|| ((window.used - baseline.1).max(0.0) * 100.0 * account.weight) / (elapsed as f64 / HOUR as f64))
+}
+
+fn recorded(accounts: &[&Account], samples: &[Sample], period: Period, from: i64, now: i64) -> Vec<Point> {
+    let mut readings = samples
+        .iter()
+        .chain(accounts.iter().filter_map(|account| account.current.as_ref()))
+        .filter(|sample| {
+            sample.at >= from - MAX_AGE
+                && sample.at <= now
+                && accounts.iter().any(|account| account.id == sample.account && account.provider == sample.provider)
+        })
+        .collect::<Vec<_>>();
+    readings.sort_by_key(|sample| sample.at);
+    let mut latest = HashMap::<&str, &Sample>::new();
+    let mut points = Vec::<Point>::new();
+    let mut previous = None;
+    let push = |points: &mut Vec<Point>, point: Point| {
+        if let Some(last) = points.last_mut()
+            && last.at / (15 * 60_000) == point.at / (15 * 60_000)
+            && last.remaining.is_some() == point.remaining.is_some()
+        {
+            *last = point;
+        } else {
+            points.push(point);
+        }
+    };
+    for sample in readings {
+        latest.insert(&sample.account, sample);
+        if sample.at < from {
+            continue;
+        }
+        if let Some(last) = previous
+            && sample.at - last > MAX_AGE
+        {
+            push(&mut points, Point { at: last + MAX_AGE, remaining: None });
+        }
+        let remaining = accounts
+            .iter()
+            .map(|account| {
+                let reading = latest.get(account.id.as_str())?;
+                let window = period.window(reading)?;
+                (sample.at - reading.at <= MAX_AGE && window.resets_at > sample.at)
+                    .then(|| left(window.used, account.weight))
+            })
+            .sum::<Option<f64>>();
+        push(&mut points, Point { at: sample.at, remaining });
+        previous = Some(sample.at);
+    }
+    if let Some(last) = points.last()
+        && now - last.at > MAX_AGE
+    {
+        points.push(Point { at: last.at + MAX_AGE, remaining: None });
+    }
+    points
+}
+
+fn project(accounts: &[&Account], windows: &[Option<&Window>], rates: &[Option<f64>], now: i64, to: i64) -> Vec<Point> {
+    let Some(windows) = windows.iter().copied().collect::<Option<Vec<_>>>() else { return Vec::new() };
+    let Some(rates) = rates.iter().copied().collect::<Option<Vec<_>>>() else { return Vec::new() };
+    let total_rate = rates.iter().sum::<f64>();
+    let capacities = accounts.iter().map(|account| 100.0 * account.weight).collect::<Vec<_>>();
+    let mut levels =
+        accounts.iter().zip(&windows).map(|(account, window)| left(window.used, account.weight)).collect::<Vec<_>>();
+    let mut resets = windows
+        .iter()
+        .enumerate()
+        .filter(|(_, window)| window.resets_at <= to)
+        .map(|(index, window)| (window.resets_at, index))
+        .collect::<Vec<_>>();
+    resets.sort_unstable();
+    let mut reset = 0;
+    let mut at = now;
+    let mut points = vec![Point { at, remaining: Some(levels.iter().sum()) }];
+    while at < to {
+        let active_rate =
+            rates.iter().zip(&levels).filter(|(_, left)| **left > 0.000_001).map(|(rate, _)| rate).sum::<f64>();
+        let active_capacity = capacities
+            .iter()
+            .zip(&levels)
+            .filter(|(_, left)| **left > 0.000_001)
+            .map(|(capacity, _)| capacity)
+            .sum::<f64>();
+        // Keep the measured total burn when an account empties. This estimates the pool, rather than assuming
+        // that requests stop instead of moving to another account. It does not simulate the routing strategy.
+        let allocation = levels
+            .iter()
+            .enumerate()
+            .map(|(index, left)| {
+                if *left <= 0.000_001 {
+                    0.0
+                } else if active_rate > 0.0 {
+                    rates[index] / active_rate * total_rate
+                } else if active_capacity > 0.0 {
+                    capacities[index] / active_capacity * total_rate
+                } else {
+                    0.0
+                }
+            })
+            .collect::<Vec<_>>();
+        let next_reset = resets.get(reset).map_or(to, |(at, _)| *at);
+        let mut next = (now + ((at - now) / HOUR + 1) * HOUR).min(next_reset).min(to);
+        for (level, rate) in levels.iter().zip(&allocation) {
+            if *rate > 0.0 {
+                next = next.min(at.saturating_add((*level / rate * HOUR as f64).ceil().max(1.0) as i64));
+            }
+        }
+        let elapsed = (next - at) as f64 / HOUR as f64;
+        for (level, rate) in levels.iter_mut().zip(&allocation) {
+            *level = (*level - rate * elapsed).max(0.0);
+        }
+        at = next;
+        if resets.get(reset).is_some_and(|(reset_at, _)| *reset_at == at) {
+            points.push(Point { at: at - 1, remaining: Some(levels.iter().sum()) });
+            while let Some((reset_at, index)) = resets.get(reset)
+                && *reset_at == at
+            {
+                levels[*index] = capacities[*index];
+                reset += 1;
+            }
+        }
+        points.push(Point { at, remaining: Some(levels.iter().sum()) });
+    }
+    points
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: i64 = 1_800_000_000_000;
+
+    fn sample(account: &str, at: i64, used: f64, reset: i64) -> Sample {
+        Sample {
+            account: account.into(),
+            provider: "claude".into(),
+            at,
+            windows: vec![Window { used, length_seconds: 604_800, resets_at: reset }],
+        }
+    }
+
+    fn account(id: &str, weight: f64, used: f64, reset: i64) -> Account {
+        Account {
+            id: id.into(),
+            provider: "claude".into(),
+            label: "Claude".into(),
+            weight,
+            current: Some(sample(id, NOW, used, reset)),
+        }
+    }
+
+    #[test]
+    fn weighted_pool_projects_consumption_and_only_the_reported_resets() {
+        let accounts = [account("one", 1.0, 0.5, NOW + 3 * HOUR), account("two", 2.0, 0.75, NOW + 6 * HOUR)];
+        let samples = [sample("one", NOW - HOUR, 0.4, NOW + 3 * HOUR), sample("two", NOW - HOUR, 0.65, NOW + 6 * HOUR)];
+        let report = history(&accounts, &samples, Period::Week, 3, NOW - HISTORY, NOW);
+        let group = &report.groups[0];
+        assert_eq!(group.capacity, 300.0);
+        assert_eq!(group.remaining, Some(100.0));
+        assert!((group.burn_per_hour.unwrap() - 30.0).abs() < 0.000_001);
+        assert_eq!(group.next_reset, Some(NOW + 3 * HOUR));
+        assert!(group.empty_at.is_some_and(|at| (at - (NOW + 13 * HOUR)).abs() <= 1));
+        let before = group.projected.iter().find(|point| point.at == NOW + 3 * HOUR - 1).unwrap().remaining.unwrap();
+        let after = group.projected.iter().find(|point| point.at == NOW + 3 * HOUR).unwrap().remaining.unwrap();
+        assert!((after - before - 90.0).abs() < 0.000_01);
+        assert!(group.projected.last().unwrap().remaining.unwrap().abs() < 0.000_001);
+        assert!(group.projected.iter().all(|point| (0.0..=300.0).contains(&point.remaining.unwrap())));
+    }
+
+    #[test]
+    fn new_or_stale_readings_do_not_invent_history_or_burn_rates() {
+        let mut accounts = [account("one", 1.0, 0.5, NOW + HOUR)];
+        let report = history(&accounts, &[], Period::Week, 3, NOW - HISTORY, NOW);
+        assert_eq!(report.groups[0].remaining, Some(50.0));
+        assert_eq!(report.groups[0].recorded.len(), 1);
+        assert!(report.groups[0].burn_per_hour.is_none());
+        assert!(report.groups[0].projected.is_empty());
+        accounts[0].current.as_mut().unwrap().at = NOW - MAX_AGE - 1;
+        let report = history(&accounts, &[], Period::Week, 3, NOW - HISTORY, NOW);
+        assert!(report.groups[0].remaining.is_none());
+        assert_eq!(report.groups[0].missing_accounts, 1);
+        assert!(report.groups[0].projected.is_empty());
+    }
+
+    #[test]
+    fn a_reset_or_refund_is_not_counted_as_consumption() {
+        let accounts = [account("one", 1.0, 0.3, NOW + 3 * HOUR)];
+        let samples =
+            [sample("one", NOW - 2 * HOUR, 0.6, NOW + 3 * HOUR), sample("one", NOW - HOUR, 0.2, NOW + 3 * HOUR)];
+        let report = history(&accounts, &samples, Period::Week, 3, NOW - HISTORY, NOW);
+        assert!((report.groups[0].burn_per_hour.unwrap() - 10.0).abs() < 0.000_001);
+        // A reset time computed from the time left moves by a little between readings of one window.
+        let drifting = [sample("one", NOW - HOUR, 0.2, NOW + 3 * HOUR + 900)];
+        let report = history(&accounts, &drifting, Period::Week, 3, NOW - HISTORY, NOW);
+        assert!((report.groups[0].burn_per_hour.unwrap() - 10.0).abs() < 0.000_001);
+        let other_period = [sample("one", NOW - HOUR, 0.9, NOW + 2 * HOUR)];
+        let report = history(&accounts, &other_period, Period::Week, 3, NOW - HISTORY, NOW);
+        assert!(report.groups[0].burn_per_hour.is_none());
+        assert!(report.groups[0].projected.is_empty());
+    }
+
+    #[test]
+    fn missing_windows_and_accounts_are_unknown_and_recording_gaps_break_the_curve() {
+        let accounts = [account("one", 1.0, 0.3, NOW + 3 * HOUR)];
+        let samples = [sample("one", NOW - 2 * HOUR, 0.1, NOW + 3 * HOUR)];
+        let report = history(&accounts, &samples, Period::Week, 3, NOW - HISTORY, NOW);
+        assert!(report.groups[0].recorded.iter().any(|point| point.remaining.is_none()));
+        let session = history(&accounts, &samples, Period::Session, 3, NOW - HISTORY, NOW);
+        assert_eq!(session.groups[0].missing_accounts, 1);
+        assert!(session.groups[0].remaining.is_none());
+        let mut missing = account("two", 2.0, 0.2, NOW + HOUR);
+        missing.current = None;
+        let report =
+            history(&[accounts.into_iter().next().unwrap(), missing], &samples, Period::Week, 3, NOW - HISTORY, NOW);
+        assert_eq!(report.groups[0].capacity, 300.0);
+        assert!(report.groups[0].remaining.is_none());
+        assert!(report.groups[0].recorded.iter().all(|point| point.remaining.is_none()));
+    }
+
+    #[test]
+    fn ended_windows_keep_the_last_reading_and_skip_windows_outside_the_range() {
+        let first = NOW - 2 * 24 * HOUR;
+        let second = NOW - 9 * 24 * HOUR;
+        let samples = [
+            sample("one", second - HOUR, 0.4, second),
+            sample("one", first - 3 * HOUR, 0.5, first),
+            sample("one", first - HOUR, 0.7, first + 30_000),
+            sample("one", NOW - HOUR, 0.1, NOW + 5 * 24 * HOUR),
+        ];
+        let report = history(&[], &samples, Period::Week, 3, NOW - HISTORY, NOW);
+        assert_eq!(report.ended.len(), 1);
+        assert_eq!(report.ended[0].account, "one");
+        assert_eq!(report.ended[0].resets_at, first + 30_000);
+        assert_eq!(report.ended[0].used, 0.7);
+        let report = history(&[], &samples, Period::Week, 3, second - HOUR, NOW);
+        assert_eq!(report.ended.iter().map(|window| window.resets_at).collect::<Vec<_>>(), [second, first + 30_000]);
+    }
+}

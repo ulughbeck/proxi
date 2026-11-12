@@ -1,0 +1,139 @@
+//! How the model list is shown to each client. Codex and Claude Code each expect their own vendor's entries, so
+//! other vendors' models are dressed as theirs.
+
+use std::collections::HashMap;
+
+use axum::http::HeaderMap;
+use serde_json::{Value, json};
+
+/// Anthropic model lists name every other model with this prefix and its ID reversed, so Claude Code offers it.
+/// Requests for such a name go to the original model. Reference: CLIProxyAPI EnsureClaudeModelIDPrefix.
+const CLAUDE_ALIAS: &str = "claude-fable-5-dd-";
+
+/// Short instructions for a model Codex does not know. Codex caps a model list at 1 MiB, and copying a real entry's
+/// full instructions onto every such model can exceed it.
+const CODEX_FALLBACK_INSTRUCTIONS: &str = "You are Codex, a coding agent. You and the user share one workspace.";
+
+/// The model a Claude-shaped alias stands for, or `None` when `id` is not one.
+pub(crate) fn unalias(id: &str) -> Option<String> {
+    id.strip_prefix(CLAUDE_ALIAS).map(|encoded| encoded.chars().rev().collect())
+}
+
+/// The model list in the shape the requesting client expects.
+pub(crate) fn list(models: Vec<Value>, headers: &HeaderMap, query: &HashMap<String, String>) -> Value {
+    if query.contains_key("client_version") || user_agent_starts_with(headers, "codex-") {
+        // A listed model's own entry is the template, preferring one Codex shows in its picker.
+        let clients = models.iter().map(|model| &model["client"]).filter(|client| client.is_object());
+        let template = clients.clone().find(|client| client["visibility"] == "list").or_else(|| clients.clone().next());
+        return json!({"models": models.iter().map(|model| codex_model(model, template)).collect::<Vec<_>>()});
+    }
+    if headers.contains_key("anthropic-version") || user_agent_starts_with(headers, "claude-cli/") {
+        let data = models.into_iter().map(|model| anthropic_model(model, None)).collect::<Vec<_>>();
+        return json!({
+            "first_id": data.first().map(|model| &model["id"]), "last_id": data.last().map(|model| &model["id"]),
+            "has_more": false, "data": data,
+        });
+    }
+    json!({"object": "list", "data": models.into_iter().map(public).collect::<Vec<_>>()})
+}
+
+/// One model's entry, looked up by the ID the client knows it by.
+pub(crate) fn detail(models: Vec<Value>, id: &str, headers: &HeaderMap) -> Option<Value> {
+    let native = unalias(id).unwrap_or_else(|| id.to_string());
+    let model = models.into_iter().find(|model| model["id"] == native)?;
+    Some(if headers.contains_key("anthropic-version") || id != native {
+        anthropic_model(model, Some(id.to_string()))
+    } else {
+        public(model)
+    })
+}
+
+/// A model entry for any client other than the upstream's own.
+fn public(mut model: Value) -> Value {
+    if let Some(object) = model.as_object_mut() {
+        object.remove("client");
+    }
+    model
+}
+
+/// A Codex model entry: the upstream's own when an account listed it, or one built from the model's metadata. A built
+/// entry starts from `template`, a real entry, since Codex rejects the whole list when an entry lacks a key it
+/// requires. Reference: CLIProxyAPI applyCodexClientModelMetadata.
+fn codex_model(model: &Value, template: Option<&Value>) -> Value {
+    if model["client"].is_object() {
+        return model["client"].clone();
+    }
+    let id = model["id"].as_str().unwrap_or_default();
+    let mut entry = template.cloned().unwrap_or_else(|| {
+        json!({
+            "visibility": "list", "supported_in_api": true, "priority": 100, "shell_type": "shell_command",
+            "supports_reasoning_summaries": true, "support_verbosity": false, "supports_parallel_tool_calls": true,
+            "input_modalities": ["text", "image"],
+        })
+    });
+    let text = |field: &str| model[field].as_str().filter(|text| !text.is_empty()).unwrap_or(id).to_string();
+    let levels = match &model["thinking"] {
+        Value::Bool(false) => Vec::new(),
+        thinking => thinking["levels"]
+            .as_array()
+            .map_or_else(|| vec!["low", "medium", "high"], |levels| levels.iter().filter_map(Value::as_str).collect()),
+    };
+    let fields = json!({
+        "slug": id, "display_name": text("display_name"), "description": text("description"),
+        "visibility": "list", "prefer_websockets": false, "service_tiers": [],
+        // These describe Codex's own tools and upgrades, which another vendor's model does not have.
+        "apply_patch_tool_type": null, "tool_mode": "direct", "use_responses_lite": false,
+        // Reference: CLIProxyAPI a1eeb60e. Only Codex's own models take original-detail images.
+        "supports_image_detail_original": false,
+        "supports_reasoning_effort_updates": false, "upgrade": null, "availability_nux": null,
+        "supported_reasoning_levels": levels.iter().map(|level| json!({"effort": level, "description": level})).collect::<Vec<_>>(),
+        "base_instructions": CODEX_FALLBACK_INSTRUCTIONS,
+        "model_messages": {
+            "instructions_template": CODEX_FALLBACK_INSTRUCTIONS, "instructions_variables": null, "approvals": null,
+            "collaboration_modes": null, "auto_review": null, "permissions": null, "multi_agent": null,
+        },
+    });
+    let object = entry.as_object_mut().expect("model entry object");
+    object.extend(fields.as_object().expect("fields object").clone());
+    match levels.iter().find(|level| **level == "medium").or(levels.first()) {
+        Some(level) => {
+            object.insert("default_reasoning_level".into(), (*level).into());
+        }
+        None => {
+            object.remove("default_reasoning_level");
+        }
+    }
+    if let Some(context) = model["context_length"].as_u64().filter(|context| *context > 0) {
+        object.insert("context_window".into(), context.into());
+        object.insert("max_context_window".into(), context.into());
+    }
+    entry
+}
+
+/// An Anthropic model entry. Other vendors' models get Claude-shaped names.
+fn anthropic_model(model: Value, id: Option<String>) -> Value {
+    let mut model = public(model);
+    let original = model["id"].as_str().unwrap_or_default().to_string();
+    model["id"] = id
+        .unwrap_or_else(|| {
+            if original.starts_with("claude-") {
+                original
+            } else {
+                format!("{CLAUDE_ALIAS}{}", original.chars().rev().collect::<String>())
+            }
+        })
+        .into();
+    model["type"] = "model".into();
+    if model["display_name"].is_null() {
+        model["display_name"] = model["id"].clone();
+    }
+    model["created_at"] = chrono::DateTime::from_timestamp(model["created"].as_i64().unwrap_or(0), 0)
+        .map(|date| date.to_rfc3339())
+        .unwrap_or_default()
+        .into();
+    model
+}
+
+fn user_agent_starts_with(headers: &HeaderMap, prefix: &str) -> bool {
+    headers.get("user-agent").and_then(|agent| agent.to_str().ok()).is_some_and(|agent| agent.starts_with(prefix))
+}

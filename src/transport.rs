@@ -1,0 +1,94 @@
+//! Shared pools with provider-selected TLS profiles. No credential is sent through a redirect.
+
+use std::time::Duration;
+
+use boring2::ssl::SslCurve;
+use wreq::tls::{AlpnProtos, TlsVersion};
+use wreq::{Client, EmulationProvider, TlsConfig};
+
+use crate::{Error, Result};
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Profile {
+    #[default]
+    Standard,
+    Chrome,
+    Node,
+}
+
+pub struct Clients {
+    standard: Client,
+    chrome: Client,
+    node: Client,
+}
+
+impl Clients {
+    pub fn new() -> Result<Self> {
+        Ok(Self {
+            standard: client(Profile::Standard)?,
+            chrome: client(Profile::Chrome)?,
+            node: client(Profile::Node)?,
+        })
+    }
+
+    pub fn get(&self, profile: Profile) -> &Client {
+        match profile {
+            Profile::Standard => &self.standard,
+            Profile::Chrome => &self.chrome,
+            Profile::Node => &self.node,
+        }
+    }
+}
+
+pub fn client(profile: Profile) -> Result<Client> {
+    let builder = Client::builder()
+        .redirect(wreq::redirect::Policy::none())
+        .http2_max_retry_count(0)
+        .connect_timeout(Duration::from_secs(20))
+        // A stream silent this long has stalled, as on a dead HTTP/2 connection. Codex uses the same limit.
+        .read_timeout(Duration::from_secs(300))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .tcp_keepalive(Duration::from_secs(30));
+    let builder = match profile {
+        Profile::Standard => builder,
+        Profile::Chrome => builder.emulation(EmulationProvider::builder().tls_config(
+            TlsConfig::builder()
+                .min_tls_version(TlsVersion::TLS_1_2)
+                .max_tls_version(TlsVersion::TLS_1_3)
+                .grease_enabled(true)
+                .permute_extensions(true)
+                .enable_ocsp_stapling(true)
+                .enable_signed_cert_timestamps(true)
+                .curves([SslCurve::X25519, SslCurve::SECP256R1, SslCurve::SECP384R1].as_slice())
+                .cipher_list("TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA:AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA")
+                .build()
+        ).build()),
+        Profile::Node => builder.http1_only().emulation(EmulationProvider::builder().tls_config(
+            TlsConfig::builder()
+                .alpn_protos(AlpnProtos::HTTP1)
+                .min_tls_version(TlsVersion::TLS_1_2)
+                .max_tls_version(TlsVersion::TLS_1_3)
+                .grease_enabled(false)
+                .permute_extensions(false)
+                .enable_ocsp_stapling(true)
+                .enable_signed_cert_timestamps(true)
+                .curves([SslCurve::X25519, SslCurve::SECP256R1, SslCurve::SECP384R1].as_slice())
+                .cipher_list("TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES128-SHA:ECDHE-RSA-AES128-SHA:ECDHE-ECDSA-AES256-SHA:ECDHE-RSA-AES256-SHA:AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA")
+                .sigalgs_list("ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256:ecdsa_secp384r1_sha384:rsa_pss_rsae_sha384:rsa_pkcs1_sha384:rsa_pss_rsae_sha512:rsa_pkcs1_sha512:rsa_pkcs1_sha1")
+                .build()
+        ).build()),
+    };
+    builder.build().map_err(Error::Transport)
+}
+
+pub fn websocket_url(value: &str) -> Result<String> {
+    let mut url =
+        url::Url::parse(value).map_err(|_| crate::Error::Configuration("invalid WebSocket endpoint".into()))?;
+    let scheme = match url.scheme() {
+        "http" | "ws" => "ws",
+        "https" | "wss" => "wss",
+        _ => return Err(crate::Error::Configuration("invalid WebSocket scheme".into())),
+    };
+    url.set_scheme(scheme).map_err(|_| crate::Error::Configuration("invalid WebSocket endpoint".into()))?;
+    Ok(url.into())
+}
