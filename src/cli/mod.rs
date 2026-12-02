@@ -154,7 +154,7 @@ pub(super) async fn run() -> Result<()> {
             return Err(error);
         }
     };
-    let registry = Registry::builtins_for(&config.clients);
+    let registry = Registry::builtins();
     match cli.command {
         Command::Up { listen, detach, keep_alive } => {
             let address = listen.unwrap_or(config.server.listen);
@@ -191,7 +191,7 @@ pub(super) async fn run() -> Result<()> {
         }
         Command::Logout { name } => interactive::logout(&registry, &accounts, name)?,
         Command::Doctor { listen } => {
-            let key = config.clients.keys.values().next().map(Secret::expose);
+            let key = config.keys.values().next().map(Secret::expose);
             // The running server's own address first, since `up --listen` may have moved it for that run.
             let listen = listen.or_else(|| service::address(&home())).unwrap_or(config.server.listen);
             if !doctor::run(&registry, &store, listen, key).await? {

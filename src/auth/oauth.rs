@@ -109,9 +109,14 @@ impl Login {
     }
 }
 
-/// Token endpoint errors that mean the refresh token can never work again.
+/// Token endpoint errors that mean the refresh token can never work again. Google reports a Workspace session that
+/// must be reauthenticated as `invalid_rapt`, or as `invalid_grant` with that subtype. Reference: CLIProxyAPI
+/// ParseTerminalOAuthGrantError, commit bdf40d52. Deviation: its `invalid_client` and `unauthorized_client` are left
+/// out, since they condemn proxi's client registration rather than the account, and signing in again cannot help.
 const DEAD_GRANTS: &[&str] = &[
     "invalid_grant",
+    "invalid_rapt",
+    "token_revoked",
     "invalid_refresh_token",
     "refresh_token_reused",
     "refresh_token_expired",
@@ -225,11 +230,23 @@ pub async fn exchange_token(
 /// spent one again can revoke the login it shares with Codex or Claude Code. Those fail with an error that
 /// [`is_unknown_outcome`] recognizes, and the caller latches the token. CLIProxyAPI's RefreshTokensWithRetry also
 /// retries server errors. Reference: CLIProxyAPI 68cd7572, which keeps the failure stage for the same reason.
-pub async fn refresh_token(client: &wreq::Client, config: &OAuthConfig, credentials: &Credentials) -> Result<Value> {
+///
+/// The refresh opens its own connection with the provider's `profile`. A pooled connection the server has quietly
+/// closed would fail as a dropped connection, which latches the token although nothing was sent, while a new one
+/// fails to connect, which is safe to retry. Reference: CLIProxyAPI 2d992d12, which isolates refreshes from stale
+/// pooled connections.
+pub async fn refresh_token(
+    profile: crate::transport::Profile,
+    config: &OAuthConfig,
+    credentials: &Credentials,
+) -> Result<Value> {
     let refresh =
         credentials.refresh_token.as_ref().filter(|token| !token.expose().is_empty()).ok_or_else(|| {
             Error::Authentication("no refresh token; import fresh credentials or log in again".into())
         })?;
+    let client = crate::transport::unpooled(profile)
+        .map_err(|error| Error::Configuration(format!("cannot build the token refresh client: {error}")))?;
+    let client = &client;
     let mut params = BTreeMap::from([
         ("grant_type", "refresh_token".into()),
         ("client_id", config.client_id.clone()),

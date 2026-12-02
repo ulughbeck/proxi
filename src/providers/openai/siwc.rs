@@ -181,6 +181,8 @@ impl Provider for OpenAiSiwc {
             object.remove("instructions");
         }
         super::input_items(&mut body);
+        // Each effort is fitted to the model before the updates collapse into one.
+        super::clamp_efforts(&mut body, request.model);
         // Plan usage rejects Codex's per-turn configuration_update items, so the last effort one sets becomes the
         // request's. Reference: CLIProxyAPI CollapseConfigurationUpdates.
         let effort = body["input"].as_array().into_iter().flatten().rev().find_map(|item| {
@@ -304,7 +306,7 @@ impl Provider for OpenAiSiwc {
     /// Reference: DevKit credentialsForRequest.
     fn refresh<'a>(
         &'a self,
-        client: &'a wreq::Client,
+        _client: &'a wreq::Client,
         credentials: &'a Credentials,
         _force: bool,
     ) -> BoxFuture<'a, Result<Credentials>> {
@@ -323,7 +325,7 @@ impl Provider for OpenAiSiwc {
                 .client_id
                 .as_deref()
                 .ok_or_else(|| Error::Authentication("this account has no issued client ID; sign in again".into()))?;
-            let tokens = oauth::refresh_token(client, &self.issued(client_id), credentials).await?;
+            let tokens = oauth::refresh_token(self.http_profile(), &self.issued(client_id), credentials).await?;
             plan_granted(&tokens)?;
             parse_tokens(&tokens, Some(credentials))
         })

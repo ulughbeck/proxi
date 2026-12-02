@@ -112,6 +112,32 @@ fn partial_function_arguments_form_one_tool_call() {
 }
 
 #[test]
+fn a_continuation_that_brings_the_call_id_late_stays_in_the_open_call() {
+    let mut parser = formats::parser(Upstream::Gemini);
+    let mut events = Vec::new();
+    let chunks = [
+        json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"lookup",
+            "partialArgs":[{"jsonPath":"$.city","stringValue":"New "}],"willContinue":true}}]}}]}),
+        json!({"candidates":[{"content":{"parts":[{"functionCall":{"id":"call-late",
+            "partialArgs":[{"jsonPath":"$.city","stringValue":"York"}],"willContinue":false}}]},"finishReason":"STOP"}]}),
+    ];
+    for chunk in chunks {
+        parser.feed(&SseEvent { event: None, data: chunk.to_string() }, &mut events);
+    }
+    let mut answer = Aggregate::default();
+    for event in &events {
+        answer.push(event);
+    }
+    let tools: Vec<_> = answer
+        .parts
+        .iter()
+        .filter_map(|part| if let Part::ToolCall { args, .. } = part { Some(args) } else { None })
+        .collect();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(serde_json::from_str::<serde_json::Value>(tools[0]).unwrap(), json!({"city":"New York"}));
+}
+
+#[test]
 fn unsupported_remote_media_is_refused_before_translation() {
     let request = json!({"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.com/a.png"}}]}]});
     let error = formats::translate(Format::Chat, Upstream::Gemini, &request, "gemini-2.5-pro", None).unwrap_err();
@@ -138,6 +164,10 @@ fn gemini_levels_and_summary_use_supported_controls() {
         ("gemini-3-pro", Thinking::Auto, json!({"thinkingBudget":-1})),
         ("gemini-3-flash", Thinking::Level(Level::Minimal), json!({"thinkingLevel":"minimal"})),
         ("gemini-4-argon", Thinking::Level(Level::Max), json!({"thinkingLevel":"high"})),
+        ("gemini-4-argon", Thinking::Level(Level::XHigh), json!({"thinkingLevel":"high"})),
+        ("gemini-4-hydrogen", Thinking::Level(Level::XHigh), json!({"thinkingLevel":"xhigh"})),
+        ("gemini-4-hydrogen-xhigh", Thinking::Level(Level::XHigh), json!({"thinkingLevel":"xhigh"})),
+        ("gemini-4-neon-xhigh", Thinking::Level(Level::XHigh), json!({"thinkingLevel":"xhigh"})),
     ];
     for (model, thinking, expected) in choices {
         let mut body = json!({});
@@ -196,7 +226,7 @@ fn blocked_and_malformed_responses_remain_distinct() {
     let failed =
         formats::full_to_events(Upstream::Gemini, &json!({"candidates":[{"finishReason":"MALFORMED_FUNCTION_CALL"}]}));
     assert!(failed.iter().any(|event| matches!(event, Event::Error { .. })));
-    for reason in ["NO_IMAGE", "UNEXPECTED_TOOL_CALL", "TOO_MANY_TOOL_CALLS", "OTHER"] {
+    for reason in ["NO_IMAGE", "TOO_MANY_TOOL_CALLS", "OTHER"] {
         let wire = SseEvent {
             event: None,
             data: json!({"candidates":[{"finishReason":reason}],
@@ -305,6 +335,14 @@ fn a_wrapped_antigravity_error_is_not_mistaken_for_a_clean_tool_response() {
             .iter()
             .any(|event| matches!(event, Event::Error { status:503, message } if message == "capacity exhausted"))
     );
+
+    // A code that is not an HTTP error still fails as a bad gateway.
+    for code in [json!(200), json!("oops"), json!(700)] {
+        let wire = SseEvent { event: None, data: json!({"error":{"code":code,"message":"odd"}}).to_string() };
+        let mut events = Vec::new();
+        formats::parser(Upstream::Gemini).feed(&wire, &mut events);
+        assert!(events.iter().any(|event| matches!(event, Event::Error { status: 502, .. })), "{code}");
+    }
 }
 
 #[test]
@@ -407,4 +445,169 @@ fn completed_openai_web_searches_leave_a_request_unpriced() {
     );
     assert_eq!(searched.web_search, Some(2));
     assert!(price.estimate(&searched, &Default::default()).is_none());
+}
+
+#[test]
+fn empty_shells_are_not_output_but_grounding_is() {
+    // Reference: CLIProxyAPI InspectGeminiZeroOutputPayload.
+    let usage = json!({"promptTokenCount":3,"candidatesTokenCount":0});
+    let end = |candidate: serde_json::Value| {
+        let mut parser = formats::parser(Upstream::Gemini);
+        let mut wire =
+            SseEvent { event: None, data: json!({"candidates":[candidate],"usageMetadata":usage}).to_string() };
+        parser.normalize(&mut wire).unwrap();
+        (parser.end(&wire), wire.data)
+    };
+    for part in [
+        json!({"text":" \n"}),
+        json!({"functionCall":{}}),
+        json!({"functionCall":{"args":{}}}),
+        json!({"inlineData":{}}),
+        json!({"fileData":{}}),
+        json!({"executableCode":{}}),
+        json!({"codeExecutionResult":{}}),
+    ] {
+        let (end, data) = end(json!({"content":{"parts":[part]},"finishReason":"MALFORMED_FUNCTION_CALL"}));
+        assert_eq!(end, Some(End::Failed), "{part}");
+        // The provider recognizes this zero-output failure by its marker.
+        assert!(data.contains("PROXI_ZERO_OUTPUT"), "{part}");
+    }
+    for part in [
+        json!({"functionCall":{"name":"run"}}),
+        json!({"inlineData":{"mimeType":"image/png","data":"AA=="}}),
+        json!({"text":"hi"}),
+    ] {
+        let (end, data) = end(json!({"content":{"parts":[part]},"finishReason":"MALFORMED_FUNCTION_CALL"}));
+        assert_ne!(end, Some(End::Failed), "{part}");
+        assert!(!data.contains("PROXI_ZERO_OUTPUT"), "{part}");
+    }
+    let (end, _) = end(json!({"groundingMetadata":{"groundingChunks":[{"web":{"uri":"https://a.test"}}]},
+        "finishReason":"MALFORMED_FUNCTION_CALL"}));
+    assert_ne!(end, Some(End::Failed));
+}
+
+#[test]
+fn abnormal_finishes_fail_only_before_any_output() {
+    // Reference: CLIProxyAPI cf07c78a.
+    for reason in ["MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL", "MALFORMED_RESPONSE"] {
+        let usage = json!({"promptTokenCount":3,"candidatesTokenCount":0});
+        let run = |frames: &[serde_json::Value]| {
+            let mut parser = formats::parser(Upstream::Gemini);
+            let mut events = Vec::new();
+            let mut end = None;
+            for frame in frames {
+                let mut wire = SseEvent { event: None, data: frame.to_string() };
+                parser.normalize(&mut wire).unwrap();
+                end = parser.end(&wire);
+                assert_eq!(parser.failed(&wire), matches!(end, Some(End::Failed)), "{reason}");
+                parser.feed(&wire, &mut events);
+            }
+            (end, events)
+        };
+        let (end, events) = run(&[json!({"candidates":[{"finishReason":reason}],"usageMetadata":usage})]);
+        assert_eq!(end, Some(End::Failed), "{reason}");
+        assert!(events.iter().any(|event| matches!(event, Event::Error { status: 422, .. })), "{reason}");
+        // A thought is not output.
+        let (end, _) = run(&[json!({"candidates":[{"content":{"parts":[{"text":"hm","thought":true}]},
+            "finishReason":reason}],"usageMetadata":usage})]);
+        assert_eq!(end, Some(End::Failed), "{reason}");
+        // The answer so far stays, and the turn ends like any other, even when the text came in an earlier event.
+        let (end, events) = run(&[
+            json!({"candidates":[{"content":{"parts":[{"text":"partial"}]}}]}),
+            json!({"candidates":[{"finishReason":reason}],"usageMetadata":usage}),
+        ]);
+        assert_ne!(end, Some(End::Failed), "{reason}");
+        assert!(!events.iter().any(|event| matches!(event, Event::Error { .. })), "{reason}");
+        assert!(events.iter().any(|event| matches!(event, Event::Finish(_))), "{reason}");
+    }
+}
+
+#[test]
+fn candidates_without_output_are_held_and_output_is_not() {
+    let holdable = |value: serde_json::Value| {
+        formats::parser(Upstream::Gemini).holdable(&SseEvent { event: None, data: value.to_string() })
+    };
+    assert!(holdable(json!({"candidates":[{"content":{"parts":[{"text":"","thoughtSignature":"sig"}]}}]})));
+    assert!(holdable(
+        json!({"candidates":[{"content":{"role":"model","parts":[]}}],"usageMetadata":{"promptTokenCount":1}})
+    ));
+    assert!(!holdable(json!({"candidates":[{"content":{"parts":[{"text":"hi"}]}}]})));
+    assert!(!holdable(json!({"candidates":[{"content":{"parts":[{"text":"hm","thought":true}]}}]})));
+    assert!(!holdable(json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"read"}}]}}]})));
+    assert!(!holdable(
+        json!({"candidates":[{"content":{"parts":[{"inlineData":{"mimeType":"image/png","data":"x"}}]}}]})
+    ));
+    assert!(!holdable(json!({"candidates":[{"groundingMetadata":{"groundingChunks":[{"web":{"uri":"https://a"}}]}}]})));
+    assert!(!holdable(json!({"candidates":[{"finishReason":"STOP"}]})));
+}
+
+#[test]
+fn draft_images_in_thoughts_are_not_output() {
+    // Reference: CLIProxyAPI 6684f3b5.
+    let events = formats::full_to_events(
+        Upstream::Gemini,
+        &json!({"candidates":[{"content":{"parts":[
+            {"inlineData":{"mimeType":"image/png","data":"draft"},"thought":true},
+            {"inlineData":{"mimeType":"image/png","data":"final"}}
+        ]},"finishReason":"STOP"}]}),
+    );
+    let images = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Image { data, .. } => Some(data.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(images, ["final"]);
+}
+
+#[test]
+fn tool_result_media_rides_inside_the_function_response() {
+    // Reference: CLIProxyAPI be864305, 728ea8b8, 4e26182d.
+    let request = json!({
+        "model":"claude-test","max_tokens":64,
+        "tools":[{"name":"read","input_schema":{"type":"object"}}],
+        "messages":[
+            {"role":"user","content":"go"},
+            {"role":"assistant","content":[{"type":"tool_use","id":"one","name":"read","input":{}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"one","content":[
+                {"type":"text","text":"a picture"},
+                {"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}]}]}
+        ]
+    });
+    let (body, _) = formats::translate(Format::Claude, Upstream::Gemini, &request, "gemini-2.5-pro", None).unwrap();
+    let parts = body["contents"][2]["parts"].as_array().unwrap();
+    assert_eq!(parts.len(), 1, "{parts:?}");
+    assert_eq!(parts[0]["functionResponse"]["response"], json!({"result":"a picture"}));
+    assert_eq!(parts[0]["functionResponse"]["parts"], json!([{"inlineData":{"mimeType":"image/png","data":"AAAA"}}]));
+}
+
+#[test]
+fn signatures_on_answer_text_and_empty_parts_replay_in_place() {
+    let mut parser = formats::parser(Upstream::Gemini);
+    let mut events = Vec::new();
+    let chunks = [
+        json!({"responseId":"resp-1","candidates":[{"content":{"parts":[{"text":"Answer","thoughtSignature":"text-sig"}]}}]}),
+        json!({"candidates":[{"content":{"parts":[{"text":" continues"}]}}]}),
+        json!({"candidates":[{"content":{"parts":[{"text":"","thoughtSignature":"tail-sig"}]},"finishReason":"STOP"}]}),
+    ];
+    for chunk in chunks {
+        let mut wire = SseEvent { event: None, data: chunk.to_string() };
+        parser.normalize(&mut wire).unwrap();
+        parser.feed(&wire, &mut events);
+    }
+    let mut answer = Aggregate::default();
+    for event in &events {
+        answer.push(event);
+    }
+    assert_eq!(answer.text(), "Answer continues");
+    let replay = proxi::ir::Request {
+        messages: vec![proxi::ir::Message { role: proxi::ir::Role::Assistant, parts: answer.parts }],
+        ..Default::default()
+    };
+    let body = formats::gemini::build_request(&replay, "gemini-3-pro");
+    assert_eq!(
+        body["contents"][0]["parts"],
+        json!([{"text":"Answer continues","thoughtSignature":"text-sig"},{"text":"","thoughtSignature":"tail-sig"}])
+    );
 }

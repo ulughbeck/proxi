@@ -36,7 +36,7 @@ async fn server(
     let config_path = home.join("config.toml");
     std::fs::write(
         &config_path,
-        "dashboard-password = \"test-dashboard-password\"\n[server]\nlisten = \"127.0.0.1:0\"\n",
+        "[dashboard]\npassword = \"test-dashboard-password\"\n[server]\nlisten = \"127.0.0.1:0\"\n",
     )
     .unwrap();
     let settings =
@@ -207,7 +207,7 @@ async fn manual_login_exchanges_with_mock_endpoint_and_saves_without_returning_t
     let config_path = home.path().join("config.toml");
     proxi::config::Config::create_default(&config_path).unwrap();
     let mut config = proxi::config::Config::load(&config_path).unwrap();
-    config.dashboard_password = Some(proxi::auth::Secret::new("test-dashboard-password"));
+    config.dashboard.password = Some(proxi::auth::Secret::new("test-dashboard-password"));
 
     let requests = TokenRequests::default();
     let token_server =
@@ -296,7 +296,7 @@ async fn paid_provider_supports_both_browser_sign_in_and_api_keys() {
     let config_path = home.path().join("config.toml");
     Config::create_default(&config_path).unwrap();
     let mut config = Config::load(&config_path).unwrap();
-    config.dashboard_password = Some(proxi::auth::Secret::new("test-dashboard-password"));
+    config.dashboard.password = Some(proxi::auth::Secret::new("test-dashboard-password"));
     let exchanges = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let calls = exchanges.clone();
     let upstream = common::serve(Router::new().route(

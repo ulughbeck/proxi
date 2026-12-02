@@ -37,11 +37,22 @@ pub(super) fn private_request(body: &mut Value, model: &str) -> Result<()> {
             }
         }
     }
-    if let Some(config) = body.get_mut("generationConfig").and_then(Value::as_object_mut) {
-        rename(config, "responseJsonSchema", "responseSchema");
-        rename(config, "response_json_schema", "responseSchema");
-        if let Some(schema) = config.get_mut("responseSchema").filter(|value| value.is_object()) {
-            *schema = clean(schema, Usage::Response)?;
+    for config_key in ["generationConfig", "generation_config"] {
+        if let Some(config) = body.get_mut(config_key).and_then(Value::as_object_mut) {
+            // Skip writing `responseSchema` when snake_case `response_schema` already exists so proto-JSON never sees
+            // duplicate schema keys. Reference: CLIProxyAPI 9b7bbcc5.
+            if config.contains_key("response_schema") {
+                config.remove("responseJsonSchema");
+                config.remove("response_json_schema");
+            } else {
+                rename(config, "responseJsonSchema", "responseSchema");
+                rename(config, "response_json_schema", "responseSchema");
+            }
+            for schema_key in ["responseSchema", "response_schema"] {
+                if let Some(schema) = config.get_mut(schema_key).filter(|value| value.is_object()) {
+                    *schema = clean(schema, Usage::Response)?;
+                }
+            }
         }
     }
     Ok(())
@@ -76,6 +87,11 @@ fn visit(
         return Err(Error::InvalidRequest("Gemini schema is too deep or large".into()));
     }
     let Some(object) = schema.as_object_mut() else { return Ok(schema) };
+
+    // Decode numeric protobuf Schema.Type enums (1..7) to JSON Schema type strings. Reference: CLIProxyAPI 531aea15.
+    if let Some(kind) = object.get("type").and_then(Value::as_u64).and_then(proto_schema_type) {
+        object.insert("type".into(), Value::String(kind.into()));
+    }
 
     if let Some(reference) = object.remove("$ref").and_then(|value| value.as_str().map(String::from)) {
         if refs.contains(&reference) {
@@ -149,10 +165,13 @@ fn visit(
         }
         object.entry("type").or_insert_with(|| Value::String("object".into()));
     }
+    single_items(object, usage);
     if let Some(items) = object.get_mut("items") {
         *items = visit(items.clone(), root, usage, refs, count, depth + 1)?;
         object.entry("type").or_insert_with(|| Value::String("array".into()));
-    } else if usage != Usage::Response && object.get("type").and_then(Value::as_str) == Some("array") {
+    } else if usage != Usage::Response
+        && object.get("type").and_then(Value::as_str).is_some_and(|kind| kind.eq_ignore_ascii_case("array"))
+    {
         object.insert("items".into(), serde_json::json!({"type":"string"}));
     }
 
@@ -206,10 +225,47 @@ fn visit(
         }
     }
     if let Some(enumeration) = object.remove("enum") {
-        if usage == Usage::Response && object.get("type").and_then(Value::as_str) != Some("boolean") {
-            let converted =
-                enumeration.as_array().into_iter().flatten().map(|value| Value::String(display(value))).collect();
-            object.insert("enum".into(), Value::Array(converted));
+        if usage == Usage::Response
+            && !object.get("type").and_then(Value::as_str).is_some_and(|kind| kind.eq_ignore_ascii_case("boolean"))
+        {
+            // Google's Schema validator rejects null, empty, and whitespace-only enum members (`enum[N]: cannot be
+            // empty`). Reference: CLIProxyAPI 54ed2ba2.
+            let mut converted = Vec::new();
+            let mut saw_empty = false;
+            let mut saw_null = false;
+            for value in enumeration.as_array().into_iter().flatten() {
+                if value.is_null() {
+                    saw_null = true;
+                    continue;
+                }
+                let text = display(value);
+                if text.trim().is_empty() {
+                    saw_empty = true;
+                    continue;
+                }
+                converted.push(Value::String(text));
+            }
+            if converted.is_empty() {
+                if saw_empty {
+                    object.entry("type").or_insert_with(|| Value::String("string".into()));
+                    hint(object, "Allowed: \"\"".into());
+                } else if saw_null {
+                    object.entry("type").or_insert_with(|| Value::String("null".into()));
+                }
+                if saw_null {
+                    object.insert("nullable".into(), Value::Bool(true));
+                    hint(object, "(nullable)".into());
+                }
+            } else {
+                object.insert("enum".into(), Value::Array(converted));
+                if saw_empty {
+                    hint(object, "Empty string \"\" allowed".into());
+                }
+                if saw_null {
+                    object.insert("nullable".into(), Value::Bool(true));
+                    hint(object, "(nullable)".into());
+                }
+            }
         } else if let Some(values) = enumeration.as_array() {
             hint(object, format!("Allowed: {}", values.iter().map(display).collect::<Vec<_>>().join(", ")));
         }
@@ -286,6 +342,49 @@ fn visit(
     Ok(schema)
 }
 
+/// Antigravity's `Schema.items` is always one schema object, so a Draft-07 tuple or a boolean `items` becomes one.
+/// Reference: CLIProxyAPI normalizeNonObjectArrayItemsDoc, commit c9e6e2e3.
+fn single_items(object: &mut Map<String, Value>, usage: Usage) {
+    let placeholder =
+        || if usage == Usage::Response { serde_json::json!({}) } else { serde_json::json!({"type":"string"}) };
+    let items = match object.get("items").filter(|items| !items.is_object()).cloned() {
+        None => return,
+        Some(Value::Array(branches)) => {
+            let nullable = branches.iter().any(|branch| branch["type"] == "null");
+            let mut unique = Vec::<Value>::new();
+            for branch in branches.iter().filter(|branch| branch["type"] != "null") {
+                if !unique.contains(branch) {
+                    unique.push(branch.clone());
+                }
+            }
+            let single = unique.len() == 1;
+            let mut items = match unique.len() {
+                0 => placeholder(),
+                1 => unique.pop().expect("one branch"),
+                _ => serde_json::json!({"anyOf":unique}),
+            };
+            if nullable && let Some(fields) = items.as_object_mut() {
+                fields.insert("nullable".into(), Value::Bool(true));
+                match fields.get("type").and_then(Value::as_str).filter(|_| single) {
+                    Some(kind) => hint(fields, format!("Accepts: {kind} | null")),
+                    None => hint(fields, "(nullable)".into()),
+                }
+            }
+            items
+        }
+        Some(Value::Bool(true)) => serde_json::json!({}),
+        Some(other) => {
+            if other == false {
+                let bounded =
+                    object.get("prefixItems").and_then(Value::as_array).is_some_and(|items| !items.is_empty());
+                hint(object, if bounded { "No additional items allowed" } else { "No items allowed" }.into());
+            }
+            placeholder()
+        }
+    };
+    object.insert("items".into(), items);
+}
+
 /// Reference: CLIProxyAPI addEmptySchemaPlaceholder, commit 9717e325.
 fn placeholders(schema: &mut Value, root: bool) {
     let Some(object) = schema.as_object_mut() else { return };
@@ -304,7 +403,7 @@ fn placeholders(schema: &mut Value, root: bool) {
             }
         }
     }
-    if object.get("type").and_then(Value::as_str) != Some("object")
+    if !object.get("type").and_then(Value::as_str).is_some_and(|kind| kind.eq_ignore_ascii_case("object"))
         || object.contains_key("anyOf")
         || object.contains_key("oneOf")
     {
@@ -322,6 +421,19 @@ fn placeholders(schema: &mut Value, root: bool) {
             .entry("_")
             .or_insert_with(|| serde_json::json!({"type":"boolean"}));
         object.insert("required".into(), serde_json::json!(["_"]));
+    }
+}
+
+fn proto_schema_type(code: u64) -> Option<&'static str> {
+    match code {
+        1 => Some("string"),
+        2 => Some("number"),
+        3 => Some("integer"),
+        4 => Some("boolean"),
+        5 => Some("array"),
+        6 => Some("object"),
+        7 => Some("null"),
+        _ => None,
     }
 }
 
@@ -365,5 +477,32 @@ mod tests {
         let child =
             &body["tools"][0]["functionDeclarations"][0]["parameters"]["properties"]["root"]["properties"]["child"];
         assert_eq!(child, &json!({"type":"object","description":"See: Node"}));
+    }
+
+    #[test]
+    fn tuple_and_boolean_items_become_one_schema() {
+        let schema = json!({"type":"object","properties":{
+            "pair":{"type":"array","items":[{"type":"string"},{"type":"string"},{"type":"null"}]},
+            "mixed":{"type":"array","items":[{"type":"string"},{"type":"integer"}]},
+            "any":{"type":"array","items":true},
+            "none":{"type":"array","items":false},
+            "rest":{"type":"array","prefixItems":[{"type":"string"}],"items":false},
+            "items":{"type":"string"}}});
+        let mut body = json!({"tools":[{"functionDeclarations":[{"name":"t","parametersJsonSchema":schema}]}],
+            "generationConfig":{"responseJsonSchema":{"type":"array","items":false}}});
+        private_request(&mut body, "gemini-3-flash").unwrap();
+        let properties = &body["tools"][0]["functionDeclarations"][0]["parameters"]["properties"];
+        assert_eq!(
+            properties["pair"]["items"],
+            json!({"type":"string","nullable":true,"description":"Accepts: string | null"})
+        );
+        assert_eq!(properties["mixed"]["items"]["anyOf"], json!([{"type":"string"},{"type":"integer"}]));
+        assert_eq!(properties["any"]["items"], json!({}));
+        assert_eq!(properties["none"]["items"], json!({"type":"string"}));
+        assert_eq!(properties["none"]["description"], "No items allowed");
+        assert_eq!(properties["rest"]["description"], "No additional items allowed");
+        // A property named `items` is user data, not a schema keyword.
+        assert_eq!(properties["items"], json!({"type":"string"}));
+        assert_eq!(body["generationConfig"]["responseSchema"]["items"], json!({}));
     }
 }

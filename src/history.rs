@@ -70,7 +70,7 @@ impl History {
             return;
         }
         let mut conversation = input.to_vec();
-        conversation.extend(response["output"].as_array().into_iter().flatten().cloned());
+        conversation.extend(response["output"].as_array().into_iter().flatten().cloned().map(replayable));
         let bytes = serde_json::to_vec(&conversation).map(|v| v.len()).unwrap_or(MAX_BYTES);
         if bytes > MAX_BYTES / 2 {
             return;
@@ -99,6 +99,20 @@ impl History {
     }
 }
 
+/// An output item as it can go back as input, perhaps on another account, which rejects the output-only token
+/// count as an unknown field. Reference: CLIProxyAPI 9037d543, responsesWebsocketReplaySanitizedItem.
+fn replayable(mut item: Value) -> Value {
+    const PASSTHROUGH: &str = "internal_chat_message_metadata_passthrough";
+    if let Some(object) = item.as_object_mut()
+        && let Some(passthrough) = object.get_mut(PASSTHROUGH).and_then(Value::as_object_mut)
+        && passthrough.remove("content_token_count").is_some()
+        && passthrough.is_empty()
+    {
+        object.remove(PASSTHROUGH);
+    }
+    item
+}
+
 #[derive(Clone)]
 pub(crate) struct Capture {
     pub history: Shared,
@@ -119,5 +133,25 @@ impl Capture {
         {
             self.save(&value["response"]);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replayed_output_drops_the_output_only_token_count() {
+        let mut history = History::default();
+        let response = json!({"id":"resp_1","status":"completed","output":[
+            {"type":"message","role":"assistant","content":[],
+                "internal_chat_message_metadata_passthrough":{"content_token_count":12}},
+            {"type":"message","role":"assistant","content":[],
+                "internal_chat_message_metadata_passthrough":{"content_token_count":3,"kept":true}}]});
+        history.save("scope", "gpt-5.4", &[], &response);
+        let mut body = json!({"previous_response_id":"resp_1","input":[]});
+        history.resolve(&mut body, "scope", "gpt-5.4").unwrap();
+        assert!(body["input"][0].get("internal_chat_message_metadata_passthrough").is_none());
+        assert_eq!(body["input"][1]["internal_chat_message_metadata_passthrough"], json!({"kept":true}));
     }
 }

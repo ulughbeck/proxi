@@ -87,7 +87,8 @@ pub(super) async fn requests(path: &Path, id: Option<&str>, filter: &LogFilter) 
     let names = device_names(rows.iter().filter_map(|row| row["client_ip"].as_str())).await;
     let mut table =
         vec![["TIME (UTC)", "REQUEST ID", "CLIENT", "IP", "MODEL", "RESULT", "MS"].map(String::from).to_vec()];
-    for row in &rows {
+    // The log returns the newest rows first so the limit keeps them. The table ends with the newest, beside the prompt.
+    for row in rows.iter().rev() {
         let at = row["started_at"].as_i64().and_then(chrono::DateTime::from_timestamp_millis);
         table.push(vec![
             at.map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string()).unwrap_or_default(),

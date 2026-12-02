@@ -69,15 +69,32 @@ pub fn betas(body: &mut Value, headers: &HeaderMap, native: bool, count: bool) -
     let subagent_long_cache = long_cache || asked(EXTENDED_CACHE_TTL);
     // Claude Code's Haiku helpers send a short list of their own, without its main beta or the long cache TTL.
     let mut short_helper = false;
+    // Anthropic requires every turn of a Thread to share one beta list, and a continuation carries no system prompt
+    // or tools to derive it from. So Claude Code's own Thread turns, the creating one included, keep the caller's list,
+    // with the betas a signed-in Claude Code adds and the advisor beta when the body has an advisor tool. A
+    // continuation without tools lacks the advisor beta unless the caller's header names it: proxi keeps no per-thread
+    // list, and accepts that. A cloaked request gets the list Claude Code would send for its body.
+    // Reference: CLIProxyAPI claude_executor_request.go preserveThreadCapabilities (keyed on the `thread` object).
+    let preserved = native && !count && body["thread"].is_object() && !requested.is_empty();
     let mut betas = if native && !requested.is_empty() {
-        short_helper = !count && !asked(CLAUDE_CODE);
+        short_helper = !preserved && !count && !asked(CLAUDE_CODE);
         let mut betas = requested.clone();
         if !asked(OAUTH) {
             let at = usize::from(betas.first().is_some_and(|beta| beta == CLAUDE_CODE));
             betas.insert(at, OAUTH.into());
         }
-        if !count && !short_helper && !helper && (!subagent || subagent_long_cache) {
+        if preserved || (!count && !short_helper && !helper && (!subagent || subagent_long_cache)) {
             betas.push(EXTENDED_CACHE_TTL.into());
+        }
+        // The advisor tool is rejected without its beta, whatever list the caller sent. Reference: CLIProxyAPI
+        // applyClaudeHeadersWithNativeProfile advisorNeeded.
+        let advisor = body["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|t| t["type"].as_str().is_some_and(|kind| kind.starts_with("advisor_")));
+        if advisor {
+            betas.push("advisor-tool-2026-03-01".into());
         }
         betas
     } else if count {
@@ -92,22 +109,24 @@ pub fn betas(body: &mut Value, headers: &HeaderMap, native: bool, count: bool) -
     let model = body["model"].as_str().unwrap_or_default();
     let thinking = body["thinking"]["type"].as_str().unwrap_or_default();
     let mut remove = |name: &str| betas.retain(|beta| beta != name);
-    if !supports_effort(body) {
-        remove("effort-2025-11-24");
-    }
-    if helper && !short_helper {
-        remove("server-side-fallback-2026-06-01");
-        remove("thinking-display-updates-2026-08-18");
-        remove(EXTENDED_CACHE_TTL);
-    }
-    if matches!(thinking, "disabled" | "between_tools") {
-        remove("thinking-display-updates-2026-08-18");
-    }
-    if subagent && !subagent_long_cache {
-        remove(EXTENDED_CACHE_TTL);
-    }
-    if model.contains("haiku") && body.get("fallbacks").is_none() && !short_helper {
-        remove("server-side-fallback-2026-06-01");
+    if !preserved {
+        if !supports_effort(body) {
+            remove("effort-2025-11-24");
+        }
+        if helper && !short_helper {
+            remove("server-side-fallback-2026-06-01");
+            remove("thinking-display-updates-2026-08-18");
+            remove(EXTENDED_CACHE_TTL);
+        }
+        if matches!(thinking, "disabled" | "between_tools") {
+            remove("thinking-display-updates-2026-08-18");
+        }
+        if subagent && !subagent_long_cache {
+            remove(EXTENDED_CACHE_TTL);
+        }
+        if model.contains("haiku") && body.get("fallbacks").is_none() && !short_helper {
+            remove("server-side-fallback-2026-06-01");
+        }
     }
     // A one-hour cache breakpoint needs the long TTL beta, and the thinking binding needs its own, on every path.
     if long_cache && !helper && !count {

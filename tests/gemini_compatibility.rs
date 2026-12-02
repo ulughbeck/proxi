@@ -17,7 +17,9 @@ fn prepare(provider: &dyn Provider, model: &str, body: Value, operation: Operati
                 stream: false,
                 operation,
                 session_id: "session",
+                client_session: true,
                 native: false,
+                listed: &[],
             },
             &Credentials {
                 access_token: Secret::new("fake"),
@@ -67,7 +69,52 @@ fn claude_code_search_controls_do_not_poison_mixed_tool_requests() {
     let private = prepare(&GeminiOAuth::default(), "gemini-3-flash", wire, Operation::Generate);
     assert!(private["request"]["toolConfig"].get("includeServerSideToolInvocations").is_none());
     assert_eq!(private["request"]["toolConfig"]["functionCallingConfig"]["mode"], "AUTO");
-    assert!(private["request"]["tools"][0]["googleSearch"].is_object());
+    // Antigravity refuses Google Search beside function tools, so only the functions remain.
+    assert_eq!(private["requestType"], "agent");
+    let tools = private["request"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1);
+    assert!(tools[0]["functionDeclarations"].is_array());
+}
+
+#[test]
+fn a_search_only_request_becomes_an_antigravity_web_search() {
+    let request = json!({"system":"be brief","messages":[{"role":"user","content":"latest rust release"}],
+        "max_tokens":1000,"tools":[{"type":"web_search_20250305","name":"web_search","allowed_domains":["rust-lang.org"]}]});
+    let (wire, _) = formats::translate(Format::Claude, Upstream::Gemini, &request, "gemini-3-flash", None).unwrap();
+    let mut wire = wire;
+    wire["sessionId"] = "client".into();
+    let private = prepare(&GeminiOAuth::default(), "gemini-3-flash", wire.clone(), Operation::Generate);
+    assert_eq!(private["requestType"], "web_search");
+    assert!(private.get("requestId").is_none());
+    let inner = &private["request"];
+    assert_eq!(
+        inner["tools"],
+        json!([{"googleSearch":{"enhancedContent":{"imageSearch":{"maxResultCount":5}},"includedDomains":["rust-lang.org"]}}])
+    );
+    assert_eq!(inner["generationConfig"]["candidateCount"], 1);
+    assert_eq!(inner["systemInstruction"]["role"], "user");
+    let parts = inner["systemInstruction"]["parts"].as_array().unwrap();
+    assert_eq!(parts.len(), 1);
+    let text = parts[0]["text"].as_str().unwrap();
+    assert!(text.starts_with("be brief\n\nYou are a search engine bot."), "{text}");
+    assert!(inner["sessionId"].as_str().unwrap().parse::<i64>().is_ok());
+    // Without a client session ID, a search request sends none.
+    wire.as_object_mut().unwrap().remove("sessionId");
+    let private = prepare(&GeminiOAuth::default(), "gemini-3-flash", wire.clone(), Operation::Generate);
+    assert!(private["request"].get("sessionId").is_none());
+    // The public API keeps the search tool in an ordinary request.
+    let public = prepare(&GeminiApi::default(), "gemini-3-flash", wire, Operation::Generate);
+    assert!(public["tools"][0]["googleSearch"].is_object());
+}
+
+#[test]
+fn antigravity_thinking_levels_use_the_enum_names() {
+    let body = json!({"contents":[{"role":"user","parts":[{"text":"q"}]}],
+        "generationConfig":{"thinkingConfig":{"thinkingLevel":"high","includeThoughts":true}}});
+    let private = prepare(&GeminiOAuth::default(), "gemini-3-flash", body.clone(), Operation::Generate);
+    assert_eq!(private["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"], "HIGH");
+    let public = prepare(&GeminiApi::default(), "gemini-3-flash", body, Operation::Generate);
+    assert_eq!(public["generationConfig"]["thinkingConfig"]["thinkingLevel"], "high");
 }
 
 #[test]
@@ -103,4 +150,66 @@ fn large_mcp_schemas_are_not_limited_to_five_hundred_nodes() {
             .len(),
         1000
     );
+}
+
+#[test]
+fn gemini_translation_orders_followup_media_normalizes_args_and_accepts_extra_body_thinking() {
+    // Follow-up user image beside tool result precedes functionResponse; non-object JSON args become an object.
+    let claude_request = json!({
+        "max_tokens": 256,
+        "messages": [
+            {"role": "user", "content": "check this"},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "call_1", "name": "inspect", "input": [1, 2, 3]}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "call_1", "content": "done"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}
+            ]}
+        ]
+    });
+    let (wire, _) =
+        formats::translate(Format::Claude, Upstream::Gemini, &claude_request, "gemini-3-flash", None).unwrap();
+    assert_eq!(wire["contents"][1]["parts"][0]["functionCall"]["args"], json!({"_raw": "[1,2,3]"}));
+    let user_parts = wire["contents"][2]["parts"].as_array().unwrap();
+    assert!(user_parts[0]["inlineData"].is_object(), "image must precede functionResponse: {user_parts:?}");
+    assert!(user_parts[1]["functionResponse"].is_object());
+
+    // OpenAI Chat extra_body.google.thinking_config, object tool_choice, allowed_tools, and empty stop filtering.
+    let chat_request = json!({
+        "messages": [{"role": "user", "content": "hi"}],
+        "stop": ["", "END"],
+        "extra_body": {"google": {"thinking_config": {"thinking_level": "HIGH"}}},
+        "tools": [{"type": "function", "function": {"name": "a", "parameters": {"type": "object"}}},
+                  {"type": "function", "function": {"name": "b", "parameters": {"type": "object"}}}],
+        "tool_choice": {"type": "allowed_tools", "mode": "none", "tools": [{"type": "function", "function": {"name": "a"}}]}
+    });
+    let (wire, _) = formats::translate(Format::Chat, Upstream::Gemini, &chat_request, "gemini-3-flash", None).unwrap();
+    assert_eq!(wire["generationConfig"]["stopSequences"], json!(["END"]));
+    assert_eq!(wire["generationConfig"]["thinkingConfig"]["thinkingLevel"], "high");
+    assert_eq!(wire["toolConfig"]["functionCallingConfig"]["mode"], "NONE");
+    let decls = wire["tools"][0]["functionDeclarations"].as_array().unwrap();
+    assert_eq!(decls.len(), 1);
+    assert_eq!(decls[0]["name"], "a");
+
+    // Object-form tool_choice {"type": "required"} / {"type": "none"} / {"type": "auto"} translate cleanly.
+    for (choice, mode) in [("auto", "AUTO"), ("none", "NONE"), ("required", "ANY")] {
+        let req = json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "a", "parameters": {"type": "object"}}}],
+            "tool_choice": {"type": choice}
+        });
+        let (wire, _) = formats::translate(Format::Chat, Upstream::Gemini, &req, "gemini-3-flash", None).unwrap();
+        assert_eq!(wire["toolConfig"]["functionCallingConfig"]["mode"], mode, "{choice}");
+    }
+
+    // audioTranscription / audio_transcription counts as visible output, not a zero-output abnormal finish.
+    let mut audio_body = json!({
+        "candidates": [{
+            "content": {"role": "model", "parts": [{"audio_transcription": {"text": "spoken answer"}}]},
+            "finishReason": "MALFORMED_RESPONSE"
+        }]
+    });
+    formats::gemini::mark_zero_output(&mut audio_body);
+    assert!(audio_body.get("error").is_none(), "{audio_body}");
 }

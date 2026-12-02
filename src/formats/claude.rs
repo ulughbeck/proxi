@@ -69,6 +69,15 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
     }
 
     req.thinking = crate::thinking::Thinking::from_claude(v);
+    // `display` counts only with thinking that is on. Another model shows its thoughts for either visible mode.
+    // Reference: CLIProxyAPI claudeSummaryConfigFromGetter, commit 13fdcc5e.
+    if matches!(v["thinking"]["type"].as_str(), Some("enabled" | "adaptive")) {
+        req.summary = match v["thinking"]["display"].as_str() {
+            Some("summarized" | "updates") => Some(true),
+            Some("omitted") => Some(false),
+            _ => None,
+        };
+    }
     req.fast = v["speed"] == "fast";
     // Anthropic's structured output is always enforced, and OpenAI enforces a schema only in strict mode, whose rules
     // are narrower. Claude Code's own session-title schema breaks them, so such a schema goes unenforced rather than

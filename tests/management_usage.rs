@@ -64,7 +64,7 @@ async fn dashboard_reports_the_same_remaining_quota_as_doctor_and_hides_expired_
     Config::create_default(&config_path).unwrap();
     let text = std::fs::read_to_string(&config_path)
         .unwrap()
-        .replace("dashboard-password = \"\"", "dashboard-password = \"test-dashboard-password\"");
+        .replace("password = \"\"", "password = \"test-dashboard-password\"");
     std::fs::write(&config_path, text).unwrap();
     let store = Store::new(home.path().join("auth"));
     store.insert("openai-oauth", common::credentials("local-usage-token"), Some("account")).unwrap();

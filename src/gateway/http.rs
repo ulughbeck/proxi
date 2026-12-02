@@ -39,6 +39,8 @@ impl Gateway {
             .route("/backend-api/codex/alpha/search", post(search))
             .route("/v1/messages", post(messages))
             .route("/v1/messages/count_tokens", post(count_tokens))
+            .route("/v1beta/models", get(gemini_models))
+            .route("/v1beta/models/{*name}", post(gemini).get(gemini_model))
             .layer(DefaultBodyLimit::max(MAX_BODY))
             .layer(tower_http::decompression::RequestDecompressionLayer::new())
             .layer(middleware::from_fn_with_state(self.clone(), authenticate))
@@ -110,9 +112,11 @@ pub(crate) fn client_name(config: &crate::config::Config, headers: &HeaderMap) -
         .get("authorization")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
-        .or_else(|| headers.get("x-api-key").and_then(|value| value.to_str().ok()));
+        .or_else(|| headers.get("x-api-key").and_then(|value| value.to_str().ok()))
+        // Gemini SDKs send their key in this header.
+        .or_else(|| headers.get("x-goog-api-key").and_then(|value| value.to_str().ok()));
     let mut client = None;
-    for (name, key) in &config.clients.keys {
+    for (name, key) in &config.keys {
         if provided.is_some_and(|provided| constant_eq(key.expose(), provided)) {
             client = Some(name.clone());
         }
@@ -123,7 +127,7 @@ pub(crate) fn client_name(config: &crate::config::Config, headers: &HeaderMap) -
 /// Whether a connection accepted earlier still has a configured key, as each WebSocket turn checks: a key removed
 /// from the settings ends the access it gave. Reference: CLIProxyAPI b9bb031d.
 pub(crate) fn still_authorized(config: &crate::config::Config, headers: &HeaderMap) -> bool {
-    config.clients.keys.is_empty() || client_name(config, headers).is_some()
+    config.keys.is_empty() || client_name(config, headers).is_some()
 }
 
 async fn authenticate(State(gateway): State<Arc<Gateway>>, request: Request<Body>, next: Next) -> Response {
@@ -146,7 +150,7 @@ async fn authenticate(State(gateway): State<Arc<Gateway>>, request: Request<Body
             .is_some_and(remote);
     let refused = if client.is_some() {
         None
-    } else if remote || !config.clients.keys.is_empty() {
+    } else if remote || !config.keys.is_empty() {
         Some("invalid or missing client API key")
     } else if from_browser(&request) {
         Some("requests from a web browser need a client API key")
@@ -154,7 +158,14 @@ async fn authenticate(State(gateway): State<Arc<Gateway>>, request: Request<Body
         None
     };
     if let Some(reason) = refused {
-        let format = if request.uri().path().starts_with("/v1/messages") { Format::Claude } else { Format::Responses };
+        let path = request.uri().path();
+        let format = if path.starts_with("/v1/messages") {
+            Format::Claude
+        } else if path.starts_with("/v1beta/") {
+            Format::Gemini
+        } else {
+            Format::Responses
+        };
         return error_response(format, Error::Authentication(reason.into()));
     }
     next.run(request).await
@@ -189,10 +200,27 @@ async fn handle(
     operation: Operation,
     trace: Trace,
 ) -> Response {
-    let body = match serde_json::from_slice::<Value>(&body) {
-        Ok(body) if body.is_object() => body,
-        _ => return error_response(format, Error::InvalidRequest("body must be a JSON object".into())),
-    };
+    match object(&body) {
+        Ok(body) => serve(gateway, format, headers, body, operation, trace).await,
+        Err(error) => error_response(format, error),
+    }
+}
+
+fn object(body: &Bytes) -> Result<Value, Error> {
+    match serde_json::from_slice::<Value>(body) {
+        Ok(body) if body.is_object() => Ok(body),
+        _ => Err(Error::InvalidRequest("body must be a JSON object".into())),
+    }
+}
+
+async fn serve(
+    gateway: Arc<Gateway>,
+    format: Format,
+    headers: HeaderMap,
+    body: Value,
+    operation: Operation,
+    trace: Trace,
+) -> Response {
     let compact_trigger =
         format == Format::Responses && operation == Operation::Generate && crate::compaction::triggered(&body);
     let recorded = if compact_trigger { Operation::Compact } else { operation };
@@ -271,6 +299,44 @@ async fn compact(
     handle(gateway, Format::Responses, headers, body, Operation::Compact, trace).await
 }
 
+/// The Gemini API names the model and what to do with it in the path, as in `gemini-4-neon:streamGenerateContent`.
+/// The body carries them on to the gateway like the other routes' bodies do.
+async fn gemini(
+    State(gateway): State<Arc<Gateway>>,
+    Extension(trace): Extension<Trace>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (model, stream) = match name.rsplit_once(':') {
+        Some((model, "generateContent")) => (model, false),
+        Some((model, "streamGenerateContent")) => (model, true),
+        _ => return error_response(Format::Gemini, not_found(&format!("{name} is not a Gemini action proxi serves"))),
+    };
+    let mut body = match object(&body) {
+        Ok(body) => body,
+        Err(error) => return error_response(Format::Gemini, error),
+    };
+    body["model"] = model.into();
+    body["stream"] = stream.into();
+    serve(gateway, Format::Gemini, headers, body, Operation::Generate, trace).await
+}
+
+async fn gemini_models(State(gateway): State<Arc<Gateway>>) -> Json<Value> {
+    Json(crate::models::client::gemini_list(gateway.available_models()))
+}
+
+async fn gemini_model(State(gateway): State<Arc<Gateway>>, Path(id): Path<String>) -> Response {
+    match crate::models::client::gemini_detail(gateway.available_models(), &id) {
+        Some(model) => Json(model).into_response(),
+        None => error_response(Format::Gemini, not_found("model not found")),
+    }
+}
+
+fn not_found(message: &str) -> Error {
+    Error::Upstream { status: 404, message: message.into(), retry_after: None }
+}
+
 async fn models(
     State(gateway): State<Arc<Gateway>>,
     headers: HeaderMap,
@@ -282,10 +348,7 @@ async fn models(
 async fn model_detail(State(gateway): State<Arc<Gateway>>, Path(id): Path<String>, headers: HeaderMap) -> Response {
     match crate::models::client::detail(gateway.available_models(), &id, &headers) {
         Some(model) => Json(model).into_response(),
-        None => error_response(
-            Format::Responses,
-            Error::Upstream { status: 404, message: "model not found".into(), retry_after: None },
-        ),
+        None => error_response(Format::Responses, not_found("model not found")),
     }
 }
 

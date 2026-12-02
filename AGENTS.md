@@ -6,6 +6,7 @@
 - Keep the product small: one command that checks everything over per-account flags, `config.toml` settings over new flags or environment variables, inline `inquire` menus over full-screen interfaces, and short `--help` text.
 - The README is a public page for users. Development notes belong here, and what a reader can learn from `--help` or the code belongs in neither.
 - Match the surrounding code's naming, idioms, and comment density. Comments explain why, in plain sentences.
+- `integrations/pi/proxi.ts` is the source of the Pi extension and reads `/v1/models`. Change it with that model list, and install it by copying it to `~/.pi/agent/extensions/pi-proxi.ts` on each machine.
 
 ## Invariants
 
@@ -22,7 +23,7 @@ mise exec -- cargo ...    # direct cargo commands, with the pinned CMake on PATH
 
 Run `mise run check` before you report a change as done, and report its result faithfully. Add a test with a mock upstream in `tests/` when you change behavior a client or upstream can observe.
 
-On Ulugbek's Mac, install each substantial completed batch after checks pass: update `~/.local/bin/proxi`, restart the `proxi` launchd service, and verify its health and embedded web files. The user authorizes these installs and restarts. Small edits can wait until the batch is complete.
+Install each substantial completed batch with `mise run deploy`. It runs the checks, then installs proxi on this machine and on the ssh hosts in `PROXI_DEPLOY_HOSTS` (set in the untracked `mise.local.toml`), restarts each `proxi` service, and verifies health and the embedded web files. Linux binaries are cross-built here with zig. A Mac target builds on the Mac from a synced copy, because BoringSSL needs the Apple SDK. The user authorizes these installs and restarts. Small edits can wait until the batch is complete.
 
 ## Real accounts
 
@@ -37,15 +38,17 @@ Mistakes here are expensive, so follow these exactly.
 
 ## Unproven paths
 
-These have not been exercised against real accounts. Say so when your change depends on one: requests with a real OpenAI API key, token rotation, logins shared with Codex and Claude Code, request signing for Claude subscriptions, Claude's reset-grant endpoint, redeeming a reset on either vendor, Sign in with ChatGPT's registration, refresh, accepted request fields, and error codes, and OpenAI compaction, which returned 404 at the endpoint CLIProxyAPI also uses.
+These have not been exercised against real accounts. Say so when your change depends on one: requests with a real OpenAI API key, token rotation, logins shared with Codex and Claude Code, request signing for Claude subscriptions, Claude's reset-grant endpoint, redeeming a reset on either vendor, Sign in with ChatGPT's registration, refresh, accepted request fields, and error codes, and OpenAI compaction, which returned 404 at the endpoint CLIProxyAPI also uses. Claude Threads through proxi, Claude reset-grant types and model-weekly refills, and moving a Codex WebSocket turn to another account mid-session have mock coverage only.
 
-Gemini API-key model discovery, generation, and tool calls through the Responses route, including JSON and failed tool results, have been checked with a real account and the Pi extension. Antigravity sign-in, project discovery, token rotation, private schemas, token counts, search, and signature replay still have mock coverage only. Gemini OAuth uses the current Antigravity flow, not the retired Gemini CLI consumer login. It never starts paid-tier onboarding or retries with paid credits.
+Gemini API-key model discovery, generation, and tool calls through the Responses route, including JSON and failed tool results, have been checked with a real account and the Pi extension. Antigravity sign-in, project discovery, token rotation, private schemas, token counts, search, signature replay including signed answer text, the retry without signatures after Google refuses one, `TOS_VIOLATION` and the other policy suspensions, free-tier onboarding's operation polling, tool-result media inside `functionResponse.parts`, the `retrieveUserQuotaSummary` usage reading, per-account `sessionId`s including scoped client IDs, uppercase `thinkingLevel`s, dedicated `web_search` requests for search-only turns, and tuple `items` rewriting still have mock coverage only. Search-only turns go to `web_search` for every Gemini text model, because proxi cannot check CLIProxyAPI's per-model search capability at request time. Its Cloud Code calls use HTTP/1.1 but still advertise ALPN `http/1.1`, unlike the native client, because wreq 0.15.3 cannot omit ALPN. Gemini OAuth uses the current Antigravity flow, not the retired Gemini CLI consumer login. It never starts paid-tier onboarding or retries with paid credits.
 
 OpenRouter key checks, model discovery, browser sign-in, generation, and reasoning replay have mock coverage only. Browser sign-in creates a paid API key, so it uses API-key routing and billing rules.
 
 ## CLIProxyAPI parity
 
 [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) is the behavioral reference for subscription authentication, upstream request preparation, and protocol mappings. Claude usage and reset grants follow [CLIProxyAPI Management Center](https://github.com/router-for-me/Cli-Proxy-API-Management-Center) (`src/services/api/claudeUsage.ts`, `claudeResetGrants.ts`).
+
+The client versions proxi presents as (`CODEX_VERSION`, `CLAUDE_CODE_VERSION`, and Antigravity's release and changelist in `src/providers/google/mod.rs`) live in the code. Update them when CLIProxyAPI does.
 
 When proxi's behavior toward an upstream is in doubt or a gap turns up, port what these do instead of inventing a fix, and cite the function or commit in a `Reference:` comment. If they have no fix, say so, then propose proxi's own. Deviate only where their behavior would risk the developer's shared logins or money, and name each deviation.
 

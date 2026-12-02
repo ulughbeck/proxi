@@ -22,10 +22,9 @@ impl Fixture {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         Config::create_default(&path).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap().replace(
-            "dashboard-password = \"\"",
-            &format!("dashboard-password = \"{}\"", password.unwrap_or_default()),
-        );
+        let text = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("password = \"\"", &format!("password = \"{}\"", password.unwrap_or_default()));
         std::fs::write(&path, text).unwrap();
         let gateway = Gateway::load(
             Registry::builtins(),
@@ -181,9 +180,8 @@ async fn logout_removes_only_its_session_and_password_changes_revoke_old_session
     assert_eq!(fixture.bootstrap(&second_cookie).await.0, StatusCode::OK);
 
     let path = fixture._dir.path().join("config.toml");
-    let text = std::fs::read_to_string(&path)
-        .unwrap()
-        .replace("dashboard-password = \"old-password\"", "dashboard-password = \"new-password\"");
+    let text =
+        std::fs::read_to_string(&path).unwrap().replace("password = \"old-password\"", "password = \"new-password\"");
     std::fs::write(&path, &text).unwrap();
     fixture.gateway.reload_config();
     assert_eq!(fixture.bootstrap(&second_cookie).await.0, StatusCode::UNAUTHORIZED);
@@ -191,7 +189,7 @@ async fn logout_removes_only_its_session_and_password_changes_revoke_old_session
     let (status, headers, _) = fixture.login("new-password").await;
     assert_eq!(status, StatusCode::OK);
     let cookie = headers["set-cookie"].to_str().unwrap().split(';').next().unwrap();
-    std::fs::write(&path, text.replace("dashboard-password = \"new-password\"", "dashboard-password = \"\"")).unwrap();
+    std::fs::write(&path, text.replace("password = \"new-password\"", "password = \"\"")).unwrap();
     fixture.gateway.reload_config();
     assert_eq!(fixture.bootstrap(cookie).await.0, StatusCode::UNAUTHORIZED);
     assert_eq!(fixture.login("new-password").await.0, StatusCode::SERVICE_UNAVAILABLE);
@@ -206,7 +204,7 @@ async fn missing_password_fails_closed_and_login_keeps_local_origin_guards() {
     assert_eq!(body["password_configured"], false);
     let (status, _, body) = fixture.login("anything").await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert!(body["error"].as_str().unwrap().contains("dashboard-password"));
+    assert!(body["error"].as_str().unwrap().contains("[dashboard]"));
     assert_eq!(fixture.login("").await.0, StatusCode::SERVICE_UNAVAILABLE);
 
     let (status, _, _) = fixture
@@ -258,8 +256,8 @@ async fn missing_password_fails_closed_and_login_keeps_local_origin_guards() {
 async fn a_server_listening_outside_loopback_serves_the_dashboard_through_a_proxy_with_a_session() {
     let dir = tempfile::tempdir().unwrap();
     let mut settings = Settings::default();
-    settings.config.dashboard_password = Some(Secret::new("test-password"));
-    settings.config.clients.keys.insert("laptop".into(), Secret::new("client-key"));
+    settings.config.dashboard.password = Some(Secret::new("test-password"));
+    settings.config.keys.insert("laptop".into(), Secret::new("client-key"));
     let server = proxi::runtime::Server::start(
         Registry::builtins(),
         Store::new(dir.path().join("auth")),
@@ -330,23 +328,21 @@ async fn wrong_passwords_take_turns_so_guesses_arrive_at_most_once_a_second() {
 }
 
 #[test]
-fn dashboard_password_uses_exact_root_key_and_redacted_secret_debug() {
+fn dashboard_password_uses_its_exact_key_and_redacted_secret_debug() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
-    std::fs::write(&path, "dashboard-password = \"quoted-secret\"\n").unwrap();
+    std::fs::write(&path, "[dashboard]\npassword = \"quoted-secret\"\n").unwrap();
     let config = Config::load(&path).unwrap();
-    assert_eq!(config.dashboard_password.as_ref().unwrap().expose(), "quoted-secret");
+    assert_eq!(config.dashboard.password.as_ref().unwrap().expose(), "quoted-secret");
     assert!(!format!("{config:?}").contains("quoted-secret"));
-    std::fs::write(&path, "dashboard-password = 12345\n").unwrap();
+    std::fs::write(&path, "[dashboard]\npassword = 12345\n").unwrap();
     let invalid = Config::load(&path).unwrap_err().to_string();
     assert!(!invalid.contains("12345"));
-    assert!(invalid.contains("line 1"));
-    std::fs::write(&path, "dashboard_password = \"quoted-secret\"\n").unwrap();
-    assert!(Config::load(&path).is_err());
-    std::fs::write(&path, "dashboard-password = \"\"\n").unwrap();
+    assert!(invalid.contains("line 2"));
+    std::fs::write(&path, "[dashboard]\npassword = \"\"\n").unwrap();
     let empty = Config::load(&path).unwrap();
-    assert!(empty.dashboard_password.is_none());
+    assert!(empty.dashboard.password.is_none());
     std::fs::write(&path, "").unwrap();
-    assert!(Config::load(&path).unwrap().dashboard_password.is_none());
+    assert!(Config::load(&path).unwrap().dashboard.password.is_none());
     assert!(!format!("{:?}", Secret::new("secret")).contains("secret"));
 }

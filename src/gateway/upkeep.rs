@@ -95,14 +95,19 @@ impl Gateway {
         failures
     }
 
-    /// Like [`Self::refresh_models`], for accounts whose list is missing or older than `age`.
+    /// Like [`Self::refresh_models`], for accounts whose list is missing, older than `age`, or read under another
+    /// client version.
     pub async fn refresh_stale_models(self: &Arc<Self>, age: Duration) -> Vec<(String, Error)> {
         let due = {
             let listed = self.listed.read().unwrap_or_else(std::sync::PoisonError::into_inner);
             let oldest = chrono::Utc::now() - chrono::Duration::from_std(age).unwrap_or(chrono::Duration::MAX);
             self.accounts()
                 .into_iter()
-                .filter(|account| listed.get(&account.id).is_none_or(|list| list.read < oldest))
+                .filter(|account| {
+                    listed.get(&account.id).is_none_or(|list| {
+                        list.read < oldest || list.client_version != account.provider.client_version()
+                    })
+                })
                 .collect::<Vec<_>>()
         };
         if due.is_empty() {
@@ -114,7 +119,7 @@ impl Gateway {
     }
 
     /// Reads the settings file again when it changed. Settings that requests read apply at once: routing, banked
-    /// resets, accounts, and trusted proxies. A file that does not load keeps the previous settings.
+    /// resets, accounts, client keys, and trusted proxies. A file that does not load keeps the previous settings.
     pub fn reload_config(&self) {
         let Some(path) = &self.settings.config_path else { return };
         let stamp = file_stamp(path);
@@ -132,18 +137,13 @@ impl Gateway {
                 if previous.server != config.server {
                     tracing::warn!("restart `proxi up` to apply changes to [server]");
                 }
-                let versions = |clients: &crate::config::Clients| {
-                    (clients.codex_version.clone(), clients.claude_code_version.clone())
-                };
                 // Trusted proxies apply at once; the rest of [observability] is set up when `up` starts.
                 let observability = |config: &crate::config::Config| crate::config::Observability {
                     trusted_proxies: Vec::new(),
                     ..config.observability.clone()
                 };
-                if versions(&previous.clients) != versions(&config.clients)
-                    || observability(&previous) != observability(&config)
-                {
-                    tracing::warn!("restart `proxi up` to apply changes to client versions and [observability]");
+                if observability(&previous) != observability(&config) {
+                    tracing::warn!("restart `proxi up` to apply changes to [observability]");
                 }
                 *self.config.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(config);
                 tracing::info!("settings reloaded from {}", path.display());
@@ -210,7 +210,12 @@ impl Gateway {
                         models.iter().filter_map(|model| model["id"].as_str().map(String::from)).collect::<Vec<_>>();
                     ids.sort();
                     ids.dedup();
-                    let list = Listed { provider: provider.into(), read: chrono::Utc::now(), ids };
+                    let list = Listed {
+                        provider: provider.into(),
+                        read: chrono::Utc::now(),
+                        client_version: account.provider.client_version(),
+                        ids,
+                    };
                     self.listed.write().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id, list);
                 }
                 Ok(None) => {}
@@ -275,12 +280,13 @@ impl Gateway {
         futures_util::future::join_all(renewals).await;
     }
 
-    /// Runs `up`'s upkeep: account and settings reloads every two seconds, token renewal every minute, usage
-    /// readings and banked resets every ten minutes, and model lists every hour, since accounts gain and lose models
+    /// Runs `up`'s upkeep: account and settings reloads every two seconds, token renewal and expiring banked resets
+    /// every minute, usage readings every ten minutes, and model lists every hour, since accounts gain and lose models
     /// over time. Each job runs on its own task, so a slow upstream delays only its own job, and never overlaps
     /// itself.
     pub fn start_upkeep(self: &Arc<Self>) -> crate::runtime::Background {
         let mut background = crate::runtime::Background::new();
+        self.first_readings(&mut background);
         self.every(&mut background, Duration::from_secs(2), true, |gateway| async move {
             if let Err(error) = gateway.reload().await {
                 tracing::warn!("could not reload accounts: {error}");
@@ -294,9 +300,13 @@ impl Gateway {
             true,
             |gateway| async move { gateway.renew_tokens().await },
         );
-        // `up` reads usage and model lists before it listens, so these first run one period later.
+        // The first readings run once at startup, so these first run one period later.
         self.every(&mut background, Duration::from_secs(600), false, |gateway| async move {
             gateway.read_usage(Duration::from_secs(540)).await;
+        });
+        // Banked resets are checked against the wall clock on the readings already taken, so this costs nothing
+        // until one is about to expire, and a tick missed while the Mac slept runs as soon as it wakes.
+        self.every(&mut background, Duration::from_secs(60), false, |gateway| async move {
             gateway.tend_resets().await;
         });
         let gateway = Arc::downgrade(self);
@@ -326,6 +336,28 @@ impl Gateway {
             }
         });
         background
+    }
+
+    /// Reads model lists, usage, and banked resets once, in that order, without holding up the listener. Requests
+    /// that arrive first route on the cached model lists and on accounts with no usage reading. Shutdown stops it.
+    fn first_readings(self: &Arc<Self>, background: &mut crate::runtime::Background) {
+        let gateway = Arc::downgrade(self);
+        let mut stopped = background.stopped();
+        background.spawn(async move {
+            let Some(gateway) = gateway.upgrade() else { return };
+            let readings = async {
+                for (account, error) in gateway.refresh_stale_models(Duration::from_secs(3600)).await {
+                    tracing::warn!(account, "could not read the model list: {error}");
+                }
+                gateway.read_usage(Duration::ZERO).await;
+                gateway.tend_resets().await;
+            };
+            tokio::select! {
+                biased;
+                _ = stopped.changed() => {}
+                _ = readings => {}
+            }
+        });
     }
 
     /// Runs `job` every `period` on its own task until the gateway is dropped, first at once when `now` is set. A run

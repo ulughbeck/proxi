@@ -138,7 +138,7 @@ async fn turn(ws: &mut wreq::WebSocket, input: &str) -> Vec<Value> {
 #[tokio::test]
 async fn native_websocket_relays_append_while_a_turn_is_active_and_replaces_credentials() {
     let sockets = Sockets::default();
-    let config = "[clients.keys]\nprimary = \"client-key\"\n";
+    let config = "[keys]\nprimary = \"client-key\"\n";
     let (_upstream, proxy, _dir) = proxy(&sockets, echo, &["ready"], config).await;
     let mut ws = connect_with(&proxy, Some("client-key")).await;
     send_event(
@@ -164,7 +164,7 @@ async fn a_client_key_removed_from_the_settings_ends_an_open_websocket() {
     let store = common::store(&dir);
     store.insert("openai-oauth", common::credentials("ready"), Some("ready")).unwrap();
     let path = dir.path().join("config.toml");
-    std::fs::write(&path, "[clients.keys]\nprimary = \"client-key\"\n").unwrap();
+    std::fs::write(&path, "[keys]\nprimary = \"client-key\"\n").unwrap();
     let config = proxi::config::Config::load(&path).unwrap();
     let settings = proxi::Settings { config, config_path: Some(path.clone()), ..proxi::Settings::default() };
     let gateway = proxi::Gateway::load(common::registry(&upstream.url), store, settings).unwrap();
@@ -172,7 +172,7 @@ async fn a_client_key_removed_from_the_settings_ends_an_open_websocket() {
     let mut ws = connect_with(&proxy, Some("client-key")).await;
     assert_eq!(turn(&mut ws, "first turn").await.last().unwrap()["type"], "response.completed");
 
-    std::fs::write(&path, "[clients.keys]\nreplacement = \"another-client-key\"\n").unwrap();
+    std::fs::write(&path, "[keys]\nreplacement = \"another-client-key\"\n").unwrap();
     gateway.reload_config();
     let events = turn(&mut ws, "second turn").await;
     let error = events.last().unwrap();

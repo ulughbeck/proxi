@@ -24,7 +24,17 @@ fn prepare(
 ) -> proxi::Result<proxi::providers::PreparedRequest> {
     let model = body["model"].as_str().unwrap_or("gpt-5.4").to_string();
     provider.prepare(
-        Request { model: &model, headers, body, stream: true, operation, session_id: "session", native: true },
+        Request {
+            model: &model,
+            headers,
+            body,
+            stream: true,
+            operation,
+            session_id: "session",
+            client_session: true,
+            native: true,
+            listed: &[],
+        },
         &credentials(),
     )
 }
@@ -477,7 +487,9 @@ fn a_replaced_date_reminder_keeps_the_users_text_and_the_callers_date() {
                 stream: true,
                 operation: Operation::Generate,
                 session_id: "date-session",
+                client_session: true,
                 native: false,
+                listed: &[],
             },
             &credentials(),
         )
@@ -587,18 +599,20 @@ fn codex_compaction_drops_reasoning_carried_over_from_another_provider() {
 }
 
 #[test]
-fn configured_client_versions_reach_the_upstream_identity() {
+fn built_in_client_versions_reach_the_upstream_identity() {
+    let codex = proxi::providers::CODEX_VERSION;
     let prepared = prepare(
-        &OpenAiOAuth::default().with_version("0.170.0"),
+        &OpenAiOAuth::default(),
         json!({"model":"gpt-5.4","input":"hi"}),
         Operation::Generate,
         &HeaderMap::new(),
     )
     .unwrap();
-    assert!(prepared.headers["user-agent"].to_str().unwrap().starts_with("codex-tui/0.170.0 "));
+    assert!(prepared.headers["user-agent"].to_str().unwrap().starts_with(&format!("codex-tui/{codex} ")));
+    let claude = proxi::providers::CLAUDE_CODE_VERSION;
     let body =
         json!({"model":"claude-sonnet-4-6","max_tokens":64,"system":"s","messages":[{"role":"user","content":"hi"}]});
-    let provider = AnthropicOAuth::default().with_version("2.1.400");
+    let provider = AnthropicOAuth::default();
     let headers = HeaderMap::new();
     let prepared = provider
         .prepare(
@@ -609,25 +623,15 @@ fn configured_client_versions_reach_the_upstream_identity() {
                 stream: true,
                 operation: Operation::Generate,
                 session_id: "s",
+                client_session: true,
                 native: false,
+                listed: &[],
             },
             &credentials(),
         )
         .unwrap();
-    assert_eq!(prepared.headers["user-agent"], "claude-cli/2.1.400 (external, cli)");
-    assert!(prepared.body["system"][0]["text"].as_str().unwrap().contains("cc_version=2.1.400."));
-    let clients: proxi::config::Clients = toml_clients("codex-version = \"0.170.0\"");
-    assert_eq!(clients.codex_version.as_deref(), Some("0.170.0"));
-}
-
-fn toml_clients(text: &str) -> proxi::config::Clients {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("config.toml");
-    std::fs::write(&path, format!("[clients]\n{text}\n")).unwrap();
-    let bad = dir.path().join("bad.toml");
-    std::fs::write(&bad, "[clients]\ncodex-version = \"latest\"\n").unwrap();
-    assert!(proxi::config::Config::load(&bad).is_err());
-    proxi::config::Config::load(&path).unwrap().clients
+    assert_eq!(prepared.headers["user-agent"], format!("claude-cli/{claude} (external, cli)"));
+    assert!(prepared.body["system"][0]["text"].as_str().unwrap().contains(&format!("cc_version={claude}.")));
 }
 
 #[test]
@@ -920,4 +924,94 @@ fn a_fable_only_rejection_without_5h_headers_stays_model_scoped() {
     // A 5h window that is present and exhausted still cools the account.
     headers.insert("anthropic-ratelimit-unified-5h-utilization", "1.0".parse().unwrap());
     assert_eq!(provider.classify(429, &headers, &json!({})).scope, proxi::providers::Scope::Account);
+}
+
+#[test]
+fn an_advisor_tool_names_the_base_model_without_its_thinking_suffix() {
+    // The gateway has already resolved the top-level suffix; the advisor's own model is the body's to clean.
+    let body = json!({"model":"claude-opus-5-5","max_tokens":1024,
+        "tools":[{"type":"advisor_20260301","name":"advisor","model":"claude-opus-5-5(high)"},
+            {"name":"lookup","model":"keep(me)","input_schema":{"type":"object"}}],
+        "messages":[{"role":"user","content":"question"}]});
+    let prepared = prepare(&AnthropicOAuth::default(), body, Operation::Generate, &HeaderMap::new()).unwrap();
+    assert_eq!(prepared.body["tools"][0]["model"], "claude-opus-5-5");
+    assert_eq!(prepared.body["tools"][1]["model"], "keep(me)");
+}
+
+#[test]
+fn a_claude_code_thread_continuation_keeps_the_betas_its_caller_sent() {
+    let mut headers = claude_code_headers();
+    headers.insert("anthropic-beta", "claude-code-20250219,message-threads-2026-08-12".parse().unwrap());
+    let continuation = json!({"model":"claude-sonnet-4-6","max_tokens":1024,
+        "thread":{"type":"continue","previous_message_id":"msg_1"},
+        "messages":[{"role":"user","content":"more"}],"betas":["context-1m-2025-08-07"]});
+    let prepared = prepare(&AnthropicOAuth::default(), continuation, Operation::Generate, &headers).unwrap();
+    // The caller's list goes through, with the betas a signed-in Claude Code adds, and no derived one.
+    assert_eq!(
+        prepared.headers["anthropic-beta"].to_str().unwrap(),
+        "claude-code-20250219,oauth-2025-04-20,message-threads-2026-08-12,context-1m-2025-08-07,\
+         extended-cache-ttl-2025-04-11"
+    );
+    assert!(prepared.body.get("betas").is_none());
+}
+
+#[test]
+fn a_claude_code_thread_continuation_keeps_the_binding_rule() {
+    let mut headers = claude_code_headers();
+    headers.insert("anthropic-beta", "claude-code-20250219,message-threads-2026-08-12".parse().unwrap());
+    let continuation = json!({"model":"claude-sonnet-4-6","max_tokens":1024,
+        "thread":{"type":"continue","previous_message_id":"msg_1"},"thinking":{"type":"enabled","budget_tokens":2048,"block_binding":"bound"},
+        "messages":[{"role":"user","content":"more"}]});
+    let prepared = prepare(&AnthropicOAuth::default(), continuation, Operation::Generate, &headers).unwrap();
+    let betas = prepared.headers["anthropic-beta"].to_str().unwrap().to_string();
+    assert!(betas.contains("thinking-binding-controls-2026-08-01"), "{betas}");
+}
+
+#[test]
+fn a_claude_code_thread_create_turn_keeps_the_same_betas_as_its_continuations() {
+    let mut headers = claude_code_headers();
+    headers.insert(
+        "anthropic-beta",
+        "claude-code-20250219,server-side-fallback-2026-06-01,thinking-display-updates-2026-08-18,\
+         message-threads-2026-08-12"
+            .parse()
+            .unwrap(),
+    );
+    let turn = |thread: Value| {
+        let body = json!({"model":"claude-haiku-5-5","max_tokens":1024,"thread":thread,
+            "thinking":{"type":"disabled"},"messages":[{"role":"user","content":"hi"}]});
+        let prepared = prepare(&AnthropicOAuth::default(), body, Operation::Generate, &headers).unwrap();
+        prepared.headers["anthropic-beta"].to_str().unwrap().to_string()
+    };
+    let created = turn(json!({"type":"create"}));
+    // Derivation would drop both of these for a Haiku turn with thinking disabled.
+    assert!(created.contains("server-side-fallback-2026-06-01"), "{created}");
+    assert!(created.contains("thinking-display-updates-2026-08-18"), "{created}");
+    assert_eq!(created, turn(json!({"type":"continue","previous_message_id":"msg_1"})));
+}
+
+#[test]
+fn a_claude_code_thread_create_turn_adds_the_advisor_beta_its_body_needs() {
+    let mut headers = claude_code_headers();
+    headers.insert("anthropic-beta", "claude-code-20250219,message-threads-2026-08-12".parse().unwrap());
+    let mut body = main_thread_body("claude-opus-5-5", "updates");
+    body["thread"] = json!({"type":"create"});
+    let prepared = prepare(&AnthropicOAuth::default(), body, Operation::Generate, &headers).unwrap();
+    let betas = prepared.headers["anthropic-beta"].to_str().unwrap().to_string();
+    // The advisor tool in the body needs its beta, which the caller's list does not name.
+    assert!(betas.contains("advisor-tool-2026-03-01"), "{betas}");
+    assert!(betas.contains("extended-cache-ttl-2025-04-11"), "{betas}");
+}
+
+#[test]
+fn a_thread_request_from_another_client_gets_the_claude_code_list() {
+    let mut headers = HeaderMap::new();
+    headers.insert("anthropic-beta", "message-threads-2026-08-12".parse().unwrap());
+    let continuation = json!({"model":"claude-sonnet-4-6","max_tokens":1024,
+        "thread":{"type":"continue","previous_message_id":"msg_1"},"messages":[{"role":"user","content":"more"}]});
+    let prepared = prepare(&AnthropicOAuth::default(), continuation, Operation::Generate, &headers).unwrap();
+    let betas = prepared.headers["anthropic-beta"].to_str().unwrap().to_string();
+    // Cloaked as Claude Code, so the list starts as Claude Code's does, not as the caller's.
+    assert!(betas.starts_with("claude-code-20250219,oauth-2025-04-20,"), "{betas}");
+    assert!(betas.contains("extended-cache-ttl-2025-04-11"), "{betas}");
 }

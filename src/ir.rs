@@ -16,6 +16,8 @@ pub enum Format {
     Responses,
     /// Anthropic /v1/messages
     Claude,
+    /// Gemini API /v1beta/models/{model}:generateContent, which serves only Gemini models.
+    Gemini,
 }
 
 /// The wire format a provider sends upstream.
@@ -34,7 +36,7 @@ impl Upstream {
             Upstream::Chat => Some(Format::Chat),
             Upstream::Responses => Some(Format::Responses),
             Upstream::Claude => Some(Format::Claude),
-            Upstream::Gemini => None,
+            Upstream::Gemini => Some(Format::Gemini),
         }
     }
 }
@@ -426,12 +428,18 @@ pub fn now_secs() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
-/// Parses tool arguments. Blank arguments are an empty object; invalid JSON is kept as `{"_raw": <text>}`.
+/// Parses tool arguments as a JSON object. Blank or null arguments are an empty object; non-object or invalid JSON is
+/// wrapped as `{"_raw": <text>}` so upstreams that require an object (Claude, Gemini) never reject it.
+/// Reference: CLIProxyAPI c975104f.
 pub fn parse_args(args: &str) -> Value {
-    if args.trim().is_empty() {
+    let trimmed = args.trim();
+    if trimmed.is_empty() || trimmed == "null" {
         return Value::Object(Default::default());
     }
-    serde_json::from_str(args).unwrap_or_else(|_| serde_json::json!({ "_raw": args }))
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(Value::Object(map)) => Value::Object(map),
+        _ => serde_json::json!({ "_raw": args }),
+    }
 }
 
 /// Flattens the text parts of tool result content.

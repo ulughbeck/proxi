@@ -20,7 +20,7 @@ mod family;
 mod policy;
 mod usage;
 
-/// The Claude Code version proxi presents as, unless `clients.claude-code-version` sets another.
+/// The Claude Code version proxi presents as.
 pub const CLAUDE_CODE_VERSION: &str = "2.1.321";
 // Claude Code asks for the Console scope when it signs in, but refresh keeps the scope below. Reference: CLIProxyAPI
 // ea0b4712.
@@ -31,7 +31,6 @@ const SCOPE: &str = "user:profile user:inference user:sessions:claude_code user:
 pub struct AnthropicOAuth {
     base_url: String,
     token_url: String,
-    version: String,
     dates: cloak::SessionDates,
 }
 
@@ -46,19 +45,12 @@ impl AnthropicOAuth {
         Self {
             base_url: base_url.into().trim_end_matches('/').into(),
             token_url: token_url.into(),
-            version: CLAUDE_CODE_VERSION.into(),
             dates: cloak::SessionDates::default(),
         }
     }
 
-    /// Presents as this Claude Code version in the user agent and the billing line.
-    pub fn with_version(mut self, version: impl Into<String>) -> Self {
-        self.version = version.into();
-        self
-    }
-
     fn user_agent(&self) -> String {
-        format!("claude-cli/{} (external, cli)", self.version)
+        format!("claude-cli/{CLAUDE_CODE_VERSION} (external, cli)")
     }
 
     /// A request to Claude's account endpoints, as Claude Code sends it.
@@ -118,6 +110,9 @@ impl Provider for AnthropicOAuth {
     fn quota_source(&self) -> Option<crate::usage::QuotaSource> {
         Some(crate::usage::QuotaSource::Claude)
     }
+    fn client_version(&self) -> Option<String> {
+        Some(CLAUDE_CODE_VERSION.into())
+    }
     fn label(&self) -> &'static str {
         "Anthropic (Claude Pro/Max)"
     }
@@ -154,7 +149,7 @@ impl Provider for AnthropicOAuth {
             if !native {
                 policy::sampling(&mut body);
                 policy::progress_display(&mut body);
-                cloak::cloak_body(&mut body, request.session_id, &self.version, &self.dates);
+                cloak::cloak_body(&mut body, request.session_id, CLAUDE_CODE_VERSION, &self.dates);
             }
             cloak::identify(&mut body, credentials, request.session_id);
             if !native {
@@ -244,7 +239,7 @@ impl Provider for AnthropicOAuth {
             });
         bind_preserved_thinking(&mut body);
         if !count_tokens {
-            cch::mark(&mut body, &self.version);
+            cch::mark(&mut body, CLAUDE_CODE_VERSION);
         }
         let betas = betas::betas(&mut body, request.headers, native, count_tokens);
         insert(&mut headers, "anthropic-beta", &betas)?;
@@ -354,11 +349,13 @@ impl Provider for AnthropicOAuth {
     }
 
     /// The usage Claude Code shows in `/usage`, and the account's banked resets. The endpoints are undocumented.
-    /// Reference: CLIProxyAPI Management Center claudeUsage.ts and claudeResetGrants.ts.
+    /// The grant list is read every time, since it says whether each grant can be spent now. Reference: CLIProxyAPI
+    /// Management Center claudeUsage.ts and claudeResetGrants.ts.
     fn read_usage<'a>(
         &'a self,
         client: &'a wreq::Client,
         credentials: &'a Credentials,
+        _known: Option<&'a crate::usage::Usage>,
     ) -> BoxFuture<'a, Result<Option<crate::usage::Usage>>> {
         Box::pin(async move {
             let request = self.account_request(client, wreq::Method::GET, "/api/oauth/usage", credentials);
@@ -437,9 +434,12 @@ impl Provider for AnthropicOAuth {
     ) -> BoxFuture<'a, Result<Credentials>> {
         Box::pin(async move {
             let credentials = if force || credentials.needs_refresh() {
-                let value =
-                    oauth::refresh_token(client, &self.oauth().expect("subscription OAuth config"), credentials)
-                        .await?;
+                let value = oauth::refresh_token(
+                    self.http_profile(),
+                    &self.oauth().expect("subscription OAuth config"),
+                    credentials,
+                )
+                .await?;
                 parse_tokens(&value, Some(credentials))?
             } else {
                 credentials.clone()
@@ -705,6 +705,7 @@ fn messages_body(body: &mut Value, model: &str, operation: Operation, stream: bo
         policy::forced_tools(body, model);
     }
     policy::web_search_domains(body);
+    policy::advisor_models(body);
     policy::tool_property_names(body);
     strip_foreign_thinking(body);
     crate::thinking::normalize_disabled_claude(body, model, family::sonnet_5_5(model));

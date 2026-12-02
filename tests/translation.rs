@@ -281,13 +281,29 @@ fn claude_pause_and_context_exhaustion_keep_their_meaning() {
 fn an_input_too_long_for_the_model_reads_as_one_in_every_format() {
     let claude = "prompt is too long: 210000 tokens > 200000 maximum";
     let openai = "Your input exceeds the context window of this model. Please adjust your input and try again.";
+    let google_paren = "The input token count (250000) exceeds the maximum number of tokens allowed (200000).";
+    let google_plain = "The input token count exceeds the maximum number of tokens allowed.";
+    let output_limit = "The output token count (9000) exceeds the maximum number of tokens allowed (8192).";
     for format in [Format::Chat, Format::Responses] {
         assert_eq!(formats::error_body(format, 400, claude)["error"]["code"], "context_length_exceeded");
+        assert_eq!(formats::error_body(format, 400, google_paren)["error"]["code"], "context_length_exceeded");
+        assert_eq!(formats::error_body(format, 400, google_plain)["error"]["code"], "context_length_exceeded");
+        assert_eq!(formats::error_body(format, 400, output_limit)["error"]["code"], 400);
         assert_eq!(formats::error_body(format, 400, "bad tool")["error"]["code"], 400);
     }
     let message = formats::error_body(Format::Claude, 400, openai)["error"]["message"].as_str().unwrap().to_string();
     assert!(message.starts_with("prompt is too long: Your input"), "{message}");
     assert_eq!(formats::error_body(Format::Claude, 400, claude)["error"]["message"], claude);
+    let upper = "Prompt is too long: The input token count (250000) exceeds the maximum.";
+    assert_eq!(formats::error_body(Format::Claude, 400, upper)["error"]["message"], upper);
+    for google in [google_paren, google_plain] {
+        let message =
+            formats::error_body(Format::Claude, 400, google)["error"]["message"].as_str().unwrap().to_string();
+        assert_eq!(message, format!("prompt is too long: {google}"));
+        // Non-4xx errors are never rewritten as context overflow.
+        assert_eq!(formats::error_body(Format::Claude, 500, google)["error"]["message"], google);
+    }
+    assert_eq!(formats::error_body(Format::Claude, 400, output_limit)["error"]["message"], output_limit);
     let failed =
         render(Format::Responses, &Request::default(), &[Event::Error { status: 400, message: claude.into() }]);
     assert_eq!(failed.last().unwrap()["response"]["error"]["code"], "context_length_exceeded");
@@ -611,4 +627,31 @@ fn gpt_commentary_in_claude_history_stays_as_text_for_claude() {
         json!([{"type":"text","text":"I'll check the tests first."},{"type":"text","text":"Done."}])
     );
     assert!(!claude.to_string().contains("cpx-"), "{claude}");
+}
+
+#[test]
+fn assistant_text_from_claude_history_goes_to_gpt_with_its_phase() {
+    let body = json!({"model":"gpt-5.4","max_tokens":100,"messages":[
+        {"role":"user","content":"fix it"},
+        {"role":"assistant","content":[{"type":"text","text":"Let me look."},
+            {"type":"tool_use","id":"toolu_1","name":"read","input":{}}]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"file"}]},
+        {"role":"assistant","content":[{"type":"text","text":"Found it."},{"type":"text","text":"Fixed."}]},
+        {"role":"user","content":"thanks"}]});
+    let phases = |model: &str| {
+        let (sent, _) = formats::translate(Format::Claude, Upstream::Responses, &body, model, None).unwrap();
+        sent["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["role"] == "assistant")
+            .map(|item| (item["content"][0]["text"].as_str().unwrap().to_string(), item["phase"].clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        phases("gpt-5.4"),
+        [("Let me look.".to_string(), json!("commentary")), ("Found it.".to_string(), json!("final_answer"))]
+    );
+    // Only GPT models read phases.
+    assert!(phases("o3").iter().all(|(_, phase)| phase.is_null()));
 }

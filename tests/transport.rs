@@ -42,4 +42,7 @@ async fn provider_tls_profiles_emit_distinct_client_hellos() {
     assert!(!node.windows(3).any(|window| window == b"\x02h2"));
     assert!(ciphers(&chrome).iter().any(|cipher| cipher & 0x0f0f == 0x0a0a));
     assert_ne!(ciphers(&node), ciphers(&chrome));
+    let http1 = hello(Profile::Http1).await;
+    assert!(http1.windows(b"http/1.1".len()).any(|window| window == b"http/1.1"));
+    assert!(!http1.windows(3).any(|window| window == b"\x02h2"));
 }

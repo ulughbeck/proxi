@@ -27,7 +27,7 @@ struct ClientKeyName {
 pub(super) struct ConfigView {
     revision: String,
     server: ServerView,
-    clients: ClientsView,
+    keys: Vec<ClientKeyName>,
     observability: ObservabilityView,
 }
 
@@ -44,10 +44,6 @@ struct ServerView {
     log: String,
 }
 #[derive(Serialize)]
-struct ClientsView {
-    keys: Vec<ClientKeyName>,
-}
-#[derive(Serialize)]
 struct ObservabilityView {
     capture_content: bool,
     retention_days: u32,
@@ -56,21 +52,17 @@ struct ObservabilityView {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct ConfigWrite {
     revision: String,
     server: ServerInput,
-    clients: ClientsInput,
+    keys: Vec<ClientKeyInput>,
     observability: ObservabilityInput,
 }
 #[derive(Deserialize)]
 struct ServerInput {
     listen: String,
     log: String,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ClientsInput {
-    keys: Vec<ClientKeyInput>,
 }
 #[derive(Deserialize)]
 struct ClientKeyInput {
@@ -104,10 +96,10 @@ struct RoutingView {
 }
 #[derive(Serialize)]
 struct BankedResetsView {
-    redeem: String,
+    when_usage_exhausted: bool,
     redeem_if_reset_farther_than: String,
+    when_reset_expiring: bool,
     before_expiry_above: f64,
-    remind: bool,
 }
 #[derive(Serialize)]
 struct QuotaAccountView {
@@ -154,10 +146,10 @@ struct RoutingInput {
 }
 #[derive(Deserialize)]
 struct BankedResetsInput {
-    redeem: String,
+    when_usage_exhausted: bool,
     redeem_if_reset_farther_than: String,
+    when_reset_expiring: bool,
     before_expiry_above: f64,
-    remind: bool,
 }
 #[derive(Deserialize)]
 struct AccountConfigInput {
@@ -339,9 +331,7 @@ fn config_view(revision: String, config: &Config) -> ConfigView {
     ConfigView {
         revision,
         server: ServerView { listen: config.server.listen.to_string(), log: config.server.log.clone() },
-        clients: ClientsView {
-            keys: config.clients.keys.keys().map(|name| ClientKeyName { name: name.clone() }).collect(),
-        },
+        keys: config.keys.keys().map(|name| ClientKeyName { name: name.clone() }).collect(),
         observability: ObservabilityView {
             capture_content: config.observability.capture_content,
             retention_days: config.observability.retention_days,
@@ -391,14 +381,10 @@ fn quota_view(gateway: &Gateway, revision: String, config: Config, records: Vec<
             max_attempts: routing.max_attempts,
         },
         banked_resets: BankedResetsView {
-            redeem: match banked.redeem {
-                crate::config::Redeem::Off => "off",
-                crate::config::Redeem::WhenExhausted => "when-exhausted",
-            }
-            .into(),
+            when_usage_exhausted: banked.when_usage_exhausted,
             redeem_if_reset_farther_than: duration_text(banked.redeem_if_reset_farther_than),
+            when_reset_expiring: banked.when_reset_expiring,
             before_expiry_above: banked.before_expiry_above,
-            remind: banked.remind,
         },
         accounts,
     }
@@ -429,9 +415,8 @@ fn update_config(document: &mut DocumentMut, input: &ConfigWrite, current: &Conf
     let server = table(document, "server")?;
     set(server, "listen", &input.server.listen);
     set(server, "log", &input.server.log);
-    let clients = table(document, "clients")?;
     let mut names = HashSet::new();
-    for item in &input.clients.keys {
+    for item in &input.keys {
         if !names.insert(item.name.as_str()) {
             return Err(invalid("client key names must be unique"));
         }
@@ -440,18 +425,11 @@ fn update_config(document: &mut DocumentMut, input: &ConfigWrite, current: &Conf
             .as_deref()
             .map(str::trim)
             .filter(|key| !key.is_empty())
-            .or_else(|| current.clients.keys.get(&item.name).map(|key| key.expose()))
+            .or_else(|| current.keys.get(&item.name).map(|key| key.expose()))
             .ok_or_else(|| invalid("enter a key for each new client name"))?;
-        let key_table = match clients.get_mut("keys") {
-            Some(item) => item.as_table_mut().ok_or_else(|| invalid("clients.keys must be a table"))?,
-            None => {
-                clients["keys"] = Item::Table(Table::new());
-                clients["keys"].as_table_mut().expect("inserted as a table")
-            }
-        };
-        set(key_table, &item.name, key);
+        set(table(document, "keys")?, &item.name, key);
     }
-    if let Some(key_table) = clients.get_mut("keys").and_then(Item::as_table_mut) {
+    if let Some(key_table) = document.get_mut("keys").and_then(Item::as_table_mut) {
         let removed = key_table
             .iter()
             .map(|(name, _)| name.to_owned())
@@ -461,7 +439,7 @@ fn update_config(document: &mut DocumentMut, input: &ConfigWrite, current: &Conf
             key_table.remove(&name);
         }
         if key_table.is_empty() {
-            clients.remove("keys");
+            document.remove("keys");
         }
     }
     let observability = table(document, "observability")?;
@@ -511,10 +489,10 @@ fn apply_quota(document: &mut DocumentMut, input: &QuotaWrite, ids: &HashSet<Str
         i64::try_from(input.routing.max_attempts).map_err(|_| invalid("routing.max_attempts is too large"))?,
     );
     let banked = table(document, "banked-resets")?;
-    set(banked, "redeem", enum_value(&input.banked_resets.redeem, &["off", "when-exhausted"], "banked_resets.redeem")?);
+    set(banked, "when-usage-exhausted", input.banked_resets.when_usage_exhausted);
     set(banked, "redeem-if-reset-farther-than", input.banked_resets.redeem_if_reset_farther_than.trim());
+    set(banked, "when-reset-expiring", input.banked_resets.when_reset_expiring);
     set(banked, "before-expiry-above", input.banked_resets.before_expiry_above);
-    set(banked, "remind", input.banked_resets.remind);
     let mut changed = HashSet::new();
     for account in &input.accounts {
         if !ids.contains(&account.id) {
@@ -625,13 +603,13 @@ mod tests {
 
     #[test]
     fn blank_client_key_keeps_the_secret_and_views_only_names() {
-        let source = "[clients]\ncodex-version = '1.2.3'\nclaude-code-version = '4.5.6'\n[clients.keys]\nlaptop = 'secret-value'\n";
+        let source = "[keys]\nlaptop = 'secret-value'\n# kept note\n";
         let current = Config::parse(source).unwrap();
         let mut document = source.parse::<DocumentMut>().unwrap();
         let input = ConfigWrite {
             revision: revision_for(source.as_bytes()),
             server: ServerInput { listen: "127.0.0.1:7769".into(), log: "info".into() },
-            clients: ClientsInput { keys: vec![ClientKeyInput { name: "laptop".into(), key: Some("  ".into()) }] },
+            keys: vec![ClientKeyInput { name: "laptop".into(), key: Some("  ".into()) }],
             observability: ObservabilityInput {
                 capture_content: false,
                 retention_days: 30,
@@ -642,24 +620,21 @@ mod tests {
         update_config(&mut document, &input, &current).unwrap();
         let saved = document.to_string();
         assert!(saved.contains("laptop = \"secret-value\""));
-        assert!(saved.contains("codex-version = '1.2.3'"));
-        assert!(saved.contains("claude-code-version = '4.5.6'"));
+        assert!(saved.contains("# kept note"));
         let view = serde_json::to_string(&config_view(revision_for(saved.as_bytes()), &Config::parse(&saved).unwrap()))
             .unwrap();
         assert!(view.contains("laptop"));
         assert!(!view.contains("secret-value"));
-        assert!(!view.contains("codex_version"));
-        assert!(!view.contains("claude_code_version"));
     }
 
     #[test]
     fn quota_edit_preserves_other_sections_and_validates_selected_values() {
-        let source = "# keep this note\n[clients]\ncodex-version = '1.2.3'\n[clients.keys]\nwork = 'hidden'\n\n[routing]\nstrategy = 'balanced' # how accounts rank\n\n[accounts.one]\nweight = 2\ndisabled = false\n";
+        let source = "# keep this note\n[keys]\nwork = 'hidden'\n\n[routing]\nstrategy = 'balanced' # how accounts rank\n\n[accounts.one]\nweight = 2\ndisabled = false\n";
         let mut document = source.parse::<DocumentMut>().unwrap();
         let mut input: QuotaWrite = serde_json::from_value(serde_json::json!({
             "revision": revision_for(source.as_bytes()),
             "routing": {"strategy":"fill-first", "avoid_above":0.8, "weekly_pacing":true, "extra_usage":"fallback", "api_keys":"off", "max_attempts":2},
-            "banked_resets": {"redeem":"off", "redeem_if_reset_farther_than":"24h", "before_expiry_above":0.7, "remind":true},
+            "banked_resets": {"when_usage_exhausted":true, "redeem_if_reset_farther_than":"24h", "when_reset_expiring":true, "before_expiry_above":0.0},
             "accounts": [{"id":"one", "weight":4.0, "order":1}]
         })).unwrap();
         input.routing.strategy = "fill-first".into();

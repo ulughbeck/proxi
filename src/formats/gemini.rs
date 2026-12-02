@@ -5,16 +5,20 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
-use super::{End, StreamParser};
+use super::{End, Frame, StreamParser, StreamRenderer};
 use crate::document::Source;
 use crate::ir::{
-    Event, Finish, Image, Message, Part, Request, ResponseFormat, Role, Sig, ToolChoice, Upstream, Usage, WebPage,
-    WebSearch, new_id, parse_args, parts_text,
+    Aggregate, Event, Finish, Image, Message, Part, Request, ResponseFormat, Role, Sig, ToolChoice, Upstream, Usage,
+    WebPage, WebSearch, new_id, parse_args, parts_text,
 };
 use crate::sse::SseEvent;
 use crate::{Error, Result};
 
 const SKIP_SIGNATURE: &str = "skip_thought_signature_validator";
+
+/// Gemini clients are served only by Gemini upstreams, which take their requests as sent. Translating their
+/// thought signatures and function responses to another vendor would lose them.
+pub const CLIENT_ONLY: &str = "the Gemini API route serves only Gemini models";
 
 /// Gemini accepts inline media, but not arbitrary remote URLs in these content parts.
 pub fn validate_request(req: &Request) -> Result<()> {
@@ -214,13 +218,21 @@ fn contents(messages: &[Message]) -> Vec<Value> {
     for message in &group_results(messages) {
         let role = if message.role == Role::Assistant { "model" } else { "user" };
         let mut parts = Vec::new();
-        let mut pending_signature = None;
+        let mut pending_signature = None::<String>;
         for part in &message.parts {
             match part {
                 Part::Text(text) if message.role == Role::System => {
                     parts.push(json!({"text":format!("<system-reminder>\n{text}\n</system-reminder>")}));
                 }
-                Part::Text(text) if !text.is_empty() => parts.push(json!({"text":text})),
+                Part::Text(text) if !text.is_empty() => {
+                    let mut part = json!({"text":text});
+                    if message.role == Role::Assistant
+                        && let Some(signature) = pending_signature.take()
+                    {
+                        part["thoughtSignature"] = signature.into();
+                    }
+                    parts.push(part);
+                }
                 Part::Refusal(text) if !text.is_empty() => parts.push(json!({"text":text})),
                 Part::WebSearch(search) => parts.push(json!({"text":search.text()})),
                 Part::Image(Image::Base64 { mime, data }) => {
@@ -237,9 +249,11 @@ fn contents(messages: &[Message]) -> Vec<Value> {
                             parts.push(json!({"text":text}));
                         }
                     } else if let Some(Sig::Gemini(signature)) = sig {
-                        // A signature-only part belongs to the next function call.
+                        // A signature-only part belongs to the answer text or function call that follows it.
                         if text.is_empty() {
-                            pending_signature = Some(signature.clone());
+                            if let Some(previous) = pending_signature.replace(signature.clone()) {
+                                parts.push(json!({"text":"","thoughtSignature":previous}));
+                            }
                         } else {
                             parts.push(json!({"text":text,"thought":true,"thoughtSignature":signature}));
                         }
@@ -260,28 +274,38 @@ fn contents(messages: &[Message]) -> Vec<Value> {
                     // `error`. Reference: CLIProxyAPI 9d0a60bf, 81de4b9c, 068fe153.
                     let key = if *is_error { "error" } else { "result" };
                     let response = json!({ key: parts_text(content) });
-                    parts.push(json!({"functionResponse":{"id":id,"name":name,"response":response}}));
-                    for item in content {
-                        if let Part::Image(Image::Base64 { mime, data }) = item {
-                            parts.push(json!({"inlineData":{"mimeType":mime,"data":data}}));
-                        } else if let Part::Document(crate::document::Document {
-                            source: Source::Base64 { mime, data },
-                            ..
-                        }) = item
-                        {
-                            parts.push(json!({"inlineData":{"mimeType":mime,"data":data}}));
-                        }
+                    let mut result = json!({"id":id,"name":name,"response":response});
+                    // Media rides inside the response, not beside it. Reference: CLIProxyAPI be864305, 728ea8b8,
+                    // 4e26182d.
+                    let media = content
+                        .iter()
+                        .filter_map(|item| match item {
+                            Part::Image(Image::Base64 { mime, data })
+                            | Part::Document(crate::document::Document {
+                                source: Source::Base64 { mime, data }, ..
+                            }) => Some(json!({"inlineData":{"mimeType":mime,"data":data}})),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>();
+                    if !media.is_empty() {
+                        result["parts"] = media.into();
                     }
+                    parts.push(json!({"functionResponse":result}));
                 }
                 Part::CacheBreakpoint | Part::Reasoning { .. } | Part::RedactedReasoning(_) | Part::Image(_) => {}
                 Part::Text(_) | Part::Refusal(_) => {}
             }
         }
+        // A signature that ended the turn goes back as the empty text part that carried it.
+        if let Some(signature) = pending_signature {
+            parts.push(json!({"text":"","thoughtSignature":signature}));
+        }
         if !parts.is_empty() {
             let has_result = parts.iter().any(|part| part["functionResponse"].is_object());
             if role == "user" && has_result {
-                // Reference: CLIProxyAPI ReorderGeminiUserParts, commit 9717e325.
-                parts.sort_by_key(|part| !part["text"].is_string());
+                // Place all follow-up user parts (text, images, documents) before function responses while preserving
+                // relative order within each group. Reference: CLIProxyAPI ReorderGeminiUserParts and 7fa52365.
+                parts.sort_by_key(|part| part["functionResponse"].is_object());
             }
             if let Some(last) = out.last_mut()
                 && role == "user"
@@ -336,9 +360,14 @@ fn contents(messages: &[Message]) -> Vec<Value> {
 pub struct Parser {
     next_tool: usize,
     saw_tool: bool,
+    /// Text, a tool call or an image has come out of the model, as opposed to thoughts alone. A response that ends
+    /// abnormally before this is a failure, and one that ends abnormally after it is a cut-short answer.
+    output: bool,
     pending_end: Option<End>,
     active_tool: Option<ActiveTool>,
     grounded: bool,
+    /// A frame with candidates or usage has come in, whether or not it held anything.
+    shell: bool,
 }
 
 struct ActiveTool {
@@ -346,6 +375,88 @@ struct ActiveTool {
     id: String,
     name: String,
     args: Value,
+}
+
+/// Marks the error that stands for a turn that ended abnormally with no output, as the `status` of an error object
+/// the parser adds to the frame. The Google provider reads it to try another account without cooling this one; keep
+/// it equal to `ZERO_OUTPUT` in `providers/google/mod.rs`.
+const ZERO_OUTPUT: &str = "PROXI_ZERO_OUTPUT";
+
+fn zero_output(code: u16, message: String) -> Value {
+    json!({"error":{"code":code,"status":ZERO_OUTPUT,"message":message}})
+}
+
+/// The status of an abnormal finish. The marker error carries it so the provider still fails over, and it is what the
+/// client sees once no account is left.
+///
+/// Why: this deviates from CLIProxyAPI, which answers 502. The model fails the same way on a retry, and clients retry
+/// 5xx and `server_error`, so each retry would spend the user's quota again. 422 maps to no server or transient code in
+/// any client format.
+const ABNORMAL_FINISH: u16 = 422;
+
+/// Whether a part holds a tool call or media with something in it. An empty shell such as `functionCall: {}` does
+/// not. Reference: CLIProxyAPI InspectGeminiZeroOutputPayload.
+fn tool_or_media(part: &Value) -> bool {
+    let filled = |value: &Value, keys: &[&str]| {
+        keys.iter().any(|key| value[*key].as_str().is_some_and(|s| !s.trim().is_empty()))
+    };
+    let non_empty = |value: &Value, keys: &[&str]| {
+        keys.iter().any(|key| match &value[*key] {
+            Value::Array(items) => !items.is_empty(),
+            Value::Object(fields) => !fields.is_empty(),
+            _ => false,
+        })
+    };
+    let either = |keys: [&str; 2], check: &dyn Fn(&Value) -> bool| keys.into_iter().any(|key| check(&part[key]));
+    either(["functionCall", "function_call"], &|call| {
+        call.is_object() && (filled(call, &["name", "id"]) || non_empty(call, &["partialArgs", "partial_args", "args"]))
+    }) || either(["inlineData", "inline_data"], &|data| data.is_object() && filled(data, &["data"]))
+        || either(["fileData", "file_data"], &|data| data.is_object() && filled(data, &["fileUri", "file_uri"]))
+        || either(["executableCode", "executable_code"], &|code| code.is_object() && filled(code, &["code"]))
+        || either(["codeExecutionResult", "code_execution_result"], &|result| {
+            result.is_object() && filled(result, &["output", "outcome"])
+        })
+        // Reference: CLIProxyAPI 3e7faea9.
+        || either(["audioTranscription", "audio_transcription"], &|at| at.is_object() && filled(at, &["text"]))
+}
+
+/// Whether a part carries something the client sees: text or a tool call or media with content, but not a thought,
+/// whose draft images stay out of the answer. Whitespace is not text.
+fn visible(part: &Value) -> bool {
+    part["thought"] != true
+        && (part["text"].as_str().is_some_and(|text| !text.trim().is_empty()) || tool_or_media(part))
+}
+
+/// A thought with text, or with a tool call or media, is not an empty shell, though it is no output.
+fn thought_output(part: &Value) -> bool {
+    part["thought"] == true && (part["text"].as_str().is_some_and(|text| !text.is_empty()) || tool_or_media(part))
+}
+
+/// Grounding chunks count as output even with no parts.
+fn frame_has_output(value: &Value) -> bool {
+    value["candidates"].as_array().is_some_and(|candidates| {
+        candidates.iter().any(|candidate| {
+            candidate["groundingMetadata"]["groundingChunks"].as_array().is_some_and(|chunks| !chunks.is_empty())
+                || candidate["content"]["parts"].as_array().is_some_and(|parts| parts.iter().any(visible))
+        })
+    })
+}
+
+/// The error for the first candidate whose finish reason ends the turn with no output.
+fn invalid_candidate(value: &Value, output: bool) -> Option<String> {
+    value["candidates"].as_array()?.iter().find_map(|candidate| {
+        finish_reason(candidate)
+            .filter(|reason| invalid_finish(reason, output))
+            .map(|reason| abnormal(candidate, reason))
+    })
+}
+
+/// Gemini's `finishMessage` says what went wrong, such as which call was malformed, so the error keeps it.
+fn abnormal(candidate: &Value, reason: &str) -> String {
+    match candidate["finishMessage"].as_str().map(str::trim).filter(|message| !message.is_empty()) {
+        Some(message) => format!("Gemini response finished with {reason}: {message}"),
+        None => format!("Gemini response finished with {reason}"),
+    }
 }
 
 impl Parser {
@@ -359,10 +470,12 @@ impl Parser {
     fn call(&mut self, call: &Value, signature: Option<&str>, out: &mut Vec<Event>) {
         let name = call["name"].as_str().unwrap_or_default();
         let id = call["id"].as_str().unwrap_or_default();
+        // A chunk without a name continues the open call even when it brings the call's ID late, since that ID may
+        // differ from the one proxi made up when the call started without one. Reference: CLIProxyAPI 6f8aa9ca.
         let continues = self
             .active_tool
             .as_ref()
-            .is_some_and(|tool| (name.is_empty() || name == tool.name) && (id.is_empty() || id == tool.id));
+            .is_some_and(|tool| name.is_empty() || (name == tool.name && (id.is_empty() || id == tool.id)));
         if !continues {
             self.finish_tool(out);
             if name.is_empty() {
@@ -446,14 +559,25 @@ fn set_partial(root: &mut Value, path: &str, value: &Value) {
 
 impl StreamParser for Parser {
     fn normalize(&mut self, event: &mut SseEvent) -> Result<()> {
-        if let Ok(mut value) = serde_json::from_str::<Value>(&event.data)
-            && value["response"].is_object()
+        let Ok(mut value) = serde_json::from_str::<Value>(&event.data) else { return Ok(()) };
+        if value["response"].is_object()
             && (value["response"]["candidates"].is_array()
                 || value["response"]["usageMetadata"].is_object()
                 || value["response"]["promptFeedback"].is_object()
                 || value["response"]["error"].is_object())
         {
             value = value["response"].take();
+            event.data = value.to_string();
+        }
+        // Events after the commit may never reach `feed`, so output is noted here.
+        self.output |= frame_has_output(&value);
+        self.shell |= value["candidates"].is_array() || value["usageMetadata"].is_object();
+        // The error body names the failure for the provider, since a zero-output turn is no fault of the account.
+        if !value["error"].is_object()
+            && let Some(message) = invalid_candidate(&value, self.output)
+        {
+            let error = zero_output(ABNORMAL_FINISH, message)["error"].take();
+            value["error"] = error;
             event.data = value.to_string();
         }
         Ok(())
@@ -471,22 +595,15 @@ impl StreamParser for Parser {
             return Some(End::Failed);
         }
         let finish = finish_reason(&value["candidates"][0]);
-        let saw_tool = self.saw_tool
-            || value["candidates"][0]["content"]["parts"]
-                .as_array()
-                .is_some_and(|parts| parts.iter().any(|part| part["functionCall"].is_object()));
-        let terminal = finish.map(|reason| terminal(reason, saw_tool)).or(self.pending_end);
+        let output = self.output || frame_has_output(value);
+        let terminal = finish.map(|reason| terminal(reason, output)).or(self.pending_end);
         if value["usageMetadata"].is_object() { terminal } else { None }
     }
 
     fn failed(&self, event: &SseEvent) -> bool {
         serde_json::from_str::<Value>(&event.data).is_ok_and(|value| {
-            let saw_tool = self.saw_tool
-                || value["candidates"][0]["content"]["parts"]
-                    .as_array()
-                    .is_some_and(|parts| parts.iter().any(|part| part["functionCall"].is_object()));
-            value["error"].is_object()
-                || finish_reason(&value["candidates"][0]).is_some_and(|reason| invalid_finish(reason, saw_tool))
+            let output = self.output || frame_has_output(&value);
+            value["error"].is_object() || invalid_candidate(&value, output).is_some()
         })
     }
 
@@ -494,10 +611,22 @@ impl StreamParser for Parser {
         if event.data.trim().is_empty() {
             return true;
         }
-        serde_json::from_str::<Value>(&event.data).is_ok_and(|value| {
-            value["candidates"].as_array().is_none_or(Vec::is_empty)
+        // A candidate with nothing in it, such as a lone signature, or a non-JSON frame (such as an HTML error page
+        // returned with HTTP 200) is held too, so that a stream that ends with no output fails before the commit and
+        // another account takes the request. Reference: CLIProxyAPI f2efe2c4 and 20be744e.
+        serde_json::from_str::<Value>(&event.data).map_or(true, |value| {
+            let empty = |candidate: &Value| {
+                finish_reason(candidate).is_none()
+                    && candidate["groundingMetadata"]["groundingChunks"].as_array().is_none_or(Vec::is_empty)
+                    && candidate["content"]["parts"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .all(|part| !visible(part) && !thought_output(part))
+            };
+            value["candidates"].as_array().into_iter().flatten().all(empty)
                 && !value["error"].is_object()
-                && !value["promptFeedback"]["blockReason"].is_string()
+                && !value["promptFeedback"]["blockReason"].as_str().is_some_and(|reason| !reason.trim().is_empty())
         })
     }
 
@@ -507,12 +636,21 @@ impl StreamParser for Parser {
         self.pending_end.or_else(|| (self.saw_tool && self.active_tool.is_none()).then_some(End::Completed))
     }
 
+    /// Frames with candidates but no output, then a close, are an empty answer. Reference: CLIProxyAPI
+    /// GeminiZeroOutputStreamGuard.Finalize.
+    fn empty_eof(&self) -> Option<Value> {
+        (self.shell && !self.output).then(|| zero_output(502, "upstream stream closed with zero output".into()))
+    }
+
     fn feed(&mut self, event: &SseEvent, out: &mut Vec<Event>) {
         let Ok(value) = serde_json::from_str::<Value>(&event.data) else { return };
+        self.output |= frame_has_output(&value);
         if value["error"].is_object() {
             let error = &value["error"];
+            // A code that is not an HTTP error, such as a 200 inside the body, must still fail the request.
+            // Reference: CLIProxyAPI ec25cc83.
             out.push(Event::Error {
-                status: error["code"].as_u64().unwrap_or(502).min(599) as u16,
+                status: error["code"].as_u64().filter(|code| (400..=599).contains(code)).unwrap_or(502) as u16,
                 message: error["message"].as_str().unwrap_or("Gemini request failed").into(),
             });
             return;
@@ -522,6 +660,19 @@ impl StreamParser for Parser {
         }
         for candidate in value["candidates"].as_array().into_iter().flatten().take(1) {
             for part in candidate["content"]["parts"].as_array().into_iter().flatten() {
+                let signature = part["thoughtSignature"].as_str().or_else(|| part["thought_signature"].as_str());
+                // A signature on answer text, or on an empty text part, rides ahead of it as a signature-only
+                // reasoning block, which the request puts back on the part that follows it. Reference: CLIProxyAPI
+                // 9176cb22 and 4a9effcb.
+                if let Some(signature) = signature
+                    && part["thought"] != true
+                    && part["text"].is_string()
+                    && !part["functionCall"].is_object()
+                {
+                    out.push(Event::ReasoningEnd);
+                    out.push(Event::ReasoningSig(Sig::Gemini(signature.into())));
+                    out.push(Event::ReasoningEnd);
+                }
                 if let Some(text) = part["text"].as_str().filter(|text| !text.is_empty()) {
                     if part["thought"] == true {
                         out.push(Event::Reasoning(text.into()));
@@ -529,7 +680,6 @@ impl StreamParser for Parser {
                         out.push(Event::Text(text.into()));
                     }
                 }
-                let signature = part["thoughtSignature"].as_str().or_else(|| part["thought_signature"].as_str());
                 if let Some(signature) = signature
                     && part["thought"] == true
                 {
@@ -538,7 +688,9 @@ impl StreamParser for Parser {
                 if let Some(call) = part.get("functionCall").filter(|call| call.is_object()) {
                     self.call(call, signature, out);
                 }
-                if let Some(data) = part.get("inlineData").or_else(|| part.get("inline_data"))
+                // A thought's image is a draft, not part of the answer. Reference: CLIProxyAPI 6684f3b5.
+                if part["thought"] != true
+                    && let Some(data) = part.get("inlineData").or_else(|| part.get("inline_data"))
                     && let (Some(mime), Some(data)) =
                         (data["mimeType"].as_str().or_else(|| data["mime_type"].as_str()), data["data"].as_str())
                 {
@@ -572,9 +724,9 @@ impl StreamParser for Parser {
             }
             if let Some(reason) = finish_reason(candidate) {
                 self.finish_tool(out);
-                self.pending_end = Some(terminal(reason, self.saw_tool));
-                if invalid_finish(reason, self.saw_tool) {
-                    out.push(Event::Error { status: 502, message: format!("Gemini response finished with {reason}") });
+                self.pending_end = Some(terminal(reason, self.output));
+                if invalid_finish(reason, self.output) {
+                    out.push(Event::Error { status: ABNORMAL_FINISH, message: abnormal(candidate, reason) });
                 } else {
                     out.push(Event::Finish(finish(reason, self.saw_tool)));
                 }
@@ -609,8 +761,8 @@ fn finish_reason(candidate: &Value) -> Option<&str> {
     candidate["finishReason"].as_str().map(str::trim).filter(|reason| !reason.is_empty())
 }
 
-fn terminal(reason: &str, saw_tool: bool) -> End {
-    if invalid_finish(reason, saw_tool) {
+fn terminal(reason: &str, output: bool) -> End {
+    if invalid_finish(reason, output) {
         return End::Failed;
     }
     match reason {
@@ -621,10 +773,26 @@ fn terminal(reason: &str, saw_tool: bool) -> End {
     }
 }
 
-fn invalid_finish(reason: &str, saw_tool: bool) -> bool {
-    // Other finish reasons are stops, not retryable failures that could spend another account's quota.
-    // Reference: CLIProxyAPI isGeminiMalformedFunctionCall, commit 9717e325.
-    reason == "MALFORMED_FUNCTION_CALL" && !saw_tool
+/// A turn that ended abnormally before any output has nothing to keep, so another account can take it. After output,
+/// it ends like any other turn. Other finish reasons are stops, not retryable failures that could spend another
+/// account's quota. Reference: CLIProxyAPI cf07c78a, IsGeminiZeroOutputAbnormalFinishReason.
+fn invalid_finish(reason: &str, output: bool) -> bool {
+    !output
+        && ["MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL", "MALFORMED_RESPONSE"]
+            .iter()
+            .any(|abnormal| reason.eq_ignore_ascii_case(abnormal))
+}
+
+/// Adds the zero-output error to a complete body that ended abnormally with no output, as `normalize` does for a
+/// frame, so that classification reads the marker from the body the failure carries.
+pub fn mark_zero_output(value: &mut Value) {
+    let body = if value["response"].is_object() { &mut value["response"] } else { value };
+    if !body["error"].is_object()
+        && let Some(message) = invalid_candidate(body, frame_has_output(body))
+    {
+        let error = zero_output(ABNORMAL_FINISH, message)["error"].take();
+        body["error"] = error;
+    }
 }
 
 /// Reference: CLIProxyAPI v8.0.46 ConvertGeminiResponseToClaude and
@@ -637,6 +805,97 @@ pub fn full_to_events(value: &Value) -> Vec<Event> {
         parser.feed(&event, &mut out);
     }
     out
+}
+
+/// A whole turn as a Gemini client reads it. A signature-only reasoning block goes back on the part after it, where
+/// Gemini sent it, so the client can return it on that part.
+pub fn render_full(turn: &Aggregate, model: &str) -> Value {
+    let mut parts = Vec::new();
+    let mut signature = None::<String>;
+    let mut searches = Vec::new();
+    for part in &turn.parts {
+        let mut value = match part {
+            Part::Reasoning { text, sig } => {
+                let own = match sig {
+                    Some(Sig::Gemini(signature)) => Some(signature.clone()),
+                    _ => None,
+                };
+                if text.is_empty() {
+                    signature = own.or(signature);
+                    continue;
+                }
+                let mut value = json!({"text":text,"thought":true});
+                if let Some(own) = own {
+                    value["thoughtSignature"] = own.into();
+                }
+                parts.push(value);
+                continue;
+            }
+            Part::Text(text) | Part::Refusal(text) => json!({"text":text}),
+            Part::ToolCall { id, name, args } => json!({"functionCall":{"id":id,"name":name,"args":parse_args(args)}}),
+            Part::Image(Image::Base64 { mime, data }) => json!({"inlineData":{"mimeType":mime,"data":data}}),
+            Part::WebSearch(search) => {
+                searches.push(search);
+                continue;
+            }
+            _ => continue,
+        };
+        if let Some(signature) = signature.take() {
+            value["thoughtSignature"] = signature.into();
+        }
+        parts.push(value);
+    }
+    if let Some(signature) = signature {
+        parts.push(json!({"text":"","thoughtSignature":signature}));
+    }
+    let finish = match turn.finish_reason() {
+        Finish::Length | Finish::ContextExceeded => "MAX_TOKENS",
+        Finish::Filter => "SAFETY",
+        Finish::Stop | Finish::ToolCalls | Finish::Pause => "STOP",
+    };
+    let mut candidate = json!({"content":{"role":"model","parts":parts},"finishReason":finish,"index":0});
+    if !searches.is_empty() {
+        candidate["groundingMetadata"] = json!({
+            "webSearchQueries": searches.iter().map(|search| &search.query).collect::<Vec<_>>(),
+            "groundingChunks": searches.iter().flat_map(|search| &search.results)
+                .map(|page| json!({"web":{"uri":page.url,"title":page.title}})).collect::<Vec<_>>(),
+        });
+    }
+    let usage = &turn.usage;
+    json!({"candidates":[candidate],"modelVersion":model,"usageMetadata":{
+        "promptTokenCount":usage.prompt_total(),
+        "candidatesTokenCount":usage.output.saturating_sub(usage.reasoning),
+        "thoughtsTokenCount":usage.reasoning,
+        "cachedContentTokenCount":usage.cache_read,
+        "totalTokenCount":usage.prompt_total() + usage.output,
+    }})
+}
+
+/// Gemini clients are served natively, so their streams reach them as the upstream sent them. A rendered stream is
+/// the whole turn in one chunk.
+pub struct Renderer {
+    model: String,
+    turn: Aggregate,
+}
+
+impl Renderer {
+    pub fn new(model: &str) -> Self {
+        Self { model: model.into(), turn: Aggregate::default() }
+    }
+}
+
+impl StreamRenderer for Renderer {
+    fn push(&mut self, event: &Event, out: &mut Vec<Frame>) {
+        if let Event::Error { status, message } = event {
+            out.push(Frame::data(super::error_body(crate::ir::Format::Gemini, *status, message).to_string()));
+        } else {
+            self.turn.push(event);
+        }
+    }
+
+    fn finish(&mut self, out: &mut Vec<Frame>) {
+        out.push(Frame::data(render_full(&self.turn, &self.model).to_string()));
+    }
 }
 
 /// Reference: CLIProxyAPI bd5ec531, parseGeminiFamilyUsageDetail. Tokens read from tool results count as input.

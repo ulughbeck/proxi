@@ -81,83 +81,149 @@ async fn serve(gateway: &Arc<Gateway>, headers: &HeaderMap, socket: &mut WebSock
     }
     let binding = session_key.as_ref().map(|session| format!("{routed}:{session}"));
     let session = session_key.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let mut last_error = Error::Upstream {
-        status: 503,
-        message: "no account accepted the WebSocket connection".into(),
-        retry_after: None,
-    };
     if let (Some(binding), Some(parent)) = (&binding, crate::gateway::review_parent(headers)) {
         gateway.inherit(binding, &parent);
     }
     let writer = gateway.compacted_on(binding.as_deref(), &body);
     let candidates =
         gateway.select(&routed, binding.as_deref(), writer.as_deref(), Operation::WebSocket, &trace).await?;
-    let alone = candidates.len() == 1;
-    let mut tries = Tries::default();
-    // The frames of the last account that refused the first turn before any output, for the client if no other
-    // account takes it.
-    let mut refused: Option<Vec<String>> = None;
-    for (candidate_index, account) in candidates.into_iter().enumerate() {
-        if !gateway.admits(&mut tries, &account, model, &trace) {
-            continue;
+    let link = Link { gateway, headers, session: &session, binding: binding.as_deref(), connection };
+    match link.open(candidates, &mut Tries::default(), &body, model, &trace, false).await {
+        Opened::Ready(started) => {
+            let Started { relay, connected, backlog } = *started;
+            relay.run(socket, connected, backlog, &routed, model, trace).await
         }
-        if !account.provider.supports_websocket() {
-            return fallback(gateway, headers, socket, body, session_key, connection, trace).await;
+        Opened::Fallback => fallback(gateway, headers, socket, body, session_key, connection, trace).await,
+        Opened::Stopped(error) => {
+            trace.finish(Outcome::Error);
+            Err(error)
         }
-        if candidate_index > 0 {
-            gateway.reserve(binding.as_deref(), &account, &trace);
+        Opened::Refused { error, frames } => {
+            trace.finish(Outcome::Error);
+            // The client has seen nothing of the turn, so it gets the upstream's own error rather than a summary of it.
+            let Some(frames) = frames else { return Err(error) };
+            for frame in frames {
+                if socket.send(Message::Text(frame.into())).await.is_err() {
+                    break;
+                }
+            }
+            Ok(())
         }
-        let relay = Relay {
-            gateway,
-            account: &account,
-            headers,
-            session: &session,
-            binding: binding.as_deref(),
-            connection,
+    }
+}
+
+/// What every account of a client connection shares.
+#[derive(Clone, Copy)]
+struct Link<'a> {
+    gateway: &'a Gateway,
+    headers: &'a HeaderMap,
+    session: &'a str,
+    /// The client session's key in the routing table, when the client named a session.
+    binding: Option<&'a str>,
+    connection: &'a Trace,
+}
+
+/// An account that took a turn, with the upstream socket and the frames it has sent so far.
+struct Started<'a> {
+    relay: Relay<'a>,
+    connected: Connected,
+    backlog: Backlog,
+}
+
+/// How an event found an account to start on.
+enum Opened<'a> {
+    /// The account took the turn.
+    Ready(Box<Started<'a>>),
+    /// The account has no WebSocket endpoint, so the HTTP fallback applies.
+    Fallback,
+    /// An error no other account would answer differently.
+    Stopped(Error),
+    /// Every account refused the turn before any output. `frames` are what the last one sent, if it sent any.
+    Refused { error: Error, frames: Option<Vec<String>> },
+}
+
+impl<'a> Link<'a> {
+    fn relay(self, account: Arc<Account>, alone: bool) -> Relay<'a> {
+        Relay {
+            gateway: self.gateway,
+            login: account.login(),
+            account,
+            headers: self.headers,
+            session: self.session,
+            binding: self.binding,
+            connection: self.connection,
             alone,
-        };
-        let mut connected = match relay.connect(&body, model, &trace).await {
-            Ok(Some(connected)) => connected,
-            Ok(None) => return fallback(gateway, headers, socket, body, session_key, connection, trace).await,
-            Err(Attempt::Next(error)) => {
-                trace.event("failover", json!({"account":account.id,"status":error.status()}));
-                last_error = error;
-                refused = None;
-                continue;
-            }
-            Err(Attempt::Stop(error)) => {
-                trace.finish(Outcome::Error);
-                return Err(error);
-            }
-        };
-        let backlog = match relay.bootstrap(&mut connected, model).await {
-            Bootstrap::Committed(backlog) => backlog,
-            Bootstrap::Refused { error, frames } => {
-                trace.event("failover", json!({"account":account.id,"status":error.status()}));
-                last_error = error;
-                refused = (!frames.is_empty()).then_some(frames);
-                continue;
-            }
-        };
-        return relay.run(socket, connected, backlog, model, trace).await;
+        }
     }
-    trace.finish(Outcome::Error);
-    // The client has seen nothing of the turn, so it gets the upstream's own error rather than a summary of it.
-    if let Some(frames) = refused {
-        for frame in frames {
-            if socket.send(Message::Text(frame.into())).await.is_err() {
-                break;
+
+    /// Offers the event to each account in turn until one takes it, within the attempts `tries` has left. A turn
+    /// already running on the client's socket cannot use the HTTP fallback, so `midstream` skips an account without a
+    /// WebSocket endpoint.
+    async fn open(
+        self,
+        candidates: Vec<Arc<Account>>,
+        tries: &mut Tries,
+        body: &Value,
+        model: &str,
+        trace: &Trace,
+        midstream: bool,
+    ) -> Opened<'a> {
+        let alone = candidates.len() == 1;
+        let mut last_error = Error::Upstream {
+            status: 503,
+            message: "no account accepted the WebSocket connection".into(),
+            retry_after: None,
+        };
+        // The frames of the last account that refused the turn before any output, for the client if no other
+        // account takes it.
+        let mut refused: Option<Vec<String>> = None;
+        for (index, account) in candidates.into_iter().enumerate() {
+            if !self.gateway.admits(tries, &account, model, trace) {
+                continue;
+            }
+            if !account.provider.supports_websocket() {
+                if midstream {
+                    continue;
+                }
+                return Opened::Fallback;
+            }
+            if index > 0 || midstream {
+                self.gateway.reserve(self.binding, &account, trace);
+            }
+            let relay = self.relay(account, alone);
+            let mut connected = match relay.connect(body, model, trace).await {
+                Ok(Some(connected)) => connected,
+                Ok(None) if midstream => continue,
+                Ok(None) => return Opened::Fallback,
+                Err(Attempt::Next(error)) => {
+                    trace.event("failover", json!({"account":relay.account.id,"status":error.status()}));
+                    last_error = error;
+                    refused = None;
+                    continue;
+                }
+                Err(Attempt::Stop(error)) => return Opened::Stopped(error),
+            };
+            match relay.bootstrap(&mut connected, model).await {
+                Bootstrap::Committed(backlog) => {
+                    return Opened::Ready(Box::new(Started { relay, connected, backlog }));
+                }
+                Bootstrap::Refused { error, frames } => {
+                    trace.event("failover", json!({"account":relay.account.id,"status":error.status()}));
+                    last_error = error;
+                    refused = (!frames.is_empty()).then_some(frames);
+                }
             }
         }
-        return Ok(());
+        Opened::Refused { error: last_error, frames: refused }
     }
-    Err(last_error)
 }
 
 /// One client connection relayed to one account's upstream WebSocket.
 struct Relay<'a> {
     gateway: &'a Gateway,
-    account: &'a Account,
+    account: Arc<Account>,
+    /// The account's login when the connection opened, which a suspension is recorded against.
+    login: u64,
     headers: &'a HeaderMap,
     session: &'a str,
     /// The client session's key in the routing table, when the client named a session.
@@ -167,8 +233,19 @@ struct Relay<'a> {
     alone: bool,
 }
 
-impl Relay<'_> {
+impl<'a> Relay<'a> {
+    fn link(&self) -> Link<'a> {
+        Link {
+            gateway: self.gateway,
+            headers: self.headers,
+            session: self.session,
+            binding: self.binding,
+            connection: self.connection,
+        }
+    }
+
     fn prepare(&self, body: Value, model: &str, credentials: &Credentials) -> Result<PreparedRequest> {
+        let listed = self.gateway.listed_ids(&self.account);
         self.account.provider.prepare(
             Request {
                 model,
@@ -177,7 +254,9 @@ impl Relay<'_> {
                 stream: true,
                 operation: Operation::WebSocket,
                 session_id: self.session,
+                client_session: self.binding.is_some(),
                 native: true,
+                listed: &listed,
             },
             credentials,
         )
@@ -193,13 +272,13 @@ impl Relay<'_> {
     ) -> std::result::Result<Option<Connected>, Attempt> {
         let client = self.gateway.clients.get(self.account.provider.http_profile());
         let limit = crate::gateway::MAX_BODY;
-        let mut credentials = self.gateway.credentials(self.account, client, None).await?;
+        let mut credentials = self.gateway.credentials(&self.account, client, None).await?;
         let mut refreshed = false;
         loop {
             let prepared = self
                 .prepare(body.clone(), model, &credentials)
-                .map_err(|error| self.gateway.unprepared(self.account, error))?;
-            let attempt = trace.attempt(self.account, model, &prepared.body);
+                .map_err(|error| self.gateway.unprepared(&self.account, error))?;
+            let attempt = trace.attempt(&self.account, model, &prepared.body);
             let request = client
                 .websocket(crate::transport::websocket_url(&prepared.url)?)
                 .headers(prepared.headers)
@@ -209,15 +288,17 @@ impl Relay<'_> {
             let mut response = match request.send().await {
                 Ok(response) => response,
                 Err(error) if error.is_connect() => {
+                    attempt.error(&error);
                     attempt.finish(Outcome::ConnectError);
                     return Err(Attempt::Next(Error::Transport(error)));
                 }
                 Err(error) => {
+                    attempt.error(&error);
                     attempt.finish(Outcome::TransportError);
                     return Err(Attempt::Stop(Error::Transport(error)));
                 }
             };
-            self.gateway.observe(self.account, self.account.provider.usage_from_headers(response.headers()));
+            self.gateway.observe(&self.account, self.account.provider.usage_from_headers(response.headers()));
             let status = response.status().as_u16();
             attempt.headers(status, response.headers());
             match status {
@@ -226,10 +307,11 @@ impl Relay<'_> {
                     return Ok(Some(Connected { upstream, first: prepared.body, credentials, dispatch, attempt }));
                 }
                 401 if !refreshed && credentials.refresh_token.is_some() => {
+                    attempt.error("upstream rejected the access token (401); refreshing it");
                     attempt.finish(Outcome::TokenRefresh);
                     refreshed = true;
                     let rejected = credentials.access_token.expose().to_string();
-                    credentials = self.gateway.credentials(self.account, client, Some(&rejected)).await?;
+                    credentials = self.gateway.credentials(&self.account, client, Some(&rejected)).await?;
                 }
                 404 | 405 | 426 | 501 => {
                     attempt.finish(Outcome::HttpFallback);
@@ -246,12 +328,13 @@ impl Relay<'_> {
                     }
                     let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
                     attempt.value(Upstream::Responses, &body);
-                    attempt.finish(Outcome::Rejected);
-                    let failure = self.account.provider.classify(status, &headers, &body);
                     let message = crate::gateway::upstream_message(&body)
                         .unwrap_or_else(|| format!("WebSocket upgrade returned HTTP {status}"));
+                    attempt.error(&message);
+                    attempt.finish(Outcome::Rejected);
+                    let failure = self.account.provider.classify(status, &headers, &body);
                     let error = Error::Upstream { status: failure.status, message, retry_after: failure.retry_after };
-                    return Err(self.gateway.failed(self.account, model, &failure, error, self.alone));
+                    return Err(self.gateway.failed(&self.account, self.login, model, &failure, error, self.alone));
                 }
             }
         }
@@ -259,30 +342,54 @@ impl Relay<'_> {
 
     /// Relays events both ways until either side closes. A turn in progress when the upstream closes is an error.
     async fn run(
-        &self,
+        mut self,
         socket: &mut WebSocket,
         connected: Connected,
         mut backlog: Backlog,
+        route: &str,
         model: &str,
         trace: Trace,
     ) -> Result<()> {
         let Connected { mut upstream, mut credentials, attempt, dispatch, .. } = connected;
-        let turn = Turn { trace, attempt, dispatch, _busy: self.gateway.busy(self.account) };
+        let turn = Turn { trace, attempt, dispatch, _busy: self.gateway.busy(&self.account) };
         let mut turn = Some(turn);
         let codex_client = crate::gateway::codex_client(self.headers);
+        let mut route = route.to_string();
         let mut model = model.to_string();
         let mut active = true;
         let mut parser = crate::formats::parser(Upstream::Responses);
         // The running turn's request, while a new connection could still take it. The first turn never needs one.
         let mut resend: Option<Value> = None;
+        // The accounts that refused the running turn before any output.
+        let mut refused: Vec<String> = Vec::new();
+        // The accounts the running turn has tried, so `routing.max-attempts` bounds the turn, not each move.
+        let mut tries = Tries::default();
+        // The running turn's first frames, held until it has output or ends as the first turn's are, so that a refusal
+        // that follows `response.created` can still move the turn. The client has seen none of them.
+        let mut held: Vec<String> = Vec::new();
+        let mut held_bytes = 0;
+        let mut hold_until: Option<tokio::time::Instant> = None;
+        let mut reconnected = false;
         // Only a running turn can stall. The deadline restarts with each turn and each upstream event.
         let idle = tokio::time::sleep(IDLE_LIMIT);
         tokio::pin!(idle);
         loop {
             tokio::select! {
                 () = &mut idle, if active => {
-                    if let Some(turn) = &turn { turn.finish(Outcome::UpstreamError); }
+                    if let Some(turn) = &turn { turn.fail("upstream WebSocket stopped sending"); }
+                    let _ = release(socket, &mut held).await;
                     return Err(upstream_error("upstream WebSocket stopped sending"));
+                },
+                // A turn that has held frames this long without output is committed, as the first turn is.
+                () = async move {
+                    match hold_until {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    resend = None;
+                    hold_until = None;
+                    if !release(socket, &mut held).await { return Ok(()); }
                 },
                 incoming = socket.recv() => {
                     let text = match incoming {
@@ -298,6 +405,11 @@ impl Relay<'_> {
                         }
                     };
                     let event = self.client_event(&text, &mut model, &credentials)?;
+                    if event.is_some() {
+                        // The client moves on, so the frames it is owed come first.
+                        hold_until = None;
+                        if !release(socket, &mut held).await { return Ok(()); }
+                    }
                     if let Some(event) = &event {
                         let mut body: Value = serde_json::from_str(event)?;
                         if body["type"] == "response.create" || !active {
@@ -305,15 +417,23 @@ impl Relay<'_> {
                             let trace = self.connection.child();
                             // Keep the client's requested model in the trace, and the prepared payload on the attempt.
                             let mut input: Value = serde_json::from_str(&text)?;
-                            if input["model"].is_null() { input["model"] = model.as_str().into(); }
+                            match input["model"].as_str() {
+                                Some(name) => route = crate::gateway::routed(name).0,
+                                None => input["model"] = model.as_str().into(),
+                            }
+                            refused.clear();
+                            tries = Tries::default();
+                            // The account that takes the turn counts as its first attempt.
+                            self.gateway.admits(&mut tries, &self.account, &model, &trace);
+                            reconnected = false;
                             trace.request(&input, Operation::WebSocket, crate::gateway::session_identity(self.headers, &input));
                             trace.edit(|record| record.stream = true);
                             body["model"] = model.as_str().into();
-                            self.gateway.compacted_with(self.account, &body);
-                            let attempt = trace.attempt(self.account, &model, &body);
+                            self.gateway.compacted_with(&self.account, &body);
+                            let attempt = trace.attempt(&self.account, &model, &body);
                             attempt.headers(200, &HeaderMap::new());
                             let dispatch = self.gateway.dispatch();
-                            turn = Some(Turn { trace, attempt, dispatch, _busy: self.gateway.busy(self.account) });
+                            turn = Some(Turn { trace, attempt, dispatch, _busy: self.gateway.busy(&self.account) });
                             // A turn that continues an earlier response depends on this connection.
                             resend = (body["type"] == "response.create" && input["previous_response_id"].is_null())
                                 .then(|| {
@@ -326,17 +446,17 @@ impl Relay<'_> {
                                     input["model"] = model.as_str().into();
                                     input
                                 });
+                            // A new turn starts a fresh read deadline; mid-turn writes on an active turn do not.
+                            // Reference: CLIProxyAPI 46c3467a.
+                            idle.as_mut().reset(tokio::time::Instant::now() + IDLE_LIMIT);
                         } else {
                             resend = None;
-                        }
-                        if !active {
-                            idle.as_mut().reset(tokio::time::Instant::now() + IDLE_LIMIT);
                         }
                     }
                     active |= event.is_some();
                     let message = event.map_or_else(|| UpstreamMessage::text(text.as_str()), UpstreamMessage::text);
                     if let Err(error) = upstream.send(message).await {
-                        if let Some(turn) = &turn { turn.finish(Outcome::UpstreamError); }
+                        if let Some(turn) = &turn { turn.fail(&error); }
                         return Err(Error::Transport(error));
                     }
                 }
@@ -353,22 +473,26 @@ impl Relay<'_> {
                         parser.normalize(&mut event)?;
                         let value = serde_json::from_str::<Value>(&event.data).unwrap_or_default();
                         // An old connection refuses a new turn before it starts, so a new connection can take it.
-                        if let Some(request) = resend.take()
-                            && connection_limit(&value)
+                        if connection_limit(&value)
+                            && !reconnected
+                            && let Some(request) = &resend
                             && let Some(current) = &mut turn
-                            && let Ok(Some(connected)) = self.connect(&request, &model, &current.trace).await
+                            && let Ok(Some(connected)) = self.connect(request, &model, &current.trace).await
                         {
                             tracing::info!(account = %self.account.id, "upstream WebSocket reached its age limit; reconnecting");
+                            reconnected = true;
                             current.attempt.finish(Outcome::Refused);
                             current.attempt = connected.attempt;
                             (upstream, credentials) = (connected.upstream, connected.credentials);
                             let mut first = connected.first;
                             first["type"] = "response.create".into();
                             upstream.send(UpstreamMessage::text(first.to_string())).await.map_err(Error::Transport)?;
+                            // The old connection's frames, such as its `response.created`, are not the client's to see.
+                            (held, held_bytes, hold_until) = (Vec::new(), 0, None);
                             continue;
                         }
                         let kind = value["type"].as_str().map(String::from);
-                        self.gateway.observe(self.account, self.account.provider.usage_from_event(&value));
+                        self.gateway.observe(&self.account, self.account.provider.usage_from_event(&value));
                         // Private Codex events were read for usage above. Only a client that uses them gets them.
                         if kind.as_deref().is_some_and(|kind| crate::formats::responses::private_event(kind, codex_client)) {
                             continue;
@@ -381,10 +505,59 @@ impl Relay<'_> {
                             }
                             if matches!(kind.as_deref(), Some("response.output_text.delta" | "response.reasoning_text.delta" | "response.reasoning_summary_text.delta" | "response.function_call_arguments.delta" | "response.output_item.added")) { turn.attempt.output(); }
                         }
+                        // A turn the account refused before the client saw any of it can start on another account.
+                        let mut cooled = false;
+                        if failed
+                            && let Some(request) = &resend
+                            && let Some(current) = &mut turn
+                        {
+                            match self.relocate(&event.data, request, &route, &model, (&mut refused, &mut tries), &current.trace).await {
+                                Relocation::Moved(started) => {
+                                    let Started { relay, connected, backlog: moved } = *started;
+                                    tracing::info!(from = %self.account.id, to = %relay.account.id, "turn refused before any output; moved to another account");
+                                    current.attempt.error(crate::gateway::upstream_message(&crate::gateway::event_error(&event.data)).as_deref().unwrap_or("turn failed"));
+                                    current.attempt.finish(Outcome::Refused);
+                                    current.attempt = connected.attempt;
+                                    current.dispatch = connected.dispatch;
+                                    current._busy = relay.gateway.busy(&relay.account);
+                                    self = relay;
+                                    (upstream, credentials, backlog) = (connected.upstream, connected.credentials, moved);
+                                    parser = crate::formats::parser(Upstream::Responses);
+                                    // The refusing account's frames are not the client's to see.
+                                    (held, held_bytes, hold_until) = (Vec::new(), 0, None);
+                                    idle.as_mut().reset(tokio::time::Instant::now() + IDLE_LIMIT);
+                                    continue;
+                                }
+                                Relocation::Stayed { cooled: spent } => cooled = spent,
+                            }
+                        }
+                        // Frames before the first output hold back, bounded as the first turn's are.
+                        if resend.is_some()
+                            && end.is_none()
+                            && parser.holdable(&event)
+                            && held.len() < BOOTSTRAP_EVENTS
+                            && held_bytes + event.data.len() <= BOOTSTRAP_BYTES
+                        {
+                            held_bytes += event.data.len();
+                            held.push(event.data);
+                            hold_until.get_or_insert(tokio::time::Instant::now() + BOOTSTRAP_WAIT);
+                            continue;
+                        }
                         if end.is_some() {
                             active = false;
                         }
-                        let exhausted = failed && self.turn_failed(&event.data, &model);
+                        let exhausted = failed && self.turn_failed(&event.data, &model, cooled);
+                        let reason = failed.then(|| {
+                            crate::gateway::upstream_message(&crate::gateway::event_error(&event.data))
+                                .unwrap_or_else(|| "turn failed".into())
+                        });
+                        // The client gets this turn's first frames now, so no other account takes the turn.
+                        resend = None;
+                        hold_until = None;
+                        held_bytes = 0;
+                        if !release(socket, &mut held).await {
+                            return Ok(());
+                        }
                         if socket.send(Message::Text(event.data.into())).await.is_err() {
                             // The client reconnects for its next turn and gets another account.
                             return Ok(());
@@ -394,23 +567,40 @@ impl Relay<'_> {
                             // HTTP request does. A failed turn proves nothing. Reference: CLIProxyAPI
                             // SessionAffinitySelector.OnResult.
                             if !failed {
-                                self.gateway.succeeded(self.account, &model, self.binding, finished.dispatch);
+                                self.gateway.succeeded(&self.account, &model, self.binding, finished.dispatch);
+                            }
+                            if let Some(reason) = &reason {
+                                finished.attempt.error(reason);
                             }
                             finished.finish(match end { Some(End::Failed) => Outcome::UpstreamError, Some(End::Incomplete) => Outcome::Incomplete, _ => Outcome::Completed });
                         }
                         if exhausted { return Ok(()); }
                     }
                     Some(Ok(UpstreamMessage::Ping(bytes))) => {
+                        // Upstream heartbeats prove the connection is alive during long silent turns.
+                        // Reference: CLIProxyAPI 46c3467a.
+                        if active {
+                            idle.as_mut().reset(tokio::time::Instant::now() + IDLE_LIMIT);
+                        }
                         upstream.send(UpstreamMessage::Pong(bytes)).await.map_err(Error::Transport)?;
                     }
-                    Some(Ok(UpstreamMessage::Pong(_))) => {}
+                    Some(Ok(UpstreamMessage::Pong(_))) => {
+                        if active {
+                            idle.as_mut().reset(tokio::time::Instant::now() + IDLE_LIMIT);
+                        }
+                    }
                     Some(Ok(UpstreamMessage::Close(_))) | None if active => {
-                        if let Some(turn) = &turn { turn.finish(Outcome::UpstreamError); }
+                        if let Some(turn) = &turn { turn.fail("upstream WebSocket closed before the turn completed"); }
+                        let _ = release(socket, &mut held).await;
                         return Err(upstream_error("upstream WebSocket closed before the turn completed"));
                     }
                     Some(Ok(UpstreamMessage::Close(_))) | None => return Ok(()),
                     Some(Ok(UpstreamMessage::Binary(_))) => return Err(upstream_error("unexpected upstream binary event")),
-                    Some(Err(error)) => { if let Some(turn) = &turn { turn.finish(Outcome::UpstreamError); } return Err(Error::Transport(error)); },
+                    Some(Err(error)) => {
+                        if let Some(turn) = &turn { turn.fail(&error); }
+                        let _ = release(socket, &mut held).await;
+                        return Err(Error::Transport(error));
+                    },
                 },
             }
         }
@@ -422,6 +612,7 @@ impl Relay<'_> {
     /// replayed. Reference: CLIProxyAPI 86a1aabf, which holds Codex bootstrap frames the same way.
     async fn bootstrap(&self, connected: &mut Connected, model: &str) -> Bootstrap {
         let refuse = |connected: &Connected, error: Error, held: &Backlog| {
+            connected.attempt.error(&error);
             connected.attempt.finish(Outcome::Refused);
             let frames = held
                 .iter()
@@ -434,6 +625,7 @@ impl Relay<'_> {
         };
         let mut held = Backlog::new();
         if let Err(error) = connected.upstream.send(UpstreamMessage::text(connected.first.to_string())).await {
+            connected.attempt.error(&error);
             connected.attempt.finish(Outcome::TransportError);
             return Bootstrap::Refused { error: Error::Transport(error), frames: Vec::new() };
         }
@@ -456,7 +648,7 @@ impl Relay<'_> {
                     retry_after: failure.retry_after,
                 };
                 let (Attempt::Next(error) | Attempt::Stop(error)) =
-                    self.gateway.failed(self.account, model, &failure, error, self.alone);
+                    self.gateway.failed(&self.account, self.login, model, &failure, error, self.alone);
                 return refuse(connected, error, &held);
             };
             match next {
@@ -516,15 +708,7 @@ impl Relay<'_> {
             return None;
         }
         // The frame carries the headers of the response it stands for, such as the time to wait.
-        let mut headers = HeaderMap::new();
-        for (name, header) in value["headers"].as_object().into_iter().flatten() {
-            let text = header.as_str().map(String::from).or_else(|| header.as_u64().map(|number| number.to_string()));
-            if let (Ok(name), Some(Ok(text))) =
-                (axum::http::HeaderName::try_from(name.as_str()), text.map(axum::http::HeaderValue::try_from))
-            {
-                headers.insert(name, text);
-            }
-        }
+        let headers = crate::gateway::stream::event_headers(&value);
         let failure = self.account.provider.classify(status, &headers, &body);
         let message = crate::gateway::upstream_message(&body).unwrap_or_else(|| "turn failed".into());
         let error = Error::Upstream { status: failure.status, message, retry_after: failure.retry_after };
@@ -538,20 +722,67 @@ impl Relay<'_> {
         if status == 401 || !failure.retryable {
             return None;
         }
-        match self.gateway.failed(self.account, model, &failure, error, self.alone) {
+        match self.gateway.failed(&self.account, self.login, model, &failure, error, self.alone) {
             Attempt::Next(error) => Some(error),
             Attempt::Stop(_) => None,
         }
     }
 
+    /// Moves a turn the account refused before the client saw any of it to another account, which starts it as a
+    /// first turn does, within the attempts `tries` has left for the turn. The refusing account cools down as for an HTTP error. A rejected token is not refreshed
+    /// here: the account's next request does that, after a real 401 and never forced, since an imported login
+    /// shares its refresh token with Codex. Nothing moves when the error is about the request, when no other
+    /// account serves the model, or when every one of them refuses it too. Reference: CLIProxyAPI a8c9c8a4, which
+    /// excludes the failed credential and fails a full `response.create` over in place while nothing has reached the
+    /// client. Unlike it, this does not redeem banked resets to find an account.
+    async fn relocate(
+        &self,
+        data: &str,
+        request: &Value,
+        route: &str,
+        model: &str,
+        (refused, tries): (&mut Vec<String>, &mut Tries),
+        trace: &Trace,
+    ) -> Relocation<'a> {
+        let unmoved = |cooled| Relocation::Stayed { cooled };
+        let Some((status, failure, error)) = self.failure(data) else { return unmoved(false) };
+        if !failure.retryable {
+            return unmoved(false);
+        }
+        let cooled = !self.gateway.token_rejected(&self.account, status)
+            && matches!(
+                self.gateway.failed(&self.account, self.login, model, &failure, error, self.alone),
+                Attempt::Next(_)
+            );
+        refused.push(self.account.id.clone());
+        let writer = self.gateway.compacted_on(self.binding, request);
+        let candidates = self
+            .gateway
+            .candidates(route, self.binding, writer.as_deref(), Operation::WebSocket, trace)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|account| !refused.contains(&account.id))
+            .collect::<Vec<_>>();
+        if candidates.is_empty() {
+            return unmoved(cooled);
+        }
+        trace.event("failover", json!({"account":self.account.id,"status":status}));
+        match self.link().open(candidates, tries, request, model, trace, true).await {
+            Opened::Ready(started) => Relocation::Moved(started),
+            _ => unmoved(cooled),
+        }
+    }
+
     /// Cools the account for a failed turn, as for an HTTP error. Returns whether the whole account is unusable.
-    fn turn_failed(&self, data: &str, model: &str) -> bool {
+    fn turn_failed(&self, data: &str, model: &str, cooled: bool) -> bool {
         let Some((status, failure, error)) = self.failure(data) else { return false };
         // The session ends, and the client's next connection refreshes the token.
-        if self.gateway.token_rejected(self.account, status) {
+        if self.gateway.token_rejected(&self.account, status) {
             return true;
         }
-        let _ = self.gateway.failed(self.account, model, &failure, error, self.alone);
+        if !cooled {
+            let _ = self.gateway.failed(&self.account, self.login, model, &failure, error, self.alone);
+        }
         failure.retryable && failure.scope == crate::providers::Scope::Account
     }
 
@@ -587,10 +818,28 @@ impl Relay<'_> {
     }
 }
 
+/// Sends the held frames to the client in order. `false` when the client has gone.
+async fn release(socket: &mut WebSocket, held: &mut Vec<String>) -> bool {
+    for frame in held.drain(..) {
+        if socket.send(Message::Text(frame.into())).await.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
 type UpstreamSocket = wreq::WebSocket;
 
 /// Upstream frames read before the relay started, and how the stream ended if it did. The relay handles them first.
 type Backlog = VecDeque<Option<std::result::Result<UpstreamMessage, wreq::Error>>>;
+
+/// Where a refused turn went.
+enum Relocation<'a> {
+    /// Another account took it.
+    Moved(Box<Started<'a>>),
+    /// It stays on the refusing account, which cooled down already when `cooled`.
+    Stayed { cooled: bool },
+}
 
 /// How the first turn started.
 enum Bootstrap {
@@ -622,6 +871,11 @@ struct Turn {
     _busy: crate::gateway::Busy,
 }
 impl Turn {
+    fn fail(&self, message: impl std::fmt::Display) {
+        self.attempt.error(message);
+        self.finish(Outcome::UpstreamError);
+    }
+
     fn finish(&self, outcome: Outcome) {
         self.attempt.terminal(outcome);
         self.trace.finish(outcome);

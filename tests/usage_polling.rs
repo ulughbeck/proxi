@@ -62,7 +62,7 @@ async fn usage_errors_preserve_retry_after_seconds_and_http_dates() {
         ("-1".to_owned(), None),
     ] {
         *probe.failure.lock().unwrap() = Some(header);
-        let error = provider.read_usage(&client, &credentials).await.unwrap_err();
+        let error = provider.read_usage(&client, &credentials, None).await.unwrap_err();
         assert_eq!(error.status(), 429);
         assert_eq!(error.to_string(), "Rate limited. Please try again later.");
         match range {

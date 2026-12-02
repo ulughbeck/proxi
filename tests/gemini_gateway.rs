@@ -453,3 +453,390 @@ async fn antigravity_oauth_streams_are_unwrapped_for_every_client() {
         }
     }
 }
+
+/// Sends two streaming requests and returns the keys the upstream saw, in order.
+async fn keys_after_two_requests(gateway: &Arc<Gateway>, script: &Script) -> Vec<String> {
+    for _ in 0..2 {
+        let (status, _, text) = call(gateway, "/v1/responses", body("/v1/responses", true)).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert!(text.contains("hello") && !text.contains("event: error"), "{text}");
+    }
+    script.received.lock().unwrap().iter().map(|(key, _, _)| key.clone()).collect()
+}
+
+#[tokio::test]
+async fn a_model_turn_with_no_output_moves_to_another_account_without_cooling_this_one() {
+    // Reference: CLIProxyAPI f2efe2c4, cf07c78a, 7e82d0d1.
+    let empty =
+        || vec![json!({"candidates":[{"content":{"role":"model","parts":[{"text":"","thoughtSignature":"sig"}]}}]})];
+    let malformed =
+        |reason: &'static str| vec![json!({"candidates":[{"finishReason":reason}],"usageMetadata":usage()})];
+    let cases = [
+        empty(),
+        malformed("MALFORMED_FUNCTION_CALL"),
+        malformed("UNEXPECTED_TOOL_CALL"),
+        malformed("MALFORMED_RESPONSE"),
+        malformed("malformed_function_call"),
+        vec![
+            json!({"candidates":[{"content":{"parts":[]}},{"finishReason":"MALFORMED_RESPONSE"}],"usageMetadata":usage()}),
+        ],
+        vec![
+            json!({"candidates":[{"content":{"parts":[{"text":"\n"},{"functionCall":{}},{"inlineData":{}}]}}]}),
+            json!({"candidates":[{"finishReason":"MALFORMED_FUNCTION_CALL"}],"usageMetadata":usage()}),
+        ],
+    ];
+    for first in cases {
+        let (gateway, _server, _dir, script) =
+            fixture(&["a", "b"], move |key, _, _| if key == "b" { events(&[answer()]) } else { events(&first) }).await;
+        // The empty account stays first in line, so each request tries it again.
+        assert_eq!(keys_after_two_requests(&gateway, &script).await, ["a", "b", "a", "b"]);
+    }
+}
+
+#[tokio::test]
+async fn a_json_reply_with_no_output_moves_to_another_account_without_cooling_this_one() {
+    // The marker must reach classification from a complete body, not only from a stream.
+    let (gateway, _server, _dir, script) = fixture(&["a", "b"], |key, _, _| {
+        if key == "b" {
+            return events(&[answer()]);
+        }
+        Json(json!({"candidates":[{"finishReason":"malformed_response"}],"usageMetadata":usage()})).into_response()
+    })
+    .await;
+    assert_eq!(keys_after_two_requests(&gateway, &script).await, ["a", "b", "a", "b"]);
+}
+
+fn abnormal(thought: bool) -> Response {
+    let parts = if thought { json!([{"text":"thinking","thought":true}]) } else { json!([]) };
+    events(&[json!({"candidates":[{"content":{"parts":parts},
+        "finishReason":"MALFORMED_RESPONSE","finishMessage":"Malformed function call: bash("}],
+        "usageMetadata":usage()})])
+}
+
+#[tokio::test]
+async fn an_abnormal_finish_tells_the_client_what_gemini_said_and_is_not_retryable() {
+    // The model fails the same way on a retry, so no client format may call it a server error.
+    // Why: CLIProxyAPI answers 502 here, and clients that retry it spend the user's quota again.
+    for thought in [true, false] {
+        let (gateway, _server, _dir, script) = fixture(&["a"], move |_, _, _| abnormal(thought)).await;
+        for path in ["/v1/responses", "/v1/messages", "/v1/chat/completions"] {
+            for stream in [false, true] {
+                let (status, _, text) = call(&gateway, path, body(path, stream)).await;
+                let label = format!("{path} stream={stream} thought={thought}: {text}");
+                assert!(text.contains("MALFORMED_RESPONSE: Malformed function call: bash("), "{label}");
+                // A stream that sent thought text has already answered 200, with the error as an event.
+                if !(stream && thought) {
+                    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{label}");
+                }
+                assert!(text.contains("invalid_request_error"), "{label}");
+                for retryable in ["server_error", "api_error", "502", "internal", "overloaded"] {
+                    assert!(!text.contains(retryable), "{retryable} in {label}");
+                }
+            }
+        }
+        // The only account is tried once per request, with no pause and retry.
+        assert_eq!(script.received.lock().unwrap().len(), 6);
+    }
+}
+
+#[tokio::test]
+async fn a_real_bad_gateway_cools_the_account() {
+    // Only the zero-output failure is exempt. Reference: CLIProxyAPI 7e82d0d1.
+    let (gateway, _server, _dir, script) = fixture(&["a", "b"], |key, _, _| {
+        if key == "b" {
+            return events(&[answer()]);
+        }
+        (StatusCode::BAD_GATEWAY, "<html>502 Bad Gateway</html>").into_response()
+    })
+    .await;
+    assert_eq!(keys_after_two_requests(&gateway, &script).await, ["a", "b", "b"]);
+}
+
+#[tokio::test]
+async fn a_cut_short_answer_ends_normally_after_output() {
+    // Reference: CLIProxyAPI cf07c78a.
+    let (gateway, _server, _dir, script) = fixture(&["a", "b"], |_, _, _| {
+        events(&[
+            json!({"candidates":[{"content":{"parts":[{"text":"partial answer"}]}}]}),
+            json!({"candidates":[{"finishReason":"MALFORMED_FUNCTION_CALL"}],"usageMetadata":usage()}),
+        ])
+    })
+    .await;
+    for stream in [false, true] {
+        let (status, _, text) = call(&gateway, "/v1/responses", body("/v1/responses", stream)).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert!(text.contains("partial answer") && !text.contains("event: error"), "{text}");
+    }
+    assert_eq!(script.received.lock().unwrap().len(), 2);
+}
+
+fn terms_violation() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({"error":{"code":403,"status":"PERMISSION_DENIED","message":"suspended","details":[
+            {"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION",
+             "metadata":{"appeal_url":"https://appeal.invalid/form?token=secret"}}]}})),
+    )
+        .into_response()
+}
+
+#[tokio::test]
+async fn a_terms_violation_keeps_the_account_out_of_rotation_until_its_login_changes() {
+    // Reference: CLIProxyAPI 5a351d95, which disables the credential until a new login. Accounts are OAuth ones, so
+    // proxi's own token refreshes can happen.
+    #[derive(Clone, Default)]
+    struct Upstream {
+        /// The access token of each generation request.
+        tokens: Arc<Mutex<Vec<String>>>,
+        refreshes: Arc<std::sync::atomic::AtomicUsize>,
+        /// Tokens that Google refuses as suspended.
+        suspended: Arc<Mutex<Vec<String>>>,
+    }
+    let upstream = Upstream::default();
+    upstream.suspended.lock().unwrap().extend(["a-token".to_string(), "a-refreshed".to_string()]);
+    let routes = Router::new()
+        .route(
+            "/token",
+            post(|State(upstream): State<Upstream>, axum::extract::Form(form): axum::extract::Form<std::collections::HashMap<String, String>>| async move {
+                upstream.refreshes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let account = form["refresh_token"].split('-').nth(1).unwrap().to_string();
+                // The refresh token rotates, as some providers' do. That does not change who is signed in.
+                Json(json!({"access_token":format!("{account}-refreshed"),
+                    "refresh_token":format!("refresh-{account}-rotated"),"expires_in":3600}))
+            }),
+        )
+        .route(
+            "/v1internal:streamGenerateContent",
+            post(|State(upstream): State<Upstream>, headers: HeaderMap| async move {
+                let token = headers["authorization"].to_str().unwrap().trim_start_matches("Bearer ").to_string();
+                upstream.tokens.lock().unwrap().push(token.clone());
+                if upstream.suspended.lock().unwrap().contains(&token) {
+                    return terms_violation();
+                }
+                events(&[json!({"response":answer()})])
+            }),
+        )
+        .with_state(upstream.clone());
+    let server = serve(routes).await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("auth"));
+    let login = |name: &str, token: &str, refresh: &str| {
+        let credentials = Credentials {
+            access_token: proxi::auth::Secret::new(token),
+            refresh_token: Some(proxi::auth::Secret::new(refresh)),
+            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            project_id: Some("project".into()),
+            email: Some(format!("{name}@example.invalid")),
+            ..Credentials::default()
+        };
+        store.insert("gemini-oauth", credentials, Some(name)).unwrap();
+    };
+    login("a", "a-token", "refresh-a");
+    login("b", "b-token", "refresh-b");
+    let mut registry = Registry::default();
+    registry
+        .register(Arc::new(GeminiOAuth::with_endpoints(
+            &server.url,
+            format!("{}/token", server.url),
+            format!("{}/userinfo", server.url),
+        )))
+        .unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "[routing]\nstrategy = \"fill-first\"\n").unwrap();
+    let config = proxi::config::Config::load(&path).unwrap();
+    let gateway = Gateway::load(registry, store.clone(), Settings { config, ..Default::default() }).unwrap();
+    let tokens = || upstream.tokens.lock().unwrap().clone();
+    let ask = || call(&gateway, "/v1/responses", body("/v1/responses", false));
+
+    let (status, headers, text) = ask().await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(!headers.contains_key("retry-after"));
+    assert_eq!(tokens(), ["a-token", "b-token"]);
+
+    // A refresh of the suspended account's access token, as routine upkeep makes, does not lift the suspension.
+    let account = gateway.accounts().into_iter().find(|account| account.id == "a").unwrap();
+    let (generation, login_before) = (account.generation(), account.login());
+    account.credentials(&wreq::Client::new(), Some("a-token")).await.unwrap();
+    assert_eq!(upstream.refreshes.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_ne!(account.generation(), generation);
+    assert_eq!(account.login(), login_before);
+    gateway.renew_tokens().await;
+    for _ in 0..3 {
+        assert_eq!(ask().await.0, StatusCode::OK);
+    }
+    assert_eq!(tokens(), ["a-token", "b-token", "b-token", "b-token", "b-token"]);
+
+    // When the only account left is suspended too, no request is sent to either, no check is made later, and the
+    // client is told to stop, not to wait.
+    upstream.suspended.lock().unwrap().push("b-token".into());
+    let (status, headers, text) = ask().await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{text}");
+    assert!(!headers.contains_key("retry-after"), "{headers:?}");
+    let sent = tokens().len();
+    let (status, headers, text) = ask().await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{text}");
+    assert!(text.contains("suspended"), "{text}");
+    assert!(!headers.contains_key("retry-after") && !headers.contains_key("x-should-retry"), "{headers:?}");
+    assert_eq!(tokens().len(), sent);
+
+    // Signing in to the account again, which upkeep reads from the store, brings it back.
+    store.remove("a").unwrap();
+    login("a", "a2-token", "refresh-a2");
+    gateway.renew_tokens().await;
+    assert_eq!(account.login(), login_before + 1);
+    let (status, _, text) = ask().await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(tokens().last().unwrap(), "a2-token");
+}
+
+#[tokio::test]
+async fn a_terms_violation_for_a_replaced_login_does_not_suspend_the_new_one() {
+    #[derive(Clone, Default)]
+    struct Upstream {
+        tokens: Arc<Mutex<Vec<String>>>,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+    let upstream = Upstream::default();
+    let routes = Router::new()
+        .route(
+            "/v1internal:streamGenerateContent",
+            post(|State(upstream): State<Upstream>, headers: HeaderMap| async move {
+                let token = headers["authorization"].to_str().unwrap().trim_start_matches("Bearer ").to_string();
+                upstream.tokens.lock().unwrap().push(token.clone());
+                if token == "old-token" {
+                    // The user signs in again while this request is in flight.
+                    upstream.entered.notify_one();
+                    upstream.release.notified().await;
+                    return terms_violation();
+                }
+                events(&[json!({"response":answer()})])
+            }),
+        )
+        .with_state(upstream.clone());
+    let server = serve(routes).await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("auth"));
+    let login = |token: &str, refresh: &str| {
+        let credentials = Credentials {
+            access_token: proxi::auth::Secret::new(token),
+            refresh_token: Some(proxi::auth::Secret::new(refresh)),
+            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            project_id: Some("project".into()),
+            email: Some("a@example.invalid".into()),
+            ..Credentials::default()
+        };
+        store.insert("gemini-oauth", credentials, Some("a")).unwrap();
+    };
+    login("old-token", "refresh-old");
+    let mut registry = Registry::default();
+    registry
+        .register(Arc::new(GeminiOAuth::with_endpoints(
+            &server.url,
+            format!("{}/token", server.url),
+            format!("{}/userinfo", server.url),
+        )))
+        .unwrap();
+    let gateway = Gateway::load(registry, store.clone(), Settings::default()).unwrap();
+    let account = gateway.accounts().into_iter().find(|account| account.id == "a").unwrap();
+
+    let pending = {
+        let gateway = gateway.clone();
+        tokio::spawn(async move { call(&gateway, "/v1/responses", body("/v1/responses", false)).await })
+    };
+    upstream.entered.notified().await;
+    let before = account.login();
+    store.remove("a").unwrap();
+    login("new-token", "refresh-new");
+    account.sync().await.unwrap();
+    assert_eq!(account.login(), before + 1);
+    upstream.release.notify_one();
+    assert_eq!(pending.await.unwrap().0, StatusCode::FORBIDDEN);
+
+    let (status, _, text) = call(&gateway, "/v1/responses", body("/v1/responses", false)).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(upstream.tokens.lock().unwrap().last().unwrap(), "new-token");
+}
+
+#[tokio::test]
+async fn antigravity_html_200_stream_and_invalid_count_tokens_fail_over() {
+    let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let routes = Router::new()
+        .route(
+            "/v1internal:streamGenerateContent",
+            post({
+                let calls = calls.clone();
+                move |headers: HeaderMap| {
+                    let calls = calls.clone();
+                    async move {
+                        let token =
+                            headers["authorization"].to_str().unwrap().trim_start_matches("Bearer ").to_string();
+                        calls.lock().unwrap().push(format!("gen:{token}"));
+                        if token == "a-token" {
+                            return (
+                                [("content-type", "text/event-stream")],
+                                "data: <html><body>bad gateway</body></html>\n\n",
+                            )
+                                .into_response();
+                        }
+                        events(&[json!({"response":answer()})])
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1internal:countTokens",
+            post({
+                let calls = calls.clone();
+                move |headers: HeaderMap| {
+                    let calls = calls.clone();
+                    async move {
+                        let token =
+                            headers["authorization"].to_str().unwrap().trim_start_matches("Bearer ").to_string();
+                        calls.lock().unwrap().push(format!("count:{token}"));
+                        if token == "a-token" {
+                            return Json(json!({})).into_response();
+                        }
+                        Json(json!({"totalTokens": 42})).into_response()
+                    }
+                }
+            }),
+        );
+    let server = serve(routes).await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("auth"));
+    for name in ["a", "b"] {
+        let credentials = Credentials {
+            access_token: proxi::auth::Secret::new(format!("{name}-token")),
+            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            project_id: Some("project".into()),
+            email: Some(format!("{name}@example.invalid")),
+            ..Credentials::default()
+        };
+        store.insert("gemini-oauth", credentials, Some(name)).unwrap();
+    }
+    let mut registry = Registry::default();
+    registry
+        .register(Arc::new(GeminiOAuth::with_endpoints(
+            &server.url,
+            format!("{}/token", server.url),
+            format!("{}/userinfo", server.url),
+        )))
+        .unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "[routing]\nstrategy = \"fill-first\"\n").unwrap();
+    let config = proxi::config::Config::load(&path).unwrap();
+    let gateway = Gateway::load(registry, store, Settings { config, ..Default::default() }).unwrap();
+
+    // Invalid HTTP 200 countTokens fails over from `a` to `b` cleanly.
+    let count_body = json!({"model": "gemini-3-flash", "messages": [{"role": "user", "content": "hi"}]});
+    let (status, _, text) = call(&gateway, "/v1/messages/count_tokens", count_body).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["input_tokens"], 42);
+
+    // Non-JSON HTML payload in an HTTP 200 SSE stream fails over before committing output.
+    let (status, _, text) = call(&gateway, "/v1/responses", body("/v1/responses", true)).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(text.contains("\"delta\":\"hello\""), "{text}");
+    assert_eq!(*calls.lock().unwrap(), ["count:a-token", "count:b-token", "gen:a-token", "gen:b-token"]);
+}

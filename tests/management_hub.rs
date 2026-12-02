@@ -119,7 +119,7 @@ impl Fixture {
         let path = home.path().join("config.toml");
         let mut config = "[accounts.disabled]\ndisabled = true\n".to_owned();
         if keys {
-            config.push_str("[clients.keys]\nt3 = \"hub-key\"\n");
+            config.push_str("[keys]\nt3 = \"hub-key\"\n");
         }
         std::fs::write(&path, config).unwrap();
         let settings = Settings {
@@ -326,7 +326,7 @@ async fn changed_keys_disabled_accounts_and_removed_accounts_take_effect_on_the_
     assert_eq!(fixture.call("codex", CODEX).await.2["status_code"], 200);
     std::fs::write(
         fixture.home.path().join("config.toml"),
-        "[clients.keys]\nt3 = \"replacement-key\"\n[accounts.codex]\ndisabled = true\n",
+        "[keys]\nt3 = \"replacement-key\"\n[accounts.codex]\ndisabled = true\n",
     )
     .unwrap();
     fixture.gateway.reload_config();

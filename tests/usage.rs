@@ -176,14 +176,15 @@ async fn a_used_up_account_waits_for_its_reset_instead_of_running_on_extra_usage
 async fn a_banked_reset_is_spent_only_when_allowed_and_when_it_would_refresh_a_window() {
     let usage = Usage::default();
     let upstream = upstream(&usage).await;
-    // Off by default: the used-up account waits.
-    let (gateway, _dir) = common::gateway(&upstream, &[("openai-oauth", "banked")], "");
+    // When exhaustion spending is disabled, the used-up account waits.
+    let disabled = "[banked-resets]\nwhen-usage-exhausted = false\nwhen-reset-expiring = false\n";
+    let (gateway, _dir) = common::gateway(&upstream, &[("openai-oauth", "banked")], disabled);
     gateway.read_usage(std::time::Duration::ZERO).await;
     let (status, _, _) = call(&gateway, "/v1/responses", question()).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     assert!(gateway.usage("banked").unwrap().summary(Utc::now()).contains("1 banked reset"));
 
-    let enabled = "[banked-resets]\nredeem = \"when-exhausted\"\n";
+    let enabled = "";
     // The backend says this reset would refresh nothing now, so it is kept.
     let (gateway, _dir) = common::gateway(&upstream, &[("openai-oauth", "keep")], enabled);
     gateway.read_usage(std::time::Duration::ZERO).await;
@@ -207,8 +208,7 @@ async fn a_banked_reset_is_spent_only_when_allowed_and_when_it_would_refresh_a_w
 async fn a_claude_reset_grant_is_claimed_for_a_used_up_account() {
     let usage = Usage::default();
     let upstream = upstream(&usage).await;
-    let (gateway, _dir) =
-        common::gateway(&upstream, &[("anthropic-oauth", "claude")], "[banked-resets]\nredeem = \"when-exhausted\"\n");
+    let (gateway, _dir) = common::gateway(&upstream, &[("anthropic-oauth", "claude")], "");
     gateway.read_usage(std::time::Duration::ZERO).await;
     let summary = gateway.usage("claude").unwrap().summary(Utc::now());
     assert!(summary.contains("session: 60% left") && summary.contains("week: 0% left"), "{summary}");

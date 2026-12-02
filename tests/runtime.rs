@@ -107,3 +107,42 @@ async fn shutdown_waits_for_rotated_credentials_to_be_saved() {
     upstream.abort();
     let _ = upstream.await;
 }
+
+#[tokio::test]
+async fn startup_readings_do_not_hold_up_the_listener() {
+    use axum::{Router, routing::get};
+    use proxi::auth::Credentials;
+    use proxi::providers::GeminiApi;
+
+    let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_url = format!("http://{}", upstream.local_addr().unwrap());
+    // The model list never answers.
+    let app = Router::new().route("/v1beta/models", get(std::future::pending::<&'static str>));
+    tokio::spawn(async move { axum::serve(upstream, app).await });
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("auth"));
+    store.insert("gemini-api", Credentials::api_key("key-one").unwrap(), Some("one")).unwrap();
+    let mut registry = Registry::default();
+    registry.register(std::sync::Arc::new(GeminiApi::with_endpoint(format!("{upstream_url}/v1beta")))).unwrap();
+
+    let server = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        Server::start(registry, store, Settings::default(), "127.0.0.1:0".parse().unwrap()),
+    )
+    .await
+    .expect("start waited for the upstream")
+    .unwrap();
+    let address = server.address().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(server.serve(async {
+        let _ = stopped.await;
+    }));
+    let response =
+        proxi::gateway::http_client().unwrap().get(format!("http://{address}/healthz")).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    drop(response);
+    stop.send(()).unwrap();
+    // The stalled reading must not delay shutdown.
+    tokio::time::timeout(std::time::Duration::from_secs(3), task).await.unwrap().unwrap().unwrap();
+}

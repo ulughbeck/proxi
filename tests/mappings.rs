@@ -161,3 +161,24 @@ fn a_short_mcp_name_keeps_its_server_after_cleaning() {
     assert_eq!(wire, ["mcp__my_server__search", "mcp__other_server__search"]);
     assert_eq!(request.tool_names["mcp__my_server__search"], tools[0]);
 }
+
+#[test]
+fn claude_thinking_display_decides_whether_another_model_shows_its_thoughts() {
+    let request = |display: &str| {
+        json!({"model":"m","max_tokens":4096,"thinking":{"type":"adaptive","display":display},
+            "messages":[{"role":"user","content":"question"}]})
+    };
+    for (display, include) in [("summarized", true), ("updates", true), ("omitted", false)] {
+        let (wire, _) =
+            formats::translate(Format::Claude, Upstream::Gemini, &request(display), "gemini-3-flash", None).unwrap();
+        assert_eq!(wire["generationConfig"]["thinkingConfig"]["includeThoughts"], include, "{display}");
+    }
+    let (wire, _) =
+        formats::translate(Format::Claude, Upstream::Responses, &request("updates"), "gpt-5.4", None).unwrap();
+    assert_eq!(wire["reasoning"]["summary"], "auto");
+    // Display without thinking turned on means nothing.
+    let off = json!({"model":"m","max_tokens":4096,"thinking":{"type":"disabled","display":"summarized"},
+        "messages":[{"role":"user","content":"question"}]});
+    let (wire, _) = formats::translate(Format::Claude, Upstream::Gemini, &off, "gemini-3-flash", None).unwrap();
+    assert!(wire["generationConfig"]["thinkingConfig"].get("includeThoughts").is_none(), "{wire}");
+}

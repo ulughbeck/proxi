@@ -2678,15 +2678,14 @@
         settings(
           "Banked resets",
           el("div", { class: "form-grid" }, [
-            field(
-              "Automatic reset spending",
-              select("banked_resets.redeem", banked.redeem, [
-                ["off", "Off"],
-                ["when-exhausted", "When quota is exhausted"],
-              ]),
+            checkField(
+              "banked_resets.when_usage_exhausted",
+              "Spend when usage is exhausted (100%)",
+              banked.when_usage_exhausted,
+              "banked-when-exhausted",
             ),
             field(
-              "Spend only when reset is farther than",
+              "Spend on exhaustion only when reset is farther than",
               input(
                 "banked_resets.redeem_if_reset_farther_than",
                 banked.redeem_if_reset_farther_than,
@@ -2694,8 +2693,14 @@
                 { placeholder: "e.g. 24h" },
               ),
             ),
+            checkField(
+              "banked_resets.when_reset_expiring",
+              "Spend before banked reset expires",
+              banked.when_reset_expiring,
+              "banked-when-expiring",
+            ),
             field(
-              "Bank resets before expiry above (%)",
+              "Minimum usage before expiry (%)",
               input(
                 "banked_resets.before_expiry_above",
                 percent(banked.before_expiry_above),
@@ -2703,16 +2708,10 @@
                 { min: "0", max: "100", step: "any", required: "" },
               ),
             ),
-            checkField(
-              "banked_resets.remind",
-              "Remind before expiry",
-              banked.remind,
-              "banked-remind",
-            ),
           ]),
           el("p", {
             class: "warning",
-            text: "Spending a banked reset is irreversible. Enabling automatic spending can use a reset when quota is exhausted.",
+            text: "Spending a banked reset is irreversible. Enable automatic spending when quota reaches 100% and/or before a banked reset expires.",
           }),
         ),
       );
@@ -2732,12 +2731,16 @@
       const f = new FormData(quotaForm);
       const current = state.quota;
       if (!current) return;
-      const redeem = f.get("banked_resets.redeem");
+      const enablingExhausted =
+        f.has("banked_resets.when_usage_exhausted") &&
+        !current.banked_resets?.when_usage_exhausted;
+      const enablingExpiring =
+        f.has("banked_resets.when_reset_expiring") &&
+        !current.banked_resets?.when_reset_expiring;
       if (
-        redeem === "when-exhausted" &&
-        current.banked_resets?.redeem !== "when-exhausted" &&
+        (enablingExhausted || enablingExpiring) &&
         !confirm(
-          "Automatic banked reset spending is irreversible once used. Enable it?",
+          "Automatic banked reset spending is irreversible once used. Save this setting?",
         )
       )
         return;
@@ -2760,15 +2763,15 @@
                 : f.get(`routing.${key}`);
       const banked_resets = {};
       for (const key of [
-        "redeem",
+        "when_usage_exhausted",
         "redeem_if_reset_farther_than",
+        "when_reset_expiring",
         "before_expiry_above",
-        "remind",
       ])
         banked_resets[key] =
           key === "before_expiry_above"
             ? Number(f.get(`banked_resets.${key}`)) / 100
-            : key === "remind"
+            : key === "when_usage_exhausted" || key === "when_reset_expiring"
               ? f.has(`banked_resets.${key}`)
               : f.get(`banked_resets.${key}`);
       const accounts = (current.accounts || []).map((a) => ({
@@ -2820,7 +2823,6 @@
       if (configForm.dataset.dirty === "true") return;
       const root = $("#config-content");
       const server = data.server || {};
-      const clients = data.clients || {};
       const obs = data.observability || {};
       const keys = el("div", { class: "config-key-list" }, [
         el("div", { class: "key-head", "aria-hidden": "true" }, [
@@ -2828,7 +2830,7 @@
           el("span", { text: "Key value" }),
         ]),
       ]);
-      (clients.keys || []).forEach((k) => keys.append(keyRow(k.name, true)));
+      (data.keys || []).forEach((k) => keys.append(keyRow(k.name, true)));
       keys.append(keyRow("", false));
       const addKey = el("button", {
         type: "button",
@@ -2965,9 +2967,7 @@
       const body = {
         revision: state.config.revision,
         server: { listen: f.get("server.listen"), log: f.get("server.log") },
-        clients: {
-          keys,
-        },
+        keys,
         observability,
       };
       try {
@@ -3353,7 +3353,7 @@
           addTimeline(
             elapsed + attempt.duration_ms,
             `Attempt ${attempt.number} ended`,
-            `${outcomeName(attempt.outcome)}${attempt.status ? ` · HTTP ${attempt.status}` : ""}`,
+            `${outcomeName(attempt.outcome)}${attempt.status ? ` · HTTP ${attempt.status}` : ""}${attempt.error ? ` · ${attempt.error}` : ""}`,
             outcomeTone(attempt.outcome, attempt.status),
           );
       }

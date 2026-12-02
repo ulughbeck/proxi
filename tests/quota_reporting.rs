@@ -34,7 +34,7 @@ async fn claude_report_keeps_session_weekly_and_scoped_limits_without_routing_th
     let client = proxi::gateway::http_client().unwrap();
     let credentials = Credentials { access_token: proxi::auth::Secret::new("token"), ..Credentials::default() };
 
-    let mut usage = provider.read_usage(&client, &credentials).await.unwrap().unwrap();
+    let mut usage = provider.read_usage(&client, &credentials, None).await.unwrap().unwrap();
     assert_eq!(usage.report.as_ref().unwrap().usage, response);
     assert_eq!(usage.report.as_ref().unwrap().credits, None);
     assert_eq!(usage.windows.iter().map(|window| window.used).collect::<Vec<_>>(), [0.2, 0.4]);
@@ -70,7 +70,7 @@ async fn claude_scoped_only_payload_still_has_a_report() {
     let client = proxi::gateway::http_client().unwrap();
     let credentials = Credentials { access_token: proxi::auth::Secret::new("token"), ..Credentials::default() };
 
-    let usage = provider.read_usage(&client, &credentials).await.unwrap().unwrap();
+    let usage = provider.read_usage(&client, &credentials, None).await.unwrap().unwrap();
     assert_eq!(usage.report.as_ref().unwrap().usage, response);
     assert!(usage.windows.is_empty());
 }
@@ -107,7 +107,7 @@ async fn codex_report_keeps_usage_and_credits_while_routing_uses_normal_fraction
     let client = proxi::gateway::http_client().unwrap();
     let credentials = Credentials { access_token: proxi::auth::Secret::new("token"), ..Credentials::default() };
 
-    let usage = provider.read_usage(&client, &credentials).await.unwrap().unwrap();
+    let usage = provider.read_usage(&client, &credentials, None).await.unwrap().unwrap();
     let report = usage.report.as_ref().unwrap();
     assert_eq!(report.usage, usage_response);
     assert_eq!(report.credits, Some(credits_response));

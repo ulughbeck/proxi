@@ -18,7 +18,7 @@ use crate::ir::{Format, Upstream};
 use crate::{Error, Result};
 
 pub use anthropic::{AnthropicApi, AnthropicOAuth, CLAUDE_CODE_VERSION};
-pub use google::{GeminiApi, GeminiOAuth};
+pub use google::{ANTIGRAVITY_VERSION, GeminiApi, GeminiOAuth};
 pub use openai::{CODEX_VERSION, OpenAiApi, OpenAiOAuth, OpenAiSiwc};
 pub use openrouter::OpenRouter;
 
@@ -38,7 +38,11 @@ pub struct Request<'a> {
     pub stream: bool,
     pub operation: Operation,
     pub session_id: &'a str,
+    /// Whether `session_id` names the client's session, rather than being made up for this request alone.
+    pub client_session: bool,
     pub native: bool,
+    /// The account's own model list, as its upstream last reported it. Empty when it has none.
+    pub listed: &'a [String],
 }
 
 pub struct PreparedRequest {
@@ -59,6 +63,11 @@ pub enum Scope {
     Model,
     /// Every model on this account, such as a rejected token or an exhausted subscription quota.
     Account,
+    /// Every model on this account until its login changes, such as a suspended account that no wait fixes.
+    Credentials,
+    /// Nothing. This account and model are not at fault, so another account takes this request and later requests
+    /// still use them.
+    Request,
 }
 
 /// A provider's reading of an upstream error response.
@@ -105,6 +114,18 @@ impl Failure {
         Self { status, retryable: true, scope: Scope::Account, retry_after, plan_limit: Vec::new() }
     }
 
+    /// The attempt failed through no fault of the account, as when the model answered with nothing. Another account
+    /// takes the request, and nothing cools down. Reference: CLIProxyAPI 7e82d0d1.
+    pub fn once(status: u16) -> Self {
+        Self { status, retryable: true, scope: Scope::Request, retry_after: None, plan_limit: Vec::new() }
+    }
+
+    /// The account is suspended, so every model on it stays out of rotation until its login changes. No wait fixes
+    /// it, so there is no retry time.
+    pub fn suspended(status: u16) -> Self {
+        Self { status, retryable: true, scope: Scope::Credentials, retry_after: None, plan_limit: Vec::new() }
+    }
+
     /// The request itself is refused, and every other account would refuse it too, so nothing cools down.
     pub fn request(status: u16) -> Self {
         Self { status, retryable: false, scope: Scope::Model, retry_after: None, plan_limit: Vec::new() }
@@ -115,7 +136,7 @@ impl Failure {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     /// An OAuth sign-in to a flat-rate plan. Its model list adds to the provider's naming rules, since a plan can
-    /// serve models its list leaves out.
+    /// serve models its list leaves out, unless the provider [lists every model](Provider::lists_every_model).
     Subscription,
     /// An API key the user enters, billed per token, so it is only used after subscriptions. It serves exactly the
     /// models its upstream lists.
@@ -143,8 +164,18 @@ pub trait Provider: Send + Sync {
     fn label(&self) -> &'static str {
         self.id()
     }
+    /// The client version this provider presents as, for a provider that presents as one. A model list read under
+    /// another version is read again, since the upstream lists models by client version.
+    fn client_version(&self) -> Option<String> {
+        None
+    }
     fn kind(&self) -> Kind {
         Kind::Subscription
+    }
+    /// Whether an account's model list names every model it serves, so routing sends it nothing else. A plan's list
+    /// can leave out models it still serves, so only API keys' lists are complete unless the provider knows better.
+    fn lists_every_model(&self) -> bool {
+        self.kind() == Kind::ApiKey
     }
     fn http_profile(&self) -> crate::transport::Profile {
         crate::transport::Profile::Standard
@@ -225,11 +256,13 @@ pub trait Provider: Send + Sync {
     fn usage_from_event(&self, _event: &Value) -> Option<crate::usage::Usage> {
         None
     }
-    /// Usage and banked resets from the upstream's usage endpoint. `None` when the provider has none.
+    /// Usage and banked resets from the upstream's usage endpoint. `None` when the provider has none. `known` is a
+    /// recent reading whose reset list may be kept instead of listed again; `None` asks for a fresh list.
     fn read_usage<'a>(
         &'a self,
         _client: &'a wreq::Client,
         _credentials: &'a Credentials,
+        _known: Option<&'a crate::usage::Usage>,
     ) -> BoxFuture<'a, Result<Option<crate::usage::Usage>>> {
         Box::pin(async { Ok(None) })
     }
@@ -283,22 +316,9 @@ pub struct Registry {
 
 impl Registry {
     pub fn builtins() -> Self {
-        Self::builtins_for(&crate::config::Clients::default())
-    }
-
-    /// The built-in providers, presenting as the client versions in `clients` where set.
-    pub fn builtins_for(clients: &crate::config::Clients) -> Self {
         let mut registry = Self::default();
-        let mut openai = OpenAiOAuth::default();
-        if let Some(version) = &clients.codex_version {
-            openai = openai.with_version(version);
-        }
-        let mut anthropic = AnthropicOAuth::default();
-        if let Some(version) = &clients.claude_code_version {
-            anthropic = anthropic.with_version(version);
-        }
-        registry.register(Arc::new(openai)).expect("unique built-in provider");
-        registry.register(Arc::new(anthropic)).expect("unique built-in provider");
+        registry.register(Arc::new(OpenAiOAuth::default())).expect("unique built-in provider");
+        registry.register(Arc::new(AnthropicOAuth::default())).expect("unique built-in provider");
         registry.register(Arc::new(OpenAiSiwc::default())).expect("unique built-in provider");
         registry.register(Arc::new(OpenAiApi::default())).expect("unique built-in provider");
         registry.register(Arc::new(AnthropicApi::default())).expect("unique built-in provider");

@@ -88,7 +88,7 @@ pub fn resets(value: &Value) -> Vec<BankedReset> {
         })
         .filter_map(|credit| {
             let expires_at = DateTime::parse_from_rfc3339(credit["expires_at"].as_str()?).ok()?;
-            Some(BankedReset { id: credit["id"].as_str()?.to_string(), expires_at: Some(expires_at.to_utc()) })
+            Some(BankedReset::new(credit["id"].as_str()?.to_string(), Some(expires_at.to_utc())))
         })
         .collect::<Vec<_>>();
     resets.sort_by_key(|reset| reset.expires_at);

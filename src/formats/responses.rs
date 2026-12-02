@@ -165,7 +165,7 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
     req.tool_choice = openai::parse_tool_choice(&v["tool_choice"], |o| {
         o.get("name")?.as_str().filter(|_| matches!(o.get("type").and_then(Value::as_str), Some("function" | "custom")))
     })?;
-    openai::keep_allowed(&mut req.tools, &v["tool_choice"]);
+    openai::keep_allowed(&mut req.tools, &mut req.web_search, &v["tool_choice"]);
 
     match &v["input"] {
         Value::String(s) => req.messages.push(Message { role: Role::User, parts: vec![Part::Text(s.clone())] }),
@@ -501,7 +501,7 @@ pub fn build_request(req: &Request, model: &str) -> Value {
     let mut out = json!({
         "model": model,
         "instructions": "",
-        "input": input_items(req),
+        "input": input_items(req, phased(model)),
         "stream": true,
         "store": false,
         "parallel_tool_calls": req.parallel_tool_calls.unwrap_or(true),
@@ -584,8 +584,24 @@ pub fn build_request(req: &Request, model: &str) -> Value {
     out
 }
 
-/// The system prompt and conversation as input items.
-fn input_items(req: &Request) -> Vec<Value> {
+/// Whether the model is a GPT model, which reads the `phase` of assistant messages. Reference: CLIProxyAPI
+/// shouldEmitCodexAssistantPhase, commit 3d444a02.
+fn phased(model: &str) -> bool {
+    let model = model.rsplit('/').next().unwrap_or(model).to_ascii_lowercase();
+    model.starts_with("gpt") || model.contains("codex")
+}
+
+/// Marks the assistant message at `pending` with `phase`: `commentary` when more assistant output follows it in the
+/// same turn, `final_answer` when it ends the turn.
+fn settle(input: &mut [Value], pending: &mut Option<usize>, phase: &str) {
+    if let Some(index) = pending.take() {
+        input[index]["phase"] = phase.into();
+    }
+}
+
+/// The system prompt and conversation as input items. With `phases`, assistant text from another client's history
+/// gets the phase GPT gave it. Reference: CLIProxyAPI convertClaudeRequestToCodex, commit 3d444a02.
+fn input_items(req: &Request, phases: bool) -> Vec<Value> {
     let mut input = Vec::new();
     if !req.system.is_empty() {
         if req.system_cache_blocks.is_empty() {
@@ -604,15 +620,24 @@ fn input_items(req: &Request) -> Vec<Value> {
     }
     let custom: HashSet<&str> = req.custom_tools.iter().map(String::as_str).collect();
     let mut custom_calls: HashSet<String> = HashSet::new();
+    let mut pending = None::<usize>;
     for m in &req.messages {
+        let assistant = m.role == Role::Assistant;
+        if !assistant {
+            settle(&mut input, &mut pending, "final_answer");
+        }
         let mut content = Vec::new();
-        let flush = |content: &mut Vec<Value>, input: &mut Vec<Value>| {
+        let flush = |content: &mut Vec<Value>, input: &mut Vec<Value>, pending: &mut Option<usize>| {
             if !content.is_empty() {
                 let role = match m.role {
                     Role::Assistant => "assistant",
                     Role::System => "developer",
                     Role::User => "user",
                 };
+                if assistant && phases {
+                    settle(input, pending, "commentary");
+                    *pending = Some(input.len());
+                }
                 input.push(json!({ "type": "message", "role": role, "content": std::mem::take(content) }));
             }
         };
@@ -636,12 +661,14 @@ fn input_items(req: &Request) -> Vec<Value> {
                 Part::Reasoning { text, sig: Some(Sig::Commentary) }
                     if m.role == Role::Assistant && !text.is_empty() =>
                 {
-                    flush(&mut content, &mut input);
+                    flush(&mut content, &mut input, &mut pending);
+                    settle(&mut input, &mut pending, "commentary");
                     input.push(json!({ "type": "message", "role": "assistant", "phase": "commentary",
                         "content": [{ "type": "output_text", "text": text }] }));
                 }
                 Part::Reasoning { text, sig: Some(sig @ Sig::Codex(_)) } => {
-                    flush(&mut content, &mut input);
+                    flush(&mut content, &mut input, &mut pending);
+                    settle(&mut input, &mut pending, "commentary");
                     let summary: Vec<Value> =
                         if text.is_empty() { vec![] } else { vec![json!({ "type": "summary_text", "text": text })] };
                     input.push(
@@ -649,7 +676,8 @@ fn input_items(req: &Request) -> Vec<Value> {
                     );
                 }
                 Part::ToolCall { id, name, args, .. } => {
-                    flush(&mut content, &mut input);
+                    flush(&mut content, &mut input, &mut pending);
+                    settle(&mut input, &mut pending, "commentary");
                     if custom.contains(name.as_str()) {
                         custom_calls.insert(id.clone());
                         let raw = parse_args(args);
@@ -665,15 +693,17 @@ fn input_items(req: &Request) -> Vec<Value> {
                     }
                 }
                 Part::ToolResult { id, content: c, .. } => {
-                    flush(&mut content, &mut input);
+                    flush(&mut content, &mut input, &mut pending);
+                    settle(&mut input, &mut pending, "final_answer");
                     let ty = if custom_calls.contains(id) { "custom_tool_call_output" } else { "function_call_output" };
                     input.push(json!({ "type": ty, "call_id": call_id(id), "output": tool_output(c) }));
                 }
                 _ => {}
             }
         }
-        flush(&mut content, &mut input);
+        flush(&mut content, &mut input, &mut pending);
     }
+    settle(&mut input, &mut pending, "final_answer");
     input
 }
 
@@ -864,6 +894,7 @@ fn status_of_code(code: &str) -> u16 {
         | "rate_limit_error"
         | "usage_limit_reached"
         | "insufficient_quota"
+        | "credit_balance_exhausted"
         | "quota_exhausted" => 429,
         "invalid_prompt"
         | "invalid_request_error"
@@ -871,6 +902,13 @@ fn status_of_code(code: &str) -> u16 {
         | "bad_request_error"
         | "context_length_exceeded"
         | "cyber_policy"
+        // Policy blocks reject the request itself, so no other account would take it. Reference: CLIProxyAPI
+        // 1f76e479, requestFaultCodes.
+        | "cyber_policy_violation"
+        | "bio_policy"
+        | "misalignment_policy_violation"
+        | "content_policy_violation"
+        | "image_content_policy_violation"
         | "message_too_big"
         | "string_above_max_length"
         | "invalid_value"
@@ -1499,7 +1537,7 @@ fn request_echo(req: &Request) -> Value {
 fn error_code(status: u16) -> &'static str {
     match status {
         429 => "rate_limit_exceeded",
-        400 | 404 | 413 => "invalid_request_error",
+        400 | 404 | 413 | 422 => "invalid_request_error",
         401 | 403 => "invalid_api_key",
         503 | 529 => "server_is_overloaded",
         _ => "server_error",

@@ -157,6 +157,8 @@ pub struct AttemptRecord {
     pub first_output_ms: Option<u64>,
     pub status: Option<u16>,
     pub outcome: Outcome,
+    /// Why the attempt failed, as the upstream or proxi said it. Never request or response content.
+    pub error: Option<String>,
     pub upstream_request_id: Option<String>,
     pub upstream_response_id: Option<String>,
     pub reported_model: Option<String>,
@@ -348,6 +350,7 @@ impl Trace {
                 first_output_ms: None,
                 status: None,
                 outcome: Outcome::InProgress,
+                error: None,
                 upstream_request_id: None,
                 upstream_response_id: None,
                 reported_model: None,
@@ -414,6 +417,12 @@ impl AttemptTrace {
                 header_text(headers, "x-request-id").or_else(|| header_text(headers, "request-id"));
         });
         self.trace.save();
+    }
+
+    /// Notes why the attempt fails. The write that ends the attempt saves it.
+    pub fn error(&self, message: impl std::fmt::Display) {
+        let message = bounded(&message.to_string(), 1000);
+        self.edit(|record| record.error = Some(message));
     }
 
     pub fn output(&self) {

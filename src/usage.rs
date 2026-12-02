@@ -40,9 +40,54 @@ impl Window {
         }
     }
 
+    /// The weekly window, as opposed to the five-hour session.
+    pub(crate) fn weekly(&self) -> bool {
+        self.length.as_secs() >= 6 * 86_400
+    }
+
     pub(crate) fn remaining_percent(&self) -> f64 {
         // Match the whole percentages shown by `doctor`, including halfway rounding.
         ((1.0 - self.used) * 100.0).max(0.0).round_ties_even()
+    }
+}
+
+/// Which limits a banked reset refreshes, as the vendor labels the grant.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ResetKind {
+    /// The vendor does not say, so the reset may refresh any shared limit.
+    #[default]
+    Any,
+    Weekly,
+    Session,
+    Full,
+    /// Gives back a model's weekly limit. The shared windows stay as they are.
+    ModelWeekly,
+}
+
+impl ResetKind {
+    /// Whether the reset refreshes every shared limit that is used up, given which of the two are.
+    pub(crate) fn clears(self, session: bool, week: bool) -> bool {
+        match self {
+            Self::Any | Self::Full => true,
+            Self::Weekly => !session,
+            Self::Session => !week,
+            Self::ModelWeekly => false,
+        }
+    }
+
+    /// Whether the reset refreshes at least one of the shared limits that are marked.
+    pub(crate) fn refreshes(self, session: bool, week: bool) -> bool {
+        match self {
+            Self::Any | Self::Full => session || week,
+            Self::Weekly => week,
+            Self::Session => session,
+            Self::ModelWeekly => false,
+        }
+    }
+
+    /// Whether the reset refreshes more than one kind of limit, so a narrower one is spent first.
+    pub(crate) fn broad(self) -> bool {
+        matches!(self, Self::Any | Self::Full)
     }
 }
 
@@ -52,6 +97,15 @@ pub struct BankedReset {
     pub id: String,
     /// `None` when the upstream gives no end date.
     pub expires_at: Option<DateTime<Utc>>,
+    pub kind: ResetKind,
+    /// Whether the upstream lets it be spent now and it would refresh something.
+    pub usable: bool,
+}
+
+impl BankedReset {
+    pub fn new(id: String, expires_at: Option<DateTime<Utc>>) -> Self {
+        Self { id, expires_at, kind: ResetKind::Any, usable: true }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -63,6 +117,8 @@ pub struct Usage {
     pub limited: bool,
     /// In the order they should be spent.
     pub resets: Vec<BankedReset>,
+    /// When the upstream last listed the banked resets, for a provider that can keep the list between readings.
+    pub resets_read: Option<DateTime<Utc>>,
     /// How many banked resets would refresh a window now. `None` when the upstream does not say.
     pub redeemable: Option<usize>,
     /// When the upstream last reported the windows, with a response or from its usage endpoint.
@@ -99,6 +155,43 @@ impl Usage {
     pub fn exhausted_until(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
         let full = self.current(now).filter(|window| window.used >= 1.0).map(|window| window.resets_at).max();
         full.or_else(|| self.limited.then(|| self.current(now).map(|window| window.resets_at).max()).flatten())
+    }
+
+    /// Which shared limits are full now, as `(session, week)`. When only the upstream's own flag says a limit is
+    /// reached, it does not say which, so both count.
+    pub(crate) fn full_scopes(&self, now: DateTime<Utc>) -> (bool, bool) {
+        match self.scopes_at(now, 1.0) {
+            (false, false) if self.limited => (true, true),
+            scopes => scopes,
+        }
+    }
+
+    /// Which shared limits are used at least this far now, as `(session, week)`.
+    pub(crate) fn scopes_at(&self, now: DateTime<Utc>, used: f64) -> (bool, bool) {
+        let reaches = |week: bool| self.current(now).any(|window| window.used >= used && window.weekly() == week);
+        (reaches(false), reaches(true))
+    }
+
+    /// Which shared limits have any non-zero usage now, as `(session, week)`.
+    pub(crate) fn nonzero_scopes(&self, now: DateTime<Utc>) -> (bool, bool) {
+        let used = |week: bool| self.current(now).any(|window| window.used > 0.0 && window.weekly() == week);
+        (used(false), used(true))
+    }
+
+    /// Forgets the limits a spent reset refreshed and keeps the others. A reset that gives back one model's weekly
+    /// limit refreshes none of these windows. A reset the vendor does not label may have refreshed only one window,
+    /// so it forgets none: the next reading says which. The flag that a limit is reached stays unless every limit is
+    /// refreshed, since it does not say which one it means.
+    pub(crate) fn refresh(&mut self, kind: ResetKind) {
+        match kind {
+            ResetKind::Full => {
+                self.windows.clear();
+                self.limited = false;
+            }
+            ResetKind::Weekly => self.windows.retain(|window| !window.weekly()),
+            ResetKind::Session => self.windows.retain(Window::weekly),
+            ResetKind::Any | ResetKind::ModelWeekly => {}
+        }
     }
 
     /// Takes the windows from a newer reading, such as response headers, and keeps what only polling reports.

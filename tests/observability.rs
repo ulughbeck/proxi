@@ -123,7 +123,7 @@ impl Fixture {
         }
         let mut config = proxi::config::Config::default();
         config.routing.strategy = proxi::config::Strategy::FillFirst;
-        config.clients.keys.insert("laptop".into(), Secret::new("laptop-secret"));
+        config.keys.insert("laptop".into(), Secret::new("laptop-secret"));
         let gateway =
             Gateway::load(registry, store, Settings { logs: Some(logs.clone()), config, ..Default::default() })
                 .unwrap();
@@ -177,6 +177,8 @@ async fn traces_link_ip_client_failover_usage_prices_and_server_logs() {
     assert_eq!(attempts.len(), 2);
     assert_eq!(attempts[0]["status"], 429);
     assert_eq!(attempts[0]["outcome"], "rejected");
+    assert_eq!(attempts[0]["error"], "limited");
+    assert!(attempts[1]["error"].is_null());
     assert_eq!(attempts[1]["outcome"], "completed");
     assert_eq!(attempts[1]["upstream_request_id"], "upstream-123");
     assert_eq!(attempts[1]["tokens"]["input"], 100);
@@ -231,6 +233,9 @@ async fn streams_distinguish_upstream_failure_cancellation_and_missing_usage() {
         fixture.logs.flush().await.unwrap();
         let trace = Database::open(&fixture.db).unwrap().trace(&id).unwrap();
         assert_eq!(trace["request"]["outcome"], expected);
+        if matches!(mode, Mode::Failed) {
+            assert_eq!(trace["request"]["attempts"][0]["error"], "broken");
+        }
         if matches!(mode, Mode::NoUsage) {
             assert!(trace["request"]["attempts"][0]["tokens"]["input"].is_null());
             assert!(trace["request"]["attempts"][0]["estimated_usd"].is_null());
@@ -278,6 +283,7 @@ async fn an_error_in_the_middle_of_a_stream_fails_the_attempt_even_when_a_normal
     logs.flush().await.unwrap();
     let trace = Database::open(&db).unwrap().trace(&id).unwrap();
     assert_eq!(trace["request"]["attempts"][0]["outcome"], "upstream_error");
+    assert_eq!(trace["request"]["attempts"][0]["error"], "broken");
     assert_eq!(trace["request"]["outcome"], "upstream_error");
 }
 

@@ -12,20 +12,26 @@ use crate::{Error, Result};
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Config {
-    #[serde(deserialize_with = "dashboard_password")]
-    pub dashboard_password: Option<crate::auth::Secret>,
+    pub dashboard: Dashboard,
     pub server: Server,
     pub routing: Routing,
     pub banked_resets: BankedResets,
-    pub clients: Clients,
+    /// The keys clients may send, by client name. Requests are logged under the name of the key they used.
+    pub keys: std::collections::BTreeMap<String, crate::auth::Secret>,
     pub observability: Observability,
     /// Settings for one saved account, by account name.
     pub accounts: HashMap<String, AccountConfig>,
 }
 
-fn dashboard_password<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<Option<crate::auth::Secret>, D::Error> {
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Dashboard {
+    /// The sign-in password. Without one, the dashboard stays locked.
+    #[serde(deserialize_with = "password")]
+    pub password: Option<crate::auth::Secret>,
+}
+
+fn password<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Option<crate::auth::Secret>, D::Error> {
     Option::<crate::auth::Secret>::deserialize(deserializer)
         .map(|password| password.filter(|password| !password.expose().is_empty()))
 }
@@ -60,21 +66,8 @@ impl Config {
         if !(0.0..=1.0).contains(&self.banked_resets.before_expiry_above) {
             return Err(Error::Configuration("banked-resets.before-expiry-above must be between 0 and 1".into()));
         }
-        for (name, version) in [
-            ("clients.codex-version", &self.clients.codex_version),
-            ("clients.claude-code-version", &self.clients.claude_code_version),
-        ] {
-            if let Some(version) = version
-                && !(version.split('.').count() == 3
-                    && version
-                        .split('.')
-                        .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())))
-            {
-                return Err(Error::Configuration(format!("{name} must be a version such as 1.2.3")));
-            }
-        }
         let mut keys = std::collections::HashSet::new();
-        for (name, key) in &self.clients.keys {
+        for (name, key) in &self.keys {
             if name.is_empty()
                 || name.len() > 128
                 || name.chars().any(char::is_control)
@@ -83,7 +76,7 @@ impl Config {
                 || !keys.insert(key.expose())
             {
                 return Err(Error::Configuration(
-                    "clients.keys needs nonempty names other than \"anonymous\" and distinct, nonempty keys".into(),
+                    "keys needs nonempty names other than \"anonymous\" and distinct, nonempty keys".into(),
                 ));
             }
         }
@@ -112,9 +105,6 @@ impl Config {
         if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)?;
         }
-        let text = DEFAULT_FILE
-            .replace("{codex}", crate::providers::CODEX_VERSION)
-            .replace("{claude}", crate::providers::CLAUDE_CODE_VERSION);
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         // It may hold client keys.
@@ -122,7 +112,7 @@ impl Config {
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         match options.open(path) {
             Ok(mut file) => {
-                std::io::Write::write_all(&mut file, text.as_bytes())?;
+                std::io::Write::write_all(&mut file, DEFAULT_FILE.as_bytes())?;
                 Ok(true)
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
@@ -237,18 +227,6 @@ impl Default for Server {
     }
 }
 
-/// The client versions proxi presents as to subscription upstreams, and the keys clients use to reach proxi. ChatGPT
-/// lists only the models the Codex version may use. Without a version setting, each provider's built-in version is
-/// used.
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
-pub struct Clients {
-    pub codex_version: Option<String>,
-    pub claude_code_version: Option<String>,
-    /// The keys clients may send, by client name. Requests are logged under the name of the key they used.
-    pub keys: std::collections::BTreeMap<String, crate::auth::Secret>,
-}
-
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Observability {
@@ -268,7 +246,8 @@ impl Default for Observability {
 /// The file [`Config::create_default`] writes. Its values are the defaults.
 const DEFAULT_FILE: &str = r#"# proxi settings. Every setting is optional; removing one uses its default.
 
-dashboard-password = "" # set a password to enable dashboard sign-in
+[dashboard]
+password = ""  # set a password to enable dashboard sign-in
 
 [server]
 listen = "127.0.0.1:7769"  # address for `up` and `doctor`; outside loopback needs a client key and serves the dashboard too
@@ -283,17 +262,13 @@ api-keys = "fallback"      # fallback | off
 max-attempts = 3           # accounts one request tries, counted separately for subscriptions and API keys
 
 [banked-resets]
-redeem = "off"                         # off | when-exhausted
+when-usage-exhausted = true            # spend when a subscription hits 100% used and no other subscription has room
 redeem-if-reset-farther-than = "24h"
-before-expiry-above = 0.70             # spend a reset expiring within a day once this full
-remind = true                          # log available resets daily
-
-[clients]
-# codex-version = "{codex}"        # ChatGPT lists only the models this Codex version may use
-# claude-code-version = "{claude}"  # for requests proxi sends as Claude Code. Unset, the built-in version applies.
+when-reset-expiring = true             # spend a banked reset in the last minutes before it expires
+before-expiry-above = 0.0              # minimum usage (0-1) to spend an expiring reset; 0 spends whenever any usage exists
 
 # Keys clients send as `Authorization: Bearer` or `x-api-key`, by client name. Without any, only this machine is served.
-# [clients.keys]
+# [keys]
 # laptop = "choose-a-long-random-key"
 
 [observability]
@@ -378,35 +353,27 @@ pub enum ApiKeys {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct BankedResets {
-    /// Whether proxi spends a banked reset by itself.
-    pub redeem: Redeem,
+    /// Spend a banked reset when a subscription hits 100% used and no other subscription has room.
+    pub when_usage_exhausted: bool,
     /// A used-up account is reset only when its own reset is further away than this.
     #[serde(deserialize_with = "duration")]
     pub redeem_if_reset_farther_than: Duration,
-    /// A reset that would expire within a day is spent once the account has used this much. 0 turns this off.
+    /// Spend a banked reset automatically in the last minutes before it expires.
+    pub when_reset_expiring: bool,
+    /// Minimum usage fraction (0–1) required to spend an expiring reset. `0` spends whenever any refreshed window has
+    /// non-zero usage.
     pub before_expiry_above: f64,
-    /// Logs reminders for resets proxi keeps.
-    pub remind: bool,
 }
 
 impl Default for BankedResets {
     fn default() -> Self {
         Self {
-            redeem: Redeem::Off,
+            when_usage_exhausted: true,
             redeem_if_reset_farther_than: Duration::from_secs(24 * 3600),
-            before_expiry_above: 0.7,
-            remind: true,
+            when_reset_expiring: true,
+            before_expiry_above: 0.0,
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Redeem {
-    #[default]
-    Off,
-    /// When the account is used up and no other subscription has room.
-    WhenExhausted,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -452,10 +419,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("home").join("config.toml");
         assert!(Config::create_default(&path).unwrap());
-        // The client versions are written as comments, so a new proxi build applies its own.
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains(&format!("# codex-version = \"{}\"", crate::providers::CODEX_VERSION)));
-        assert!(text.contains(&format!("# claude-code-version = \"{}\"", crate::providers::CLAUDE_CODE_VERSION)));
         let written = Config::load(&path).unwrap();
         assert_eq!(format!("{written:?}"), format!("{:?}", Config::default()));
         std::fs::write(&path, "[routing]\nstrategy = \"balanced\"\n").unwrap();
@@ -505,13 +468,18 @@ mod tests {
     fn an_empty_file_is_the_defaults_and_settings_are_checked() {
         let config: Config = toml::from_str("").unwrap();
         assert_eq!(config.routing.strategy, Strategy::UseExpiring);
-        assert_eq!(config.banked_resets.redeem, Redeem::Off);
+        assert!(config.banked_resets.when_usage_exhausted);
+        assert!(config.banked_resets.when_reset_expiring);
+        assert_eq!(config.banked_resets.before_expiry_above, 0.0);
         let config: Config = toml::from_str(
-            "[routing]\nstrategy = \"fill-first\"\n[banked-resets]\nredeem = \"when-exhausted\"\n\
-             redeem-if-reset-farther-than = \"2d\"\n[accounts.max]\nweight = 4\norder = 1\n",
+            "[routing]\nstrategy = \"fill-first\"\n[banked-resets]\nwhen-usage-exhausted = false\n\
+             when-reset-expiring = true\nredeem-if-reset-farther-than = \"2d\"\n\
+             [accounts.max]\nweight = 4\norder = 1\n",
         )
         .unwrap();
         assert_eq!(config.routing.strategy, Strategy::FillFirst);
+        assert!(!config.banked_resets.when_usage_exhausted);
+        assert!(config.banked_resets.when_reset_expiring);
         assert_eq!(config.banked_resets.redeem_if_reset_farther_than, Duration::from_secs(2 * 86_400));
         assert_eq!(config.account("max").weight, 4.0);
         assert_eq!(config.account("other").weight, 1.0);

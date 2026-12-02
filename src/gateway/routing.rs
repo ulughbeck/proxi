@@ -1,16 +1,14 @@
 //! Which accounts may take a request, in what order, and how failures cool them down.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use axum::http::HeaderMap;
-
 use super::Gateway;
 use super::stream::Refusal;
 use crate::auth::Account;
-use crate::config::{ApiKeys, ExtraUsage, Redeem, Strategy};
+use crate::config::{ApiKeys, ExtraUsage, Strategy};
 use crate::observability::Trace;
 use crate::providers::{Failure, Kind, Operation, Provider, Scope};
 use crate::{Error, Result};
@@ -22,6 +20,19 @@ const MAX_COOLDOWN: Duration = Duration::from_secs(7 * 24 * 3600);
 const MIN_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(10);
 /// When no account can serve a model, one cooling for longer than this is tried once per interval.
 const PROBE_INTERVAL: Duration = Duration::from_secs(15 * 60);
+
+/// Accounts cooling down, each with the time it can serve again.
+type Cooling = Vec<(Arc<Account>, Instant)>;
+
+/// The accounts that serve a model, by what they can do for a request now.
+struct Pool {
+    candidates: Vec<Arc<Account>>,
+    cooling: Cooling,
+    /// Out of rotation until the user signs in again, so no wait or probe applies.
+    unauthorized: Vec<Arc<Account>>,
+    /// Out of rotation until their login changes, so no wait or check applies.
+    suspended: Vec<Arc<Account>>,
+}
 
 struct Binding {
     account: String,
@@ -104,19 +115,41 @@ pub(super) struct Routing {
     compactions: HashMap<String, Binding>,
     /// Entries outlive their expiry so repeated failures back off further. Success clears them.
     pub(super) cooldowns: HashMap<String, AccountCooldowns>,
+    /// Accounts whose credentials failed authentication, each with the login that failed. No wait fixes a dead grant,
+    /// so these never cool down as rate limits, are never probed, and stay out of rotation even if an in-flight
+    /// request finishes, until the account's login changes. Reference: CLIProxyAPI c163bae4.
+    unauthorized: HashMap<String, u64>,
+    /// Accounts the upstream suspended, each with the login it was suspended on. A suspension has no end time and no
+    /// probe: it lifts only when the account's login changes. It is kept in memory, so a restart learns of it again
+    /// from the account's next refusal. Persisting it would need a new file.
+    suspended: HashMap<String, u64>,
     /// When a failed background token renewal is tried again, by account ID.
     pub(super) renewals: HashMap<String, Instant>,
     /// When each account's banked resets were last mentioned in the log.
     pub(super) reminded: HashMap<String, Instant>,
     /// When each account's usage was last read to decide on spending a banked reset.
     pub(super) reset_checked: HashMap<String, Instant>,
+    /// When proxi last spent a banked reset on each account.
+    pub(super) reset_spent: HashMap<String, Instant>,
+    /// Banked resets about to expire that proxi has said it is not spending.
+    pub(super) lapse_noted: HashSet<String>,
     /// Requests in flight on each account, by account ID.
     busy: HashMap<String, Arc<AtomicUsize>>,
 }
 
 impl Routing {
-    /// Ends a cooldown for failed credentials once the account has new ones.
+    /// Ends a suspension or rejected-credential hold once the account has a new login, and a temporary credential
+    /// cooldown once it has new credentials.
     fn renewed(&mut self, account: &Account) {
+        if self.suspended.get(&account.id).is_some_and(|login| *login != account.login()) {
+            self.suspended.remove(&account.id);
+            tracing::info!(account = %account.id, "account has a new login and is back in rotation");
+        }
+        if self.unauthorized.get(&account.id).is_some_and(|login| *login != account.login()) {
+            self.unauthorized.remove(&account.id);
+            self.renewals.remove(&account.id);
+            tracing::info!(account = %account.id, "account has a new login and is back in rotation");
+        }
         let Some(cooldowns) = self.cooldowns.get_mut(&account.id) else { return };
         if cooldowns.account.credentials.is_some_and(|generation| generation != account.generation()) {
             cooldowns.account = Cooldown::default();
@@ -125,24 +158,82 @@ impl Routing {
         }
     }
 
-    /// Whether the account is cooling down because its credentials failed.
+    /// Whether the account is out of rotation until its credentials change: they failed, or the upstream suspended it.
     pub(super) fn credentials_failed(&self, account: &Account) -> bool {
-        self.cooldowns.get(&account.id).is_some_and(|cooldowns| {
-            cooldowns.account.credentials.is_some() && cooldowns.account.active(Instant::now()).is_some()
-        })
+        self.suspended.contains_key(&account.id)
+            || self.unauthorized.contains_key(&account.id)
+            || self.cooldowns.get(&account.id).is_some_and(|cooldowns| {
+                cooldowns.account.credentials.is_some() && cooldowns.account.active(Instant::now()).is_some()
+            })
+    }
+
+    /// Ends the cooldowns a spent banked reset of `kind` fixed, and no others. A reset of every limit ends them all.
+    /// One for the week or the session, or one the vendor does not label, ends the account's own cooldown only when
+    /// `exhausted` says nothing else is used up, since the cooldown does not say which limit set it. After a failed
+    /// reading `exhausted` is true for an unlabeled reset, so it lifts nothing until a reading or a response decides.
+    /// Model cooldowns stay: they are not about shared limits.
+    pub(super) fn lift_after_reset(&mut self, id: &str, kind: crate::usage::ResetKind, exhausted: bool) {
+        use crate::usage::ResetKind;
+        match kind {
+            ResetKind::Full => {
+                self.cooldowns.remove(id);
+            }
+            ResetKind::Any | ResetKind::Weekly | ResetKind::Session if !exhausted => {
+                if let Some(cooldowns) = self.cooldowns.get_mut(id) {
+                    cooldowns.account = Cooldown::default();
+                }
+            }
+            ResetKind::Any | ResetKind::Weekly | ResetKind::Session | ResetKind::ModelWeekly => {}
+        }
     }
 
     /// Forgets an account's state, as when it is removed or a new account takes its name.
     pub(super) fn forget(&mut self, id: &str) {
         self.cooldowns.remove(id);
+        self.unauthorized.remove(id);
+        self.suspended.remove(id);
         self.renewals.remove(id);
         self.reminded.remove(id);
         self.reset_checked.remove(id);
+        self.reset_spent.remove(id);
         self.busy.remove(id);
         self.bindings.retain(|_, binding| binding.account != id);
         self.threads.retain(|_, binding| binding.account != id);
         self.compactions.retain(|_, binding| binding.account != id);
     }
+}
+
+/// When the soonest cooling account recovers, and the plan-limit headers when an account-wide cooldown that ends
+/// then speaks for the whole wait.
+fn recovery(
+    routing: &Routing,
+    cooling: &[(Arc<Account>, Instant)],
+    now: Instant,
+) -> Option<(Instant, Vec<(String, String)>)> {
+    let soonest = cooling.iter().map(|(_, until)| *until).min()?;
+    let plan_limit = cooling
+        .iter()
+        .find_map(|(account, until)| {
+            let cooldown = &routing.cooldowns.get(&account.id)?.account;
+            (*until == soonest && cooldown.active(now) == Some(soonest)).then(|| cooldown.plan_limit.clone())
+        })
+        .unwrap_or_default();
+    Some((soonest, plan_limit))
+}
+
+/// The wait as ` (resets in 2h17m)`, in the message because Claude Code ignores Retry-After. The time rounds up to
+/// the minute, so it is never early. Reference: CLIProxyAPI e458999b toClaudeErrorWithRetryAfter.
+pub(super) fn resets_in(wait: Duration) -> String {
+    let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+    let text = if seconds < 60 {
+        format!("{seconds}s")
+    } else {
+        match seconds.div_ceil(60) {
+            minutes @ 0..60 => format!("{minutes}m"),
+            minutes => format!("{}h{:02}m", minutes / 60, minutes % 60),
+        }
+    };
+    format!(" (resets in {text})")
 }
 
 /// Whether the settings let routing use the account at all.
@@ -178,12 +269,11 @@ impl Drop for Busy {
     }
 }
 
-/// Defaults when the upstream gives no reset time. Reference: CLIProxyAPI MarkResult.
+/// Defaults when the upstream gives no reset time. Reference: CLIProxyAPI MarkResult at 905e70c4.
 fn default_cooldown(status: u16, strikes: u32) -> Duration {
     const MAX_BACKOFF: Duration = Duration::from_secs(30 * 60);
     match status {
-        401 | 402 => MAX_BACKOFF,
-        403 => Duration::from_secs(5 * 60),
+        401..=403 => MAX_BACKOFF,
         // Repeated rate limits back off exponentially: 1 s, 2 s, 4 s, and so on.
         429 => Duration::from_secs(1 << strikes.saturating_sub(1).min(11)).min(MAX_BACKOFF),
         status if transient(status) => Duration::from_secs(10),
@@ -219,11 +309,17 @@ impl Gateway {
     /// otherwise its provider's naming rules.
     pub(super) fn serves(&self, account: &Account, model: &str) -> bool {
         let listed = self.listed.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-        match (listed.get(&account.id), account.provider.kind()) {
-            (Some(listed), Kind::ApiKey) => listed.contains(model),
-            (Some(listed), _) => listed.contains(model) || account.provider.accepts_model(model),
-            (None, _) => account.provider.accepts_model(model),
+        match listed.get(&account.id) {
+            Some(listed) if account.provider.lists_every_model() => listed.contains(model),
+            Some(listed) => listed.contains(model) || account.provider.accepts_model(model),
+            None => account.provider.accepts_model(model),
         }
+    }
+
+    /// The account's own model list, empty when its upstream has not reported one.
+    pub(super) fn listed_ids(&self, account: &Account) -> Vec<String> {
+        let listed = self.listed.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        listed.get(&account.id).map(|listed| listed.ids.clone()).unwrap_or_default()
     }
 
     /// The account that wrote the latest ChatGPT compaction a request carries. Only that account can read it, and
@@ -278,7 +374,7 @@ impl Gateway {
             Err(_) => return,
         };
         let now = unix_now();
-        let accounts: std::collections::HashSet<String> = self
+        let accounts: HashSet<String> = self
             .accounts
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -319,6 +415,95 @@ impl Gateway {
         }
     }
 
+    /// Splits the accounts that serve `model` into those that can take a request now, those cooling down until a
+    /// time, and those suspended. An account whose plan limit is used up counts as cooling unless extra usage is
+    /// allowed.
+    #[allow(clippy::too_many_arguments)]
+    fn pool(
+        &self,
+        config: &crate::config::Config,
+        routing: &mut Routing,
+        usage: &HashMap<String, crate::usage::Usage>,
+        provider: Option<&Arc<dyn Provider>>,
+        model: &str,
+        operation: Operation,
+        now: Instant,
+        wall: chrono::DateTime<chrono::Utc>,
+    ) -> Pool {
+        let mut pool =
+            Pool { candidates: Vec::new(), cooling: Vec::new(), unauthorized: Vec::new(), suspended: Vec::new() };
+        for account in self.accounts().into_iter().filter(|account| {
+            routable(config, account)
+                && account.provider.handles(if operation == Operation::WebSocket {
+                    Operation::Generate
+                } else {
+                    operation
+                })
+                && provider
+                    .as_ref()
+                    .map_or_else(|| self.serves(account, model), |provider| provider.id() == account.provider.id())
+        }) {
+            routing.renewed(&account);
+            if routing.suspended.contains_key(&account.id) {
+                pool.suspended.push(account);
+                continue;
+            }
+            if routing.unauthorized.contains_key(&account.id) {
+                pool.unauthorized.push(account);
+                continue;
+            }
+            // A used-up plan limit would run on paid extra usage, which is off unless the config allows it.
+            let exhausted = (config.routing.extra_usage == ExtraUsage::Never)
+                .then(|| usage.get(&account.id).and_then(|usage| usage.exhausted_until(wall)))
+                .flatten()
+                .and_then(|until| (until - wall).to_std().ok())
+                .map(|wait| now + wait);
+            match routing.cooldowns.get(&account.id).and_then(|cooldowns| cooldowns.until(model, now)).max(exhausted) {
+                Some(until) => pool.cooling.push((account, until)),
+                None => pool.candidates.push(account),
+            }
+        }
+        pool
+    }
+
+    /// How long until a pool with no uncooled account for `model` has one again, and the plan-limit headers when an
+    /// account-wide cooldown sets that time. `None` while any account can take the request, or when only suspended
+    /// accounts are left, since no wait ends a suspension.
+    /// Reference: CLIProxyAPI 4da9f685 earliestPoolCooldownForModelAt.
+    pub(super) fn pool_recovery(
+        &self,
+        model: &str,
+        writer: Option<&str>,
+        operation: Operation,
+    ) -> Option<(Duration, Vec<(String, String)>)> {
+        let (provider, model) = self.route_model(model).ok()?;
+        let config = &self.config();
+        let usage = self.usage.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (now, wall) = (Instant::now(), chrono::Utc::now());
+        let mut routing = self.routing();
+        let Pool { candidates, mut cooling, unauthorized, suspended } =
+            self.pool(config, &mut routing, &usage, provider.as_ref(), model, operation, now, wall);
+        // As in routing, a writer that is gone no longer holds the request.
+        let writer = writer.filter(|id| {
+            candidates
+                .iter()
+                .chain(unauthorized.iter())
+                .chain(suspended.iter())
+                .chain(cooling.iter().map(|(account, _)| account))
+                .any(|account| account.id == *id)
+        });
+        if let Some(id) = writer {
+            if candidates.iter().any(|account| account.id == id) {
+                return None;
+            }
+            cooling.retain(|(account, _)| account.id == id);
+        } else if !candidates.is_empty() {
+            return None;
+        }
+        let (until, plan_limit) = recovery(&routing, &cooling, now)?;
+        Some((until - now, if writer.is_some() { Vec::new() } else { plan_limit }))
+    }
+
     /// The accounts to try, best first. `writer` is the only account that can read a compaction the request carries,
     /// while it is still saved.
     pub(crate) fn candidates(
@@ -331,44 +516,27 @@ impl Gateway {
     ) -> Result<Vec<Arc<Account>>> {
         let (provider, model) = self.route_model(model)?;
         let config = &self.config();
-        let accounts = self.accounts();
         let usage = self.usage.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = Instant::now();
         let wall = chrono::Utc::now();
         let mut routing = self.routing();
         routing.bindings.retain(|_, pin| pin.used.elapsed() < PIN_TTL);
         routing.threads.retain(|_, pin| pin.used.elapsed() < PIN_TTL);
-        let mut candidates = Vec::new();
-        let mut cooling = Vec::new();
-        for account in accounts.into_iter().filter(|account| {
-            routable(config, account)
-                && account.provider.handles(if operation == Operation::WebSocket {
-                    Operation::Generate
-                } else {
-                    operation
-                })
-                && provider
-                    .as_ref()
-                    .map_or_else(|| self.serves(account, model), |provider| provider.id() == account.provider.id())
-        }) {
-            routing.renewed(&account);
-            // A used-up plan limit would run on paid extra usage, which is off unless the config allows it.
-            let exhausted = (config.routing.extra_usage == ExtraUsage::Never)
-                .then(|| usage.get(&account.id).and_then(|usage| usage.exhausted_until(wall)))
-                .flatten()
-                .and_then(|until| (until - wall).to_std().ok())
-                .map(|wait| now + wait);
-            match routing.cooldowns.get(&account.id).and_then(|cooldowns| cooldowns.until(model, now)).max(exhausted) {
-                Some(until) => cooling.push((account, until)),
-                None => candidates.push(account),
-            }
-        }
+        let Pool { mut candidates, mut cooling, mut unauthorized, mut suspended } =
+            self.pool(config, &mut routing, &usage, provider.as_ref(), model, operation, now, wall);
         let writer = writer.filter(|id| {
-            candidates.iter().chain(cooling.iter().map(|(account, _)| account)).any(|account| account.id == *id)
+            candidates
+                .iter()
+                .chain(unauthorized.iter())
+                .chain(suspended.iter())
+                .chain(cooling.iter().map(|(account, _)| account))
+                .any(|account| account.id == *id)
         });
         if let Some(id) = writer {
             candidates.retain(|account| account.id == id);
             cooling.retain(|(account, _)| account.id == id);
+            unauthorized.retain(|account| account.id == id);
+            suspended.retain(|account| account.id == id);
         }
         let out_of_quota = |account: &Account| {
             config.routing.extra_usage == ExtraUsage::Never
@@ -393,16 +561,8 @@ impl Gateway {
             trace.event("cooldown_probe", serde_json::json!({"account":account.id}));
             candidates.push(account.clone());
         }
-        let soonest = cooling.iter().map(|(_, until)| *until).min();
-        // Only an account-wide cooldown that ends at that time speaks for the whole wait.
-        let plan_limit = soonest
-            .and_then(|soonest| {
-                cooling.iter().find_map(|(account, until)| {
-                    let cooldown = &routing.cooldowns.get(&account.id)?.account;
-                    (*until == soonest && cooldown.active(now) == Some(soonest)).then(|| cooldown.plan_limit.clone())
-                })
-            })
-            .unwrap_or_default();
+        let (soonest, plan_limit) = recovery(&routing, &cooling, now).unzip();
+        let plan_limit = plan_limit.unwrap_or_default();
         let skipped = trace.enabled().then(|| {
             cooling
                 .iter()
@@ -412,6 +572,12 @@ impl Gateway {
                     serde_json::json!({"account":account.id,"reason":reason,
                         "retry_after_seconds":until.saturating_duration_since(now).as_secs()})
                 })
+                .chain(
+                    unauthorized
+                        .iter()
+                        .map(|account| serde_json::json!({"account":account.id,"reason":"unauthorized"})),
+                )
+                .chain(suspended.iter().map(|account| serde_json::json!({"account":account.id,"reason":"suspended"})))
                 .collect::<Vec<_>>()
         });
         if candidates.is_empty() {
@@ -419,7 +585,7 @@ impl Gateway {
             // Cooling accounts recover by themselves, so clients get a rate limit they can wait out.
             return Err(match soonest {
                 Some(until) if !plan_limit.is_empty() && writer.is_none() => Error::PlanLimit {
-                    message: format!("all accounts for {model} are cooling down"),
+                    message: format!("all accounts for {model} are cooling down{}", resets_in(until - now)),
                     retry_after: Duration::from_secs((until - now).as_secs() + 1),
                     headers: plan_limit,
                 },
@@ -428,11 +594,39 @@ impl Gateway {
                     message: match writer {
                         Some(id) => format!(
                             "this conversation was compacted on {id}, the only account that can read it, and {id} is \
-                             cooling down"
+                             cooling down{}",
+                            resets_in(until - now)
                         ),
-                        None => format!("all accounts for {model} are cooling down"),
+                        None => format!("all accounts for {model} are cooling down{}", resets_in(until - now)),
                     },
                     retry_after: Some(Duration::from_secs((until - now).as_secs() + 1)),
+                },
+                // No wait fixes rejected credentials, so the client gets 401 and stops instead of retrying a fake 429.
+                None if !unauthorized.is_empty() => Error::Upstream {
+                    status: 401,
+                    message: match writer {
+                        Some(id) => format!(
+                            "this conversation was compacted on {id}, the only account that can read it, and {id} \
+                             must sign in again"
+                        ),
+                        None => format!("all accounts for {model} need to sign in again; run `proxi login`"),
+                    },
+                    retry_after: None,
+                },
+                // No wait ends a suspension, so the client is told to stop, not to retry.
+                None if !suspended.is_empty() => Error::Upstream {
+                    status: 403,
+                    message: match writer {
+                        Some(id) => format!(
+                            "this conversation was compacted on {id}, the only account that can read it, and {id} is \
+                             suspended by its provider"
+                        ),
+                        None => format!(
+                            "all accounts for {model} are suspended by their provider; they return to rotation when \
+                             you sign in to them again"
+                        ),
+                    },
+                    retry_after: None,
                 },
                 None => Error::Upstream {
                     status: 503,
@@ -454,9 +648,9 @@ impl Gateway {
         let rank = |account: &Arc<Account>| {
             let settings = config.account(&account.id);
             let usage = usage.get(&account.id);
-            // A banked reset that proxi may spend makes running close to the limit safe.
+            // A banked reset that proxi may spend on exhaustion makes running close to the limit safe.
             let resettable =
-                config.banked_resets.redeem != Redeem::Off && usage.is_some_and(|usage| !usage.resets.is_empty());
+                config.banked_resets.when_usage_exhausted && usage.is_some_and(|usage| !usage.resets.is_empty());
             let bucket = if usage.is_some_and(|usage| usage.exhausted(wall)) {
                 2
             } else if usage.is_some_and(|usage| usage.fullest(wall) >= config.routing.avoid_above) && !resettable {
@@ -561,13 +755,23 @@ impl Gateway {
             return false;
         }
         if !first {
+            let routing = self.routing();
             let cooling =
-                self.routing().cooldowns.get(&account.id).and_then(|cooldowns| cooldowns.until(model, Instant::now()));
-            if cooling.is_some() || !routable(&config, account) {
-                trace.event(
-                    "account_skipped",
-                    serde_json::json!({"account":account.id,"reason":if cooling.is_some(){"cooldown"}else{"disabled"}}),
-                );
+                routing.cooldowns.get(&account.id).and_then(|cooldowns| cooldowns.until(model, Instant::now()));
+            let unauthorized = routing.unauthorized.contains_key(&account.id);
+            let suspended = routing.suspended.contains_key(&account.id);
+            drop(routing);
+            if cooling.is_some() || unauthorized || suspended || !routable(&config, account) {
+                let reason = if suspended {
+                    "suspended"
+                } else if unauthorized {
+                    "unauthorized"
+                } else if cooling.is_some() {
+                    "cooldown"
+                } else {
+                    "disabled"
+                };
+                trace.event("account_skipped", serde_json::json!({"account":account.id,"reason":reason}));
                 return false;
             }
         }
@@ -587,9 +791,24 @@ impl Gateway {
         self.dispatches.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
     }
 
-    pub(super) fn cool_down(&self, account: &Account, model: &str, failure: &Failure) {
+    /// `login` is the account's [`Account::login`] when the failed attempt began.
+    pub(super) fn cool_down(&self, account: &Account, login: u64, model: &str, failure: &Failure) {
+        if failure.scope == Scope::Request {
+            return;
+        }
         let _usage = self.usage.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         if !self.loaded(account) {
+            return;
+        }
+        if failure.scope == Scope::Credentials {
+            // A refusal to a login the user has since replaced says nothing about the new one.
+            if login != account.login() {
+                tracing::info!(account = %account.id, "ignoring a suspension for a login that has been replaced");
+                return;
+            }
+            // Not a cooldown: it has no end time and no early check, and only a new login lifts it.
+            self.routing().suspended.insert(account.id.clone(), login);
+            tracing::warn!(account = %account.id, "account suspended; it stays out of rotation until its login changes");
             return;
         }
         let after = self.dispatches.load(std::sync::atomic::Ordering::SeqCst);
@@ -597,17 +816,17 @@ impl Gateway {
         let cooldowns = routing.cooldowns.entry(account.id.clone()).or_default();
         // The first check for an early end comes one interval after the latest failure.
         cooldowns.probed = Some(Instant::now());
-        let cooldown = match failure.scope {
-            Scope::Account => &mut cooldowns.account,
-            Scope::Model => {
-                // Clients choose model names, so the names are bounded. Ended cooldowns go first, at the cost of
-                // their backoff history.
-                if cooldowns.models.len() >= 64 && !cooldowns.models.contains_key(model) {
-                    let now = Instant::now();
-                    cooldowns.models.retain(|_, cooldown| cooldown.active(now).is_some());
-                }
-                cooldowns.models.entry(model.into()).or_default()
+        let account_wide = failure.scope == Scope::Account;
+        let cooldown = if account_wide {
+            &mut cooldowns.account
+        } else {
+            // Clients choose model names, so the names are bounded. Ended cooldowns go first, at the cost of
+            // their backoff history.
+            if cooldowns.models.len() >= 64 && !cooldowns.models.contains_key(model) {
+                let now = Instant::now();
+                cooldowns.models.retain(|_, cooldown| cooldown.active(now).is_some());
             }
+            cooldowns.models.entry(model.into()).or_default()
         };
         // Failures that arrive while a cooldown is running come from requests already in flight, as when parallel
         // subagents all hit the same rate limit, so they share one strike. Reference: CLIProxyAPI
@@ -631,10 +850,7 @@ impl Gateway {
             // Model cooldowns never speak for the account, so a model-scoped failure carries nothing here.
             cooldown.plan_limit = if failure.scope == Scope::Account { failure.plan_limit.clone() } else { Vec::new() };
         }
-        let scope = match failure.scope {
-            Scope::Account => "all models",
-            Scope::Model => model,
-        };
+        let scope = if account_wide { "all models" } else { model };
         tracing::info!(account = %account.id, scope, seconds = delay.as_secs(), "account cooling down");
     }
 
@@ -682,9 +898,11 @@ impl Gateway {
     /// Cools the account down when another account may succeed. With `keep`, as when no other account can take the
     /// request, a short server error does not cool it, since that says little about the account and would turn away
     /// every request for a while. Reference: LiteLLM, which never cools down a model's only deployment.
+    /// `login` is the account's login when the attempt began, which a suspension is recorded against.
     pub(crate) fn failed(
         &self,
         account: &Account,
+        login: u64,
         model: &str,
         failure: &Failure,
         error: Error,
@@ -698,14 +916,31 @@ impl Gateway {
             tracing::warn!(account = %account.id, model, status = failure.status, "{error}; the account stays in use");
         } else {
             tracing::warn!(account = %account.id, model, status = failure.status, "{error}; trying another account");
-            self.cool_down(account, model, failure);
+            self.cool_down(account, login, model, failure);
         }
         Attempt::Next(error)
     }
 
+    /// Keeps an account whose credentials failed authentication out of rotation until its login changes, so later
+    /// requests get 401 instead of a fake 429 cooldown and in-flight completions cannot revive it.
+    /// Reference: CLIProxyAPI c163bae4.
+    pub(super) fn credentials_rejected(&self, account: &Account, login: u64) {
+        let _usage = self.usage.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.loaded(account) {
+            return;
+        }
+        if login != account.login() {
+            return;
+        }
+        let mut routing = self.routing();
+        routing.unauthorized.insert(account.id.clone(), login);
+        routing.cooldowns.remove(&account.id);
+        tracing::warn!(account = %account.id, "account credentials rejected; it stays out of rotation until its login changes");
+    }
+
     /// Cools the account down after its credentials could not be loaded or refreshed, until they change.
     pub(super) fn credentials_unavailable(&self, account: &Account, failure: &Failure) {
-        self.cool_down(account, "", failure);
+        self.cool_down(account, account.login(), "", failure);
         if let Some(cooldowns) = self.routing().cooldowns.get_mut(&account.id) {
             cooldowns.account.credentials = Some(account.generation());
         }
@@ -724,9 +959,15 @@ impl Gateway {
 
     /// An error after output began. The client keeps what it received, so the request is not tried elsewhere, but
     /// later requests avoid the account as after any other failure. Reference: CLIProxyAPI wrapStreamResult.
-    pub(super) fn failed_late(&self, account: &Account, model: &str, refusal: Refusal, alone: bool) -> Error {
-        // An in-stream error has no headers of its own. The response's headers came with its HTTP 200.
-        let failure = account.provider.classify(refusal.status, &HeaderMap::new(), &refusal.body);
+    pub(super) fn failed_late(
+        &self,
+        account: &Account,
+        login: u64,
+        model: &str,
+        refusal: Refusal,
+        alone: bool,
+    ) -> Error {
+        let failure = account.provider.classify(refusal.status, &refusal.headers, &refusal.body);
         let error =
             Error::Upstream { status: failure.status, message: refusal.message, retry_after: failure.retry_after };
         if self.token_rejected(account, refusal.status) {
@@ -734,7 +975,7 @@ impl Gateway {
         }
         if failure.retryable && !(alone && transient(failure.status)) {
             tracing::warn!(account = %account.id, model, status = failure.status, "{error} after output began");
-            self.cool_down(account, model, &failure);
+            self.cool_down(account, login, model, &failure);
         }
         error
     }
@@ -742,4 +983,27 @@ impl Gateway {
 
 fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_wait_rounds_up_once_and_never_shows_a_wrong_hour() {
+        let text = |seconds: f64| resets_in(Duration::from_secs_f64(seconds));
+        assert_eq!(text(0.0), " (resets in 0s)");
+        assert_eq!(text(0.4), " (resets in 1s)");
+        assert_eq!(text(59.0), " (resets in 59s)");
+        assert_eq!(text(60.0), " (resets in 1m)");
+        assert_eq!(text(61.0), " (resets in 2m)");
+        assert_eq!(text(3540.0), " (resets in 59m)");
+        assert_eq!(text(3541.0), " (resets in 1h00m)");
+        assert_eq!(text(3600.0), " (resets in 1h00m)");
+        assert_eq!(text(3601.0), " (resets in 1h01m)");
+        // Hours and minutes come from one rounded total, so these do not read as an hour early.
+        assert_eq!(text(7170.0), " (resets in 2h00m)");
+        assert_eq!(text(10_799.0), " (resets in 3h00m)");
+        assert_eq!(text(8220.0), " (resets in 2h17m)");
+    }
 }

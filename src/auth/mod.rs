@@ -360,6 +360,9 @@ pub struct Account {
     dead: std::sync::Mutex<Option<Spent>>,
     /// Counts the access tokens the account has used, so routing can tell when it has new credentials.
     generation: AtomicU64,
+    /// Counts the logins the account has held: it changes when the refresh token or key changes outside proxi's own
+    /// refresh, as when the user signs in again or a linked client does.
+    logins: AtomicU64,
     store: Store,
 }
 
@@ -375,6 +378,7 @@ impl Account {
             rejected: std::sync::Mutex::new(None),
             dead: std::sync::Mutex::new(None),
             generation: AtomicU64::new(0),
+            logins: AtomicU64::new(0),
             store,
         }
     }
@@ -382,6 +386,12 @@ impl Account {
     /// Changes whenever the account starts using another access token.
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Relaxed)
+    }
+
+    /// Changes only when someone else changes the account's login. A refresh by proxi, which renews the access token
+    /// and may rotate the refresh token, keeps it.
+    pub fn login(&self) -> u64 {
+        self.logins.load(Ordering::Relaxed)
     }
 
     /// Display identity without refreshing or exposing any credential values.
@@ -422,10 +432,17 @@ impl Account {
             .then(|| if spent.rejected { oauth::dead_grant() } else { oauth::unknown_outcome() })
     }
 
-    fn publish(&self, credentials: &Credentials) {
+    /// Makes `credentials` the ones requests use. `own` is set for tokens proxi just got from a refresh.
+    fn publish(&self, credentials: &Credentials, own: bool) {
+        fn secret(credentials: &Credentials) -> &str {
+            credentials.refresh_token.as_ref().map_or(credentials.access_token.expose(), Secret::expose)
+        }
         let mut current = self.current.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         if current.access_token.expose() != credentials.access_token.expose() {
             self.generation.fetch_add(1, Ordering::Relaxed);
+        }
+        if !own && secret(&current) != secret(credentials) {
+            self.logins.fetch_add(1, Ordering::Relaxed);
         }
         *current = credentials.clone();
     }
@@ -436,7 +453,7 @@ impl Account {
         let _file_lock = self.store.lock(&self.id).await?;
         *record = self.store.read_async(&self.id).await?;
         self.follow_link(&mut record).await;
-        self.publish(&record.credentials);
+        self.publish(&record.credentials, false);
         Ok(())
     }
 
@@ -456,7 +473,7 @@ impl Account {
         let _file_lock = self.store.lock(&self.id).await?;
         *record = self.store.read_async(&self.id).await?;
         self.follow_link(&mut record).await;
-        self.publish(&record.credentials);
+        self.publish(&record.credentials, false);
         if self.usable(&record.credentials, rejected) {
             return Ok(record.credentials.clone());
         }
@@ -486,7 +503,7 @@ impl Account {
         let _file_lock = self.store.lock(&self.id).await?;
         *record = self.store.read_async(&self.id).await?;
         self.follow_link(&mut record).await;
-        self.publish(&record.credentials);
+        self.publish(&record.credentials, false);
         if !due(&record) {
             return Ok(false);
         }
@@ -544,7 +561,7 @@ impl Account {
                     .map_err(|_| Error::Configuration("client lock task failed".into()))??;
                 match self.follow_link(record).await {
                     Linked::Adopted => {
-                        self.publish(&record.credentials);
+                        self.publish(&record.credentials, false);
                         return Ok(record.credentials.clone());
                     }
                     Linked::Shared(token) => {
@@ -573,7 +590,7 @@ impl Account {
         let refreshed = self.provider.refresh(client, &record.credentials, force).await;
         // Codex has no lock, so it may have spent the same token a moment earlier. Its new tokens are then in the file.
         if refreshed.is_err() && matches!(self.follow_link(record).await, Linked::Adopted) {
-            self.publish(&record.credentials);
+            self.publish(&record.credentials, false);
             return Ok(record.credentials.clone());
         }
         if let Err(error) = &refreshed
@@ -610,7 +627,7 @@ impl Account {
         }
         let rotated = credentials.access_token.expose() != record.credentials.access_token.expose();
         record.credentials = credentials;
-        self.publish(&record.credentials);
+        self.publish(&record.credentials, true);
         // The old refresh token is spent now. A failed save must not keep the new one from the linked client, whose
         // file would be left with a token that signs it out.
         let saved = self.store.replace_async(record.clone()).await;

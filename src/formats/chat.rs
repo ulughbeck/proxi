@@ -19,9 +19,12 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
         parallel_tool_calls: v["parallel_tool_calls"].as_bool(),
         ..Default::default()
     };
+    // Claude rejects empty stop sequences. Reference: CLIProxyAPI 36c837c6.
     match &v["stop"] {
-        Value::String(s) => req.stop.push(s.clone()),
-        Value::Array(a) => req.stop.extend(a.iter().filter_map(|s| s.as_str().map(String::from))),
+        Value::String(s) if !s.is_empty() => req.stop.push(s.clone()),
+        Value::Array(a) => {
+            req.stop.extend(a.iter().filter_map(|s| s.as_str().filter(|s| !s.is_empty()).map(String::from)));
+        }
         _ => {}
     }
     if let Some(budget) = v["reasoning"]["max_tokens"].as_u64() {
@@ -29,6 +32,11 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
     }
     if let Some(effort) = v["reasoning_effort"].as_str().or_else(|| v["reasoning"]["effort"].as_str()) {
         req.thinking = Thinking::from_effort(effort);
+    }
+    // Lower-precedence fallback for Google SDK clients sending thinking_config through extra_body.
+    // Reference: CLIProxyAPI ffa55112, extractOpenAIGoogleThinkingFields.
+    if req.thinking.is_none() {
+        req.thinking = google_extra_thinking(v);
     }
     req.response_format = match v["response_format"]["type"].as_str() {
         Some("json_object") => Some(ResponseFormat::JsonObject),
@@ -138,8 +146,35 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
         Some("custom") => o.get("custom").and_then(|custom| custom.get("name")).or_else(|| o.get("name"))?.as_str(),
         _ => o.get("function")?["name"].as_str(),
     })?;
-    openai::keep_allowed(&mut req.tools, &v["tool_choice"]);
+    openai::keep_allowed(&mut req.tools, &mut req.web_search, &v["tool_choice"]);
     Ok(req)
+}
+
+/// Reads Google's `thinking_config` / `thinkingConfig` nested under `extra_body.google`,
+/// `extra_body.extra_body.google`, or top-level `google`. Reference: CLIProxyAPI ffa55112.
+fn google_extra_thinking(body: &Value) -> Option<Thinking> {
+    let candidates = [&body["extra_body"]["google"], &body["extra_body"]["extra_body"]["google"], &body["google"]];
+    for google in candidates {
+        let Some(google) = google.as_object() else { continue };
+        for key in ["thinking_config", "thinkingConfig"] {
+            let Some(config) = google.get(key).and_then(Value::as_object) else { continue };
+            for level_key in ["thinking_level", "thinkingLevel"] {
+                if let Some(thinking) = config.get(level_key).and_then(Value::as_str).and_then(Thinking::from_effort) {
+                    return Some(thinking);
+                }
+            }
+            for budget_key in ["thinking_budget", "thinkingBudget"] {
+                if let Some(budget) = config.get(budget_key).and_then(Value::as_i64) {
+                    return Some(match budget {
+                        ..=-1 => Thinking::Auto,
+                        0 => Thinking::Off,
+                        n => Thinking::Budget(n.min(u32::MAX as i64) as u32),
+                    });
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Chat nests a custom tool under `custom`; the Responses shape is flat. Reference: CLIProxyAPI 2443e883.

@@ -331,6 +331,7 @@ async fn reasoning_and_tool_history_replay_through_every_client() {
                 }
                 Format::Responses => json!([{"type":"function","name":"lookup","parameters":{"type":"object"}}]),
                 Format::Claude => json!([{"name":"lookup","input_schema":{"type":"object"}}]),
+                Format::Gemini => unreachable!("Gemini clients are not in this list"),
             };
             let (status, _, text) = call(&gateway, path, request.clone()).await;
             assert_eq!(status, StatusCode::OK, "{path}: {text}");
@@ -368,6 +369,7 @@ async fn reasoning_and_tool_history_replay_through_every_client() {
                 Format::Chat => {
                     request["messages"] = json!([{"role":"user","content":"question"},first["choices"][0]["message"],{"role":"tool","tool_call_id":"call_lookup","content":"found"},{"role":"user","content":"continue"}])
                 }
+                Format::Gemini => unreachable!("Gemini clients are not in this list"),
             }
             let (status, _, text) = call(&gateway, path, request).await;
             assert_eq!(status, StatusCode::OK, "{path}, stream={stream}: {text}");

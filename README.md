@@ -33,7 +33,7 @@ proxi doctor              # checks the server and every account without generati
 
 With the proxy running, visit `http://127.0.0.1:7769/` or run `proxi web` to open the dashboard. It shows checks, request statistics, accounts, quota settings, live logs, and configuration. On the default loopback address, only the same computer can manage proxi through the dashboard.
 
-Set `dashboard-password = "your-password"` at the top of `~/.proxi/config.toml` to enable dashboard sign-in. The browser keeps the session for seven days, until you sign out or restart proxi. An empty password keeps the dashboard locked. The icon in the top-left corner switches between System, Light, and Dark themes.
+Set `password = "your-password"` under `[dashboard]` in `~/.proxi/config.toml` to enable dashboard sign-in. The browser keeps the session for seven days, until you sign out or restart proxi. An empty password keeps the dashboard locked. The icon in the top-left corner switches between System, Light, and Dark themes.
 
 `proxi up -d` keeps serving after the terminal closes, until stopped or the machine restarts. `proxi up --keep-alive` installs it as a launchd agent on macOS or a systemd user service on Linux, so it starts at login or boot and restarts whenever it exits. `proxi logs` shows what the server logs and follows it live, and `proxi down` stops the server and removes its service.
 
@@ -56,9 +56,21 @@ base_url = "http://127.0.0.1:7769/v1"
 env_key = "PROXI_KEY"     # the environment variable holding your client key
 wire_api = "responses"
 supports_websockets = true
+model_catalog_url = "http://127.0.0.1:7769/v1/models"  # without it, Codex offers only its built-in models
 ```
 
-Any other client: use `http://127.0.0.1:7769/v1` as the OpenAI base URL or `http://127.0.0.1:7769` as the Anthropic one. Until you configure client keys, any key is accepted from programs on the same machine; API requests from web pages need a client key.
+[Pi](https://github.com/earendil-works/pi): copy [`integrations/pi/proxi.ts`](integrations/pi/proxi.ts) to `~/.pi/agent/extensions/`, then run `/login` in pi, choose proxi, and enter the base URL and a client key. The extension lists every model proxi serves and sends Claude models to the Anthropic endpoint and the rest to the Responses endpoint.
+
+Antigravity CLI and other Gemini API clients: set `"modelProvider": "gemini"` in `~/.gemini/antigravity-cli/settings.json`, then:
+
+```sh
+export GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:7769 GEMINI_API_KEY=your-client-key
+agy                       # Gemini models, with the CLI's own effort control
+```
+
+The Gemini route takes requests as Gemini sends them, so it serves only Gemini models.
+
+Any other client: use `http://127.0.0.1:7769/v1` as the OpenAI base URL, `http://127.0.0.1:7769` as the Anthropic one, or `http://127.0.0.1:7769` as the Gemini one. Until you configure client keys, any key is accepted from programs on the same machine; API requests from web pages need a client key.
 
 ## Supported providers
 
@@ -89,16 +101,16 @@ Give each machine its own key in `~/.proxi/config.toml` and listen on a network 
 [server]
 listen = "0.0.0.0:7769"
 
-[clients.keys]
+[keys]
 laptop = "a-long-random-key"
 desktop = "another-long-random-key"
 ```
 
 Clients send the key as `Authorization: Bearer` or `x-api-key`, and their requests are logged under its name. Keys apply without a restart. Without keys, proxi serves only the machine it runs on.
 
-A network address also serves the dashboard to every machine that reaches it, directly or through a reverse proxy, behind the `dashboard-password` sign-in. Serve it over HTTPS, as from a reverse proxy, so the password and session do not cross the network in plain text.
+A network address also serves the dashboard to every machine that reaches it, directly or through a reverse proxy, behind the dashboard password sign-in. Serve it over HTTPS, as from a reverse proxy, so the password and session do not cross the network in plain text.
 
-In T3 Code, add Proxi as a CLIProxyAPI hub using its base URL and a key from `[clients.keys]` as the management key. This shows Claude and Codex subscription quotas. Quota reads share a five-minute snapshot. The hub connection is read-only and cannot spend reset credits; configure inference routing separately.
+In T3 Code, add Proxi as a CLIProxyAPI hub using its base URL and a key from `[keys]` as the management key. This shows Claude and Codex subscription quotas. Quota reads share a five-minute snapshot. The hub connection is read-only and cannot spend reset credits; configure inference routing separately.
 
 ## Request history
 
@@ -116,14 +128,14 @@ Behind a reverse proxy or `tailscale serve`, list it in `observability.trusted-p
 
 ## Configuration
 
-The first command writes `~/.proxi/config.toml` with every setting, its default, and a comment. A running server applies edits within two seconds; changes to `[server]`, the client versions, and the request-log settings apply on the next start. `PROXI_HOME` moves the whole folder.
+The first command writes `~/.proxi/config.toml` with every setting, its default, and a comment. A running server applies edits within two seconds; changes to `[server]` and the request-log settings apply on the next start. `PROXI_HOME` moves the whole folder.
 
 | Section | What it controls |
 | --- | --- |
 | `[server]` | Listen address and log level. |
 | `[routing]` | Strategy (`use-expiring`, `balanced`, `fill-first`, `round-robin`), how full an account may get before new sessions avoid it, weekly pacing, extra usage, API-key fallback, and how many accounts one request tries. |
-| `[banked-resets]` | Whether to spend a saved one-time rate-limit reset when an account runs out. |
-| `[clients]` | Client keys, and the Codex and Claude Code versions proxi presents upstream. |
+| `[banked-resets]` | Whether and when to automatically spend a saved one-time rate-limit reset (by default 30m before it expires). |
+| `[keys]` | The keys clients send to reach proxi, by client name. |
 | `[observability]` | Request log retention, content capture, and trusted proxies. |
 | `[accounts.<name>]` | Weight, fill order, and an off switch for each account. Added and removed with the account. |
 
@@ -138,10 +150,10 @@ The first command writes `~/.proxi/config.toml` with every setting, its default,
 
 ## Limitations
 
-- OpenAI, Anthropic, Gemini, and OpenRouter upstreams. No Realtime, image-generation, native Gemini, or legacy Completions routes.
+- OpenAI, Anthropic, Gemini, and OpenRouter upstreams. No Realtime, image-generation, Gemini token-counting, or legacy Completions routes.
 - Subscription access relies on undocumented endpoints that can change without notice.
 - proxi is not affiliated with OpenAI, Anthropic, or Google. Check that your use fits their terms.
 
 ## Acknowledgements
 
-proxi uses [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) as a behavioral reference for subscription authentication, upstream request preparation, and protocol mappings (commit 5fc580b1d72d87a7bcfe5cfb6f479c1aea5625b3, with selected changes through v8.0.51, commit 7cad1cb7df48c6c5ffb7ff0b34ef8198806115bc).
+proxi uses [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) as a behavioral reference for subscription authentication, upstream request preparation, and protocol mappings (commit 5fc580b1d72d87a7bcfe5cfb6f479c1aea5625b3, with selected changes through v8.0.76, commit 7df56074b252384d878ec4fca840552c6fb5236e).

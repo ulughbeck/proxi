@@ -155,6 +155,7 @@ async fn token_refresh_retries_rate_limits_but_not_server_errors_and_reports_a_d
                     }
                     Some("limited") => Json(json!({"access_token":"fresh","expires_in":3600})).into_response(),
                     Some("broken") => StatusCode::BAD_GATEWAY.into_response(),
+                    Some("rapt") => (StatusCode::BAD_REQUEST, Json(json!({"error":"invalid_rapt"}))).into_response(),
                     _ => (StatusCode::BAD_REQUEST, Json(json!({"error":"invalid_grant"}))).into_response(),
                 }
             }
@@ -163,20 +164,24 @@ async fn token_refresh_retries_rate_limits_but_not_server_errors_and_reports_a_d
     let server = serve(router).await;
     let provider = AnthropicOAuth::with_endpoints(&server.url, format!("{}/token", server.url));
     let config = provider.oauth().unwrap();
-    let client = proxi::gateway::http_client().unwrap();
+    let standard = proxi::transport::Profile::Standard;
     let limited = Credentials { refresh_token: Some(Secret::new("limited")), ..credentials("old") };
-    let tokens = proxi::auth::oauth::refresh_token(&client, &config, &limited).await.unwrap();
+    let tokens = proxi::auth::oauth::refresh_token(standard, &config, &limited).await.unwrap();
     assert_eq!(tokens["access_token"], "fresh");
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
     // A server error may follow a rotation, so the spent token is not sent again.
     let broken = Credentials { refresh_token: Some(Secret::new("broken")), ..credentials("old") };
-    assert!(proxi::auth::oauth::refresh_token(&client, &config, &broken).await.is_err());
+    assert!(proxi::auth::oauth::refresh_token(standard, &config, &broken).await.is_err());
     assert_eq!(attempts.load(Ordering::SeqCst), 3);
     let dead = Credentials { refresh_token: Some(Secret::new("dead")), ..credentials("old") };
-    let error = proxi::auth::oauth::refresh_token(&client, &config, &dead).await.unwrap_err();
+    let error = proxi::auth::oauth::refresh_token(standard, &config, &dead).await.unwrap_err();
     assert!(matches!(error, proxi::Error::Authentication(_)), "{error:?}");
     assert!(error.to_string().contains("invalid_grant") && error.to_string().contains("sign in again"), "{error}");
     assert_eq!(attempts.load(Ordering::SeqCst), 4);
+    // A Workspace session that must be reauthenticated cannot be refreshed either.
+    let rapt = Credentials { refresh_token: Some(Secret::new("rapt")), ..credentials("old") };
+    let error = proxi::auth::oauth::refresh_token(standard, &config, &rapt).await.unwrap_err();
+    assert!(proxi::auth::oauth::is_dead_grant(&error), "{error}");
 }
 
 #[tokio::test]
@@ -279,4 +284,40 @@ async fn requests_keep_using_a_working_token_whose_refresh_token_is_dead() {
     gateway.renew_tokens().await;
     assert_eq!(refreshes.load(Ordering::SeqCst), 1);
     assert_eq!(upstream.calls(), ["ready", "ready", "ready"]);
+}
+
+#[tokio::test]
+async fn an_expired_token_with_a_dead_refresh_token_returns_401_not_a_429_cooldown() {
+    let refreshes = Arc::new(AtomicUsize::new(0));
+    let upstream = start_with(vec![("new", chatgpt())], dead_grant_endpoint(&refreshes)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path());
+    let expired =
+        Credentials { expires_at: Some(Utc::now() - chrono::Duration::minutes(5)), ..credentials("expired-access") };
+    store.insert("openai-oauth", expired, Some("dead")).unwrap();
+    let gateway = Gateway::load(registry(&upstream.url), store, Settings::default()).unwrap();
+    let question = json!({"model":"gpt-5.4","input":"question"});
+
+    let (status, _, text) = call(&gateway, "/v1/responses", question.clone()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{text}");
+    assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+
+    // Later requests get 401 ("sign in again") with no Retry-After rather than a fake 429 cooldown.
+    for _ in 0..2 {
+        let (status, headers, text) = call(&gateway, "/v1/responses", question.clone()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{text}");
+        assert!(text.contains("sign in again"), "{text}");
+        assert!(!headers.contains_key("retry-after"), "{headers:?}");
+    }
+    assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+
+    // Signing in again stores a new refresh token, which upkeep syncs to bring the account back.
+    let file = dir.path().join("dead.json");
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    saved["credentials"]["refresh_token"] = "signed-in-again".into();
+    std::fs::write(&file, saved.to_string()).unwrap();
+    gateway.renew_tokens().await;
+    let (status, _, text) = call(&gateway, "/v1/responses", question).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(upstream.calls(), ["new"]);
 }

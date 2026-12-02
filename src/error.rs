@@ -23,9 +23,16 @@ pub enum Error {
     /// limit as the provider built them.
     #[error("{message}")]
     PlanLimit { message: String, retry_after: Duration, headers: Vec<(String, String)> },
-    /// An upstream error body already in the client's wire format, returned unchanged.
+    /// An upstream error body already in the client's wire format, returned unchanged. `headers` are plan-limit
+    /// headers that go with it, as for [`Self::PlanLimit`].
     #[error("{message}")]
-    Relayed { status: u16, message: String, body: Box<Value>, retry_after: Option<Duration> },
+    Relayed {
+        status: u16,
+        message: String,
+        body: Box<Value>,
+        retry_after: Option<Duration>,
+        headers: Vec<(String, String)>,
+    },
 }
 
 impl Error {
@@ -51,7 +58,7 @@ impl Error {
     /// Headers that go to the client with the error.
     pub fn plan_limit(&self) -> &[(String, String)] {
         match self {
-            Self::PlanLimit { headers, .. } => headers,
+            Self::PlanLimit { headers, .. } | Self::Relayed { headers, .. } => headers,
             _ => &[],
         }
     }

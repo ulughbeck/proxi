@@ -202,13 +202,13 @@ async fn client_keys_come_from_the_settings_file_and_apply_without_a_restart() {
     assert_eq!(send("127.0.0.1:1", None).await, StatusCode::OK);
     assert_eq!(send("192.168.1.20:1", None).await, StatusCode::UNAUTHORIZED);
 
-    std::fs::write(&path, "[clients.keys]\nlaptop = \"laptop-key\"\n").unwrap();
+    std::fs::write(&path, "[keys]\nlaptop = \"laptop-key\"\n").unwrap();
     gateway.reload_config();
     assert_eq!(send("127.0.0.1:1", None).await, StatusCode::UNAUTHORIZED);
     assert_eq!(send("192.168.1.20:1", Some("laptop-key")).await, StatusCode::OK);
 
     // A file with a repeated key is refused, and the previous keys stay.
-    std::fs::write(&path, "[clients.keys]\nlaptop = \"same-key\"\ndesktop = \"same-key\"\n").unwrap();
+    std::fs::write(&path, "[keys]\nlaptop = \"same-key\"\ndesktop = \"same-key\"\n").unwrap();
     assert!(proxi::config::Config::load(&path).is_err());
     gateway.reload_config();
     assert_eq!(send("192.168.1.20:1", Some("laptop-key")).await, StatusCode::OK);

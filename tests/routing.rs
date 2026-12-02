@@ -64,6 +64,36 @@ async fn an_account_out_of_credit_fails_over_and_cools_for_every_model() {
 }
 
 #[tokio::test]
+async fn a_denied_claude_subscription_fails_over_and_cools_every_model_for_half_an_hour() {
+    let denied = reply(|_, _| {
+        status(
+            403,
+            json!({"type":"error","error":{"type":"permission_error",
+                "message":"OAuth authentication is currently not allowed for this organization."}}),
+        )
+    });
+    let upstream = start(vec![("a-denied", denied), ("ready", reply(|_, body| claude_hello(&body)))]).await;
+    let accounts = [("anthropic-oauth", "a-denied"), ("anthropic-oauth", "ready")];
+    let (pool, _dir) = gateway(&upstream, &accounts, "[routing]\nstrategy = \"fill-first\"\n");
+    let body = |model: &str| json!({"model":model,"max_tokens":16,"messages":[{"role":"user","content":"question"}]});
+    for model in ["claude-sonnet-4-6", "claude-opus-4-6"] {
+        let (code, _, text) = call(&pool, "/v1/messages", body(model)).await;
+        assert_eq!(code, StatusCode::OK, "{text}");
+    }
+    assert_eq!(upstream.calls(), ["a-denied", "ready", "ready"]);
+
+    let (single, _dir) = gateway(&upstream, &[("anthropic-oauth", "a-denied")], "");
+    let (code, _, text) = call(&single, "/v1/messages", body("claude-sonnet-4-6")).await;
+    assert_eq!(code, StatusCode::FORBIDDEN);
+    assert!(text.contains("OAuth authentication is currently not allowed"), "{text}");
+    let (code, headers, _) = call(&single, "/v1/messages", body("claude-opus-4-6")).await;
+    assert_eq!(code, StatusCode::TOO_MANY_REQUESTS);
+    let retry_after: u64 = headers["retry-after"].to_str().unwrap().parse().unwrap();
+    assert!((1700..=1801).contains(&retry_after), "{retry_after}");
+    assert_eq!(upstream.calls(), ["a-denied", "ready", "ready", "a-denied"]);
+}
+
+#[tokio::test]
 async fn a_codex_review_joins_the_account_of_the_thread_it_reviews() {
     // The first account refuses only the thread's model, so the thread moves to the second.
     let picky = reply(|_, body| if body["model"] == "gpt-5.4" { limited() } else { responses_hello(&body) });

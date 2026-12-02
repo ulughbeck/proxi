@@ -220,11 +220,13 @@ async fn signing_in_again_in_codex_brings_back_an_account_whose_login_failed() {
     let gateway = Gateway::load(registry, store, Settings::default()).unwrap();
     let question = json!({"model":"gpt-5.4","input":"question"});
 
-    // The token is revoked and its refresh fails, so the account cools down.
+    // The token is revoked and its refresh fails, so later requests get 401 instead of a fake 429 cooldown.
     let (status, _, _) = common::call(&gateway, "/v1/responses", question.clone()).await;
-    assert_ne!(status, StatusCode::OK);
-    let (status, _, _) = common::call(&gateway, "/v1/responses", question.clone()).await;
-    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, headers, text) = common::call(&gateway, "/v1/responses", question.clone()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{text}");
+    assert!(text.contains("sign in again"), "{text}");
+    assert!(!headers.contains_key("retry-after"), "{headers:?}");
 
     // The user signs in again in Codex. Upkeep reads the new login, and the account serves at once.
     std::fs::write(&file, login("fresh", "second").to_string()).unwrap();

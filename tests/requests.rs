@@ -18,7 +18,7 @@ use proxi::providers::{OpenAiOAuth, Provider, Registry};
 use proxi::{Gateway, Settings};
 use serde_json::{Value, json};
 
-const CLIENT_KEY: &str = "[clients.keys]\nprimary = \"client-key\"\n";
+const CLIENT_KEY: &str = "[keys]\nprimary = \"client-key\"\n";
 
 #[tokio::test]
 async fn native_responses_preserve_fields_and_never_forward_the_client_key() {

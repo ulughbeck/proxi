@@ -47,6 +47,8 @@ fn clean(schema: &mut Value) {
     let Some(object) = schema.as_object_mut() else { return };
     object.remove("$schema");
     object.remove("$id");
+    // Reference: CLIProxyAPI 6faa8d20, stripIncompatiblePatterns.
+    object.remove("uniqueItems");
     if object.get("pattern").and_then(Value::as_str).is_some_and(unsupported_pattern) {
         object.remove("pattern");
     }
@@ -113,7 +115,9 @@ mod tests {
                 "name":{"type":"string","pattern":"^\\p{L}+$","default":"\\p{L}"},
                 "count":{"type":"integer","minimum":0,"maximum":18446744073709551615u64},
                 "big":{"type":"number","maximum":1e30,"minimum":-1.5},
-                "$id":{"type":"string","pattern":"^[a-z]+$"}
+                "$id":{"type":"string","pattern":"^[a-z]+$"},
+                "tags":{"type":"array","items":{"type":"string"},"uniqueItems":true},
+                "uniqueItems":{"type":"boolean","default":true}
             },
             "patternProperties":{"^\\0":{"type":"string"},"^x-":{"type":"string","pattern":"\\P{Lu}"}}
         }},{"type":"namespace","tools":[{"type":"function","name":"nested","parameters":{"type":"object"}}]}]);
@@ -128,6 +132,8 @@ mod tests {
         assert_eq!(parameters["properties"]["big"]["minimum"], -1.5);
         // A property named `$id` is data, not a schema keyword.
         assert_eq!(parameters["properties"]["$id"]["pattern"], "^[a-z]+$");
+        assert!(parameters["properties"]["tags"].get("uniqueItems").is_none());
+        assert_eq!(parameters["properties"]["uniqueItems"]["default"], true);
         assert!(parameters["patternProperties"].get("^\\0").is_none());
         assert!(parameters["patternProperties"]["^x-"].get("pattern").is_none());
         assert_eq!(tools[1]["tools"][0]["parameters"]["properties"], json!({}));

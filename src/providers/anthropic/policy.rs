@@ -145,6 +145,19 @@ pub fn web_search_domains(body: &mut Value) {
     }
 }
 
+/// Claude Code gives its advisor the request's model ID, `(high)`-style thinking suffix included, and Anthropic
+/// refuses that as an unknown model, after which Claude Code turns the advisor off. Reference: CLIProxyAPI 8bdffcad.
+pub fn advisor_models(body: &mut Value) {
+    for tool in body.get_mut("tools").and_then(Value::as_array_mut).into_iter().flatten() {
+        if tool["type"].as_str().is_some_and(|kind| kind.starts_with("advisor_"))
+            && let Some(model) = tool["model"].as_str()
+        {
+            let (base, _) = crate::thinking::split_suffix(model);
+            tool["model"] = base.into();
+        }
+    }
+}
+
 /// Anthropic refuses a tool whose schema names a property outside `^[a-zA-Z0-9_.-]{1,64}$`, which MCP servers and
 /// OpenAI clients use (`not[labels]`). Clients resend their tools every turn, so one such tool fails the whole
 /// conversation. The model reads schemas as prompt text, so the tool keeps its original schema in its description

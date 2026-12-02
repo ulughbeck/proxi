@@ -132,7 +132,7 @@ async fn proxy(listen: SocketAddr, api_key: Option<String>) -> CheckResult {
                 lines.extend(reach(listen));
                 Ok(lines)
             }
-            401 => Err("running, but it rejects the keys in [clients.keys]; is it using another PROXI_HOME?".into()),
+            401 => Err("running, but it rejects the keys in [keys]; is it using another PROXI_HOME?".into()),
             status => Err(format!("running, but its model list returned HTTP {status}")),
         }
     }
@@ -241,7 +241,7 @@ async fn check(
             .map_err(|_| "no answer within 30 seconds".to_string())?
             .map_err(|error| describe(&error))?;
         // Usage is extra detail. An account whose usage cannot be read still works.
-        match tokio::time::timeout(TIMEOUT, provider.read_usage(client, &credentials)).await {
+        match tokio::time::timeout(TIMEOUT, provider.read_usage(client, &credentials, None)).await {
             Ok(Ok(Some(usage))) => {
                 lines.extend([usage.limits(chrono::Utc::now()), usage.banked()].into_iter().flatten())
             }

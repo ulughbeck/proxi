@@ -38,6 +38,7 @@ impl Provider for TestProvider {
         &'a self,
         _: &'a wreq::Client,
         _: &'a Credentials,
+        _: Option<&'a proxi::usage::Usage>,
     ) -> futures_util::future::BoxFuture<'a, Result<Option<proxi::usage::Usage>>> {
         Box::pin(async { Err(Error::InvalidRequest("usage endpoint unavailable".into())) })
     }

@@ -50,7 +50,7 @@ fn an_import_preserves_its_source_and_a_settings_error_does_not_lose_the_account
 fn settings_parse_errors_do_not_expose_client_keys_in_ui_results() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
-    let text = "[clients.keys]\nlaptop = \"private-client-key\" invalid\n";
+    let text = "[keys]\nlaptop = \"private-client-key\" invalid\n";
     std::fs::write(&path, text).unwrap();
     let accounts = Accounts::new(Store::new(dir.path().join("auth")), path.clone());
     let change =

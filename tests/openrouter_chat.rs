@@ -67,6 +67,7 @@ fn reasoning_and_tools_survive_all_clients() {
             Format::Chat => json!({"messages":[rendered["choices"][0]["message"].clone()]}),
             Format::Claude => json!({"messages":[{"role":"assistant","content":rendered["content"]}]}),
             Format::Responses => json!({"input":rendered["output"]}),
+            Format::Gemini => unreachable!("Gemini clients are not in this list"),
         };
         let request = formats::parse_request(format, &body).unwrap();
         let replay = formats::chat::build_request(&request, "anthropic/test");

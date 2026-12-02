@@ -26,6 +26,12 @@ depends = ["lint", "test"]
 description = "Build the release binary"
 run = "cargo build --release --locked"
 
+[tasks.deploy]
+description = "Check, then install proxi here and on the ssh hosts given or in PROXI_DEPLOY_HOSTS"
+depends = ["check"]
+tools = { zig = "0.17.1", "cargo:cargo-zigbuild" = "0.24.1" }
+run = "bash scripts/deploy.sh"
+
 [tasks.clean]
 description = "Remove this project's .proxi folder and the build output"
 run = ["rm -rf '{{config_root}}/.proxi'", "cargo clean"]

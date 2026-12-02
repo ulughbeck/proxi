@@ -62,7 +62,7 @@ async fn the_page_and_proxy_share_a_port_without_changing_api_authentication() {
 async fn the_hub_accepts_a_client_key_without_a_dashboard_session_over_http() {
     let dir = tempfile::tempdir().unwrap();
     let mut settings = Settings::default();
-    settings.config.clients.keys.insert("t3".into(), proxi::auth::Secret::new("hub-test-key"));
+    settings.config.keys.insert("t3".into(), proxi::auth::Secret::new("hub-test-key"));
     let (address, stop, task) = server(dir.path(), settings).await;
     let client = proxi::gateway::http_client().unwrap();
     let url = format!("http://{address}/v0/management/auth-files");

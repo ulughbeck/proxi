@@ -1,0 +1,417 @@
+//! A Codex Responses WebSocket turn that its account refuses before the client sees any of it moves to another
+//! account on the same socket, and Codex request fields that depend on the account's models are fitted to them.
+
+mod common;
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use axum::Router;
+use axum::extract::State;
+use axum::extract::ws::{Message, WebSocketUpgrade};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
+use axum::routing::get;
+use common::{call, connect, gateway, next_event, reply, send_event, serve, sse, start, start_with, until_done};
+use serde_json::{Value, json};
+
+const FILL_FIRST: &str = "[routing]\nstrategy = \"fill-first\"\n";
+
+#[derive(Clone, Default)]
+struct Upstream {
+    /// What each account answers its turns with, in order. An account with none left says hello.
+    script: Arc<Mutex<HashMap<String, Vec<Vec<Value>>>>>,
+    /// The account and request of every turn.
+    turns: Arc<Mutex<Vec<(String, Value)>>>,
+    /// How many times a login was refreshed.
+    refreshes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Upstream {
+    fn script(&self, token: &str, turns: Vec<Vec<Value>>) {
+        self.script.lock().unwrap().insert(format!("Bearer {token}"), turns);
+    }
+
+    fn accounts(&self) -> Vec<String> {
+        self.turns.lock().unwrap().iter().map(|(account, _)| account.clone()).collect()
+    }
+}
+
+async fn scripted(State(upstream): State<Upstream>, headers: HeaderMap, ws: WebSocketUpgrade) -> Response {
+    let token = headers.get("authorization").and_then(|value| value.to_str().ok()).unwrap_or_default().to_string();
+    ws.on_upgrade(move |mut socket| async move {
+        while let Some(Ok(Message::Text(text))) = socket.recv().await {
+            let request: Value = serde_json::from_str(&text).unwrap();
+            upstream.turns.lock().unwrap().push((token.clone(), request));
+            let events = {
+                let mut script = upstream.script.lock().unwrap();
+                match script.get_mut(&token) {
+                    Some(turns) if !turns.is_empty() => turns.remove(0),
+                    _ => hello(&token),
+                }
+            };
+            for event in events {
+                if socket.send(Message::Text(event.to_string().into())).await.is_err() {
+                    return;
+                }
+            }
+        }
+    })
+}
+
+fn hello(token: &str) -> Vec<Value> {
+    vec![
+        json!({"type":"response.created","response":{"id":"resp_ws"}}),
+        json!({"type":"response.output_text.delta","output_index":0,"delta":token}),
+        json!({"type":"response.completed","response":{"id":"resp_ws","status":"completed","output":[]}}),
+    ]
+}
+
+fn limit() -> Vec<Value> {
+    vec![
+        json!({"type":"error","status":429,"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","resets_in_seconds":7200}}),
+    ]
+}
+
+/// The Codex model list: one model that reasons at three levels, and none that says nothing about it.
+fn models() -> Router {
+    Router::new().route(
+        "/models",
+        get(|| async {
+            axum::Json(json!({"models":[
+                {"slug":"gpt-effort-probe","supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"},{"effort":"high"}]},
+            ]}))
+        }),
+    )
+}
+
+async fn proxy(
+    upstream: &Upstream,
+    tokens: &[&str],
+    config: &str,
+) -> (common::Server, common::Server, tempfile::TempDir) {
+    let router = Router::new()
+        .route("/responses", get(scripted))
+        .route(
+            "/token",
+            axum::routing::post(|State(upstream): State<Upstream>| async move {
+                upstream.refreshes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                StatusCode::BAD_REQUEST
+            }),
+        )
+        .with_state(upstream.clone());
+    let server = serve(router.merge(models())).await;
+    let accounts = tokens.iter().map(|token| ("openai-oauth", *token)).collect::<Vec<_>>();
+    let (gateway, dir) = gateway(&server, &accounts, config);
+    assert!(gateway.refresh_models().await.is_empty());
+    let proxy = serve(gateway.router()).await;
+    (server, proxy, dir)
+}
+
+async fn turn(ws: &mut wreq::WebSocket, event: Value) -> Vec<Value> {
+    send_event(ws, event).await;
+    until_done(ws).await
+}
+
+fn create(input: &str) -> Value {
+    json!({"type":"response.create","model":"gpt-5.4","input":input})
+}
+
+fn kinds(events: &[Value]) -> Vec<&str> {
+    events.iter().map(|event| event["type"].as_str().unwrap()).collect()
+}
+
+#[tokio::test]
+async fn a_later_turn_refused_before_any_output_moves_to_another_account_on_the_same_socket() {
+    let upstream = Upstream::default();
+    upstream.script("a", vec![hello("a"), limit()]);
+    let (_server, proxy, _dir) = proxy(&upstream, &["a", "b"], FILL_FIRST).await;
+    let mut ws = connect(&proxy).await;
+    assert_eq!(turn(&mut ws, create("first")).await[1]["delta"], "a");
+    // The client sees only the account that answered.
+    let events = turn(&mut ws, create("second")).await;
+    assert_eq!(kinds(&events), ["response.created", "response.output_text.delta", "response.completed"]);
+    assert_eq!(events[1]["delta"], "Bearer b");
+    // The socket stays on the new account.
+    assert_eq!(turn(&mut ws, create("third")).await[1]["delta"], "Bearer b");
+    assert_eq!(upstream.accounts(), ["Bearer a", "Bearer a", "Bearer b", "Bearer b"]);
+    // The turn is the one the client sent.
+    let turns = upstream.turns.lock().unwrap();
+    assert_eq!(turns[2].1["input"], turns[1].1["input"]);
+    assert_eq!(turns[2].1["type"], "response.create");
+}
+
+#[tokio::test]
+async fn a_later_turn_refused_after_response_created_still_moves_and_hides_the_created_frame() {
+    let upstream = Upstream::default();
+    let mut refused = vec![json!({"type":"response.created","response":{"id":"resp_a"}})];
+    refused.extend(limit());
+    upstream.script("a", vec![hello("a"), refused]);
+    let (_server, proxy, _dir) = proxy(&upstream, &["a", "b"], FILL_FIRST).await;
+    let mut ws = connect(&proxy).await;
+    turn(&mut ws, create("first")).await;
+    let events = turn(&mut ws, create("second")).await;
+    // Account a's created frame never reaches the client, and b's turn is the whole answer.
+    assert_eq!(kinds(&events), ["response.created", "response.output_text.delta", "response.completed"]);
+    assert_eq!(events[0]["response"]["id"], "resp_ws");
+    assert_eq!(events[1]["delta"], "Bearer b");
+    assert_eq!(upstream.accounts(), ["Bearer a", "Bearer a", "Bearer b"]);
+}
+
+#[tokio::test]
+async fn a_later_turn_on_an_aged_out_connection_shows_only_the_replacement_connections_frames() {
+    let upstream = Upstream::default();
+    let aged = vec![
+        json!({"type":"response.created","response":{"id":"resp_old"}}),
+        json!({"type":"error","status":400,"error":{"type":"invalid_request_error",
+            "code":"websocket_connection_limit_reached","message":"Create a new websocket connection to continue."}}),
+    ];
+    upstream.script("a", vec![hello("a"), aged]);
+    let (_server, proxy, _dir) = proxy(&upstream, &["a"], FILL_FIRST).await;
+    let mut ws = connect(&proxy).await;
+    turn(&mut ws, create("first")).await;
+    let events = turn(&mut ws, create("second")).await;
+    // The old connection's created frame stays hidden, so the client sees one response ID.
+    assert_eq!(kinds(&events), ["response.created", "response.output_text.delta", "response.completed"]);
+    assert_eq!(events[0]["response"]["id"], "resp_ws");
+    assert_eq!(upstream.accounts(), ["Bearer a", "Bearer a", "Bearer a"]);
+}
+
+#[tokio::test]
+async fn held_frames_reach_the_client_in_order_when_the_turn_is_not_refused() {
+    let upstream = Upstream::default();
+    let slow = vec![
+        json!({"type":"response.created","response":{"id":"resp_a"}}),
+        json!({"type":"response.in_progress","response":{"id":"resp_a"}}),
+        json!({"type":"response.output_text.delta","output_index":0,"delta":"late"}),
+        json!({"type":"response.completed","response":{"id":"resp_a","status":"completed","output":[]}}),
+    ];
+    upstream.script("a", vec![hello("a"), slow]);
+    let (_server, proxy, _dir) = proxy(&upstream, &["a", "b"], FILL_FIRST).await;
+    let mut ws = connect(&proxy).await;
+    turn(&mut ws, create("first")).await;
+    let events = turn(&mut ws, create("second")).await;
+    assert_eq!(
+        kinds(&events),
+        ["response.created", "response.in_progress", "response.output_text.delta", "response.completed"]
+    );
+    assert_eq!(events[0]["response"]["id"], "resp_a");
+    assert_eq!(upstream.accounts(), ["Bearer a", "Bearer a"]);
+}
+
+#[tokio::test]
+async fn one_later_turn_moves_within_a_single_attempt_budget() {
+    let upstream = Upstream::default();
+    upstream.script("a", vec![hello("a"), limit()]);
+    upstream.script("b", vec![limit()]);
+    let config = format!("{FILL_FIRST}max-attempts = 2\n");
+    let (_server, proxy, _dir) = proxy(&upstream, &["a", "b", "c"], &config).await;
+    let mut ws = connect(&proxy).await;
+    turn(&mut ws, create("first")).await;
+    let events = turn(&mut ws, create("second")).await;
+    assert_eq!(kinds(&events), ["error"]);
+    // Account a and account b used the turn's two attempts, so account c is never asked.
+    assert_eq!(upstream.accounts(), ["Bearer a", "Bearer a", "Bearer b"]);
+}
+
+#[tokio::test]
+async fn a_rejected_token_on_a_later_turn_moves_the_turn_without_refreshing_the_login() {
+    let upstream = Upstream::default();
+    let unauthorized =
+        vec![json!({"type":"error","status":401,"error":{"code":"invalid_api_key","message":"Incorrect token"}})];
+    upstream.script("a", vec![hello("a"), unauthorized]);
+    let (_server, proxy, _dir) = proxy(&upstream, &["a", "b"], FILL_FIRST).await;
+    let mut ws = connect(&proxy).await;
+    turn(&mut ws, create("first")).await;
+    let events = turn(&mut ws, create("second")).await;
+    assert_eq!(events[1]["delta"], "Bearer b");
+    assert_eq!(upstream.refreshes.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_later_turn_with_output_already_sent_is_never_moved() {
+    let upstream = Upstream::default();
+    let partial = vec![
+        json!({"type":"response.created","response":{"id":"resp_ws"}}),
+        json!({"type":"response.output_text.delta","output_index":0,"delta":"partial"}),
+        limit().remove(0),
+    ];
+    upstream.script("a", vec![hello("a"), partial]);
+    let (_server, proxy, _dir) = proxy(&upstream, &["a", "b"], FILL_FIRST).await;
+    let mut ws = connect(&proxy).await;
+    turn(&mut ws, create("first")).await;
+    let events = turn(&mut ws, create("second")).await;
+    assert_eq!(kinds(&events), ["response.created", "response.output_text.delta", "error"]);
+    assert_eq!(upstream.accounts(), ["Bearer a", "Bearer a"]);
+}
+
+#[tokio::test]
+async fn a_turn_that_continues_an_earlier_response_stays_on_its_connection() {
+    let upstream = Upstream::default();
+    upstream.script("a", vec![hello("a"), limit()]);
+    let (_server, proxy, _dir) = proxy(&upstream, &["a", "b"], FILL_FIRST).await;
+    let mut ws = connect(&proxy).await;
+    turn(&mut ws, create("first")).await;
+    let mut next = create("second");
+    next["previous_response_id"] = "resp_ws".into();
+    let events = turn(&mut ws, next).await;
+    assert_eq!(events.last().unwrap()["type"], "error", "{events:?}");
+    assert_eq!(events.last().unwrap()["status"], 429);
+    assert_eq!(upstream.accounts(), ["Bearer a", "Bearer a"]);
+}
+
+#[tokio::test]
+async fn when_no_account_takes_a_later_turn_the_client_gets_the_first_refusal() {
+    let upstream = Upstream::default();
+    upstream.script("a", vec![hello("a"), limit()]);
+    upstream.script("b", vec![limit()]);
+    let (_server, proxy, _dir) = proxy(&upstream, &["a", "b"], FILL_FIRST).await;
+    let mut ws = connect(&proxy).await;
+    turn(&mut ws, create("first")).await;
+    let events = turn(&mut ws, create("second")).await;
+    assert_eq!(kinds(&events), ["error"]);
+    assert_eq!(events[0]["error"]["type"], "usage_limit_reached");
+    assert_eq!(upstream.accounts(), ["Bearer a", "Bearer a", "Bearer b"]);
+}
+
+#[tokio::test]
+async fn a_policy_block_is_a_request_fault_no_other_account_retries() {
+    for code in [
+        "bio_policy",
+        "cyber_policy_violation",
+        "misalignment_policy_violation",
+        "content_policy_violation",
+        "image_content_policy_violation",
+    ] {
+        let refuse = move || {
+            reply(move |_, _| {
+                sse(&[
+                    json!({"type":"response.created","response":{"id":"resp-0","status":"in_progress"}}),
+                    json!({"type":"response.failed","response":{"id":"resp-0","status":"failed",
+                        "error":{"code":code,"message":"Blocked."}}}),
+                ])
+            })
+        };
+        let upstream = start(vec![("a", refuse()), ("b", refuse())]).await;
+        let (gateway, _dir) = gateway(&upstream, &[("openai-oauth", "a"), ("openai-oauth", "b")], "");
+        let body = json!({"model":"gpt-5.4","input":"question","stream":true});
+        let (status, _, text) = call(&gateway, "/v1/responses", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{code}: {text}");
+        assert_eq!(upstream.calls().len(), 1, "{code}");
+    }
+}
+
+/// A gateway whose account lists `gpt-effort-probe`, and an upstream that answers requests to it.
+async fn listed() -> (common::Server, std::sync::Arc<proxi::Gateway>, tempfile::TempDir) {
+    let upstream = start_with(vec![("ready", common::chatgpt())], models()).await;
+    let (gateway, dir) = gateway(&upstream, &[("openai-oauth", "ready")], "");
+    assert!(gateway.refresh_models().await.is_empty());
+    (upstream, gateway, dir)
+}
+
+#[tokio::test]
+async fn native_efforts_are_fitted_to_the_levels_of_the_model() {
+    let (upstream, gateway, _dir) = listed().await;
+    let body = json!({"model":"gpt-effort-probe","reasoning":{"effort":"xhigh"},"input":[
+        {"type":"configuration_update","reasoning":{"effort":"minimal"}},
+        {"type":"configuration_update","reasoning":{"effort":"medium"}},
+        {"type":"configuration_update","reasoning":{"effort":"none"}},
+        {"role":"user","content":"hi"},
+    ]});
+    let (status, _, text) = call(&gateway, "/v1/responses", body).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let sent: Value = upstream.received()[0].body.clone();
+    assert_eq!(sent["reasoning"]["effort"], "high");
+    let updates = sent["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["type"] == "configuration_update")
+        .map(|item| item["reasoning"]["effort"].clone())
+        .collect::<Vec<_>>();
+    // A model without `none` runs at its lowest level, and each update keeps its place.
+    assert_eq!(updates, [json!("low"), json!("medium"), json!("low")]);
+}
+
+#[tokio::test]
+async fn an_effort_of_an_unlisted_model_or_a_request_without_one_passes_unchanged() {
+    let (upstream, gateway, _dir) = listed().await;
+    let (status, _, text) = call(
+        &gateway,
+        "/v1/responses",
+        json!({"model":"gpt-effort-unlisted","reasoning":{"effort":"xhigh","summary":"auto"},"input":"hi"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let (status, _, text) = call(
+        &gateway,
+        "/v1/responses",
+        json!({"model":"gpt-effort-probe","reasoning":{"summary":"auto"},"input":"hi"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let received = upstream.received();
+    assert_eq!(received[0].body["reasoning"]["effort"], "xhigh");
+    assert!(received[1].body["reasoning"].get("effort").is_none(), "{}", received[1].body["reasoning"]);
+}
+
+#[tokio::test]
+async fn a_request_without_reasoning_gets_no_reasoning_key() {
+    let (upstream, gateway, _dir) = listed().await;
+    let body = json!({"model":"gpt-effort-probe","input":[
+        {"type":"configuration_update","model":"gpt-effort-probe"},
+        {"role":"user","content":"hi"},
+    ]});
+    let (status, _, text) = call(&gateway, "/v1/responses", body).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let sent = &upstream.received()[0].body;
+    assert!(sent.get("reasoning").is_none(), "{sent}");
+    assert!(sent["input"][0].get("reasoning").is_none(), "{sent}");
+}
+
+#[tokio::test]
+async fn a_later_websocket_turn_gets_its_effort_fitted_too() {
+    let upstream = Upstream::default();
+    let (_server, proxy, _dir) = proxy(&upstream, &["a"], "").await;
+    let mut ws = connect(&proxy).await;
+    for effort in ["xhigh", "minimal"] {
+        let event =
+            json!({"type":"response.create","model":"gpt-effort-probe","input":"hi","reasoning":{"effort":effort}});
+        send_event(&mut ws, event).await;
+        while next_event(&mut ws).await["type"] != "response.completed" {}
+    }
+    let efforts =
+        upstream.turns.lock().unwrap().iter().map(|(_, turn)| turn["reasoning"]["effort"].clone()).collect::<Vec<_>>();
+    assert_eq!(efforts, [json!("high"), json!("low")]);
+}
+
+#[tokio::test]
+async fn billing_quota_errors_fail_over_during_bootstrap_buffering() {
+    let upstream = Upstream::default();
+    upstream.script(
+        "first",
+        vec![vec![
+            json!({"type":"response.created","response":{"id":"resp_a"}}),
+            json!({"type":"response.failed","response":{"id":"resp_a","status":"failed",
+                "error":{"code":"credit_balance_exhausted","message":"billing credit exhausted"}}}),
+        ]],
+    );
+    upstream.script(
+        "second",
+        vec![vec![
+            json!({"type":"response.created","response":{"id":"resp_b"}}),
+            json!({"type":"error","error":{"type":"insufficient_quota","message":"quota exhausted"}}),
+        ]],
+    );
+    let (_server, proxy, _dir) = proxy(&upstream, &["first", "second", "third"], FILL_FIRST).await;
+    let mut ws = connect(&proxy).await;
+    let events = turn(&mut ws, create("hello")).await;
+    assert_eq!(
+        events
+            .iter()
+            .find(|event| event["type"] == "response.output_text.delta")
+            .and_then(|event| event["delta"].as_str()),
+        Some("Bearer third")
+    );
+    assert_eq!(upstream.accounts(), ["Bearer first", "Bearer second", "Bearer third"]);
+}

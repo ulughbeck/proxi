@@ -27,7 +27,7 @@ impl Fixture {
         let path = dir.path().join("config.toml");
         proxi::config::Config::create_default(&path).unwrap();
         let mut config = proxi::config::Config::load(&path).unwrap();
-        config.dashboard_password = Some(proxi::auth::Secret::new("test-dashboard-password"));
+        config.dashboard.password = Some(proxi::auth::Secret::new("test-dashboard-password"));
         let logs = logs.then(|| LogStore::open(&dir.path().join("logs.sqlite"), &config.observability).unwrap());
         let gateway = Gateway::load(
             Registry::builtins(),

@@ -247,18 +247,24 @@ pub(super) fn parse_tool_choice<'a>(
         Value::String(s) if s == "required" => ToolChoice::Required,
         Value::Object(o) => match forced(o) {
             Some(name) => ToolChoice::Tool(name.to_string()),
-            // A list of allowed tools keeps its mode; the list itself narrows the tools, in `allowed_tools`.
+            // A list of allowed tools keeps its mode; the list itself narrows the tools, in `keep_allowed`.
+            // Reference: CLIProxyAPI 7075ec9e and c8419674.
             None => match o.get("type").and_then(Value::as_str).unwrap_or("object") {
+                "auto" => ToolChoice::Auto,
+                "none" => ToolChoice::None,
+                "required" | "any" => ToolChoice::Required,
                 "allowed_tools" => {
                     let mode = o.get("mode").or_else(|| o.get("allowed_tools")?.get("mode"));
-                    if mode.and_then(Value::as_str) == Some("required") {
-                        ToolChoice::Required
-                    } else {
-                        ToolChoice::Auto
+                    match mode.and_then(Value::as_str) {
+                        Some("none") => ToolChoice::None,
+                        Some("required") => ToolChoice::Required,
+                        _ => ToolChoice::Auto,
                     }
                 }
                 // Both APIs name their hosted web search this way when it is forced.
-                kind if kind.starts_with("web_search") => ToolChoice::Tool("web_search".into()),
+                kind if kind.starts_with("web_search") || kind == "google_search" => {
+                    ToolChoice::Tool("web_search".into())
+                }
                 // Another hosted tool the target cannot run leaves the model to choose. Reference: CLIProxyAPI
                 // ConvertOpenAIResponsesRequestToClaude.
                 "file_search" | "code_interpreter" | "image_generation" | "computer_use_preview" => ToolChoice::Auto,
@@ -271,16 +277,32 @@ pub(super) fn parse_tool_choice<'a>(
 
 /// Narrows the tools to those an `allowed_tools` choice permits, in either API's shape. A name that matches no tool,
 /// as a namespaced one may not, leaves every tool offered rather than losing one. Reference: CLIProxyAPI
-/// ConvertOpenAIRequestToClaude.
-pub(super) fn keep_allowed(tools: &mut Vec<crate::ir::Tool>, choice: &Value) {
+/// ConvertOpenAIRequestToClaude, 7075ec9e, and c8419674.
+pub(super) fn keep_allowed(
+    tools: &mut Vec<crate::ir::Tool>,
+    web_search: &mut Option<crate::ir::SearchTool>,
+    choice: &Value,
+) {
     if choice["type"] != "allowed_tools" {
         return;
     }
     let Some(list) = choice["tools"].as_array().or_else(|| choice["allowed_tools"]["tools"].as_array()) else { return };
-    let allowed: Vec<&str> =
-        list.iter().filter_map(|tool| tool["function"]["name"].as_str().or(tool["name"].as_str())).collect();
+    let mut allowed = Vec::new();
+    let mut allows_search = false;
+    for tool in list {
+        if let Some(name) = tool["function"]["name"].as_str().or(tool["name"].as_str()) {
+            allowed.push(name);
+        } else if tool["type"].as_str().is_some_and(|kind| kind.starts_with("web_search") || kind == "google_search")
+            || tool.get("google_search").is_some()
+        {
+            allows_search = true;
+        }
+    }
     if allowed.iter().all(|name| tools.iter().any(|tool| tool.name == *name)) {
         tools.retain(|tool| allowed.contains(&tool.name.as_str()));
+        if !allows_search {
+            *web_search = None;
+        }
     }
 }
 

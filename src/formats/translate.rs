@@ -24,6 +24,9 @@ pub fn translate(
     if !body.is_object() {
         return Err(Error::InvalidRequest("body must be a JSON object".into()));
     }
+    if source == Format::Gemini {
+        return Err(Error::InvalidRequest(super::gemini::CLIENT_ONLY.into()));
+    }
     let codex;
     let body = if source == Format::Responses {
         codex = codex_items(body)?;
@@ -174,6 +177,8 @@ fn validate(format: Format, target: Upstream, body: &Value) -> Result<()> {
                         && super::chat::custom_definition(tool)["name"].as_str().is_some_and(|name| !name.is_empty()))
             }
             Format::Claude => tool["input_schema"].is_object() || super::claude::web_search_tool(tool),
+            // `translate` refuses Gemini clients before this.
+            Format::Gemini => false,
         };
         if !supported {
             return Err(unsupported(tool["type"].as_str().unwrap_or("server tool")));
@@ -253,6 +258,7 @@ fn validate_part(format: Format, part: &Value) -> Result<()> {
             ) || (kind == "server_tool_use" && part["name"] == "web_search")
                 || (kind == "document" && matches!(part["source"]["type"].as_str(), Some("text" | "url" | "base64")))
         }
+        Format::Gemini => false,
     };
     if !supported {
         return Err(unsupported(kind));

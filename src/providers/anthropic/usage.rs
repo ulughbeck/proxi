@@ -69,13 +69,20 @@ pub fn from_endpoint(value: &Value) -> Option<crate::usage::Usage> {
 
 /// Banked resets from the usage endpoint's `cedar_ember` block, the ones that can be spent now first, and how
 /// many can be. Each grant holds one or more resets. A block it cannot read gives none.
+///
+/// Reference: Management Center `parseGrant`, `parsePercentUsed`, and `anthropicResetGrantBlocker` at 64b4f5ae+.
 pub fn reset_grants(
     block: &Value,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Option<(Vec<crate::usage::BankedReset>, usize)> {
+    use crate::usage::{BankedReset, ResetKind};
     let time = |value: &Value| match value {
         Value::Null => Some(None),
         value => value.as_str().and_then(reset_time).map(Some),
+    };
+    let flag = |value: &Value| match value {
+        Value::Null => Some(false),
+        value => value.as_bool(),
     };
     let eligible = block["eligible"].as_bool()?;
     let at_limit = block["at_limit"].as_bool().unwrap_or(false);
@@ -86,27 +93,48 @@ pub fn reset_grants(
         let id = grant["id"].as_str()?;
         let left = grant["resets_left"].as_u64()?.min(100);
         let (starts, ends) = (time(&grant["starts_at"])?, time(&grant["ends_at"])?);
+        let gives_back_weekly = flag(&grant["gives_back_weekly"])?;
         if grant["paused"] == true || left == 0 || ends.is_some_and(|ends| ends <= now) {
             continue;
         }
+        // Any window name counts, and one bad value makes the usage unknown, not zero, so a refill is not
+        // mistaken for a wasted one.
+        let percents = grant["percent_used"]
+            .as_object()
+            .and_then(|map| {
+                map.values()
+                    .map(|value| value.as_f64().filter(|p| (0.0..=100.0).contains(p)))
+                    .collect::<Option<Vec<_>>>()
+            })
+            .unwrap_or_default();
+        let no_usage = gives_back_weekly && !percents.is_empty() && percents.iter().all(|percent| *percent == 0.0);
+        let kind = match (gives_back_weekly, grant["type"].as_str()) {
+            (true, _) => ResetKind::ModelWeekly,
+            (false, Some("weekly")) => ResetKind::Weekly,
+            (false, Some("session")) => ResetKind::Session,
+            (false, Some("full")) => ResetKind::Full,
+            _ => ResetKind::Any,
+        };
         // A grant that does not say it can be spent now is not spent.
         let usable = eligible
             && !cooling
             && grant["usable_now"] == true
             && starts.is_none_or(|starts| starts <= now)
-            && (at_limit || grant["use_requires_limit"] == false);
-        grants.push((usable, next == Some(id), id, ends, left));
+            && (at_limit || grant["use_requires_limit"] == false)
+            && !no_usage;
+        grants.push((BankedReset { id: id.to_string(), expires_at: ends, kind, usable }, next == Some(id), left));
     }
     let expiry =
         |ends: &Option<chrono::DateTime<chrono::Utc>>| ends.unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC);
-    grants.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(expiry(&a.3).cmp(&expiry(&b.3))).then(a.2.cmp(b.2)));
-    let usable = grants.iter().filter(|grant| grant.0).map(|grant| grant.4 as usize).sum();
-    let resets = grants
-        .iter()
-        .flat_map(|(_, _, id, ends, left)| {
-            std::iter::repeat_n(crate::usage::BankedReset { id: id.to_string(), expires_at: *ends }, *left as usize)
-        })
-        .collect();
+    grants.sort_by(|a, b| {
+        b.0.usable
+            .cmp(&a.0.usable)
+            .then(b.1.cmp(&a.1))
+            .then(expiry(&a.0.expires_at).cmp(&expiry(&b.0.expires_at)))
+            .then(a.0.id.cmp(&b.0.id))
+    });
+    let usable = grants.iter().filter(|grant| grant.0.usable).map(|grant| grant.2 as usize).sum();
+    let resets = grants.into_iter().flat_map(|(reset, _, left)| std::iter::repeat_n(reset, left as usize)).collect();
     Some((resets, usable))
 }
 
@@ -162,5 +190,42 @@ mod tests {
         // An unreadable block gives no resets rather than a guess.
         assert!(reset_grants(&json!({"grants":[]}), now).is_none());
         assert!(reset_grants(&json!({"eligible":true,"grants":[{"id":"x","resets_left":"1"}]}), now).is_none());
+    }
+
+    #[test]
+    fn a_model_weekly_grant_is_unusable_only_when_its_known_usage_is_zero() {
+        use crate::usage::ResetKind;
+        let now = chrono::Utc::now();
+        let grant = |id: &str, extra: Value| {
+            let mut grant =
+                json!({"id":id,"resets_total":1,"resets_left":1,"usable_now":true,"use_requires_limit":false});
+            grant.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            grant
+        };
+        let block = json!({"eligible":true,"at_limit":true,"next_grant_id":"empty","grants":[
+            grant("empty", json!({"gives_back_weekly":true,"percent_used":{"seven_day_fable":0,"other":0}})),
+            grant("unknown", json!({"gives_back_weekly":true,"percent_used":{"seven_day_fable":0,"other":"x"}})),
+            grant("none", json!({"gives_back_weekly":true})),
+            grant("week", json!({"type":"weekly"})),
+        ]});
+        let (resets, usable) = reset_grants(&block, now).unwrap();
+        // Usage that reads zero everywhere makes the grant unusable. One bad value, or none, means the usage is
+        // unknown, so the grant stays usable. Every one of them stays listed.
+        let seen = resets.iter().map(|reset| (reset.id.as_str(), reset.kind, reset.usable)).collect::<Vec<_>>();
+        assert_eq!(
+            seen,
+            [
+                ("none", ResetKind::ModelWeekly, true),
+                ("unknown", ResetKind::ModelWeekly, true),
+                ("week", ResetKind::Weekly, true),
+                ("empty", ResetKind::ModelWeekly, false),
+            ]
+        );
+        assert_eq!(usable, 3);
+        // A grant that gives back a weekly limit must say so with a real boolean.
+        assert!(
+            reset_grants(&json!({"eligible":true,"grants":[grant("x", json!({"gives_back_weekly":"yes"}))]}), now)
+                .is_none()
+        );
     }
 }

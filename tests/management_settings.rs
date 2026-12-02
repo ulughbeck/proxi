@@ -19,7 +19,7 @@ async fn server(
     Config::create_default(&config_path).unwrap();
     let text = std::fs::read_to_string(&config_path)
         .unwrap()
-        .replace("dashboard-password = \"\"", "dashboard-password = \"test-dashboard-password\"");
+        .replace("password = \"\"", "password = \"test-dashboard-password\"");
     std::fs::write(&config_path, text).unwrap();
     if !config_suffix.is_empty() {
         use std::io::Write;
@@ -133,8 +133,7 @@ async fn quota_history_requires_admin_and_only_counts_enabled_subscriptions() {
 async fn config_writes_preserve_client_keys_reject_stale_and_invalid_updates() {
     let home = tempfile::tempdir().unwrap();
     let config_path = home.path().join("config.toml");
-    let (address, gateway, stop, task) =
-        server(home.path(), false, "\n[clients.keys]\nwork = \"do-not-return-this\"\n").await;
+    let (address, gateway, stop, task) = server(home.path(), false, "\n[keys]\nwork = \"do-not-return-this\"\n").await;
     let client = proxi::gateway::http_client().unwrap();
     let token = token(&client, address).await;
 
@@ -145,21 +144,16 @@ async fn config_writes_preserve_client_keys_reject_stale_and_invalid_updates() {
     assert!(!loaded_text.contains("do-not-return-this"));
     assert!(!loaded_text.contains("test-dashboard-password"));
     let loaded: Value = serde_json::from_str(&loaded_text).unwrap();
-    assert!(loaded["clients"].get("codex_version").is_none());
-    assert!(loaded["clients"].get("claude_code_version").is_none());
-    let versions = Config::load(&config_path).unwrap().clients;
-    let before_versions = std::fs::read(&config_path).unwrap();
-    for field in ["codex_version", "claude_code_version"] {
-        let mut invalid = loaded.clone();
-        invalid["clients"][field] = json!("99.1.2");
-        let response =
-            admin(client.put(format!("http://{address}/admin/config")), &token).json(&invalid).send().await.unwrap();
-        assert_eq!(response.status(), 400);
-        assert_eq!(std::fs::read(&config_path).unwrap(), before_versions);
-    }
+    let before_invalid = std::fs::read(&config_path).unwrap();
+    let mut invalid = loaded.clone();
+    invalid["unknown"] = json!("value");
+    let response =
+        admin(client.put(format!("http://{address}/admin/config")), &token).json(&invalid).send().await.unwrap();
+    assert_eq!(response.status(), 400);
+    assert_eq!(std::fs::read(&config_path).unwrap(), before_invalid);
     let revision = loaded["revision"].as_str().unwrap().to_owned();
     let mut update = loaded;
-    update["clients"]["keys"] = json!([{"name":"work", "key":" "}]);
+    update["keys"] = json!([{"name":"work", "key":" "}]);
     update["observability"]["capture_content"] = json!(true);
     let saved = admin(client.put(format!("http://{address}/admin/config")), &token).json(&update).send().await.unwrap();
     assert_eq!(saved.status(), 200);
@@ -170,9 +164,8 @@ async fn config_writes_preserve_client_keys_reject_stale_and_invalid_updates() {
     assert_eq!(saved["restart_required"], json!(["observability"]));
     let stored = std::fs::read_to_string(&config_path).unwrap();
     assert!(stored.contains("do-not-return-this"));
-    assert!(stored.contains("dashboard-password = \"test-dashboard-password\""));
-    assert_eq!(gateway.config().clients.codex_version, versions.codex_version);
-    assert_eq!(gateway.config().clients.claude_code_version, versions.claude_code_version);
+    assert!(stored.contains("password = \"test-dashboard-password\""));
+    assert_eq!(gateway.config().keys.len(), 1);
     assert!(gateway.config().observability.capture_content);
 
     let before_stale = std::fs::read(&config_path).unwrap();
@@ -212,15 +205,23 @@ async fn quota_writes_update_live_settings_and_refuse_unknown_accounts() {
     assert_eq!(quota["accounts"].as_array().unwrap().len(), 1);
     assert_eq!(quota["accounts"][0]["id"], "test-account");
     assert!(quota["accounts"][0]["usage"].is_null());
+    assert_eq!(quota["banked_resets"]["when_usage_exhausted"], true);
+    assert_eq!(quota["banked_resets"]["when_reset_expiring"], true);
     quota["routing"]["strategy"] = json!("balanced");
+    quota["banked_resets"]["when_usage_exhausted"] = json!(false);
+    quota["banked_resets"]["when_reset_expiring"] = json!(true);
     quota["accounts"][0]["weight"] = json!(3.0);
     quota["accounts"][0]["order"] = json!(1);
     let saved = admin(client.put(format!("http://{address}/admin/quota")), &token).json(&quota).send().await.unwrap();
     assert_eq!(saved.status(), 200);
     let saved: Value = saved.json().await.unwrap();
     assert_eq!(saved["routing"]["strategy"], "balanced");
+    assert_eq!(saved["banked_resets"]["when_usage_exhausted"], false);
+    assert_eq!(saved["banked_resets"]["when_reset_expiring"], true);
     assert_eq!(saved["accounts"][0]["weight"], 3.0);
     assert_eq!(gateway.config().routing.strategy, proxi::config::Strategy::Balanced);
+    assert!(!gateway.config().banked_resets.when_usage_exhausted);
+    assert!(gateway.config().banked_resets.when_reset_expiring);
     assert_eq!(gateway.config().account("test-account").weight, 3.0);
 
     let mut unknown = saved;
@@ -301,7 +302,7 @@ async fn switching_an_account_changes_the_next_request_without_a_restart() {
     let upstream = common::start(vec![("sk-a", common::chatgpt()), ("sk-b", common::chatgpt())]).await;
     let home = tempfile::tempdir().unwrap();
     let path = home.path().join("config.toml");
-    std::fs::write(&path, "dashboard-password = 'test-dashboard-password'\n[routing]\nstrategy = 'fill-first'\n")
+    std::fs::write(&path, "[dashboard]\npassword = 'test-dashboard-password'\n[routing]\nstrategy = 'fill-first'\n")
         .unwrap();
     let store = Store::new(home.path().join("accounts"));
     for id in ["a", "b"] {

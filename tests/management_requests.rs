@@ -29,7 +29,7 @@ impl Fixture {
         let config_path = dir.path().join("config.toml");
         Config::create_default(&config_path).unwrap();
         let mut config = Config::load(&config_path).unwrap();
-        config.dashboard_password = Some(proxi::auth::Secret::new("test-dashboard-password"));
+        config.dashboard.password = Some(proxi::auth::Secret::new("test-dashboard-password"));
         config.observability.capture_content = true;
         let logs = logs.then(|| LogStore::open(&dir.path().join("logs.sqlite"), &config.observability).unwrap());
         let gateway = Gateway::load(
@@ -151,10 +151,12 @@ async fn completed_mock_upstream_request_maps_the_compact_summary_fields() {
     ];
     let upstream = common::start(vec![("ready", common::reply(move |_, _| common::sse(&response_events)))]).await;
     let dir = tempfile::tempdir().unwrap();
-    let mut config =
-        Config { dashboard_password: Some(proxi::auth::Secret::new("test-dashboard-password")), ..Default::default() };
+    let mut config = Config {
+        dashboard: proxi::config::Dashboard { password: Some(proxi::auth::Secret::new("test-dashboard-password")) },
+        ..Default::default()
+    };
     config.observability.capture_content = true;
-    config.clients.keys.insert("laptop".into(), proxi::auth::Secret::new("laptop-secret"));
+    config.keys.insert("laptop".into(), proxi::auth::Secret::new("laptop-secret"));
     let logs = LogStore::open(&dir.path().join("logs.sqlite"), &config.observability).unwrap();
     logs.set_prices(proxi::pricing::catalog(
         &json!({"openai":{"models":{"gpt-5.4":{"cost":{"input":2.5,"output":15,"cache_read":0.25}}}}}),

@@ -19,14 +19,12 @@ mod usage;
 
 pub use siwc::OpenAiSiwc;
 
-/// The Codex version proxi presents as, unless `clients.codex-version` sets another. ChatGPT lists only the models
-/// this version may use.
-pub const CODEX_VERSION: &str = "0.163.0";
+/// The Codex version proxi presents as. ChatGPT lists only the models this version may use. Reference: CLIProxyAPI a5e8f69, where gpt-6.2 needs 0.166.0.
+pub const CODEX_VERSION: &str = "0.169.0";
 
 pub struct OpenAiOAuth {
     base_url: String,
     token_url: String,
-    version: String,
 }
 
 impl Default for OpenAiOAuth {
@@ -38,22 +36,11 @@ impl Default for OpenAiOAuth {
 impl OpenAiOAuth {
     /// Explicit endpoint injection supports local contract tests.
     pub fn with_endpoints(base_url: impl Into<String>, token_url: impl Into<String>) -> Self {
-        Self {
-            base_url: base_url.into().trim_end_matches('/').to_string(),
-            token_url: token_url.into(),
-            version: CODEX_VERSION.into(),
-        }
-    }
-
-    /// Presents as this Codex version in the user agent and the model-list request.
-    pub fn with_version(mut self, version: impl Into<String>) -> Self {
-        self.version = version.into();
-        self
+        Self { base_url: base_url.into().trim_end_matches('/').to_string(), token_url: token_url.into() }
     }
 
     fn user_agent(&self) -> String {
-        let version = &self.version;
-        format!("codex-tui/{version} (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; {version})")
+        format!("codex-tui/{CODEX_VERSION} (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; {CODEX_VERSION})")
     }
 
     /// A ChatGPT backend request with the Codex client's identity.
@@ -103,6 +90,33 @@ fn requests_reasoning(body: &Value, model: &str) -> bool {
             .into_iter()
             .flatten()
             .any(|item| item["type"] == "configuration_update" && set(&item["reasoning"]["effort"]))
+}
+
+/// Fits each reasoning effort a native request carries to the levels its model has, which a model-name suffix
+/// already gets. The top-level effort and every `configuration_update` item are checked on their own, so an update
+/// keeps its place in the timeline. A model no list describes, or an effort that is no level name, passes unchanged.
+/// Reference: CLIProxyAPI f03f4cd8, normalizeNativeResponsesEffortDoc.
+fn clamp_efforts(body: &mut Value, model: &str) {
+    let fit = |effort: &mut Value| {
+        let fitted = effort
+            .as_str()
+            .and_then(crate::thinking::Thinking::from_effort)
+            .and_then(|thinking| crate::thinking::resolve(Upstream::Responses, thinking, model))
+            .and_then(crate::thinking::Thinking::effort);
+        if let Some(fitted) = fitted.filter(|fitted| effort.as_str() != Some(fitted)) {
+            *effort = fitted.into();
+        }
+    };
+    if let Some(effort) = body.get_mut("reasoning").and_then(|reasoning| reasoning.get_mut("effort")) {
+        fit(effort);
+    }
+    for item in body["input"].as_array_mut().into_iter().flatten() {
+        if item["type"] == "configuration_update"
+            && let Some(effort) = item.get_mut("reasoning").and_then(|reasoning| reasoning.get_mut("effort"))
+        {
+            fit(effort);
+        }
+    }
 }
 
 /// Adds Codex's image tool for paid plans. Responses Lite and a Lite model with a reasoning effort get none, because
@@ -236,6 +250,9 @@ impl Provider for OpenAiOAuth {
     fn quota_source(&self) -> Option<crate::usage::QuotaSource> {
         Some(crate::usage::QuotaSource::Codex)
     }
+    fn client_version(&self) -> Option<String> {
+        Some(CODEX_VERSION.into())
+    }
     fn label(&self) -> &'static str {
         "OpenAI (ChatGPT Plus/Pro)"
     }
@@ -276,6 +293,7 @@ impl Provider for OpenAiOAuth {
         crate::compaction::expand_own(&mut body)?;
         if matches!(request.operation, Operation::Generate | Operation::WebSocket | Operation::Compact) {
             backend_compatible(&mut body);
+            clamp_efforts(&mut body, request.model);
             if let Some(items) = body["input"].as_array_mut() {
                 crate::formats::responses::sanitize_orphan_outputs(items);
             }
@@ -432,7 +450,7 @@ impl Provider for OpenAiOAuth {
         Box::pin(async move {
             let request = self
                 .backend(client, wreq::Method::GET, format!("{}/models", self.base_url), credentials)
-                .query(&[("client_version", self.version.as_str())]);
+                .query(&[("client_version", CODEX_VERSION)]);
             let value = super::json(request.send().await.map_err(Error::Transport)?).await?;
             let models = value["models"].as_array().ok_or_else(|| Error::Upstream {
                 status: 502,
@@ -464,22 +482,36 @@ impl Provider for OpenAiOAuth {
     }
 
     /// The usage Codex shows in its status, and the account's banked resets. Reference: CLIProxyAPI
-    /// codex_quota.go; the endpoints are undocumented.
+    /// codex_quota.go; the endpoints are undocumented. A reset's ID and expiry never change, so the list in `known`
+    /// is kept while the usage reading still counts as many resets, and listed again once a reset is granted,
+    /// spent, or lapses.
     fn read_usage<'a>(
         &'a self,
         client: &'a wreq::Client,
         credentials: &'a Credentials,
+        known: Option<&'a crate::usage::Usage>,
     ) -> BoxFuture<'a, Result<Option<crate::usage::Usage>>> {
         Box::pin(async move {
             let request = self.backend(client, wreq::Method::GET, self.wham("usage"), credentials);
             let value = super::json(request.send().await.map_err(Error::Transport)?).await?;
             let mut usage = usage::from_usage(&value);
             let mut credits_report = None;
-            if value["rate_limit_reset_credits"]["available_count"].as_u64().unwrap_or(0) > 0 {
+            let banked = value["rate_limit_reset_credits"]["available_count"].as_u64().unwrap_or(0);
+            let known = known.filter(|known| {
+                banked > 0
+                    && known.resets_read.is_some()
+                    && u64::try_from(known.resets.len()).is_ok_and(|count| count == banked)
+            });
+            if let Some(known) = known {
+                usage.resets = known.resets.clone();
+                usage.resets_read = known.resets_read;
+                credits_report = known.report.as_ref().and_then(|report| report.credits.clone());
+            } else if banked > 0 {
                 let request =
                     self.backend(client, wreq::Method::GET, self.wham("rate-limit-reset-credits"), credentials);
                 let credits = super::json(request.send().await.map_err(Error::Transport)?).await?;
                 usage.resets = usage::resets(&credits);
+                usage.resets_read = Some(chrono::Utc::now());
                 credits_report = Some(credits);
             }
             usage.report = Some(crate::usage::QuotaReport { usage: value, credits: credits_report });
@@ -493,12 +525,19 @@ impl Provider for OpenAiOAuth {
         &'a self,
         client: &'a wreq::Client,
         credentials: &'a Credentials,
-        _id: &'a str,
+        id: &'a str,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
+            // Derive a deterministic UUID from the credit ID so multiple proxi hosts racing on the same expiring
+            // reset stay idempotent instead of consuming a second credit.
+            let request_id = if id.is_empty() {
+                uuid::Uuid::new_v4()
+            } else {
+                uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, format!("proxi:codex-reset:{id}").as_bytes())
+            };
             let request = self
                 .backend(client, wreq::Method::POST, self.wham("rate-limit-reset-credits/consume"), credentials)
-                .json(&json!({"redeem_request_id": uuid::Uuid::new_v4().to_string()}));
+                .json(&json!({"redeem_request_id": request_id.to_string()}));
             let value = super::json(request.send().await.map_err(Error::Transport)?).await?;
             match value["code"].as_str() {
                 Some("reset" | "already_redeemed") => Ok(()),
@@ -574,13 +613,18 @@ impl Provider for OpenAiOAuth {
 
     fn refresh<'a>(
         &'a self,
-        client: &'a wreq::Client,
+        _client: &'a wreq::Client,
         credentials: &'a Credentials,
         _force: bool,
     ) -> BoxFuture<'a, Result<Credentials>> {
         Box::pin(async move {
             parse_tokens(
-                &oauth::refresh_token(client, &self.oauth().expect("subscription OAuth config"), credentials).await?,
+                &oauth::refresh_token(
+                    self.http_profile(),
+                    &self.oauth().expect("subscription OAuth config"),
+                    credentials,
+                )
+                .await?,
                 Some(credentials),
             )
         })
@@ -795,15 +839,19 @@ fn classify(status: u16, headers: &HeaderMap, body: &Value) -> super::Failure {
         // is still found by the gateway's periodic check of long cooldowns.
         return super::Failure::account(429, Some(reset.unwrap_or(std::time::Duration::from_secs(30 * 60))));
     }
-    if error["code"] == "insufficient_quota" {
-        // An API key without credit stays unusable until billing changes.
+    let code = error["code"].as_str().unwrap_or_default().trim();
+    let kind = error["type"].as_str().unwrap_or_default().trim();
+    if code.eq_ignore_ascii_case("insufficient_quota")
+        || code.eq_ignore_ascii_case("credit_balance_exhausted")
+        || kind.eq_ignore_ascii_case("insufficient_quota")
+    {
+        // An API key without credit stays unusable until billing changes. Reference: CLIProxyAPI b2e33162.
         return super::Failure::account(429, Some(std::time::Duration::from_secs(3600)));
     }
     let message = super::error_message(body).unwrap_or_default().to_ascii_lowercase();
     // Transient capacity cools only the model, for the time the upstream names. It is not an exhausted quota.
     // Reference: CLIProxyAPI 9a35fa12, isCodexTransientCapacityError. The message alone counts only when no code
     // names another cause, so a plain `rate_limit_exceeded` is never read as capacity.
-    let code = error["code"].as_str().unwrap_or_default();
     if matches!(code, "turn_rate_limit_exceeded" | "model_at_capacity" | "model_is_at_capacity")
         || message.contains("model is at capacity")
         || code.is_empty() && at_capacity(error, &message)
@@ -898,6 +946,7 @@ impl Provider for OpenAiApi {
             _ => return Err(Error::InvalidRequest("this operation is not supported with an OpenAI API key".into())),
         };
         crate::compaction::expand_own(&mut body)?;
+        clamp_efforts(&mut body, request.model);
         let object = body.as_object_mut().expect("validated body");
         if request.operation == Operation::Compact {
             object.remove("stream");

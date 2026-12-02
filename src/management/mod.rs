@@ -216,7 +216,7 @@ async fn authorize(State(gateway): State<Arc<Gateway>>, request: Request<Body>, 
         let path = request.uri().path();
         let is_login = path == "/admin/session" && request.method() == Method::POST;
         if !is_login {
-            let configured_password = gateway.config().dashboard_password.clone();
+            let configured_password = gateway.config().dashboard.password.clone();
             // The settings read an empty password as none.
             password_configured = configured_password.is_some();
             let password_digest =
@@ -283,11 +283,11 @@ async fn login(
         Ok(Json(input)) => input.password,
         Err(_) => return ApiError(StatusCode::BAD_REQUEST, "Invalid sign-in request".into()).into_response(),
     };
-    let configured = gateway.config().dashboard_password.clone();
+    let configured = gateway.config().dashboard.password.clone();
     let Some(configured) = configured else {
         return ApiError(
             StatusCode::SERVICE_UNAVAILABLE,
-            "Set dashboard-password in config.toml to enable dashboard sign-in.".into(),
+            "Set password under [dashboard] in config.toml to enable dashboard sign-in.".into(),
         )
         .into_response();
     };
@@ -380,7 +380,7 @@ async fn doctor(
         }
     };
     let config = gateway.config();
-    let key = config.clients.keys.values().next().map(|key| key.expose());
+    let key = config.keys.values().next().map(|key| key.expose());
     Ok(Json(
         crate::diagnostics::check_all(gateway.registry(), gateway.store(), &gateway.accounts(), address, key).await?,
     ))

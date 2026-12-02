@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
+use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use futures_util::{Stream, StreamExt};
 use serde_json::{Value, json};
@@ -39,16 +40,18 @@ pub(super) struct Refusal {
     pub(super) message: String,
     /// The error event, shaped as an error response body, for the provider's classification.
     pub(super) body: Value,
+    /// The headers the event carries for the response it stands for, such as the time to wait.
+    pub(super) headers: Box<HeaderMap>,
 }
 
 impl Refusal {
     fn disconnected(message: &str) -> Self {
-        Self { status: 502, message: message.into(), body: Value::Null }
+        Self { status: 502, message: message.into(), body: Value::Null, headers: Box::default() }
     }
 
     pub(super) fn stalled() -> Self {
         let message = format!("upstream sent nothing for {} seconds after accepting the request", STALL_WAIT.as_secs());
-        Self { status: 504, message, body: Value::Null }
+        Self { status: 504, message, body: Value::Null, headers: Box::default() }
     }
 }
 
@@ -65,6 +68,38 @@ pub(crate) fn event_error(data: &str) -> Value {
     } else {
         Value::Null
     }
+}
+
+/// The headers an error event carries, as an HTTP error would have them. Codex nests them with the error as well as
+/// at the top, as in `{"type":"error","error":{"headers":{"retry-after":"326"}}}`. The outermost value of a name
+/// wins, even when it is blank. Reference: CLIProxyAPI deacbf21 parseCodexWebsocketErrorHeaders.
+pub(crate) fn event_headers(value: &Value) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    let mut seen = std::collections::HashSet::new();
+    let places = [
+        &value["headers"],
+        &value["body"]["headers"],
+        &value["error"]["headers"],
+        &value["body"]["error"]["headers"],
+        &value["response"]["error"]["headers"],
+    ];
+    for (name, header) in places.into_iter().filter_map(Value::as_object).flatten() {
+        let Ok(name) = axum::http::HeaderName::try_from(name.trim()) else { continue };
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        let text = match header {
+            Value::String(text) => text.trim().to_string(),
+            Value::Number(_) | Value::Bool(_) => header.to_string(),
+            _ => continue,
+        };
+        if let Ok(text) = axum::http::HeaderValue::try_from(text.as_str())
+            && !text.is_empty()
+        {
+            headers.insert(name, text);
+        }
+    }
+    headers
 }
 
 /// Why an upstream stream ended before its final event.
@@ -135,8 +170,10 @@ impl Reader {
             Ok(chunk) => Ok(chunk),
             Err(_) => {
                 self.done = true;
+                let refusal = Refusal::stalled();
+                self.note(&refusal.message);
                 self.finish(Outcome::TransportError);
-                Err(Refusal::stalled())
+                Err(refusal)
             }
         }
     }
@@ -233,12 +270,18 @@ impl Reader {
             }
         }
         let error = events.iter().find_map(|event| match event {
-            Event::Error { status, message } => {
-                Some(Refusal { status: *status, message: message.clone(), body: event_error(&raw.data) })
-            }
+            Event::Error { status, message } => Some(Refusal {
+                status: *status,
+                message: message.clone(),
+                body: event_error(&raw.data),
+                headers: Box::new(event_headers(&serde_json::from_str(&raw.data).unwrap_or_default())),
+            }),
             _ => None,
         });
         self.errored |= error.is_some();
+        if let Some(refusal) = &error {
+            self.note(&refusal.message);
+        }
         if !self.committed {
             if let Some(refusal) = error {
                 self.done = true;
@@ -279,11 +322,24 @@ impl Reader {
         events
     }
 
+    /// The refusal for a break before the commit. A stream that closed after only empty events carries the parser's
+    /// error body, so the provider can tell an empty answer from a dropped connection.
+    fn refusal(&self, cause: &Break) -> Refusal {
+        let mut refusal = Refusal::disconnected(&cause.message());
+        if matches!(cause, Break::Unterminated)
+            && let Some(body) = self.parser.empty_eof()
+        {
+            refusal.body = body;
+        }
+        refusal
+    }
+
     fn broken(&mut self, cause: Break) -> Option<Step> {
         if self.done {
             return None;
         }
         self.done = true;
+        self.note(&cause.message());
         if let Some(attempt) = &self.attempt {
             attempt.terminal(Outcome::UpstreamError);
         }
@@ -295,6 +351,13 @@ impl Reader {
             attempt.finish(outcome);
         }
     }
+
+    /// Records why the attempt fails, for the log.
+    fn note(&self, message: &str) {
+        if let Some(attempt) = &self.attempt {
+            attempt.error(message);
+        }
+    }
 }
 
 /// Where a stream reports an upstream error that arrives after the commit.
@@ -303,6 +366,8 @@ pub(super) struct Health {
     pub(super) account: Arc<Account>,
     pub(super) model: String,
     pub(super) alone: bool,
+    /// The account's login when the request began.
+    pub(super) login: u64,
 }
 
 /// An upstream stream relayed to a streaming client, rendered in the client's format unless it is native.
@@ -387,7 +452,7 @@ impl StreamState {
             match step {
                 Step::Event { raw, events, end, error } => self.relay(raw, &events, end.is_some(), error),
                 Step::Refused(refusal) => self.refused = Some(refusal),
-                Step::Broken(cause) => self.fail(&cause.message()),
+                Step::Broken(cause) => self.fail(&cause.message(), self.reader.refusal(&cause)),
             }
         }
     }
@@ -397,7 +462,7 @@ impl StreamState {
         if let Some(refusal) = error
             && let Some(health) = self.health.take()
         {
-            health.gateway.failed_late(&health.account, &health.model, refusal, health.alone);
+            health.gateway.failed_late(&health.account, health.login, &health.model, refusal, health.alone);
         }
         if let Some(renderer) = &mut self.renderer {
             let mut frames = Vec::new();
@@ -413,7 +478,8 @@ impl StreamState {
                 }
                 self.pending.push_back(Bytes::from(frame.to_sse()));
             }
-        } else if !self.private(&raw) {
+        } else if !raw.data.is_empty() && !self.private(&raw) {
+            // An empty event marks a stream that ended at EOF, which has no final event of its own to relay.
             if let Some(capture) = &self.capture {
                 capture.event(&raw.data);
             }
@@ -423,15 +489,20 @@ impl StreamState {
 
     /// Ends the stream with an error. Before the commit, this is a refusal that another account can take. After it,
     /// routing is left as it is: unlike an error event, a dropped stream says little about the account.
-    fn fail(&mut self, message: &str) {
+    fn fail(&mut self, message: &str, refusal: Refusal) {
         if !self.reader.committed {
-            self.refused = Some(Refusal::disconnected(message));
+            self.refused = Some(refusal);
             return;
         }
-        self.pending.push_back(Bytes::from(crate::sse::frame(
-            Some("error"),
-            &formats::error_body(self.source, 502, message).to_string(),
-        )));
+        let body = formats::error_body(self.source, 502, message).to_string();
+        let frame = if self.source == Format::Gemini {
+            // google.golang.org/genai decodes a raw Google RPC error JSON frame rather than SSE `event: error`.
+            // Reference: CLIProxyAPI 249ea68d.
+            format!("{body}\n\n")
+        } else {
+            crate::sse::frame(Some("error"), &body)
+        };
+        self.pending.push_back(Bytes::from(frame));
     }
 
     /// Holds harmless events until the first one that is not, a terminal or error event, or a bound. Returns an
@@ -466,10 +537,11 @@ impl StreamState {
             if self.reader.done {
                 return None;
             }
-            match tokio::time::timeout(Duration::from_secs(15), self.reader.upstream.next()).await {
-                Err(_) => return Some(Bytes::from_static(b": keepalive\n\n")),
-                Ok(chunk) => self.receive(chunk),
-            }
+            // No keepalives while the upstream is quiet: clients already wait out the same silences from the vendor,
+            // and strict parsers such as the Go genai SDK reject SSE comments. Reference: CLIProxyAPI
+            // defaultStreamingKeepAliveSeconds = 0 in sdk/api/handlers/handlers.go.
+            let chunk = self.reader.upstream.next().await;
+            self.receive(chunk);
         }
     }
 
@@ -549,7 +621,7 @@ pub(super) async fn collect(
                 Step::Refused(refusal) => return Ok(Collected::Refused(refusal)),
                 // As for a stream, any break before the commit leaves the request to another account.
                 Step::Broken(cause) if !reader.committed => {
-                    return Ok(Collected::Refused(Refusal::disconnected(&cause.message())));
+                    return Ok(Collected::Refused(reader.refusal(&cause)));
                 }
                 Step::Broken(cause) => {
                     let message = cause.message();

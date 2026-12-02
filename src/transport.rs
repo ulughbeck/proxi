@@ -14,12 +14,17 @@ pub enum Profile {
     Standard,
     Chrome,
     Node,
+    /// Standard TLS over HTTP/1.1, as Antigravity speaks to Cloud Code. Its native client sends no ALPN at all,
+    /// which wreq cannot leave out, so this still advertises `http/1.1`. Reference: CLIProxyAPI
+    /// cloneTransportWithHTTP11 and d0c90bb5.
+    Http1,
 }
 
 pub struct Clients {
     standard: Client,
     chrome: Client,
     node: Client,
+    http1: Client,
 }
 
 impl Clients {
@@ -28,6 +33,7 @@ impl Clients {
             standard: client(Profile::Standard)?,
             chrome: client(Profile::Chrome)?,
             node: client(Profile::Node)?,
+            http1: client(Profile::Http1)?,
         })
     }
 
@@ -36,21 +42,31 @@ impl Clients {
             Profile::Standard => &self.standard,
             Profile::Chrome => &self.chrome,
             Profile::Node => &self.node,
+            Profile::Http1 => &self.http1,
         }
     }
 }
 
 pub fn client(profile: Profile) -> Result<Client> {
-    let builder = Client::builder()
+    build(profile, Client::builder().pool_idle_timeout(Duration::from_secs(90)))
+}
+
+/// A client that keeps no idle connection, so each request opens its own.
+pub fn unpooled(profile: Profile) -> Result<Client> {
+    build(profile, Client::builder().pool_max_idle_per_host(0))
+}
+
+fn build(profile: Profile, builder: wreq::ClientBuilder) -> Result<Client> {
+    let builder = builder
         .redirect(wreq::redirect::Policy::none())
         .http2_max_retry_count(0)
         .connect_timeout(Duration::from_secs(20))
         // A stream silent this long has stalled, as on a dead HTTP/2 connection. Codex uses the same limit.
         .read_timeout(Duration::from_secs(300))
-        .pool_idle_timeout(Duration::from_secs(90))
         .tcp_keepalive(Duration::from_secs(30));
     let builder = match profile {
         Profile::Standard => builder,
+        Profile::Http1 => builder.http1_only(),
         Profile::Chrome => builder.emulation(EmulationProvider::builder().tls_config(
             TlsConfig::builder()
                 .min_tls_version(TlsVersion::TLS_1_2)

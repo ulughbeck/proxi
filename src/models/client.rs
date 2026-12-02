@@ -78,9 +78,10 @@ fn codex_model(model: &Value, template: Option<&Value>) -> Value {
             .as_array()
             .map_or_else(|| vec!["low", "medium", "high"], |levels| levels.iter().filter_map(Value::as_str).collect()),
     };
+    // Reference: CLIProxyAPI c39b20d4 forces supported_in_api=true and visibility=list on fallback entries.
     let fields = json!({
         "slug": id, "display_name": text("display_name"), "description": text("description"),
-        "visibility": "list", "prefer_websockets": false, "service_tiers": [],
+        "visibility": "list", "supported_in_api": true, "prefer_websockets": false, "service_tiers": [],
         // These describe Codex's own tools and upgrades, which another vendor's model does not have.
         "apply_patch_tool_type": null, "tool_mode": "direct", "use_responses_lite": false,
         // Reference: CLIProxyAPI a1eeb60e. Only Codex's own models take original-detail images.
@@ -132,6 +133,35 @@ fn anthropic_model(model: Value, id: Option<String>) -> Value {
         .unwrap_or_default()
         .into();
     model
+}
+
+/// The Gemini models in the Gemini API's list shape. The Gemini route serves no other vendor's models, so they are
+/// left out.
+pub(crate) fn gemini_list(models: Vec<Value>) -> Value {
+    json!({"models": models.iter().filter_map(gemini_model).collect::<Vec<_>>()})
+}
+
+/// One Gemini model's entry, by the ID in its `models/` name.
+pub(crate) fn gemini_detail(models: Vec<Value>, id: &str) -> Option<Value> {
+    models.iter().filter(|model| model["id"] == id).find_map(gemini_model)
+}
+
+fn gemini_model(model: &Value) -> Option<Value> {
+    let id = model["id"].as_str().filter(|id| id.starts_with("gemini-"))?;
+    let mut entry = json!({
+        "name": format!("models/{id}"), "baseModelId": id,
+        "displayName": model["display_name"].as_str().unwrap_or(id),
+        "supportedGenerationMethods": ["generateContent", "streamGenerateContent"],
+    });
+    for (field, limit) in [("inputTokenLimit", "context_length"), ("outputTokenLimit", "max_completion_tokens")] {
+        if let Some(tokens) = model[limit].as_u64() {
+            entry[field] = tokens.into();
+        }
+    }
+    if !model["thinking"].is_null() {
+        entry["thinking"] = (model["thinking"] != false).into();
+    }
+    Some(entry)
 }
 
 fn user_agent_starts_with(headers: &HeaderMap, prefix: &str) -> bool {

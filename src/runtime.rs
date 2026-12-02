@@ -77,20 +77,15 @@ pub struct Server {
 
 impl Server {
     pub async fn start(registry: Registry, store: Store, settings: Settings, listen: SocketAddr) -> Result<Self> {
-        if !listen.ip().is_loopback() && settings.config.clients.keys.is_empty() {
+        if !listen.ip().is_loopback() && settings.config.keys.is_empty() {
             let path = settings.config_path.as_deref().unwrap_or_else(|| std::path::Path::new("config.toml"));
-            bail!("add a key to [clients.keys] in {} before listening outside loopback", path.display());
+            bail!("add a key to [keys] in {} before listening outside loopback", path.display());
         }
         let logs = settings.logs.clone();
         let gateway = tokio::task::spawn_blocking(move || Gateway::load(registry, store, settings)).await??;
         if gateway.account_count() == 0 {
             tracing::warn!("no accounts yet; sign in with `proxi login` and they are used without a restart");
         }
-        for (account, error) in gateway.refresh_stale_models(Duration::from_secs(3600)).await {
-            tracing::warn!(account, "could not read the model list: {error}");
-        }
-        gateway.read_usage(Duration::ZERO).await;
-        gateway.tend_resets().await;
         let listener = tokio::net::TcpListener::bind(listen).await.context("binding proxy listener")?;
         gateway.admin.listening(listener.local_addr()?);
         let mut background = gateway.start_upkeep();

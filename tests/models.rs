@@ -29,6 +29,7 @@ async fn upstream() -> Server {
                     {"id":"text-embedding-3-small","object":"model","created":3,"owned_by":"system"}
                 ],"models":[
                     {"slug":"gpt-5.4","display_name":"GPT-5.4","priority":1,"upstream_marker":true,"context_window":272000,
+                     "supported_in_api":false,"visibility":"list",
                      "supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"},{"effort":"high"},{"effort":"xhigh"}]},
                     {"slug":"gpt-7-preview","display_name":"GPT-7 Preview","priority":2}
                 ]}))
@@ -109,6 +110,7 @@ async fn api_key_model_lists_drive_routing_and_the_model_list() {
     // Built on the ChatGPT entry, so Codex finds every key it requires, with Codex-only features off.
     assert_eq!(claude["tool_mode"], "direct");
     assert_eq!(claude["visibility"], "list");
+    assert_eq!(claude["supported_in_api"], true);
     assert_eq!(claude["use_responses_lite"], false);
     assert_eq!(claude["supports_image_detail_original"], false);
     assert!(claude["base_instructions"].as_str().unwrap().starts_with("You are Codex"));
@@ -168,6 +170,55 @@ async fn subscription_model_lists_are_cached_between_runs_and_follow_the_account
     assert!(file["accounts"]["claude"].is_null());
     assert!(file["models"]["claude-sonnet-4-6"].is_null());
     assert!(!file["models"]["gpt-5.4"].is_null());
+}
+
+#[tokio::test]
+async fn a_list_read_under_another_client_version_is_read_again() {
+    // ChatGPT lists a model only to Codex versions new enough for it, so a new proxi build reads its lists again.
+    let models = Router::new().route(
+        "/models",
+        get(|RawQuery(query): RawQuery| async move {
+            let version = format!("client_version={}", proxi::providers::CODEX_VERSION);
+            let mut models = vec![json!({"slug":"gpt-6-astra","display_name":"GPT-6 Astra"})];
+            if query.is_some_and(|query| query.contains(&version)) {
+                models.push(json!({"slug":"gpt-6.2-astra","display_name":"GPT-6.2 Astra"}));
+            }
+            Json(json!({ "models": models }))
+        }),
+    );
+    let upstream = start_with(vec![], models).await;
+    let auth = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let cache = home.path().join("models.json");
+    let store = Store::new(auth.path());
+    store.insert("openai-oauth", credentials("ready"), Some("chatgpt")).unwrap();
+    let load = || {
+        let settings = Settings { models: Some(cache.clone()), ..Settings::default() };
+        Gateway::load(registry(&upstream.url), store.clone(), settings).unwrap()
+    };
+    let ids = |gateway: &std::sync::Arc<Gateway>| {
+        let gateway = gateway.clone();
+        async move {
+            let models = get_json(&gateway, "/v1/models").await;
+            models["data"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+        }
+    };
+    let hour = std::time::Duration::from_secs(3600);
+
+    // A list cached by an older build, which presented as an older Codex version.
+    let gateway = load();
+    assert!(gateway.refresh_stale_models(hour).await.is_empty());
+    drop(gateway);
+    let mut file: Value = serde_json::from_slice(&std::fs::read(&cache).unwrap()).unwrap();
+    let account = file["accounts"].as_object_mut().unwrap().values_mut().next().unwrap();
+    account["client_version"] = json!("0.1.0");
+    account["ids"] = json!(["gpt-6-astra"]);
+    std::fs::write(&cache, serde_json::to_vec(&file).unwrap()).unwrap();
+
+    let gateway = load();
+    assert_eq!(ids(&gateway).await, ["gpt-6-astra"]);
+    assert!(gateway.refresh_stale_models(hour).await.is_empty());
+    assert_eq!(ids(&gateway).await, ["gpt-6-astra", "gpt-6.2-astra"]);
 }
 
 #[tokio::test]

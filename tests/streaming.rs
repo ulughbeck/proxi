@@ -9,6 +9,7 @@ use common::{
     call, chatgpt, claude, claude_block, claude_text, events, gateway, reply, responses_hello, responses_hello_events,
     responses_text, split, sse, sse_body, start, status,
 };
+use futures_util::StreamExt;
 use serde_json::{Value, json};
 
 #[tokio::test]
@@ -868,6 +869,8 @@ async fn gpt_commentary_shown_to_claude_code_as_thinking_goes_back_as_commentary
     let sent = upstream.received()[1].body.clone();
     let replayed = sent["input"].as_array().unwrap().iter().find(|item| item["phase"] == "commentary").cloned();
     assert_eq!(replayed.unwrap()["content"][0]["text"], "I'll check the tests first.", "{sent}");
+    let answer = sent["input"].as_array().unwrap().iter().find(|item| item["phase"] == "final_answer").cloned();
+    assert_eq!(answer.unwrap()["content"][0]["text"], "Done.", "{sent}");
 }
 
 #[tokio::test]
@@ -1025,7 +1028,11 @@ async fn private_codex_events_reach_only_codex_clients() {
         ("a generic client", None, false),
         ("Codex by originator", Some(("originator", "codex_cli_rs")), true),
         ("Codex by user agent", Some(("user-agent", "codex-tui/0.1 (Mac OS)")), true),
+        ("Codex ACP by user agent", Some(("user-agent", "@agentclientprotocol/codex-acp/0.1.0")), true),
+        ("Codex ACP by originator", Some(("originator", "codex_acp")), true),
         ("another originator", Some(("originator", "my_agent")), false),
+        ("Codex with a custom originator, by its window", Some(("x-codex-window-id", "window-1")), true),
+        ("Codex with a custom originator, by its turn", Some(("x-codex-turn-metadata", "{}")), true),
     ] {
         let mut request = common::request("/v1/responses");
         if let Some((name, value)) = header {
@@ -1074,4 +1081,26 @@ async fn transient_capacity_inside_a_stream_is_a_rate_limit_that_fails_over() {
         let (status, _, text) = call(&alone, "/v1/responses", question).await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{text}");
     }
+}
+
+/// Strict SSE readers such as the Go genai SDK reject comment lines, so a quiet upstream must not produce any.
+#[tokio::test]
+async fn a_quiet_upstream_sends_the_client_only_events() {
+    let quiet = reply(|_, body| {
+        let events = responses_hello_events(&body);
+        let (first, rest) = (sse_body(&events[..2]), sse_body(&events[2..]));
+        let body = futures_util::stream::once(async move { Ok::<_, std::io::Error>(axum::body::Bytes::from(first)) })
+            .chain(futures_util::stream::once(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(16)).await;
+                Ok(axum::body::Bytes::from(rest))
+            }));
+        ([("content-type", "text/event-stream")], axum::body::Body::from_stream(body)).into_response()
+    });
+    let upstream = start(vec![("a-quiet", quiet)]).await;
+    let (gateway, _dir) = gateway(&upstream, &[("openai-oauth", "a-quiet")], "");
+    let body = json!({"model":"gpt-5.4","input":"question","stream":true});
+    let (status, _, text) = call(&gateway, "/v1/responses", body).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(text.contains("hello"), "{text}");
+    assert!(text.lines().all(|line| !line.starts_with(':')), "{text}");
 }

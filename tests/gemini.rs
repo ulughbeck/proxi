@@ -26,7 +26,9 @@ fn api_key_prepares_native_generate_stream_and_count_requests() {
                     stream,
                     operation,
                     session_id: "s",
+                    client_session: true,
                     native: false,
+                    listed: &[],
                 },
                 &credentials,
             )
@@ -58,7 +60,9 @@ fn api_key_prepares_native_generate_stream_and_count_requests() {
                     stream: false,
                     operation: Operation::Generate,
                     session_id: "s",
-                    native: false
+                    client_session: true,
+                    native: false,
+                    listed: &[]
                 },
                 &credentials
             )
@@ -81,7 +85,9 @@ fn public_count_includes_system_instruction_and_tools() {
                 stream: false,
                 operation: Operation::CountTokens,
                 session_id: "s",
+                client_session: true,
                 native: false,
+                listed: &[],
             },
             &Credentials::api_key("test-key").unwrap(),
         )

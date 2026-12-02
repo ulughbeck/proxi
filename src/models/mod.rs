@@ -60,6 +60,9 @@ pub fn get(model: &str) -> Option<Value> {
 pub struct Listed {
     pub provider: String,
     pub read: DateTime<Utc>,
+    /// The client version the provider presented as when it read the list.
+    #[serde(default)]
+    pub client_version: Option<String>,
     pub ids: Vec<String>,
 }
 

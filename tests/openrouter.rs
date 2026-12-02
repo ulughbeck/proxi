@@ -28,7 +28,9 @@ fn prepares_paid_chat_with_usage_and_reasoning() {
                 stream: true,
                 operation: Operation::Generate,
                 session_id: "test",
+                client_session: true,
                 native: false,
+                listed: &[],
             },
             &Credentials::api_key("test-key").unwrap(),
         )
@@ -52,7 +54,9 @@ fn prepares_paid_chat_with_usage_and_reasoning() {
                         stream: false,
                         operation,
                         session_id: "test",
-                        native: false
+                        client_session: true,
+                        native: false,
+                        listed: &[]
                     },
                     &Credentials::api_key("key").unwrap()
                 )

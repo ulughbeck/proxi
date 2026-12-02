@@ -78,6 +78,11 @@ pub trait StreamParser: Send {
     fn eof(&self) -> Option<End> {
         None
     }
+    /// The error body for a stream that ended before its terminal event after only empty events, when that is a
+    /// model's empty answer and not a broken connection.
+    fn empty_eof(&self) -> Option<Value> {
+        None
+    }
 }
 
 pub trait StreamRenderer: Send {
@@ -90,6 +95,7 @@ pub fn parse_request(format: Format, body: &Value) -> Result<Request, String> {
         Format::Chat => chat::parse_request(body),
         Format::Claude => claude::parse_request(body),
         Format::Responses => responses::parse_request(body),
+        Format::Gemini => Err(gemini::CLIENT_ONLY.into()),
     }
 }
 
@@ -107,6 +113,7 @@ pub fn renderer(format: Format, model: &str, req: &Request) -> Box<dyn StreamRen
         Format::Chat => Box::new(chat::Renderer::new(model, req.include_usage)),
         Format::Claude => Box::new(claude::Renderer::new(model)),
         Format::Responses => Box::new(responses::Renderer::new(model, req)),
+        Format::Gemini => Box::new(gemini::Renderer::new(model)),
     };
     if req.json_text {
         renderer = Box::new(translate::JsonRenderer { inner: renderer, fenced: None, held: String::new() });
@@ -152,11 +159,19 @@ pub fn render_full(format: Format, agg: &Aggregate, model: &str, req: &Request) 
         Format::Chat => chat::render_full(agg, model, req),
         Format::Claude => claude::render_full(agg, model),
         Format::Responses => responses::render_full(agg, model, req),
+        Format::Gemini => gemini::render_full(agg, model),
     };
     if format == Format::Responses {
         translate::restore_tools(&mut value, &req.responses_tools.identities);
     }
     value
+}
+
+/// Marks a complete upstream body that is a failure in disguise, so that classification sees what the events say.
+pub fn mark_failure(format: Upstream, body: &mut Value) {
+    if format == Upstream::Gemini {
+        gemini::mark_zero_output(body);
+    }
 }
 
 /// Converts a complete (non-streaming) upstream JSON body into events.
@@ -171,13 +186,13 @@ pub fn full_to_events(format: Upstream, body: &Value) -> Vec<Event> {
 
 /// Error body in the client's dialect. An input too long for the model is reported the way each client recognizes:
 /// Codex by the `context_length_exceeded` code, which it does not retry, and Claude Code by a message starting "prompt
-/// is too long". References: CLIProxyAPI 43f27e3a and LiteLLM exception_mapping_utils.
+/// is too long". References: CLIProxyAPI 43f27e3a, ff9339fe, and LiteLLM exception_mapping_utils.
 pub fn error_body(format: Format, status: u16, message: &str) -> Value {
     use serde_json::json;
-    let overflow = context_overflow(message);
+    let overflow = matches!(status, 400 | 413 | 415 | 422) && context_overflow(message);
     match format {
         Format::Claude => {
-            let message = if overflow && !message.starts_with("prompt is too long") {
+            let message = if overflow && !message.to_ascii_lowercase().starts_with("prompt is too long") {
                 format!("prompt is too long: {message}")
             } else {
                 message.to_string()
@@ -188,21 +203,42 @@ pub fn error_body(format: Format, status: u16, message: &str) -> Value {
             let code = if overflow { json!("context_length_exceeded") } else { json!(status) };
             json!({ "error": { "message": message, "type": openai_error_type(status), "code": code } })
         }
+        Format::Gemini => json!({ "error": { "code": status, "message": message, "status": google_status(status) } }),
     }
 }
 
-/// Whether an upstream error says the input does not fit the model's context window, in Claude's or OpenAI's words.
+/// Whether an upstream error says the input does not fit the model's context window, in Claude's, OpenAI's, or
+/// Google's words. Reference: CLIProxyAPI ff9339fe, isGoogleInputTokenExceededMessage.
 pub(crate) fn context_overflow(message: &str) -> bool {
     let message = message.to_ascii_lowercase();
     message.starts_with("prompt is too long")
         || ["context_length_exceeded", "exceeds the context window", "maximum context length"]
             .iter()
             .any(|phrase| message.contains(phrase))
+        || google_input_token_exceeded(&message)
+}
+
+fn google_input_token_exceeded(lower: &str) -> bool {
+    const PHRASE: &str = "input token count";
+    let mut remaining = lower;
+    while let Some(index) = remaining.find(PHRASE) {
+        let mut rest = remaining[index + PHRASE.len()..].trim_start();
+        if let Some(after_open) = rest.strip_prefix('(')
+            && let Some(end) = after_open.find(')')
+        {
+            rest = after_open[end + 1..].trim_start();
+        }
+        if rest.starts_with("exceeds the maximum") {
+            return true;
+        }
+        remaining = &remaining[index + PHRASE.len()..];
+    }
+    false
 }
 
 fn claude_error_type(status: u16) -> &'static str {
     match status {
-        400 => "invalid_request_error",
+        400 | 422 => "invalid_request_error",
         401 => "authentication_error",
         403 => "permission_error",
         404 => "not_found_error",
@@ -214,9 +250,26 @@ fn claude_error_type(status: u16) -> &'static str {
     }
 }
 
+/// The google.rpc status name Gemini clients read beside the HTTP code.
+fn google_status(status: u16) -> &'static str {
+    match status {
+        400 | 413 | 415 | 422 => "INVALID_ARGUMENT",
+        401 => "UNAUTHENTICATED",
+        403 => "PERMISSION_DENIED",
+        404 => "NOT_FOUND",
+        409 => "ABORTED",
+        429 => "RESOURCE_EXHAUSTED",
+        499 => "CANCELLED",
+        501 => "UNIMPLEMENTED",
+        503 | 529 => "UNAVAILABLE",
+        504 => "DEADLINE_EXCEEDED",
+        _ => "INTERNAL",
+    }
+}
+
 fn openai_error_type(status: u16) -> &'static str {
     match status {
-        400 | 404 | 413 | 415 => "invalid_request_error",
+        400 | 404 | 413 | 415 | 422 => "invalid_request_error",
         401 | 403 => "authentication_error",
         429 => "rate_limit_exceeded",
         _ => "server_error",

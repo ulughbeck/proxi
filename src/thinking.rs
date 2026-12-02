@@ -175,7 +175,7 @@ impl Support {
     }
 
     /// The supported level nearest to `level`, preferring the lower one on a tie.
-    fn nearest(&self, level: Level) -> Level {
+    pub(crate) fn nearest(&self, level: Level) -> Level {
         // Above `high`, prefer the other high level before stepping down.
         let preferred = match level {
             Level::XHigh => [Level::XHigh, Level::Max],
@@ -344,7 +344,7 @@ pub fn write(format: Upstream, body: &mut Value, thinking: Thinking, model: &str
 }
 
 /// Fallback levels for unlisted Gemini models. Listed models use their own capabilities.
-/// Reference: CLIProxyAPI v8.0.46 internal/registry/models/models.json and thinking.ValidateConfig.
+/// Reference: CLIProxyAPI v8.0.46 internal/registry/models/models.json and thinking.ValidateConfig. Neon follows 88ef67a1.
 fn gemini_levels(model: &str) -> Vec<Level> {
     let name = model.strip_prefix("models/").unwrap_or(model);
     if name.starts_with("gemini-3") || name.starts_with("gemini-4") {
@@ -352,6 +352,8 @@ fn gemini_levels(model: &str) -> Vec<Level> {
             vec![Level::Minimal, Level::High]
         } else if name.starts_with("gemini-3-pro") {
             vec![Level::Low, Level::High]
+        } else if name.starts_with("gemini-4-hydrogen") || name.starts_with("gemini-4-neon") {
+            vec![Level::Low, Level::Medium, Level::High, Level::XHigh]
         } else if name.starts_with("gemini-3.8") || name.starts_with("gemini-4") || name.starts_with("gemini-3.1-pro") {
             vec![Level::Low, Level::Medium, Level::High]
         } else {
