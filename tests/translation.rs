@@ -479,6 +479,58 @@ fn tool_calls_and_results_are_paired_before_they_reach_either_upstream() {
 }
 
 #[test]
+fn late_chat_tool_results_reach_responses_as_results_when_their_ids_are_unambiguous() {
+    let lookup = |id: &str| json!({"id":id,"type":"function","function":{"name":"lookup","arguments":"{}"}});
+    let chat = json!({"model":"m",
+    "tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}},
+        {"type":"custom","custom":{"name":"apply_patch"}}],
+    "messages":[
+        {"role":"user","content":"start"},
+        {"role":"assistant","tool_calls":[lookup("call_1"),
+            {"id":"call_c","type":"custom","custom":{"name":"apply_patch","input":"*** Begin Patch"}}]},
+        {"role":"user","content":"while those run"},
+        {"role":"assistant","tool_calls":[lookup("call_2"), lookup("call_r")]},
+        {"role":"tool","tool_call_id":"call_2","content":"two"},
+        {"role":"tool","tool_call_id":"call_c","content":"patched"},
+        {"role":"tool","tool_call_id":"call_1","content":"one"},
+        {"role":"user","content":"go on"},
+        // A reused ID is answered only within its own batch.
+        {"role":"assistant","tool_calls":[lookup("call_r")]},
+        {"role":"tool","tool_call_id":"call_r","content":"r"}
+    ]});
+    let (responses, _) = translate(Format::Chat, Upstream::Responses, chat, "gpt-5.4").unwrap();
+    let outputs: Vec<(String, String, String)> = responses["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["type"].as_str().is_some_and(|kind| kind.ends_with("_output")))
+        .map(|item| {
+            let output = item["output"].as_str().map_or_else(|| item["output"].to_string(), String::from);
+            (item["type"].as_str().unwrap().into(), item["call_id"].as_str().unwrap().into(), output)
+        })
+        .collect();
+    let kinds: Vec<_> = outputs.iter().map(|(kind, id, _)| (kind.as_str(), id.as_str())).collect();
+    assert_eq!(
+        kinds,
+        [
+            ("function_call_output", "call_2"),
+            ("custom_tool_call_output", "call_c"),
+            ("function_call_output", "call_1"),
+            ("function_call_output", "call_r"),
+            ("function_call_output", "call_r"),
+        ]
+    );
+    assert_eq!(outputs[1].2, "patched");
+    assert_eq!(outputs[2].2, "one");
+    // The first call_r was never answered in its batch, so it is closed as interrupted; the second keeps its result.
+    assert!(outputs[3].2.contains("interrupted"), "{}", outputs[3].2);
+    assert_eq!(outputs[4].2, "r");
+    // No real result was flattened into user text.
+    let user = responses["input"].as_array().unwrap().iter().filter(|item| item["role"] == "user").count();
+    assert_eq!(user, 3, "{}", responses["input"]);
+}
+
+#[test]
 fn an_assistant_turn_of_only_tool_calls_keeps_an_empty_content_string_for_chat_upstreams() {
     let body = json!({"model":"m","max_tokens":64,"tools":[{"name":"lookup","input_schema":{"type":"object"}}],"messages":[
         {"role":"user","content":"go"},
@@ -654,4 +706,81 @@ fn assistant_text_from_claude_history_goes_to_gpt_with_its_phase() {
     );
     // Only GPT models read phases.
     assert!(phases("o3").iter().all(|(_, phase)| phase.is_null()));
+}
+
+#[test]
+fn streaming_json_mode_strips_markdown_fences_after_reasoning() {
+    let claude = [
+        json!({"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[]}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","text":"","thinking":"planning"}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig1"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"```json\n"}}),
+        json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"{\"ok\":true}\n```"}}),
+        json!({"type":"content_block_stop","index":1}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}),
+        json!({"type":"message_stop"}),
+    ];
+    let events = parse(Upstream::Claude, &claude);
+    let (_, request) = translate(
+        Format::Chat,
+        Upstream::Claude,
+        json!({
+            "model": "claude-sonnet-4-6",
+            "response_format": {"type": "json_object"},
+            "messages": [{"role": "user", "content": "q"}]
+        }),
+        "claude-sonnet-4-6",
+    )
+    .unwrap();
+    let chunks = render(Format::Chat, &request, &events);
+    let text: String = chunks.iter().filter_map(|c| c["choices"][0]["delta"]["content"].as_str()).collect();
+    assert_eq!(text, "{\"ok\":true}");
+}
+
+#[test]
+fn separate_codex_messages_reach_chat_clients_as_separate_paragraphs() {
+    let message =
+        |text: &str| json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]});
+    let mut commentary = message("Checking the tests.");
+    commentary["phase"] = "commentary".into();
+    // The first message streams its text; the second sends it only when the item completes.
+    let events = parse(
+        Upstream::Responses,
+        &[
+            json!({"type":"response.created","response":{"id":"r"}}),
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","role":"assistant","phase":"commentary","content":[]}}),
+            json!({"type":"response.output_text.delta","output_index":0,"delta":"Checking the tests."}),
+            json!({"type":"response.output_item.done","output_index":0,"item":commentary}),
+            json!({"type":"response.output_item.added","output_index":1,"item":{"type":"message","role":"assistant","content":[]}}),
+            json!({"type":"response.output_text.delta","output_index":1,"delta":"First"}),
+            json!({"type":"response.output_text.delta","output_index":1,"delta":" answer."}),
+            json!({"type":"response.output_item.done","output_index":1,"item":message("First answer.")}),
+            json!({"type":"response.output_item.done","output_index":2,"item":message("Second answer.")}),
+            json!({"type":"response.completed","response":{}}),
+        ],
+    );
+    let streamed = render(Format::Chat, &Request::default(), &events);
+    let field = |name: &str| {
+        streamed.iter().filter_map(|chunk| chunk["choices"][0]["delta"][name].as_str()).collect::<String>()
+    };
+    assert_eq!(field("content"), "First answer.\n\nSecond answer.");
+    // Commentary stays reasoning and opens no paragraph in the answer.
+    assert_eq!(field("reasoning_content"), "Checking the tests.");
+    let mut aggregate = Aggregate::default();
+    events.iter().for_each(|event| aggregate.push(event));
+    let collected = formats::render_full(Format::Chat, &aggregate, "m", &Request::default());
+    assert_eq!(collected["choices"][0]["message"]["content"], "First answer.\n\nSecond answer.");
+
+    // A full response joins its messages the same way.
+    let full = formats::full_to_events(
+        Upstream::Responses,
+        &json!({"output":[commentary, message("First answer."), message("Second answer.")]}),
+    );
+    let mut aggregate = Aggregate::default();
+    full.iter().for_each(|event| aggregate.push(event));
+    let collected = formats::render_full(Format::Chat, &aggregate, "m", &Request::default());
+    assert_eq!(collected["choices"][0]["message"]["content"], "First answer.\n\nSecond answer.");
 }

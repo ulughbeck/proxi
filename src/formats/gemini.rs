@@ -368,6 +368,8 @@ pub struct Parser {
     grounded: bool,
     /// A frame with candidates or usage has come in, whether or not it held anything.
     shell: bool,
+    /// A candidate finished with CONTINUATION, which Antigravity sends when the turn goes on in another request.
+    continued: bool,
 }
 
 struct ActiveTool {
@@ -497,17 +499,29 @@ impl Parser {
             if let Some(args) = call.get("args").filter(|args| args.is_object()) {
                 tool.args = args.clone();
             }
-            for partial in call["partialArgs"].as_array().into_iter().flatten() {
-                let Some(path) = partial["jsonPath"].as_str() else { continue };
-                let value = ["stringValue", "numberValue", "boolValue", "nullValue"]
-                    .into_iter()
-                    .find_map(|field| partial.get(field));
+            let partials = call.get("partialArgs").or_else(|| call.get("partial_args")).and_then(Value::as_array);
+            for partial in partials.into_iter().flatten() {
+                let Some(path) = partial["jsonPath"].as_str().or_else(|| partial["json_path"].as_str()) else {
+                    continue;
+                };
+                let value = [
+                    "stringValue",
+                    "string_value",
+                    "numberValue",
+                    "number_value",
+                    "boolValue",
+                    "bool_value",
+                    "nullValue",
+                    "null_value",
+                ]
+                .into_iter()
+                .find_map(|field| partial.get(field));
                 if let Some(value) = value {
                     set_partial(&mut tool.args, path, value);
                 }
             }
         }
-        if call["willContinue"] != true {
+        if call["willContinue"] != true && call["will_continue"] != true {
             self.finish_tool(out);
         }
     }
@@ -550,8 +564,8 @@ fn set_partial(root: &mut Value, path: &str, value: &Value) {
             return;
         }
     }
-    if let (Some(existing), Some(delta)) = (at.as_str(), value.as_str()) {
-        *at = format!("{existing}{delta}").into();
+    if let (Value::String(existing), Some(delta)) = (&mut *at, value.as_str()) {
+        existing.push_str(delta);
     } else {
         *at = value.clone();
     }
@@ -560,27 +574,40 @@ fn set_partial(root: &mut Value, path: &str, value: &Value) {
 impl StreamParser for Parser {
     fn normalize(&mut self, event: &mut SseEvent) -> Result<()> {
         let Ok(mut value) = serde_json::from_str::<Value>(&event.data) else { return Ok(()) };
-        if value["response"].is_object()
-            && (value["response"]["candidates"].is_array()
-                || value["response"]["usageMetadata"].is_object()
-                || value["response"]["promptFeedback"].is_object()
-                || value["response"]["error"].is_object())
-        {
-            value = value["response"].take();
-            event.data = value.to_string();
-        }
-        // Events after the commit may never reach `feed`, so output is noted here.
-        self.output |= frame_has_output(&value);
-        self.shell |= value["candidates"].is_array() || value["usageMetadata"].is_object();
-        // The error body names the failure for the provider, since a zero-output turn is no fault of the account.
-        if !value["error"].is_object()
-            && let Some(message) = invalid_candidate(&value, self.output)
-        {
-            let error = zero_output(ABNORMAL_FINISH, message)["error"].take();
-            value["error"] = error;
+        if self.normalize_value(event.event.as_deref(), event.data.len(), &mut value)? {
             event.data = value.to_string();
         }
         Ok(())
+    }
+
+    fn normalize_value(&mut self, _event: Option<&str>, _raw_len: usize, value: &mut Value) -> Result<bool> {
+        let mut changed = in_band_error(value);
+        if value["response"].is_object()
+            && (value["response"]["candidates"].is_array()
+                || value["response"]["usageMetadata"].is_object()
+                || value["response"]["usage_metadata"].is_object()
+                || value["response"]["promptFeedback"].is_object()
+                || value["response"]["error"].is_object())
+        {
+            *value = value["response"].take();
+            changed = true;
+        }
+        changed |= camel_case_fields(value);
+        self.continued |= value["candidates"].as_array().into_iter().flatten().any(|candidate| {
+            candidate["finishReason"].as_str().is_some_and(|reason| reason.trim().eq_ignore_ascii_case("CONTINUATION"))
+        });
+        // Events after the commit may never reach `feed`, so output is noted here.
+        self.output |= frame_has_output(value);
+        self.shell |= value["candidates"].is_array() || value["usageMetadata"].is_object();
+        // The error body names the failure for the provider, since a zero-output turn is no fault of the account.
+        if !value["error"].is_object()
+            && let Some(message) = invalid_candidate(value, self.output)
+        {
+            let error = zero_output(ABNORMAL_FINISH, message)["error"].take();
+            value["error"] = error;
+            changed = true;
+        }
+        Ok(changed)
     }
 
     fn end(&self, event: &SseEvent) -> Option<End> {
@@ -601,10 +628,12 @@ impl StreamParser for Parser {
     }
 
     fn failed(&self, event: &SseEvent) -> bool {
-        serde_json::from_str::<Value>(&event.data).is_ok_and(|value| {
-            let output = self.output || frame_has_output(&value);
-            value["error"].is_object() || invalid_candidate(&value, output).is_some()
-        })
+        serde_json::from_str::<Value>(&event.data).is_ok_and(|value| self.failed_value(event.event.as_deref(), &value))
+    }
+
+    fn failed_value(&self, _event: Option<&str>, value: &Value) -> bool {
+        let output = self.output || frame_has_output(value);
+        value["error"].is_object() || invalid_candidate(value, output).is_some()
     }
 
     fn holdable(&self, event: &SseEvent) -> bool {
@@ -614,26 +643,33 @@ impl StreamParser for Parser {
         // A candidate with nothing in it, such as a lone signature, or a non-JSON frame (such as an HTML error page
         // returned with HTTP 200) is held too, so that a stream that ends with no output fails before the commit and
         // another account takes the request. Reference: CLIProxyAPI f2efe2c4 and 20be744e.
-        serde_json::from_str::<Value>(&event.data).map_or(true, |value| {
-            let empty = |candidate: &Value| {
-                finish_reason(candidate).is_none()
-                    && candidate["groundingMetadata"]["groundingChunks"].as_array().is_none_or(Vec::is_empty)
-                    && candidate["content"]["parts"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .all(|part| !visible(part) && !thought_output(part))
-            };
-            value["candidates"].as_array().into_iter().flatten().all(empty)
-                && !value["error"].is_object()
-                && !value["promptFeedback"]["blockReason"].as_str().is_some_and(|reason| !reason.trim().is_empty())
-        })
+        serde_json::from_str::<Value>(&event.data)
+            .map_or(true, |value| self.holdable_value(event.event.as_deref(), &value))
+    }
+
+    fn holdable_value(&self, _event: Option<&str>, value: &Value) -> bool {
+        let empty = |candidate: &Value| {
+            finish_reason(candidate).is_none()
+                && candidate["groundingMetadata"]["groundingChunks"].as_array().is_none_or(Vec::is_empty)
+                && candidate["content"]["parts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .all(|part| !visible(part) && !thought_output(part))
+        };
+        value["candidates"].as_array().into_iter().flatten().all(empty)
+            && !value["error"].is_object()
+            && !value["promptFeedback"]["blockReason"].as_str().is_some_and(|reason| !reason.trim().is_empty())
     }
 
     fn eof(&self) -> Option<End> {
         // Antigravity can close a complete tool-call response without finishReason.
         // Reference: CLIProxyAPI antigravityNoFinishReasonSSE, commit 9717e325.
-        self.pending_end.or_else(|| (self.saw_tool && self.active_tool.is_none()).then_some(End::Completed))
+        self.pending_end
+            .or_else(|| (self.saw_tool && self.active_tool.is_none()).then_some(End::Completed))
+            // Why: a turn Antigravity left at CONTINUATION goes on in a request proxi does not make. CLIProxyAPI
+            // resumes it with the continuation token; proxi ends the answer it has as cut short.
+            .or_else(|| (self.continued && self.output).then_some(End::Incomplete))
     }
 
     /// Frames with candidates but no output, then a close, are an empty answer. Reference: CLIProxyAPI
@@ -644,7 +680,11 @@ impl StreamParser for Parser {
 
     fn feed(&mut self, event: &SseEvent, out: &mut Vec<Event>) {
         let Ok(value) = serde_json::from_str::<Value>(&event.data) else { return };
-        self.output |= frame_has_output(&value);
+        self.feed_value(event.event.as_deref(), &value, out);
+    }
+
+    fn feed_value(&mut self, _event: Option<&str>, value: &Value, out: &mut Vec<Event>) {
+        self.output |= frame_has_output(value);
         if value["error"].is_object() {
             let error = &value["error"];
             // A code that is not an HTTP error, such as a 200 inside the body, must still fail the request.
@@ -655,19 +695,17 @@ impl StreamParser for Parser {
             });
             return;
         }
-        if value["responseId"].is_string() || value["modelVersion"].is_string() {
-            out.push(Event::Start);
-        }
         for candidate in value["candidates"].as_array().into_iter().flatten().take(1) {
             for part in candidate["content"]["parts"].as_array().into_iter().flatten() {
                 let signature = part["thoughtSignature"].as_str().or_else(|| part["thought_signature"].as_str());
                 // A signature on answer text, or on an empty text part, rides ahead of it as a signature-only
                 // reasoning block, which the request puts back on the part that follows it. Reference: CLIProxyAPI
                 // 9176cb22 and 4a9effcb.
+                let call = part.get("functionCall").or_else(|| part.get("function_call")).filter(|c| c.is_object());
                 if let Some(signature) = signature
                     && part["thought"] != true
                     && part["text"].is_string()
-                    && !part["functionCall"].is_object()
+                    && call.is_none()
                 {
                     out.push(Event::ReasoningEnd);
                     out.push(Event::ReasoningSig(Sig::Gemini(signature.into())));
@@ -685,7 +723,7 @@ impl StreamParser for Parser {
                 {
                     out.push(Event::ReasoningSig(Sig::Gemini(signature.into())));
                 }
-                if let Some(call) = part.get("functionCall").filter(|call| call.is_object()) {
+                if let Some(call) = call {
                     self.call(call, signature, out);
                 }
                 // A thought's image is a draft, not part of the answer. Reference: CLIProxyAPI 6684f3b5.
@@ -737,7 +775,7 @@ impl StreamParser for Parser {
             out.push(Event::Refusal(format!("Gemini blocked the prompt: {reason}")));
             out.push(Event::Finish(Finish::Filter));
         }
-        if let Some(usage) = usage(&value) {
+        if let Some(usage) = usage(value) {
             out.push(Event::Usage(usage));
         }
     }
@@ -755,10 +793,162 @@ fn finish(reason: &str, saw_tool: bool) -> Finish {
     }
 }
 
-/// A trailing chunk can carry an empty `finishReason`; it must not replace an earlier one such as SAFETY.
-/// Reference: CLIProxyAPI 24b04548.
+/// A trailing chunk can carry an empty `finishReason`; it must not replace an earlier one such as SAFETY. The
+/// unspecified enum value and Antigravity's CONTINUATION are placeholders too, not the end of the turn. Reference:
+/// CLIProxyAPI 24b04548, aa1decff, 7f09ac5e, and IsNonTerminalAntigravityFinishReason in 3ef60518.
 fn finish_reason(candidate: &Value) -> Option<&str> {
-    candidate["finishReason"].as_str().map(str::trim).filter(|reason| !reason.is_empty())
+    candidate["finishReason"].as_str().map(str::trim).filter(|reason| {
+        !reason.is_empty()
+            && *reason != "0"
+            && !reason.eq_ignore_ascii_case("FINISH_REASON_UNSPECIFIED")
+            && !reason.eq_ignore_ascii_case("CONTINUATION")
+    })
+}
+
+/// Gives snake_case `usage_metadata` and `finish_reason` their camelCase names, which the rest of the parser reads.
+/// Reference: CLIProxyAPI cc281aab, antigravityUsageField, and 3ef60518.
+fn camel_case_fields(value: &mut Value) -> bool {
+    let mut changed = false;
+    let Some(object) = value.as_object_mut() else { return false };
+    if !object.get("usageMetadata").is_some_and(Value::is_object)
+        && let Some(Value::Object(usage)) = object.remove("usage_metadata")
+    {
+        let usage = usage.into_iter().map(|(key, value)| (camel_case(&key), value)).collect();
+        object.insert("usageMetadata".into(), Value::Object(usage));
+        changed = true;
+    }
+    for candidate in object.get_mut("candidates").and_then(Value::as_array_mut).into_iter().flatten() {
+        let Some(candidate) = candidate.as_object_mut() else { continue };
+        if candidate.get("finishReason").is_none_or(Value::is_null)
+            && let Some(reason) = candidate.remove("finish_reason")
+        {
+            candidate.insert("finishReason".into(), reason);
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn camel_case(key: &str) -> String {
+    let mut out = String::with_capacity(key.len());
+    let mut upper = false;
+    for character in key.chars() {
+        if character == '_' {
+            upper = true;
+        } else if upper {
+            out.extend(character.to_uppercase());
+            upper = false;
+        } else {
+            out.push(character);
+        }
+    }
+    out
+}
+
+/// Turns an in-band error into the error object the parser reads, with an HTTP status as its `code`: a string error
+/// becomes its message, a numeric-string code or `status_code` is read, and a gRPC code or status name such as
+/// RESOURCE_EXHAUSTED maps to its HTTP status, else 502. A frame with candidates is output, not an error, and an
+/// error that is null, false, or blank is none. A streamed array gives up the element that holds the error, and
+/// the error's text loses any token it quotes. Reference: CLIProxyAPI geminiInBandError,
+/// normalizeGeminiSSEFrame, and MapGoogleRPCStatusToHTTP, commit 44c9b4e0.
+fn in_band_error(value: &mut Value) -> bool {
+    let mut changed = false;
+    let holds_error = |item: &Value| {
+        [&item["error"], &item["response"]["error"]]
+            .iter()
+            .any(|error| error.as_object().is_some_and(|error| !error.is_empty()) || error.is_string())
+    };
+    if let Some(found) = value.as_array().and_then(|items| items.iter().find(|item| holds_error(item))).cloned() {
+        *value = found;
+        changed = true;
+    }
+    let candidates = |container: &Value| container["candidates"].as_array().is_some_and(|list| !list.is_empty());
+    let output = candidates(value) || candidates(&value["response"]);
+    for nested in [false, true] {
+        let container = if nested { value.get_mut("response") } else { Some(&mut *value) };
+        let Some(container) = container.and_then(Value::as_object_mut) else { continue };
+        let Some(error) = container.get("error") else { continue };
+        let ours = error["status"] == ZERO_OUTPUT;
+        let blank = match error {
+            Value::Object(_) => false,
+            Value::String(text) => text.trim().is_empty(),
+            _ => true,
+        };
+        if !ours && (blank || output) {
+            container.remove("error");
+            changed = true;
+            continue;
+        }
+        if ours {
+            continue;
+        }
+        let error = container.get_mut("error").expect("checked error");
+        let before = error.clone();
+        if let Value::String(text) = error {
+            *error = json!({"message": text.trim()});
+        }
+        let status = in_band_status(error);
+        error["code"] = status.into();
+        crate::error::redact_value(error);
+        changed |= *error != before;
+    }
+    changed
+}
+
+fn in_band_status(error: &Value) -> u16 {
+    let integer = |value: &Value| {
+        match value {
+            Value::Number(number) => number.as_u64(),
+            Value::String(text) => {
+                let text = text.trim();
+                (!text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
+                    .then(|| text.parse().ok())
+                    .flatten()
+            }
+            _ => None,
+        }
+        .filter(|code| *code > 0)
+    };
+    let http = |code: &u64| (400..=599).contains(code);
+    let status_code = integer(&error["status_code"]);
+    let code = match integer(&error["code"]) {
+        None => status_code,
+        Some(code) if !http(&code) => status_code.filter(http).or(Some(code)),
+        code => code,
+    };
+    if let Some(code) = code.filter(http) {
+        return code as u16;
+    }
+    let by_code = match code {
+        Some(1) => Some(499),
+        Some(3 | 9 | 11) => Some(400),
+        Some(4) => Some(504),
+        Some(5) => Some(404),
+        Some(6 | 10) => Some(409),
+        Some(7) => Some(403),
+        Some(8) => Some(429),
+        Some(12) => Some(501),
+        Some(2 | 13 | 15) => Some(500),
+        Some(14) => Some(503),
+        Some(16) => Some(401),
+        _ => None,
+    };
+    by_code.unwrap_or_else(|| {
+        match error["status"].as_str().map(|status| status.trim().to_ascii_uppercase()).as_deref() {
+            Some("CANCELLED") => 499,
+            Some("INVALID_ARGUMENT" | "FAILED_PRECONDITION" | "OUT_OF_RANGE") => 400,
+            Some("UNAUTHENTICATED") => 401,
+            Some("PERMISSION_DENIED") => 403,
+            Some("NOT_FOUND") => 404,
+            Some("ALREADY_EXISTS" | "ABORTED") => 409,
+            Some("RESOURCE_EXHAUSTED") => 429,
+            Some("UNKNOWN" | "INTERNAL" | "DATA_LOSS") => 500,
+            Some("UNIMPLEMENTED") => 501,
+            Some("UNAVAILABLE") => 503,
+            Some("DEADLINE_EXCEEDED") => 504,
+            _ => 502,
+        }
+    })
 }
 
 fn terminal(reason: &str, output: bool) -> End {

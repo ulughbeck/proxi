@@ -201,16 +201,16 @@ pub enum Model {
 }
 
 pub fn model(model: &str) -> Model {
-    let Some(entry) = crate::models::get(model) else { return Model::Unknown };
-    match &entry["thinking"] {
+    crate::models::with(model, |entry| match &entry["thinking"] {
         Value::Bool(false) => Model::Unsupported,
         thinking => Support::from_entry(thinking).map_or(Model::Unknown, Model::Known),
-    }
+    })
+    .unwrap_or(Model::Unknown)
 }
 
 /// Default Anthropic `max_tokens` when the client gives none. Capped so a non-streamed request stays valid.
 pub fn default_max_tokens(model: &str) -> u64 {
-    crate::models::get(model).and_then(|entry| entry["max_completion_tokens"].as_u64()).unwrap_or(64_000).min(64_000)
+    crate::models::with(model, |entry| entry["max_completion_tokens"].as_u64()).flatten().unwrap_or(64_000).min(64_000)
 }
 
 /// Fits the intent to the model, as CLIProxyAPI ValidateConfig does for cross-format and suffix requests.
@@ -237,7 +237,9 @@ pub fn resolve(format: Upstream, thinking: Thinking, model: &str) -> Option<Thin
         Thinking::Budget(budget) => Thinking::Level(support.nearest(Level::from_budget(budget))),
     };
     Some(match fitted {
-        Thinking::Budget(budget) if support.max > 0 => Thinking::Budget(budget.clamp(support.min, support.max)),
+        Thinking::Budget(budget) if support.max > 0 && support.max >= support.min => {
+            Thinking::Budget(budget.clamp(support.min, support.max))
+        }
         // An OpenAI model that cannot turn reasoning off runs at its lowest level. A Claude `disabled` is fitted to the
         // model by `normalize_disabled_claude` instead.
         Thinking::Off if !support.zero_allowed && format != Upstream::Claude => match support.levels.first() {
@@ -273,8 +275,11 @@ fn clear(format: Upstream, body: &mut Value) {
             remove_claude_effort(object);
         }
         Upstream::Gemini => {
-            if let Some(config) = object.get_mut("generationConfig").and_then(Value::as_object_mut) {
-                config.remove("thinkingConfig");
+            for gen_key in ["generationConfig", "generation_config"] {
+                if let Some(config) = object.get_mut(gen_key).and_then(Value::as_object_mut) {
+                    config.remove("thinkingConfig");
+                    config.remove("thinking_config");
+                }
             }
         }
     }
@@ -296,14 +301,45 @@ pub fn write(format: Upstream, body: &mut Value, thinking: Thinking, model: &str
     }
     match format {
         Upstream::Chat => {
-            clear(format, body);
-            if let Thinking::Budget(budget) = thinking {
-                body["reasoning"] = json!({"max_tokens":budget});
-            } else if thinking == Thinking::Auto {
-                // Reference: OpenRouter maps adaptive thinking to reasoning.enabled.
-                body["reasoning"] = json!({"enabled":true});
-            } else if let Some(effort) = thinking.effort() {
-                body["reasoning_effort"] = effort.into();
+            let object = body.as_object_mut().expect("checked object");
+            object.remove("reasoning_effort");
+            match thinking {
+                Thinking::Budget(budget) => {
+                    if !object.get("reasoning").is_some_and(Value::is_object) {
+                        object.insert("reasoning".into(), json!({}));
+                    }
+                    let reasoning = object.get_mut("reasoning").and_then(Value::as_object_mut).expect("object");
+                    reasoning.remove("effort");
+                    reasoning.remove("enabled");
+                    reasoning.insert("max_tokens".into(), budget.into());
+                }
+                Thinking::Auto => {
+                    // Reference: OpenRouter maps adaptive thinking to reasoning.enabled.
+                    if !object.get("reasoning").is_some_and(Value::is_object) {
+                        object.insert("reasoning".into(), json!({}));
+                    }
+                    let reasoning = object.get_mut("reasoning").and_then(Value::as_object_mut).expect("object");
+                    reasoning.remove("effort");
+                    reasoning.remove("max_tokens");
+                    reasoning.insert("enabled".into(), true.into());
+                }
+                _ => {
+                    if let Some(effort) = thinking.effort() {
+                        if let Some(reasoning) = object.get_mut("reasoning").and_then(Value::as_object_mut) {
+                            reasoning.remove("effort");
+                            reasoning.remove("max_tokens");
+                            reasoning.remove("enabled");
+                            if reasoning.is_empty() {
+                                object.remove("reasoning");
+                            }
+                        } else {
+                            object.remove("reasoning");
+                        }
+                        object.insert("reasoning_effort".into(), effort.into());
+                    } else {
+                        object.remove("reasoning");
+                    }
+                }
             }
         }
         Upstream::Responses => {
@@ -323,31 +359,58 @@ pub fn write(format: Upstream, body: &mut Value, thinking: Thinking, model: &str
             };
             let level_model = !levels.is_empty();
             let nearest = |level| Support { levels: levels.clone(), ..Default::default() }.nearest(level);
-            let config = match thinking {
-                Thinking::Auto => json!({"thinkingBudget":-1}),
+            let (key, value) = match thinking {
+                Thinking::Auto => ("thinkingBudget", json!(-1)),
                 Thinking::Off if level_model && matches!(&support, Model::Known(support) if support.zero_allowed) => {
                     return clear(format, body);
                 }
-                Thinking::Off if level_model => json!({"thinkingLevel":levels[0].as_str()}),
-                Thinking::Off => json!({"thinkingBudget":0}),
-                Thinking::Level(level) if level_model => json!({"thinkingLevel":nearest(level).as_str()}),
-                Thinking::Level(level) => json!({"thinkingBudget":level.budget()}),
-                Thinking::Budget(0) if level_model => json!({"thinkingLevel":levels[0].as_str()}),
+                Thinking::Off if level_model => ("thinkingLevel", json!(levels[0].as_str())),
+                Thinking::Off => ("thinkingBudget", json!(0)),
+                Thinking::Level(level) if level_model => ("thinkingLevel", json!(nearest(level).as_str())),
+                Thinking::Level(level) => ("thinkingBudget", json!(level.budget())),
+                Thinking::Budget(0) if level_model => ("thinkingLevel", json!(levels[0].as_str())),
                 Thinking::Budget(budget) if level_model => {
-                    json!({"thinkingLevel":nearest(Level::from_budget(budget)).as_str()})
+                    ("thinkingLevel", json!(nearest(Level::from_budget(budget)).as_str()))
                 }
-                Thinking::Budget(budget) => json!({"thinkingBudget":budget}),
+                Thinking::Budget(budget) => ("thinkingBudget", json!(budget)),
             };
-            body["generationConfig"]["thinkingConfig"] = config;
+            let object = body.as_object_mut().expect("checked object");
+            let gen_key = if object.contains_key("generation_config") && !object.contains_key("generationConfig") {
+                "generation_config"
+            } else {
+                "generationConfig"
+            };
+            if !object.get(gen_key).is_some_and(Value::is_object) {
+                object.insert(gen_key.into(), json!({}));
+            }
+            let generation = object.get_mut(gen_key).and_then(Value::as_object_mut).expect("object");
+            let thinking_key =
+                if generation.contains_key("thinking_config") && !generation.contains_key("thinkingConfig") {
+                    "thinking_config"
+                } else {
+                    "thinkingConfig"
+                };
+            if !generation.get(thinking_key).is_some_and(Value::is_object) {
+                generation.insert(thinking_key.into(), json!({}));
+            }
+            let config = generation.get_mut(thinking_key).and_then(Value::as_object_mut).expect("object");
+            config.remove("thinkingBudget");
+            config.remove("thinkingLevel");
+            config.remove("thinking_budget");
+            config.remove("thinking_level");
+            config.insert(key.into(), value);
         }
     }
 }
 
 /// Fallback levels for unlisted Gemini models. Listed models use their own capabilities.
-/// Reference: CLIProxyAPI v8.0.46 internal/registry/models/models.json and thinking.ValidateConfig. Neon follows 88ef67a1.
+/// Reference: CLIProxyAPI v8.0.46 internal/registry/models/models.json and thinking.ValidateConfig. Neon follows 88ef67a1,
+/// and `gemini-flash-lite-latest` follows its levels in models.json at 8aaf875c.
 fn gemini_levels(model: &str) -> Vec<Level> {
     let name = model.strip_prefix("models/").unwrap_or(model);
-    if name.starts_with("gemini-3") || name.starts_with("gemini-4") {
+    if name.starts_with("gemini-flash-lite-latest") {
+        vec![Level::Minimal, Level::Low, Level::Medium, Level::High]
+    } else if name.starts_with("gemini-3") || name.starts_with("gemini-4") {
         if name.starts_with("gemini-3.1-flash-image") || name.starts_with("gemini-3.1-flash-lite") {
             vec![Level::Minimal, Level::High]
         } else if name.starts_with("gemini-3-pro") {
@@ -365,7 +428,7 @@ fn gemini_levels(model: &str) -> Vec<Level> {
 }
 
 /// Enriches a live Gemini model entry without adding models the account did not list.
-/// Reference: CLIProxyAPI v8.0.46 internal/registry/models/models.json, commit 9717e325.
+/// Reference: CLIProxyAPI internal/registry/models/models.json, commits 9717e325 and 8aaf875c.
 pub(crate) fn gemini_capabilities(model: &str, supported: Option<bool>) -> Value {
     if supported == Some(false) {
         return false.into();
@@ -478,6 +541,14 @@ fn disable_claude_thinking(body: &mut Value, levels: &[Level]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gemini_flash_lite_latest_has_the_flash_lite_levels() {
+        // Reference: CLIProxyAPI models.json at 8aaf875c.
+        let support = gemini_capabilities("gemini-flash-lite-latest", None);
+        assert_eq!(support["levels"], json!(["minimal", "low", "medium", "high"]));
+        assert_eq!((support["min"].as_u64(), support["max"].as_u64()), (Some(128), Some(32768)));
+    }
 
     /// What upstream model lists report about the models these tests use.
     fn listed() {
@@ -605,5 +676,28 @@ mod tests {
         assert_eq!(Thinking::from_claude(&json!({"thinking":{"type":"disabled"}})), Some(Thinking::Off));
         assert_eq!(Thinking::from_claude(&json!({"thinking":{"type":"between_tools"}})), Some(Thinking::Off));
         assert_eq!(Thinking::from_claude(&json!({})), None);
+    }
+
+    #[test]
+    fn write_preserves_sibling_thinking_config_and_chat_reasoning_keys() {
+        let mut gemini = json!({"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingBudget":2048,"thinking_budget":1024}}});
+        write(Upstream::Gemini, &mut gemini, Thinking::Level(Level::High), "gemini-3-pro");
+        assert_eq!(
+            gemini["generationConfig"]["thinkingConfig"],
+            json!({"includeThoughts":true,"thinkingLevel":"high"})
+        );
+
+        let mut snake =
+            json!({"generation_config":{"thinking_config":{"include_thoughts":true,"thinking_budget":1024}}});
+        write(Upstream::Gemini, &mut snake, Thinking::Level(Level::High), "gemini-3-pro");
+        assert!(snake.get("generationConfig").is_none());
+        assert_eq!(
+            snake["generation_config"]["thinking_config"],
+            json!({"include_thoughts":true,"thinkingLevel":"high"})
+        );
+
+        let mut chat = json!({"reasoning":{"exclude":true,"effort":"low"}});
+        write(Upstream::Chat, &mut chat, Thinking::Budget(4096), "openrouter/model");
+        assert_eq!(chat["reasoning"], json!({"exclude":true,"max_tokens":4096}));
     }
 }

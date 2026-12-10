@@ -59,14 +59,32 @@ pub(super) fn digest(body: &Value) -> (serde_json::Map<String, Value>, Vec<(Stri
 }
 
 fn hash(value: &Value) -> (u64, usize) {
-    let bytes = serde_json::to_vec(value).unwrap_or_default();
-    (twox_hash::XxHash64::oneshot(0, &bytes), bytes.len())
+    use std::hash::Hasher;
+    struct HashWriter {
+        hasher: twox_hash::XxHash64,
+        bytes: usize,
+    }
+    impl std::io::Write for HashWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.hasher.write(buf);
+            self.bytes = self.bytes.saturating_add(buf.len());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = HashWriter { hasher: twox_hash::XxHash64::with_seed(0), bytes: 0 };
+    if serde_json::to_writer(&mut writer, value).is_err() {
+        return (twox_hash::XxHash64::oneshot(0, &[]), 0);
+    }
+    (writer.hasher.finish(), writer.bytes)
 }
 
 pub(super) fn captured(value: &Value) -> Value {
-    let bytes = serde_json::to_vec(value).unwrap_or_default();
-    if bytes.len() > CONTENT_LIMIT {
-        return json!({"omitted": true, "bytes": bytes.len()});
+    let bytes = crate::history::json_byte_len(value);
+    if bytes > CONTENT_LIMIT {
+        return json!({"omitted": true, "bytes": bytes});
     }
     let mut value = value.clone();
     redact(&mut value);

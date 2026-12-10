@@ -17,6 +17,8 @@
     document.documentElement.dataset.theme = effective;
     document.documentElement.dataset.themeMode = themeMode;
     document.documentElement.style.colorScheme = effective;
+    const schemeMeta = document.querySelector('meta[name="color-scheme"]');
+    if (schemeMeta) schemeMeta.content = effective;
     document.querySelector('meta[name="theme-color"]').content =
       effective === "dark" ? "#242628" : "#f4f5f7";
     const button = document.getElementById("theme-toggle");
@@ -1320,13 +1322,16 @@
       accountsMeta = accountsSection.querySelector(".section-meta");
       root.replaceChildren(accountsSection);
     }
+    const removingAccounts = new Set();
     async function removeAccount(account) {
+      if (removingAccounts.has(account.id)) return;
       if (
         !confirm(
           `Remove ${account.email || account.id} from proxi?`,
         )
       )
         return;
+      removingAccounts.add(account.id);
       try {
         const result = await api(
           `/accounts/${encodeURIComponent(account.id)}`,
@@ -1340,6 +1345,8 @@
           showError(new Error(`Account removed. ${result.config.error}`));
       } catch (e) {
         showError(e);
+      } finally {
+        removingAccounts.delete(account.id);
       }
     }
     // Add-provider wizard. It covers what `proxi login` does: connection type,
@@ -2107,6 +2114,20 @@
     function renderTimeline(data = state.quota) {
       const root = $("#quota-timeline");
       if (!data) return;
+      root.querySelectorAll("[data-account-view]").forEach((button) => {
+        const selected = button.dataset.accountView === timelineState.view;
+        button.classList.toggle("selected", selected);
+        button.setAttribute("aria-pressed", String(selected));
+      });
+      timelineOutput.hidden = timelineState.view !== "timeline";
+      root.querySelectorAll("[data-timeline-only]").forEach((node) => {
+        node.hidden = timelineState.view !== "timeline";
+      });
+      $("#quota-account-table-section")?.toggleAttribute(
+        "hidden",
+        timelineState.view !== "table",
+      );
+      if (timelineState.view !== "timeline") return;
       const hours = timelineState.scale === "hours";
       const now = new Date();
       const { start, end } = timelineRange(now);
@@ -2419,19 +2440,6 @@
         button.classList.toggle("selected", selected);
         button.setAttribute("aria-pressed", String(selected));
       });
-      root.querySelectorAll("[data-account-view]").forEach((button) => {
-        const selected = button.dataset.accountView === timelineState.view;
-        button.classList.toggle("selected", selected);
-        button.setAttribute("aria-pressed", String(selected));
-      });
-      timelineOutput.hidden = timelineState.view !== "timeline";
-      root.querySelectorAll("[data-timeline-only]").forEach((node) => {
-        node.hidden = timelineState.view !== "timeline";
-      });
-      $("#quota-account-table-section")?.toggleAttribute(
-        "hidden",
-        timelineState.view !== "table",
-      );
     }
     $("#quota-timeline").addEventListener("click", (event) => {
       const button = event.target.closest("button");
@@ -2726,8 +2734,10 @@
     quotaForm.addEventListener("change", () => {
       quotaForm.dataset.dirty = "true";
     });
+    let savingQuota = false;
     quotaForm.addEventListener("submit", async (event) => {
       event.preventDefault();
+      if (savingQuota) return;
       const f = new FormData(quotaForm);
       const current = state.quota;
       if (!current) return;
@@ -2782,6 +2792,9 @@
             ? null
             : Number(f.get(`account.${a.id}.order`)),
       }));
+      savingQuota = true;
+      const submit = $('button[type="submit"]', quotaForm);
+      if (submit) submit.disabled = true;
       try {
         state.quota = await api("/quota", {
           method: "PUT",
@@ -2804,6 +2817,10 @@
             "error",
           );
         else setFeedback($("#quota-feedback"), e.message, "error");
+      } finally {
+        savingQuota = false;
+        const btn = $('button[type="submit"]', quotaForm);
+        if (btn) btn.disabled = false;
       }
     });
     const configForm = $("#config-form");
@@ -2943,9 +2960,10 @@
     configForm.addEventListener("change", () => {
       configForm.dataset.dirty = "true";
     });
+    let savingConfig = false;
     configForm.addEventListener("submit", async (event) => {
       event.preventDefault();
-      if (!state.config) return;
+      if (savingConfig || !state.config) return;
       const f = new FormData(configForm);
       const keyRows = $$(".key-row", configForm);
       const keys = [];
@@ -2970,6 +2988,9 @@
         keys,
         observability,
       };
+      savingConfig = true;
+      const submit = $('button[type="submit"]', configForm);
+      if (submit) submit.disabled = true;
       try {
         state.config = await api("/config", { method: "PUT", body });
         configForm.dataset.dirty = "false";
@@ -2991,6 +3012,10 @@
             "error",
           );
         else setFeedback($("#config-feedback"), e.message, "error");
+      } finally {
+        savingConfig = false;
+        const btn = $('button[type="submit"]', configForm);
+        if (btn) btn.disabled = false;
       }
     });
     const REQUEST_PAGE = 50;
@@ -3469,11 +3494,18 @@
       };
     }
     function requestAnchor() {
+      const { rows } = requests;
+      if (!rows.length) return null;
       const top = requestOutput.getBoundingClientRect().top;
-      const header = $("thead", requestOutput).offsetHeight;
-      const row = requests.rows.find(
-        ({ node }) => node.getBoundingClientRect().bottom > top + header,
-      );
+      const threshold = top + $("thead", requestOutput).offsetHeight;
+      let lo = 0;
+      let hi = rows.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (rows[mid].node.getBoundingClientRect().bottom > threshold) hi = mid;
+        else lo = mid + 1;
+      }
+      const row = rows[lo];
       return (
         row && {
           node: row.node,
@@ -3568,9 +3600,9 @@
     }
     function applyRequests(kind, page) {
       const { rows } = requests;
-      const anchor = requestAnchor();
       const stick =
         !requests.loaded || (kind !== "before" && requestOutput.scrollTop <= 8);
+      const anchor = stick ? null : requestAnchor();
       requests.loaded = true;
       requests.available = !!page.available;
       const ids = new Set(rows.map((row) => row.id));
@@ -3832,6 +3864,7 @@
     // Which page the view needs now, if any. `live` also allows polling for new
     // lines while the reader sits at the end of the log.
     function logWanted(live) {
+      if (!logs.available) return null;
       const { rows } = logs;
       if (!logs.loaded) return live ? "initial" : null;
       const top = logOutput.scrollTop <= LOG_EDGE;
@@ -3911,7 +3944,7 @@
         const last = rows.length ? rows[rows.length - 1].id : -Infinity;
         const fresh = lines.filter((line) => line.id > last).map(logRow);
         const stick = !wasLoaded || logGap() <= 8;
-        const anchor = logAnchor();
+        const anchor = stick ? null : logAnchor();
         const frag = document.createDocumentFragment();
         for (const row of fresh) frag.append(row.node);
         logOutput.append(frag);
@@ -4141,7 +4174,7 @@
           requireSignIn(
             configured
               ? ""
-              : "Set dashboard-password in config.toml to enable dashboard sign-in.",
+              : "Set password under [dashboard] in config.toml to enable dashboard sign-in.",
             configured,
           );
           return;

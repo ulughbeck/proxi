@@ -840,3 +840,284 @@ async fn antigravity_html_200_stream_and_invalid_count_tokens_fail_over() {
     assert!(text.contains("\"delta\":\"hello\""), "{text}");
     assert_eq!(*calls.lock().unwrap(), ["count:a-token", "count:b-token", "gen:a-token", "gen:b-token"]);
 }
+
+#[tokio::test]
+async fn native_gemini_stream_with_split_finish_reason_and_usage_ends_cleanly() {
+    let (gateway, _server, _dir, _script) = fixture(&["key"], |_, _, _| {
+        events(&[
+            json!({"candidates":[{"content":{"role":"model","parts":[{"text":"hello"}]}}]}),
+            json!({"candidates":[{"finishReason":"STOP"}]}),
+            json!({"usageMetadata":usage()}),
+        ])
+    })
+    .await;
+    let request = json!({"contents":[{"role":"user","parts":[{"text":"hi"}]}]});
+    let (status, _, text) = call(&gateway, "/v1beta/models/gemini-test:streamGenerateContent?alt=sse", request).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(text.contains("hello"), "{text}");
+    assert!(!text.contains("\"error\""), "native split finishReason/usage must not fail at EOF: {text}");
+}
+
+#[tokio::test]
+async fn in_band_stream_errors_carry_their_status_and_fail_over_before_output() {
+    // Reference: CLIProxyAPI 44c9b4e0, geminiInBandError.
+    let cases = [
+        (json!({"error":{"code":"503","message":"string code"}}), 503),
+        (json!({"error":{"code":200,"status_code":503,"message":"proxy 503"}}), 503),
+        (json!({"error":{"status":"RESOURCE_EXHAUSTED","message":"rate limited"}}), 429),
+        (json!({"error":{"code":14,"status":"UNAVAILABLE","message":"rpc unavailable"}}), 503),
+        (json!({"error":"upstream overloaded"}), 502),
+        (json!({"response":{"error":{"code":400,"message":"bad request"}}}), 400),
+        (json!([{"error":{"code":504,"message":"in an array"}}]), 504),
+        (json!({"candidates":[],"error":{"code":503,"message":"empty candidates"}}), 503),
+    ];
+    for (frame, expected) in cases {
+        let failing = frame.clone();
+        let (gateway, _server, _dir, _) = fixture(&["a"], move |_, _, _| events(std::slice::from_ref(&failing))).await;
+        let (status, _, text) = call(&gateway, "/v1/chat/completions", body("/v1/chat/completions", false)).await;
+        assert_eq!(status.as_u16(), expected, "{frame}: {text}");
+
+        let failing = frame.clone();
+        let (gateway, _server, _dir, script) =
+            fixture(
+                &["a", "b"],
+                move |key, _, _| {
+                    if key == "b" { events(&[answer()]) } else { events(std::slice::from_ref(&failing)) }
+                },
+            )
+            .await;
+        let (status, _, text) = call(&gateway, "/v1/responses", body("/v1/responses", true)).await;
+        let keys = script.received.lock().unwrap().iter().map(|(key, _, _)| key.clone()).collect::<Vec<_>>();
+        // A request error is the same on every account, so it is not tried again.
+        if expected == 400 {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{frame}: {text}");
+            assert_eq!(keys, ["a"], "{frame}");
+        } else {
+            assert_eq!(status, StatusCode::OK, "{frame}: {text}");
+            assert!(text.contains("hello") && !text.contains("event: error"), "{frame}: {text}");
+            assert_eq!(keys, ["a", "b"], "{frame}");
+        }
+    }
+
+    // After output the error ends the stream on its account, and a frame with candidates is output, not an error.
+    let (gateway, _server, _dir, script) = fixture(&["a", "b"], |key, _, _| {
+        if key == "b" {
+            return events(&[answer()]);
+        }
+        events(&[
+            json!({"error":null}),
+            json!({"error":{"code":503},"candidates":[{"content":{"parts":[{"text":"partial "}]}}]}),
+            json!({"error":"overloaded later"}),
+        ])
+    })
+    .await;
+    let (status, _, text) = call(&gateway, "/v1/responses", body("/v1/responses", true)).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(text.contains("partial") && text.contains("overloaded later"), "{text}");
+    assert_eq!(script.received.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn snake_case_usage_and_continuation_markers_do_not_end_the_turn_early() {
+    // Reference: CLIProxyAPI cc281aab and 3ef60518.
+    let (gateway, _server, _dir, _) = fixture(&["a"], |_, _, _| {
+        events(&[
+            json!({"candidates":[{"content":{"parts":[{"text":"first "}]},"finishReason":"CONTINUATION"}],
+                "usageMetadata":usage()}),
+            json!({"candidates":[{"content":{"parts":[{"text":"second"}]},"finish_reason":"STOP"}],
+                "usage_metadata":{"prompt_token_count":10,"candidates_token_count":3,"thoughts_token_count":2,
+                    "cached_content_token_count":4}}),
+        ])
+    })
+    .await;
+    let (status, _, text) = call(&gateway, "/v1/responses", body("/v1/responses", false)).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let value: Value = serde_json::from_str(&text).unwrap();
+    assert!(text.contains("first ") && text.contains("second"), "{text}");
+    assert_eq!(value["usage"]["input_tokens"], 10);
+    assert_eq!(value["usage"]["output_tokens"], 5);
+
+    // A turn left at CONTINUATION keeps the answer it has rather than failing at the close.
+    let (gateway, _server, _dir, _) = fixture(&["a"], |_, _, _| {
+        events(&[json!({"candidates":[{"content":{"parts":[{"text":"cut here"}]},"finishReason":"CONTINUATION"}],
+            "usageMetadata":usage()})])
+    })
+    .await;
+    for stream in [false, true] {
+        let (status, _, text) = call(&gateway, "/v1/responses", body("/v1/responses", stream)).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert!(text.contains("cut here") && !text.contains("event: error"), "{text}");
+    }
+}
+
+/// An Antigravity gateway whose accounts `a`, `b`, ... have tokens `a-token`, ... and refresh tokens, with a request
+/// log. Returns the token endpoint's call count.
+async fn antigravity(
+    names: &[&str],
+    generate: impl Fn(&str) -> Response + Clone + Send + Sync + 'static,
+) -> (
+    Arc<Gateway>,
+    common::Server,
+    tempfile::TempDir,
+    proxi::observability::LogStore,
+    Arc<std::sync::atomic::AtomicUsize>,
+) {
+    let refreshes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let handler = |generate: Box<dyn Fn(&str) -> Response + Send + Sync>| {
+        let generate = Arc::new(generate);
+        post(move |headers: HeaderMap| {
+            let generate = generate.clone();
+            async move { generate(headers["authorization"].to_str().unwrap().trim_start_matches("Bearer ")) }
+        })
+    };
+    let routes = Router::new()
+        .route(
+            "/token",
+            post({
+                let refreshes = refreshes.clone();
+                move || {
+                    refreshes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    async { Json(json!({"access_token":"renewed","expires_in":3600})) }
+                }
+            }),
+        )
+        .route("/v1internal:streamGenerateContent", handler(Box::new(generate.clone())))
+        .route("/v1internal:generateContent", handler(Box::new(generate)));
+    let server = serve(routes).await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("auth"));
+    for name in names {
+        let credentials = Credentials {
+            access_token: proxi::auth::Secret::new(format!("{name}-token")),
+            refresh_token: Some(proxi::auth::Secret::new(format!("refresh-{name}"))),
+            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            project_id: Some("project".into()),
+            email: Some(format!("{name}@example.invalid")),
+            ..Credentials::default()
+        };
+        store.insert("gemini-oauth", credentials, Some(name)).unwrap();
+    }
+    let mut registry = Registry::default();
+    registry
+        .register(Arc::new(GeminiOAuth::with_endpoints(
+            &server.url,
+            format!("{}/token", server.url),
+            format!("{}/userinfo", server.url),
+        )))
+        .unwrap();
+    let logs = proxi::observability::LogStore::open(&dir.path().join("logs.sqlite"), &Default::default()).unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "[routing]\nstrategy = \"fill-first\"\n").unwrap();
+    let config = proxi::config::Config::load(&path).unwrap();
+    let settings = Settings { config, logs: Some(logs.clone()), ..Default::default() };
+    let gateway = Gateway::load(registry, store, settings).unwrap();
+    (gateway, server, dir, logs, refreshes)
+}
+
+const APPEAL_TOKEN: &str = "plt-secret-8832";
+
+fn suspension(in_band: bool) -> Response {
+    let url = format!("https://support.google.com/appeal?plt={APPEAL_TOKEN}&hl=en");
+    let error = json!({"error":{"code":403,"status":"PERMISSION_DENIED",
+        "message":format!("This account is suspended. Appeal at {url}"),
+        "details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION",
+            "metadata":{"appeal_url":url}}]}});
+    if in_band { events(&[error]) } else { (StatusCode::FORBIDDEN, Json(error)).into_response() }
+}
+
+/// No request record or attempt in the log holds the appeal token.
+async fn log_is_clean(dir: &tempfile::TempDir, logs: &proxi::observability::LogStore) {
+    logs.flush().await.unwrap();
+    let db = proxi::observability::Database::open(&dir.path().join("logs.sqlite")).unwrap();
+    let requests = db.requests(&proxi::observability::Filter { limit: 100, ..Default::default() }).unwrap();
+    assert!(!requests.is_empty());
+    for request in requests {
+        let trace = db.trace(request["id"].as_str().unwrap()).unwrap();
+        assert!(!format!("{request}{trace}").contains(APPEAL_TOKEN), "{trace}");
+    }
+}
+
+#[tokio::test]
+async fn a_terms_violation_on_the_last_account_is_a_final_403_with_a_redacted_appeal_link() {
+    // Reference: CLIProxyAPI 7d3e9b88 and 1d5b7389.
+    for in_band in [false, true] {
+        // A healthy sibling still takes the request.
+        let (gateway, _server, _dir, _, _) = antigravity(&["a", "b"], move |token| {
+            if token == "a-token" { suspension(in_band) } else { events(&[json!({"response":answer()})]) }
+        })
+        .await;
+        let (status, _, text) = call(&gateway, "/v1/responses", body("/v1/responses", false)).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+
+        for (path, request) in [
+            ("/v1/responses", body("/v1/responses", in_band)),
+            ("/v1/chat/completions", body("/v1/chat/completions", false)),
+            ("/v1/messages", body("/v1/messages", false)),
+            (
+                "/v1beta/models/gemini-test:generateContent",
+                json!({"contents":[{"role":"user","parts":[{"text":"question"}]}]}),
+            ),
+        ] {
+            let (gateway, _server, dir, logs, refreshes) = antigravity(&["a"], move |_| suspension(in_band)).await;
+            let (status, headers, text) = call(&gateway, path, request).await;
+            let label = format!("{path} in_band={in_band}: {text}");
+            assert_eq!(status, StatusCode::FORBIDDEN, "{label}");
+            assert!(!headers.contains_key("retry-after"), "{label}");
+            assert!(!text.contains(APPEAL_TOKEN), "{label}");
+            assert!(text.contains("plt=[REDACTED]&hl=en"), "{label}");
+            let value: Value = serde_json::from_str(&text).unwrap();
+            if path.starts_with("/v1beta") {
+                assert_eq!(value["error"]["details"][0]["reason"], "TOS_VIOLATION", "{label}");
+            } else {
+                assert_eq!(value["error"]["code"], "tos_violation", "{label}");
+                assert_eq!(value["error"]["type"], "permission_error", "{label}");
+                assert_eq!(value["error"]["retryable"], false, "{label}");
+                assert_eq!(
+                    value["error"]["appeal_url"], "https://support.google.com/appeal?plt=[REDACTED]&hl=en",
+                    "{label}"
+                );
+            }
+            assert_eq!(refreshes.load(std::sync::atomic::Ordering::SeqCst), 0);
+            log_is_clean(&dir, &logs).await;
+        }
+    }
+
+    // A Responses WebSocket, which Antigravity serves through the HTTP fallback, gets the same error frame.
+    let (gateway, _server, _dir, _, _) = antigravity(&["a"], |_| suspension(false)).await;
+    let proxy = serve(gateway.router()).await;
+    let mut socket = common::connect(&proxy).await;
+    common::send_event(&mut socket, json!({"type":"response.create","model":"gemini-test","input":"question"})).await;
+    let frame = common::next_event(&mut socket).await;
+    assert_eq!(frame["type"], "error", "{frame}");
+    assert_eq!(frame["status"], 403, "{frame}");
+    assert_eq!(frame["error"]["code"], "tos_violation", "{frame}");
+    assert_eq!(frame["error"]["retryable"], false, "{frame}");
+    assert!(!frame.to_string().contains(APPEAL_TOKEN), "{frame}");
+}
+
+#[tokio::test]
+async fn a_policy_refusal_sent_as_401_never_refreshes_the_token() {
+    // A suspended login stays suspended with a new token, so none is asked for. Reference: CLIProxyAPI 1d5b7389.
+    let (gateway, _server, _dir, _, refreshes) = antigravity(&["a"], |_| {
+        let error = json!({"error":{"code":401,"status":"UNAUTHENTICATED","message":"disabled","details":[
+            {"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"USER_DISABLED"}]}});
+        (StatusCode::UNAUTHORIZED, Json(error)).into_response()
+    })
+    .await;
+    let (status, _, text) = call(&gateway, "/v1/responses", body("/v1/responses", false)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{text}");
+    assert_eq!(refreshes.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // An ordinary rejected token is still refreshed once.
+    let (gateway, _server, _dir, _, refreshes) = antigravity(&["a"], |token| {
+        if token == "renewed" {
+            events(&[json!({"response":answer()})])
+        } else {
+            (StatusCode::UNAUTHORIZED, Json(json!({"error":{"code":401,"status":"UNAUTHENTICATED"}}))).into_response()
+        }
+    })
+    .await;
+    let (status, _, text) = call(&gateway, "/v1/responses", body("/v1/responses", false)).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(refreshes.load(std::sync::atomic::Ordering::SeqCst), 1);
+}

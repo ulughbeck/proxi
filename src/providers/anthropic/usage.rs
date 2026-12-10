@@ -15,7 +15,7 @@ pub fn from_headers(headers: &HeaderMap) -> Option<crate::usage::Usage> {
         .filter_map(|(name, length)| {
             let field = |field: &str| header(headers, &format!("anthropic-ratelimit-unified-{name}-{field}"));
             let used = field("utilization")?.parse::<f64>().ok().filter(|used| used.is_finite() && *used >= 0.0)?;
-            let resets_at = reset_time(&field("reset")?)?;
+            let resets_at = reset_time(field("reset")?)?;
             Some(crate::usage::Window { used, length: *length, resets_at })
         })
         .collect::<Vec<_>>();

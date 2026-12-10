@@ -18,7 +18,7 @@ pub fn mark(body: &mut Value, version: &str) {
     let text = match billing {
         Some(text) => text,
         None if body.get("system").is_some_and(|system| !system.is_null()) => {
-            let fallback = super::cloak::billing_header(&super::cloak::first_user_text(body).1, version);
+            let fallback = super::cloak::billing_header(super::cloak::first_user_text(body).1, version);
             let block = json!({"type":"text","text":fallback});
             body["system"] = match body["system"].take() {
                 Value::String(text) => json!([block, {"type":"text","text":text}]),
@@ -65,16 +65,30 @@ pub fn sign(mut body: Vec<u8>) -> Result<Vec<u8>> {
     let Some(at) = marker else { return Ok(body) };
     let digits = at + 4..at + 9;
     body[digits.clone()].copy_from_slice(b"00000");
-    let normalized =
-        normalize(&body).ok_or_else(|| Error::InvalidRequest("cannot sign the Claude request body".into()))?;
-    let hash = twox_hash::XxHash64::oneshot(SEED, &normalized);
+    let hash =
+        hash_normalized(&body).ok_or_else(|| Error::InvalidRequest("cannot sign the Claude request body".into()))?;
     body[digits].copy_from_slice(format!("{:05x}", hash & 0xF_FFFF).as_bytes());
     Ok(body)
 }
 
-/// Claude Code's hash view: every `model` string is emptied and the dispatch-only `max_tokens`, `fallbacks`,
-/// and `fallback_credit_token` members are removed, without reserializing the JSON.
-fn normalize(body: &[u8]) -> Option<Vec<u8>> {
+/// Computes Claude Code's xxHash64 over the normalized hash view without copying the request body.
+fn hash_normalized(body: &[u8]) -> Option<u64> {
+    use std::hash::Hasher;
+    let edits = normalized_edits(body)?;
+    let mut hasher = twox_hash::XxHash64::with_seed(SEED);
+    let mut last = 0;
+    for (start, end) in edits {
+        if start < last || end > body.len() {
+            return None;
+        }
+        hasher.write(&body[last..start]);
+        last = end;
+    }
+    hasher.write(&body[last..]);
+    Some(hasher.finish())
+}
+
+fn normalized_edits(body: &[u8]) -> Option<Vec<(usize, usize)>> {
     let mut scanner = Scanner { body, pos: 0, edits: Vec::new() };
     scanner.value(true)?;
     scanner.whitespace();
@@ -82,9 +96,17 @@ fn normalize(body: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     scanner.edits.sort_unstable();
+    Some(scanner.edits)
+}
+
+/// Claude Code's hash view: every `model` string is emptied and the dispatch-only `max_tokens`, `fallbacks`,
+/// and `fallback_credit_token` members are removed, without reserializing the JSON.
+#[cfg(test)]
+fn normalize(body: &[u8]) -> Option<Vec<u8>> {
+    let edits = normalized_edits(body)?;
     let mut out = Vec::with_capacity(body.len());
     let mut last = 0;
-    for (start, end) in scanner.edits {
+    for (start, end) in edits {
         if start < last || end > body.len() {
             return None;
         }
@@ -184,7 +206,9 @@ impl Scanner<'_> {
             let end = self.pos;
             self.whitespace();
             let comma_after = self.consume(b',').then(|| self.pos - 1);
-            members.push(Member { start, end, comma_before, comma_after, excluded });
+            if collect {
+                members.push(Member { start, end, comma_before, comma_after, excluded });
+            }
             if comma_after.is_some() {
                 comma_before = comma_after;
                 continue;

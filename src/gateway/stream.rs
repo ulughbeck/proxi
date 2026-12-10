@@ -45,7 +45,7 @@ pub(super) struct Refusal {
 }
 
 impl Refusal {
-    fn disconnected(message: &str) -> Self {
+    pub(super) fn disconnected(message: &str) -> Self {
         Self { status: 502, message: message.into(), body: Value::Null, headers: Box::default() }
     }
 
@@ -57,13 +57,18 @@ impl Refusal {
 
 /// An error event as an error response body: `{"error": {...}}`, where a Responses failure nests it in `response` and
 /// a WebSocket error frame in `body`.
-pub(crate) fn event_error(data: &str) -> Value {
-    let value: Value = serde_json::from_str(data).unwrap_or_default();
+pub(crate) fn event_error_value(value: &Value) -> Value {
     if value["error"].is_object() {
-        value
+        value.clone()
     } else if let Some(error) =
         [&value["response"]["error"], &value["body"]["error"]].into_iter().find(|e| e.is_object())
     {
+        json!({"error": error})
+    } else if value["type"] == "error" && value["code"].is_string() {
+        // Codex can name the error, and when it resets, in the event itself. Reference: CLIProxyAPI 4b6f627d,
+        // codexTerminalTopLevelErrorBody.
+        let mut error = value.clone();
+        error.as_object_mut().expect("error event").remove("type");
         json!({"error": error})
     } else {
         Value::Null
@@ -100,6 +105,35 @@ pub(crate) fn event_headers(value: &Value) -> HeaderMap {
         }
     }
     headers
+}
+
+/// Replaces the waits an error event or body names, wherever [`event_headers`] would read them, with the pool's
+/// decision: `None` drops them, because another account can take the request now. A header object left empty is
+/// dropped. Returns whether the value named a wait. Reference: CLIProxyAPI 187dc5e6,
+/// reconcileResponsesWebsocketErrorRetryAfterDoc.
+pub(crate) fn fit_waits(value: &mut Value, wait: Option<Duration>) -> bool {
+    let mut named = false;
+    for path in ["/headers", "/body/headers", "/error/headers", "/body/error/headers", "/response/error/headers"] {
+        let Some(headers) = value.pointer_mut(path).and_then(Value::as_object_mut) else { continue };
+        let before = headers.len();
+        headers
+            .retain(|name, _| !matches!(name.trim().to_ascii_lowercase().as_str(), "retry-after" | "retry-after-ms"));
+        if headers.len() == before {
+            continue;
+        }
+        named = true;
+        match wait {
+            Some(wait) => drop(headers.insert("retry-after".into(), (wait.as_secs() + 1).to_string().into())),
+            None if headers.is_empty() => {
+                let (parent, _) = path.rsplit_once('/').expect("header path");
+                if let Some(parent) = value.pointer_mut(parent).and_then(Value::as_object_mut) {
+                    parent.remove("headers");
+                }
+            }
+            None => {}
+        }
+    }
+    named
 }
 
 /// Why an upstream stream ended before its final event.
@@ -158,6 +192,8 @@ struct Reader {
     errored: bool,
     done: bool,
     attempt: Option<AttemptTrace>,
+    /// Deferred terminal outcome for `collect`, so `provider.output` errors still mark the attempt failed.
+    deferred_outcome: Option<Outcome>,
 }
 
 impl Reader {
@@ -201,6 +237,7 @@ impl Reader {
             errored: false,
             done: false,
             attempt,
+            deferred_outcome: None,
         }
     }
 
@@ -247,34 +284,59 @@ impl Reader {
         if self.done {
             return None;
         }
-        if let Err(error) = self.parser.normalize(&mut raw) {
-            return self.broken(Break::Invalid(error));
+        let trimmed = raw.data.trim();
+        let mut parsed = if trimmed.is_empty() || trimmed == "[DONE]" {
+            None
+        } else {
+            serde_json::from_str::<Value>(&raw.data).ok()
+        };
+        if let Some(value) = parsed.as_mut() {
+            let mut changed = match self.parser.normalize_value(raw.event.as_deref(), raw.data.len(), value) {
+                Ok(changed) => changed,
+                Err(error) => return self.broken(Break::Invalid(error)),
+            };
+            // Both the relayed event and what is decoded from it name tools as the client does.
+            if let Some(restore) = &self.restore
+                && (changed || raw.data.contains("tool_"))
+                && restore(value)
+            {
+                changed = true;
+            }
+            if changed {
+                raw.data = value.to_string();
+            }
+        } else {
+            if let Err(error) = self.parser.normalize(&mut raw) {
+                return self.broken(Break::Invalid(error));
+            }
         }
-        // Both the relayed event and what is decoded from it name tools as the client does.
-        if let Some(restore) = &self.restore
-            && raw.data.contains("tool_")
-            && let Ok(mut value) = serde_json::from_str::<Value>(&raw.data)
-            && restore(&mut value)
-        {
-            raw.data = value.to_string();
-        }
-        let end = self.parser.end(&raw);
-        let events = if self.decode_all || !self.committed || end.is_some() { self.parse(&raw) } else { Vec::new() };
+        let end = match parsed.as_ref() {
+            Some(value) => self.parser.end_value(raw.event.as_deref(), value),
+            None => self.parser.end(&raw),
+        };
+        let events = if self.decode_all || !self.committed || end.is_some() {
+            match parsed.as_ref() {
+                Some(value) => self.parse_value(raw.event.as_deref(), value),
+                None => self.parse(&raw),
+            }
+        } else {
+            Vec::new()
+        };
         if let Some(attempt) = &self.attempt {
             attempt.events(&events);
             // After the commit, only usage and the final event still change the attempt's record.
             if (!self.committed || end.is_some() || raw.data.contains("\"usage\""))
-                && let Ok(value) = serde_json::from_str::<Value>(&raw.data)
+                && let Some(value) = parsed.as_ref()
             {
-                attempt.value(self.target, &value);
+                attempt.value(self.target, value);
             }
         }
         let error = events.iter().find_map(|event| match event {
             Event::Error { status, message } => Some(Refusal {
                 status: *status,
                 message: message.clone(),
-                body: event_error(&raw.data),
-                headers: Box::new(event_headers(&serde_json::from_str(&raw.data).unwrap_or_default())),
+                body: parsed.as_ref().map_or(Value::Null, event_error_value),
+                headers: Box::new(parsed.as_ref().map_or_else(HeaderMap::new, event_headers)),
             }),
             _ => None,
         });
@@ -290,8 +352,12 @@ impl Reader {
             }
             self.held_events += 1;
             self.held_bytes += raw.data.len();
+            let holdable = match parsed.as_ref() {
+                Some(value) => self.parser.holdable_value(raw.event.as_deref(), value),
+                None => self.parser.holdable(&raw),
+            };
             self.committed = end.is_some()
-                || !self.parser.holdable(&raw)
+                || !holdable
                 || self.bounded && (self.held_events > BOOTSTRAP_EVENTS || self.held_bytes > BOOTSTRAP_BYTES);
         }
         if let Some(end) = end {
@@ -302,13 +368,16 @@ impl Reader {
 
     fn terminal(&mut self, end: End) {
         self.done = true;
-        if let Some(attempt) = &self.attempt {
-            attempt.terminal(match end {
-                _ if self.errored => Outcome::UpstreamError,
-                End::Failed => Outcome::UpstreamError,
-                End::Incomplete => Outcome::Incomplete,
-                End::Completed => Outcome::Completed,
-            });
+        let outcome = match end {
+            _ if self.errored => Outcome::UpstreamError,
+            End::Failed => Outcome::UpstreamError,
+            End::Incomplete => Outcome::Incomplete,
+            End::Completed => Outcome::Completed,
+        };
+        if !self.bounded {
+            self.deferred_outcome = Some(outcome);
+        } else if let Some(attempt) = &self.attempt {
+            attempt.terminal(outcome);
         }
     }
 
@@ -317,6 +386,15 @@ impl Reader {
         let mut events = Vec::new();
         self.parser.feed(event, &mut events);
         if self.parser.failed(event) && !events.iter().any(|event| matches!(event, Event::Error { .. })) {
+            events.push(Event::Error { status: 502, message: "upstream generation failed".into() });
+        }
+        events
+    }
+
+    fn parse_value(&mut self, event: Option<&str>, value: &Value) -> Vec<Event> {
+        let mut events = Vec::new();
+        self.parser.feed_value(event, value, &mut events);
+        if self.parser.failed_value(event, value) && !events.iter().any(|event| matches!(event, Event::Error { .. })) {
             events.push(Event::Error { status: 502, message: "upstream generation failed".into() });
         }
         events
@@ -398,11 +476,12 @@ impl StreamState {
         busy: Busy,
     ) -> Self {
         Self {
-            // Chat's finish reason arrives before [DONE], so its parser must see every event.
+            // Chat's finish reason arrives before [DONE], and Gemini can split finishReason/usageMetadata across chunks
+            // or omit finishReason on Antigravity tool calls, so both parsers must see every event.
             reader: Reader::new(
                 response,
                 plan.target,
-                !plan.native || plan.target == Upstream::Chat,
+                !plan.native || matches!(plan.target, Upstream::Chat | Upstream::Gemini),
                 true,
                 attempt,
                 None,
@@ -473,14 +552,16 @@ impl StreamState {
                 renderer.finish(&mut frames);
             }
             for frame in frames {
-                if let Some(capture) = &self.capture {
+                if frame.event.as_deref() == Some("response.completed")
+                    && let Some(capture) = &self.capture
+                {
                     capture.event(&frame.data);
                 }
                 self.pending.push_back(Bytes::from(frame.to_sse()));
             }
         } else if !raw.data.is_empty() && !self.private(&raw) {
             // An empty event marks a stream that ended at EOF, which has no final event of its own to relay.
-            if let Some(capture) = &self.capture {
+            if end && let Some(capture) = &self.capture {
                 capture.event(&raw.data);
             }
             self.pending.push_back(Bytes::from(crate::sse::frame(raw.event.as_deref(), &raw.data)));
@@ -508,19 +589,26 @@ impl StreamState {
     /// Holds harmless events until the first one that is not, a terminal or error event, or a bound. Returns an
     /// error that arrived first.
     pub(super) async fn bootstrap(&mut self) -> Option<Refusal> {
-        let start = tokio::time::Instant::now();
+        let stall_deadline = tokio::time::Instant::now() + STALL_WAIT;
+        let mut hold_until = None;
         while !self.reader.committed
             && !self.reader.done
             && self.reader.held_bytes + self.reader.decoder.pending_len() <= BOOTSTRAP_BYTES
         {
             if !self.reader.received {
-                match self.reader.first_chunk(start + STALL_WAIT).await {
-                    Ok(chunk) => self.receive(chunk),
+                match self.reader.first_chunk(stall_deadline).await {
+                    Ok(chunk) => {
+                        self.receive(chunk);
+                        if self.reader.received {
+                            hold_until = Some(tokio::time::Instant::now() + BOOTSTRAP_WAIT);
+                        }
+                    }
                     Err(refusal) => return Some(refusal),
                 }
                 continue;
             }
-            match tokio::time::timeout_at(start + BOOTSTRAP_WAIT, self.reader.upstream.next()).await {
+            let deadline = *hold_until.get_or_insert_with(|| tokio::time::Instant::now() + BOOTSTRAP_WAIT);
+            match tokio::time::timeout_at(deadline, self.reader.upstream.next()).await {
                 Ok(chunk) => self.receive(chunk),
                 Err(_) => break,
             }
@@ -562,7 +650,11 @@ fn too_large(message: &str) -> Error {
 }
 
 pub(super) enum Collected {
-    Done(Value),
+    Done {
+        value: Value,
+        attempt: Option<AttemptTrace>,
+        outcome: Outcome,
+    },
     /// The upstream failed before any output, so another account can take the request.
     Refused(Refusal),
     /// The upstream failed after output began.
@@ -601,7 +693,9 @@ pub(super) async fn collect(
             match step {
                 Step::Event { raw, events, end, error } => {
                     if let Some(refusal) = error {
-                        reader.finish(Outcome::UpstreamError);
+                        if let Some(attempt) = &reader.attempt {
+                            attempt.terminal(Outcome::UpstreamError);
+                        }
                         return Ok(Collected::Failed(refusal));
                     }
                     for event in &events {
@@ -611,12 +705,18 @@ pub(super) async fn collect(
                         continue;
                     }
                     // A native client gets the upstream's own final response, with fields the IR does not model.
-                    if plan.native
+                    let value = if plan.native
                         && let Some(finished) = reader.parser.response(&raw)
                     {
-                        return Ok(Collected::Done(finished));
-                    }
-                    return Ok(Collected::Done(formats::render_full(source, &aggregate, &plan.model, &plan.request)));
+                        finished
+                    } else {
+                        formats::render_full(source, &aggregate, &plan.model, &plan.request)
+                    };
+                    return Ok(Collected::Done {
+                        value,
+                        attempt: reader.attempt.take(),
+                        outcome: reader.deferred_outcome.unwrap_or(Outcome::Completed),
+                    });
                 }
                 Step::Refused(refusal) => return Ok(Collected::Refused(refusal)),
                 // As for a stream, any break before the commit leaves the request to another account.
@@ -681,5 +781,39 @@ mod tests {
         assert!(matches!(&steps[..], [Step::Broken(Break::Disconnected(_))]));
         let mut empty = Reader::new(response("".into()), Upstream::Gemini, true, false, None, None);
         assert!(matches!(&empty.receive(None)[..], [Step::Broken(Break::Unterminated)]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_first_holdable_event_still_gets_full_bootstrap_window_for_failover() {
+        let stream = futures_util::stream::unfold(0u8, |step| async move {
+            match step {
+                0 => {
+                    tokio::time::sleep(Duration::from_secs(20)).await;
+                    let created = b"data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}\n\n";
+                    Some((Ok::<_, std::io::Error>(Bytes::from_static(created)), 1))
+                }
+                1 => {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    let failed = b"data: {\"type\":\"error\",\"error\":{\"message\":\"overloaded\"}}\n\n";
+                    Some((Ok::<_, std::io::Error>(Bytes::from_static(failed)), 2))
+                }
+                _ => None,
+            }
+        });
+        let reader =
+            Reader::new(response(wreq::Body::wrap_stream(stream)), Upstream::Responses, true, true, None, None);
+        let mut state = StreamState {
+            reader,
+            renderer: None,
+            source: Format::Responses,
+            pending: VecDeque::new(),
+            refused: None,
+            capture: None,
+            codex_client: None,
+            health: None,
+            _busy: super::super::Busy::inert(),
+        };
+        let refusal = state.bootstrap().await.expect("error 2s after late first event must still fail over");
+        assert!(refusal.message.contains("overloaded"), "{}", refusal.message);
     }
 }

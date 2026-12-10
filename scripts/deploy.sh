@@ -55,7 +55,9 @@ build() {
         cargo build --release --locked
     else
         rustup target add "${1%.2.*}" >/dev/null 2>&1
-        cargo zigbuild --release --locked --target "$1"
+        # boring-sys2 adds link search paths for crypto/ and ssl/ folders its BoringSSL build never creates, and zig's
+        # linker warns about each one. Link errors still fail the build.
+        RUSTFLAGS="-A linker_messages" cargo zigbuild --release --locked --target "$1"
     fi
 }
 

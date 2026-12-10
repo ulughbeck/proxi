@@ -281,6 +281,9 @@ fn pace(usage: &Usage, pacing: bool, now: DateTime<Utc>) -> f64 {
     }
     let Some(window) = usage.current(now).max_by_key(|window| window.length) else { return 1.0 };
     let length = window.length.as_secs_f64();
+    if length <= 0.0 {
+        return 1.0;
+    }
     let remaining_time = ((window.resets_at - now).num_seconds() as f64 / length).clamp(0.01, 1.0);
     let remaining_capacity = (1.0 - window.used).max(0.0);
     (remaining_capacity / remaining_time).clamp(0.1, 1.0)

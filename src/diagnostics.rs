@@ -71,13 +71,24 @@ pub async fn check_set<'a>(
     listen: SocketAddr,
     api_key: Option<&str>,
 ) -> Result<CheckSet<'a>> {
+    let clients = std::sync::Arc::new(crate::transport::Clients::new()?);
+    check_set_with_clients(registry, store, loaded, listen, api_key, clients).await
+}
+
+pub(crate) async fn check_set_with_clients<'a>(
+    registry: &'a Registry,
+    store: &Store,
+    loaded: &[std::sync::Arc<Account>],
+    listen: SocketAddr,
+    api_key: Option<&str>,
+    clients: std::sync::Arc<crate::transport::Clients>,
+) -> Result<CheckSet<'a>> {
     let store_for_names = store.clone();
     let names = tokio::task::spawn_blocking(move || store_for_names.names())
         .await
         .map_err(|error| Error::Configuration(format!("account name task failed: {error}")))??;
-    let clients = std::sync::Arc::new(crate::transport::Clients::new()?);
     let mut checks = FuturesOrdered::<BoxFuture<'a, CheckResult>>::new();
-    checks.push_back(Box::pin(proxy(listen, api_key.map(str::to_owned))));
+    checks.push_back(Box::pin(proxy(listen, api_key.map(str::to_owned), clients.clone())));
     let mut pending = std::iter::once("proxy server".to_owned()).chain(names).collect::<Vec<_>>();
     if pending.len() == 1 {
         pending.push("accounts".into());
@@ -106,16 +117,35 @@ pub async fn check_all(
     Ok(CheckReport { checks: checks.collect().await })
 }
 
-async fn proxy(listen: SocketAddr, api_key: Option<String>) -> CheckResult {
+pub(crate) async fn check_all_with_clients(
+    registry: &Registry,
+    store: &Store,
+    loaded: &[std::sync::Arc<Account>],
+    listen: SocketAddr,
+    api_key: Option<&str>,
+    clients: std::sync::Arc<crate::transport::Clients>,
+) -> Result<CheckReport> {
+    let checks = check_set_with_clients(registry, store, loaded, listen, api_key, clients).await?;
+    Ok(CheckReport { checks: checks.collect().await })
+}
+
+async fn proxy(
+    listen: SocketAddr,
+    api_key: Option<String>,
+    clients: std::sync::Arc<crate::transport::Clients>,
+) -> CheckResult {
     let url = format!("http://{}", local(listen));
     let result = async {
-        let client = crate::gateway::http_client().map_err(|error| error.to_string())?;
-        client
+        let client = clients.get(crate::transport::Profile::Standard);
+        let health = client
             .get(format!("{url}/healthz"))
             .timeout(Duration::from_secs(5))
             .send()
             .await
             .map_err(|_| "not running; start it with `proxi up`".to_string())?;
+        if !health.status().is_success() {
+            return Err(format!("another server answered HTTP {} on /healthz", health.status().as_u16()));
+        }
         let mut request = client.get(format!("{url}/v1/models")).timeout(Duration::from_secs(5));
         if let Some(key) = api_key {
             request = request.bearer_auth(key);

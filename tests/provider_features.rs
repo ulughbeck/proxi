@@ -745,7 +745,8 @@ fn claude_betas_match_what_claude_code_sends_for_each_kind_of_request() {
         betas(body, &headers),
         "claude-code-20250219,oauth-2025-04-20,context-1m-2025-08-07,interleaved-thinking-2025-05-14,\
          redact-thinking-2026-02-12,context-management-2025-06-27,prompt-caching-scope-2026-01-05,\
-         thinking-token-count-2026-05-13,effort-2025-11-24,extended-cache-ttl-2025-04-11,future-beta"
+         tool-provenance-2026-10-26,thinking-token-count-2026-05-13,effort-2025-11-24,extended-cache-ttl-2025-04-11,\
+         future-beta"
     );
     // A quota probe has neither effort nor the long cache TTL.
     let probe = json!({"model":"claude-sonnet-4-6","max_tokens":1,"messages":[{"role":"user","content":"quota"}]});
@@ -758,11 +759,23 @@ fn claude_code_requests_name_the_account_they_use_not_the_callers_login() {
     let caller = json!({"device_id":"b".repeat(64),"account_uuid":"callers-own","session_id":"s1"}).to_string();
     let body = json!({"model":"claude-sonnet-4-6","max_tokens":1024,"metadata":{"user_id":caller},
         "messages":[{"role":"user","content":"question"}]});
-    for headers in [claude_code_headers(), HeaderMap::new()] {
-        let prepared = prepare(&AnthropicOAuth::default(), body.clone(), Operation::Generate, &headers).unwrap();
+    let user_id = |headers: &HeaderMap| {
+        let prepared = prepare(&AnthropicOAuth::default(), body.clone(), Operation::Generate, headers).unwrap();
+        let session = prepared.headers["x-claude-code-session-id"].to_str().unwrap().to_string();
         let user_id: Value = serde_json::from_str(prepared.body["metadata"]["user_id"].as_str().unwrap()).unwrap();
-        assert_eq!(user_id, json!({"device_id":"a".repeat(64),"account_uuid":"account","session_id":"s1"}));
-    }
+        (user_id, session)
+    };
+    // Claude Code keeps the session it names.
+    let (native, _) = user_id(&claude_code_headers());
+    assert_eq!(native, json!({"device_id":"a".repeat(64),"account_uuid":"account","session_id":"s1"}));
+    // Any other caller's session becomes a UUIDv4 scoped to the account, the same in the header and the body.
+    let (translated, header) = user_id(&HeaderMap::new());
+    let session = translated["session_id"].as_str().unwrap();
+    assert_eq!(session, header);
+    let uuid = uuid::Uuid::parse_str(session).unwrap();
+    assert_eq!(uuid.get_version_num(), 4);
+    assert_eq!(translated["device_id"], "a".repeat(64));
+    assert_eq!(translated["account_uuid"], "account");
 }
 
 #[test]
@@ -833,11 +846,12 @@ async fn an_anthropic_key_without_credit_fails_over_before_any_output_and_rests(
     assert_eq!(upstream.calls(), ["sk-ant-broke", "sk-ant-ready", "sk-ant-ready"]);
 }
 
-/// Claude Code 2.1.321's main-thread list for an interactive turn. Reference: CLIProxyAPI b4e7dbd2.
+/// Claude Code 2.1.321's main-thread list for an interactive turn. Reference: CLIProxyAPI b4e7dbd2 and 704d76b3.
 const MAIN_2_1_321: &str = "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,\
     context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,\
     mid-conversation-tool-changes-2026-07-01,inline-tools-2026-09-15,advisor-tool-2026-03-01,\
-    thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,mid-conversation-system-clear-at-2026-08-21,\
+    tool-provenance-2026-10-26,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,\
+    mid-conversation-system-clear-at-2026-08-21,\
     effort-2025-11-24,dangerous-tool-use-2026-09-03,thinking-binding-controls-2026-08-01,\
     thinking-display-updates-2026-08-18,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07,\
     message-threads-2026-08-12";
@@ -1014,4 +1028,30 @@ fn a_thread_request_from_another_client_gets_the_claude_code_list() {
     // Cloaked as Claude Code, so the list starts as Claude Code's does, not as the caller's.
     assert!(betas.starts_with("claude-code-20250219,oauth-2025-04-20,"), "{betas}");
     assert!(betas.contains("extended-cache-ttl-2025-04-11"), "{betas}");
+}
+
+#[test]
+fn a_caller_that_asks_for_five_minute_caching_keeps_it() {
+    let body = json!({"model":"claude-sonnet-4-6","max_tokens":1024,
+        "system":[{"type":"text","text":"prompt","cache_control":{"type":"ephemeral","ttl":"5m"}}],
+        "messages":[{"role":"user","content":[{"type":"text","text":"question","cache_control":{"type":"ephemeral"}}]}]});
+    let prepared = prepare(&AnthropicOAuth::default(), body, Operation::Generate, &HeaderMap::new()).unwrap();
+    assert!(!prepared.body.to_string().contains("\"1h\""), "{}", prepared.body);
+    let betas = prepared.headers["anthropic-beta"].to_str().unwrap();
+    assert!(!betas.contains("extended-cache-ttl"), "{betas}");
+}
+
+#[test]
+fn a_main_loop_request_names_its_class_and_a_subagent_does_not() {
+    let body = json!({"model":"claude-sonnet-4-6","max_tokens":1024,"messages":[{"role":"user","content":"question"}]});
+    let prepared = prepare(&AnthropicOAuth::default(), body.clone(), Operation::Generate, &HeaderMap::new()).unwrap();
+    assert_eq!(prepared.headers["x-claude-code-request-class"], "main");
+    assert_eq!(prepared.headers["x-claude-code-sandy-plover"], "[]");
+
+    let mut subagent = claude_code_headers();
+    subagent.insert("anthropic-beta", "claude-code-20250219".parse().unwrap());
+    subagent.insert("x-claude-code-agent-id", "agent-1".parse().unwrap());
+    let prepared = prepare(&AnthropicOAuth::default(), body, Operation::Generate, &subagent).unwrap();
+    assert!(!prepared.headers.contains_key("x-claude-code-request-class"));
+    assert_eq!(prepared.headers["x-claude-code-sandy-plover"], "[]");
 }

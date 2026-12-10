@@ -7,11 +7,11 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use proxi::accounts::Accounts;
 use proxi::auth::{Secret, Store};
-use proxi::observability::{GroupBy, LogStore};
+use proxi::observability::LogStore;
 use proxi::{Registry, Settings};
 use tracing_subscriber::prelude::*;
 
-use reports::LogFilter;
+use reports::{CliGroupBy, LogFilter};
 
 mod doctor;
 mod interactive;
@@ -96,7 +96,7 @@ enum Command {
         filter: LogFilter,
         /// What to group requests by.
         #[arg(long, value_enum, default_value = "ip")]
-        group_by: GroupBy,
+        group_by: CliGroupBy,
     },
 }
 
@@ -125,7 +125,7 @@ pub(super) async fn run() -> Result<()> {
         Command::Requests { id, filter } => {
             return reports::requests(&path("logs.sqlite"), id.as_deref(), filter).await;
         }
-        Command::Stats { filter, group_by } => return reports::stats(&path("logs.sqlite"), filter, group_by).await,
+        Command::Stats { filter, group_by } => return reports::stats(&path("logs.sqlite"), filter, *group_by).await,
         _ => {}
     }
     // `login` and `doctor` talk to the upstreams too, so they present as the same client versions as `up`.
@@ -145,7 +145,7 @@ pub(super) async fn run() -> Result<()> {
             let error = anyhow::Error::from(error);
             // A server without a terminal records why it cannot start where `proxi logs` finds it.
             if matches!(cli.command, Command::Up { detach: false, keep_alive: false, .. })
-                && let Ok(logs) = LogStore::open(&path("logs.sqlite"), &Default::default())
+                && let Ok(logs) = LogStore::open_without_prune(&path("logs.sqlite"))
             {
                 tracing_subscriber::registry().with(logs.layer()).init();
                 tracing::error!("proxi stopped: {error:#}");

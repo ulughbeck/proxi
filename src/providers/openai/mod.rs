@@ -8,6 +8,7 @@ use serde_json::{Map, Value, json};
 use super::{Operation, PreparedRequest, Provider, Request, header, insert};
 use crate::auth::oauth::{self, Encoding, OAuthConfig};
 use crate::auth::{Credentials, Secret, claims, parse_tokens, string, timestamp};
+use crate::config::ImageGeneration;
 use crate::ir::Upstream;
 use crate::thinking::Level;
 use crate::{Error, Result};
@@ -127,11 +128,7 @@ fn image_tool(body: &mut Value, lite: bool, model: &str, credentials: &Credentia
     let compacting = crate::compaction::triggered(body);
     let blocked = lite || (lite_model(model) && requests_reasoning(body, model));
     if !blocked && !compacting && !model.ends_with("spark") && plan_type(credentials).as_deref() != Some("free") {
-        let has_image = body["tools"].as_array().into_iter().flatten().any(|tool| {
-            tool["type"] == "image_generation"
-                || tool["name"] == "image_gen.imagegen"
-                || (tool["type"] == "namespace" && tool["name"] == "image_gen")
-        });
+        let has_image = body["tools"].as_array().into_iter().flatten().any(crate::formats::responses::image_tool);
         if !has_image {
             if !body["tools"].is_array() {
                 body["tools"] = json!([]);
@@ -141,6 +138,44 @@ fn image_tool(body: &mut Value, lite: bool, model: &str, credentials: &Credentia
                 .expect("tools array")
                 .push(json!({"type":"image_generation","output_format":"png"}));
         }
+    }
+}
+
+/// Fits a prepared request to the account's image generation setting: `client` keeps an image tool only when the
+/// client sent one, and `off` keeps none, whether in `tools`, an `additional_tools` item, or `tool_choice`. Reference:
+/// CLIProxyAPI a44702ef, shouldStripImageGeneration and removeToolTypeFromAdditionalToolsInputDoc.
+fn fit_images(body: &mut Value, sent: &Value, setting: ImageGeneration) {
+    let strip = match setting {
+        ImageGeneration::Auto => false,
+        ImageGeneration::Client => !crate::formats::responses::requests_images(sent),
+        ImageGeneration::Off => true,
+    };
+    if !strip {
+        return;
+    }
+    let image_tool = crate::formats::responses::image_tool;
+    if let Some(tools) = body["tools"].as_array_mut() {
+        tools.retain(|tool| !image_tool(tool));
+    }
+    if let Some(items) = body["input"].as_array_mut() {
+        for item in items.iter_mut().filter(|item| item["type"] == "additional_tools") {
+            if let Some(tools) = item["tools"].as_array_mut() {
+                tools.retain(|tool| !image_tool(tool));
+            }
+        }
+        items.retain(|item| {
+            item["type"] != "additional_tools" || item["tools"].as_array().is_none_or(|t| !t.is_empty())
+        });
+    }
+    let choice = &mut body["tool_choice"];
+    let allowed = choice["type"] == "allowed_tools";
+    if allowed && let Some(tools) = choice["tools"].as_array_mut() {
+        tools.retain(|tool| !image_tool(tool));
+    }
+    let unusable =
+        choice["type"] == "image_generation" || (allowed && choice["tools"].as_array().is_some_and(Vec::is_empty));
+    if unusable && let Some(object) = body.as_object_mut() {
+        object.remove("tool_choice");
     }
 }
 
@@ -214,7 +249,7 @@ fn unstored(item: &mut Value) {
 fn responses_lite(headers: &HeaderMap, body: &Value) -> bool {
     let truthy = |value: &str| value.trim().eq_ignore_ascii_case("true") || value.trim() == "1";
     let metadata = &body["client_metadata"]["ws_request_header_x_openai_internal_codex_responses_lite"];
-    header(headers, "x-openai-internal-codex-responses-lite").is_some_and(|value| truthy(&value))
+    header(headers, "x-openai-internal-codex-responses-lite").is_some_and(truthy)
         || metadata == true
         || metadata.as_str().is_some_and(truthy)
 }
@@ -363,7 +398,7 @@ impl Provider for OpenAiOAuth {
                 image_tool(&mut body, lite, request.model, credentials);
                 strip_image_complexity(&mut body);
                 parallel_tool_calls(&mut body, lite, request.operation == Operation::WebSocket);
-                schema::clean_tools(&mut body["tools"]);
+                schema::clean_body_tools(&mut body);
                 if request.operation == Operation::WebSocket {
                     let object = body.as_object_mut().expect("validated body");
                     object.remove("stream");
@@ -384,7 +419,7 @@ impl Provider for OpenAiOAuth {
                 let lite = responses_lite(request.headers, &body);
                 reconcile_web_search(&mut body, lite);
                 parallel_tool_calls(&mut body, lite, false);
-                schema::clean_tools(&mut body["tools"]);
+                schema::clean_body_tools(&mut body);
             }
             Operation::Search => {
                 object.remove("prompt_cache_key");
@@ -414,7 +449,19 @@ impl Provider for OpenAiOAuth {
             "x-openai-internal-codex-responses-lite",
         ] {
             if let Some(value) = header(request.headers, name) {
-                insert(&mut headers, name, &value)?;
+                insert(&mut headers, name, value)?;
+            }
+        }
+        // Codex can repeat these, and every nonblank line counts. Reference: CLIProxyAPI b2e9927f,
+        // ensureMultiValueHeader.
+        for name in ["x-codex-exclude", "x-codex-exclude-stream-fields"] {
+            for value in request.headers.get_all(name).iter().filter_map(|value| value.to_str().ok()) {
+                let value = value.trim();
+                if !value.is_empty() {
+                    let value = axum::http::HeaderValue::from_str(value)
+                        .map_err(|_| Error::InvalidRequest(format!("invalid {name} header")))?;
+                    headers.append(name, value);
+                }
             }
         }
         if !headers.contains_key("session_id") && !headers.contains_key("session-id") {
@@ -429,11 +476,14 @@ impl Provider for OpenAiOAuth {
             // A newer Codex names a newer protocol date, which the backend may need. Reference: CLIProxyAPI
             // codex_websockets_request.go.
             let beta = header(request.headers, "openai-beta").filter(|beta| beta.contains("responses_websockets="));
-            insert(&mut headers, "openai-beta", beta.as_deref().unwrap_or("responses_websockets=2026-02-06"))?;
+            insert(&mut headers, "openai-beta", beta.unwrap_or("responses_websockets=2026-02-06"))?;
         }
         Ok(PreparedRequest { url: format!("{}{path}", self.base_url), headers, body, restore: None })
     }
 
+    fn fit_images(&self, body: &mut Value, sent: &Value, setting: ImageGeneration) {
+        fit_images(body, sent, setting);
+    }
     fn classify(&self, status: u16, headers: &HeaderMap, body: &Value) -> super::Failure {
         classify(status, headers, body)
     }
@@ -509,10 +559,22 @@ impl Provider for OpenAiOAuth {
             } else if banked > 0 {
                 let request =
                     self.backend(client, wreq::Method::GET, self.wham("rate-limit-reset-credits"), credentials);
-                let credits = super::json(request.send().await.map_err(Error::Transport)?).await?;
-                usage.resets = usage::resets(&credits);
-                usage.resets_read = Some(chrono::Utc::now());
-                credits_report = Some(credits);
+                match request.send().await {
+                    Ok(response) => match super::json(response).await {
+                        Ok(credits) => {
+                            usage.resets = usage::resets(&credits);
+                            usage.resets_read = Some(chrono::Utc::now());
+                            credits_report = Some(credits);
+                        }
+                        Err(error) => {
+                            tracing::warn!("could not read Codex banked reset credits: {error}");
+                            usage.retry_after = error.retry_after();
+                        }
+                    },
+                    Err(error) => {
+                        tracing::warn!("could not read Codex banked reset credits: {error}");
+                    }
+                }
             }
             usage.report = Some(crate::usage::QuotaReport { usage: value, credits: credits_report });
             Ok(Some(usage))
@@ -743,10 +805,12 @@ fn routing_hint(model: &str, body: &Value) -> String {
 /// Encrypted reasoning only verifies on the account that produced it. After a failover, the conversation
 /// continues without it. Reference: CLIProxyAPI issue #6420.
 fn without_foreign_reasoning(status: u16, error: &Value, body: &Value) -> Option<Value> {
+    if status != 400 {
+        return None;
+    }
     let text = error.to_string().to_ascii_lowercase();
-    if status != 400
-        || !(text.contains("invalid_encrypted_content")
-            || (text.contains("encrypted content") && text.contains("could not be verified")))
+    if !(text.contains("invalid_encrypted_content")
+        || (text.contains("encrypted content") && text.contains("could not be verified")))
     {
         return None;
     }
@@ -758,18 +822,34 @@ fn without_foreign_reasoning(status: u16, error: &Value, body: &Value) -> Option
 }
 
 /// A model entry from the Codex model list. Its reasoning levels and context window describe the model.
+/// Reference: CLIProxyAPI internal/modelconfig/model_info.go (`none` sets `zero_allowed`).
 fn codex_entry(model: &Value) -> Option<Value> {
     let id = model["slug"].as_str()?;
-    let levels = model["supported_reasoning_levels"]
+    let mut levels = Vec::new();
+    let mut zero_allowed = false;
+    for effort in model["supported_reasoning_levels"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|level| level["effort"].as_str().filter(|effort| crate::thinking::Level::parse(effort).is_some()))
-        .collect::<Vec<_>>();
+        .filter_map(|level| level["effort"].as_str().map(str::trim))
+    {
+        if effort.eq_ignore_ascii_case("none") {
+            zero_allowed = true;
+        } else if crate::thinking::Level::parse(effort).is_some() {
+            levels.push(effort);
+        }
+    }
+    let thinking = if levels.is_empty() && !zero_allowed {
+        Value::Null
+    } else if zero_allowed {
+        json!({ "levels": levels, "zero_allowed": true })
+    } else {
+        json!({ "levels": levels })
+    };
     Some(json!({
         "id": id, "object": "model", "owned_by": "openai", "display_name": model["display_name"],
         "description": model["description"], "context_length": model["context_window"],
-        "thinking": if levels.is_empty() { Value::Null } else { json!({ "levels": levels }) },
+        "thinking": thinking,
         "client": model,
     }))
 }
@@ -778,11 +858,11 @@ fn codex_entry(model: &Value) -> Option<Value> {
 /// asks for them or a translation adds them. A model that does not reason rejects them; the request is retried
 /// without them, and the model is remembered so later requests leave them out.
 fn without_reasoning(status: u16, error: &Value, body: &Value) -> Option<Value> {
+    if status != 400 {
+        return None;
+    }
     let text = error.to_string().to_ascii_lowercase();
-    if status != 400
-        || !text.contains("not supported with this model")
-        || !(text.contains("reasoning") || text.contains("encrypted"))
-    {
+    if !text.contains("not supported with this model") || !(text.contains("reasoning") || text.contains("encrypted")) {
         return None;
     }
     let mut body = body.clone();
@@ -822,10 +902,21 @@ fn accepts_model(model: &str) -> bool {
         || model.starts_with("o3-")
 }
 
+/// A spent ChatGPT plan: Codex's usage limit, or the allowance a plan shares with other apps. Both cover the whole
+/// account, whichever model ran out. Earlier responses name the sharing limit with `_v2`. Reference: CLIProxyAPI
+/// 4b6f627d, isCodexAccountQuotaError and isCodexRetryAfterQuotaObject.
+fn plan_spent(error: &Value) -> bool {
+    error["type"] == "usage_limit_reached"
+        || error["code"].as_str().map(str::trim).is_some_and(|code| {
+            code.eq_ignore_ascii_case("subscription_sharing_usage_limit_exceeded")
+                || code.eq_ignore_ascii_case("subscription_sharing_v2_usage_limit_exceeded")
+        })
+}
+
 /// Reference: CLIProxyAPI newCodexStatusErr. Quota exhaustion covers the account until its reset time.
 fn classify(status: u16, headers: &HeaderMap, body: &Value) -> super::Failure {
     let error = if body["error"].is_object() { &body["error"] } else { body };
-    if error["type"] == "usage_limit_reached" {
+    if plan_spent(error) {
         let now = chrono::Utc::now();
         let reset = error["resets_at"]
             .as_i64()
@@ -958,17 +1049,20 @@ impl Provider for OpenAiApi {
             // Another provider's reasoning state and compaction markers are not valid OpenAI input.
             items.retain(|item| item["type"] != "compaction_trigger" && !wrapped_reasoning(item));
         }
-        schema::clean_tools(&mut body["tools"]);
+        schema::clean_body_tools(&mut body);
         let mut headers = HeaderMap::new();
         insert(&mut headers, "authorization", &format!("Bearer {}", credentials.access_token.expose()))?;
         insert(&mut headers, "content-type", "application/json")?;
         insert(&mut headers, "accept", if request.stream { "text/event-stream" } else { "application/json" })?;
         for name in ["openai-organization", "openai-project", "x-client-request-id"] {
             if let Some(value) = header(request.headers, name) {
-                insert(&mut headers, name, &value)?;
+                insert(&mut headers, name, value)?;
             }
         }
         Ok(PreparedRequest { url: format!("{}{path}", self.base_url), headers, body, restore: None })
+    }
+    fn fit_images(&self, body: &mut Value, sent: &Value, setting: ImageGeneration) {
+        fit_images(body, sent, setting);
     }
     fn classify(&self, status: u16, headers: &HeaderMap, body: &Value) -> super::Failure {
         classify(status, headers, body)
@@ -1034,5 +1128,19 @@ mod tests {
         }
         let wait = classify(429, &headers, &body).retry_after.unwrap().as_secs();
         assert!((7190..=7200).contains(&wait), "{wait}");
+    }
+
+    #[test]
+    fn codex_model_none_reasoning_level_marks_zero_allowed() {
+        let model = json!({
+            "slug": "gpt-test-none",
+            "supported_reasoning_levels": [
+                {"effort": "none"},
+                {"effort": "low"},
+                {"effort": "high"}
+            ]
+        });
+        let entry = codex_entry(&model).unwrap();
+        assert_eq!(entry["thinking"], json!({"levels": ["low", "high"], "zero_allowed": true}));
     }
 }

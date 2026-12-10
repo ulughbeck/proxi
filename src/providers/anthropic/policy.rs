@@ -31,7 +31,7 @@ pub fn validate_messages(body: &Value, count: bool) -> Result<()> {
 
 pub fn count_body(body: &mut Value) {
     let modern = !legacy(body["model"].as_str().unwrap_or_default());
-    let system = body.as_object_mut().and_then(|b| b.remove("system"));
+    let system = body.as_object_mut().and_then(|b| b.shift_remove("system"));
     let mut reminders = Vec::new();
     for block in match system {
         Some(Value::String(s)) => vec![json!({"text":s})],
@@ -80,7 +80,7 @@ pub fn count_body(body: &mut Value) {
     }
     if let Some(body) = body.as_object_mut() {
         for field in ["stream", "max_tokens", "metadata", "context_management", "diagnostics"] {
-            body.remove(field);
+            body.shift_remove(field);
         }
     }
 }
@@ -275,16 +275,16 @@ pub fn sampling(body: &mut Value) {
     let rejects = family::rejects_sampling(body["model"].as_str().unwrap_or_default());
     let Some(object) = body.as_object_mut() else { return };
     if rejects || (thinking && object.get("temperature").is_some_and(|value| value.as_f64() != Some(1.0))) {
-        object.remove("temperature");
+        object.shift_remove("temperature");
     }
     if rejects
         || (thinking && object.get("top_p").is_some_and(|value| value.as_f64().is_none_or(|p| p < 0.95)))
         || object.contains_key("temperature")
     {
-        object.remove("top_p");
+        object.shift_remove("top_p");
     }
     if thinking {
-        object.remove("top_k");
+        object.shift_remove("top_k");
     }
 }
 
@@ -293,7 +293,11 @@ pub fn sampling(body: &mut Value) {
 /// shouldEnsureCacheControl.
 pub fn default_breakpoints(body: &mut Value) {
     let ephemeral = || json!({ "type": "ephemeral" });
-    if let Some(tool) = body.get_mut("tools").and_then(Value::as_array_mut).and_then(|tools| tools.last_mut()) {
+    if let Some(tool) = body
+        .get_mut("tools")
+        .and_then(Value::as_array_mut)
+        .and_then(|tools| tools.iter_mut().rev().find(|t| t["defer_loading"] != true))
+    {
         tool["cache_control"] = ephemeral();
     }
     if let Some(text) = body["system"].as_str().filter(|text| !text.trim().is_empty()).map(String::from) {
@@ -357,14 +361,25 @@ pub fn materialize_cache_control(body: &mut Value) {
         block["cache_control"] = top;
     }
     if let Some(object) = body.as_object_mut() {
-        object.remove("cache_control");
+        object.shift_remove("cache_control");
     }
 }
 
 /// Claude Code caches its conversation for an hour on a subscription, so breakpoints proxi places for a request it
-/// sends as Claude Code do too. A TTL the caller wrote out stays. Reference: CLIProxyAPI
-/// upgradeClaudeCacheControlTTL.
+/// sends as Claude Code do too. A TTL the caller wrote out stays, and a caller that asked only for five minutes keeps
+/// five minutes everywhere, since one-hour cache writes cost more. Reference: CLIProxyAPI
+/// upgradeClaudeCacheControlTTL and bb282dba.
 pub fn long_cache(body: &mut Value) {
+    let ttls = || {
+        let blocks = ["tools", "system"].into_iter().flat_map(|field| body[field].as_array().into_iter().flatten());
+        let messages = body["messages"].as_array().into_iter().flatten();
+        blocks
+            .chain(messages.flat_map(|message| message["content"].as_array().into_iter().flatten()))
+            .filter_map(|block| block["cache_control"]["ttl"].as_str())
+    };
+    if ttls().any(|ttl| ttl == "5m") && !ttls().any(|ttl| ttl == "1h") {
+        return;
+    }
     let mut upgrade = |block: &mut Value| {
         if let Some(cache) = block.get_mut("cache_control").and_then(Value::as_object_mut)
             && cache.get("type").is_some_and(|kind| kind == "ephemeral")
@@ -385,6 +400,21 @@ pub fn long_cache(body: &mut Value) {
 /// `normalize_ttl`, a one-hour breakpoint after a five-minute one becomes five minutes too, because Anthropic rejects
 /// a longer TTL after a shorter one in tools, system, messages order.
 pub fn cache_limits(body: &mut Value, normalize_ttl: bool) {
+    #[derive(Clone, Copy)]
+    enum Slot {
+        Tool(usize),
+        System(usize),
+        Message(usize, usize),
+    }
+    impl Slot {
+        fn block_mut(self, body: &mut Value) -> Option<&mut serde_json::Map<String, Value>> {
+            match self {
+                Self::Tool(i) => body["tools"].get_mut(i)?.as_object_mut(),
+                Self::System(i) => body["system"].get_mut(i)?.as_object_mut(),
+                Self::Message(m, i) => body["messages"].get_mut(m)?["content"].get_mut(i)?.as_object_mut(),
+            }
+        }
+    }
     let valid = |value: &Value| value["cache_control"]["type"] == "ephemeral";
     let tools = body["tools"]
         .as_array()
@@ -392,7 +422,7 @@ pub fn cache_limits(body: &mut Value, normalize_ttl: bool) {
         .flatten()
         .enumerate()
         .filter(|(_, value)| valid(value))
-        .map(|(index, _)| format!("/tools/{index}/cache_control"))
+        .map(|(index, _)| Slot::Tool(index))
         .collect::<Vec<_>>();
     let system = body["system"]
         .as_array()
@@ -400,7 +430,7 @@ pub fn cache_limits(body: &mut Value, normalize_ttl: bool) {
         .flatten()
         .enumerate()
         .filter(|(_, value)| valid(value))
-        .map(|(index, _)| format!("/system/{index}/cache_control"))
+        .map(|(index, _)| Slot::System(index))
         .collect::<Vec<_>>();
     let messages = body["messages"]
         .as_array()
@@ -414,7 +444,7 @@ pub fn cache_limits(body: &mut Value, normalize_ttl: bool) {
                 .flatten()
                 .enumerate()
                 .filter(|(_, value)| valid(value))
-                .map(move |(index, _)| format!("/messages/{message}/content/{index}/cache_control"))
+                .map(move |(index, _)| Slot::Message(message, index))
         })
         .collect::<Vec<_>>();
     let max = if body.get("thread").is_some_and(|value| !value.is_null()) { 3 } else { 4 };
@@ -426,27 +456,24 @@ pub fn cache_limits(body: &mut Value, normalize_ttl: bool) {
         .chain(&messages)
         .chain(system.last())
         .chain(tools.last());
-    for path in priority {
+    for &slot in priority {
         if excess == 0 {
             break;
         }
-        if let Some(value) = body.pointer_mut(path) {
-            *value = Value::Null;
-        }
-        if let Some((parent, _)) = path.rsplit_once('/')
-            && let Some(parent) = body.pointer_mut(parent).and_then(Value::as_object_mut)
-        {
-            parent.remove("cache_control");
+        if let Some(parent) = slot.block_mut(body) {
+            parent.shift_remove("cache_control");
         }
         excess -= 1;
     }
     if normalize_ttl {
         let mut short = false;
-        for path in tools.iter().chain(&system).chain(&messages) {
-            if let Some(cache) = body.pointer_mut(path).and_then(Value::as_object_mut) {
+        for &slot in tools.iter().chain(&system).chain(&messages) {
+            if let Some(cache) =
+                slot.block_mut(body).and_then(|block| block.get_mut("cache_control")).and_then(Value::as_object_mut)
+            {
                 if cache.get("ttl").is_some_and(|ttl| ttl == "1h") {
                     if short {
-                        cache.remove("ttl");
+                        cache.shift_remove("ttl");
                     }
                 } else {
                     short = true;

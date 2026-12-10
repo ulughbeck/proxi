@@ -37,14 +37,21 @@ impl Background {
         let mut stopped = self.stopped();
         self.spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(3600));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
                     biased;
                     _ = stopped.changed() => return,
                     _ = interval.tick() => {}
                 }
-                if let Err(error) = logs.refresh_prices().await {
-                    tracing::warn!("could not refresh model prices: {error}");
+                tokio::select! {
+                    biased;
+                    _ = stopped.changed() => return,
+                    result = logs.refresh_prices() => {
+                        if let Err(error) = result {
+                            tracing::warn!("could not refresh model prices: {error}");
+                        }
+                    }
                 }
             }
         });

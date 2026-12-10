@@ -466,3 +466,36 @@ async fn private_codex_events_on_a_websocket_reach_only_codex_clients() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_websocket_closed_before_output_fails_over_to_another_account() {
+    async fn drop_first(State(sockets): State<Sockets>, headers: HeaderMap, ws: WebSocketUpgrade) -> Response {
+        let token = headers.get("authorization").and_then(|value| value.to_str().ok()).unwrap_or_default().to_string();
+        ws.on_upgrade(move |mut socket| async move {
+            while let Some(Ok(Message::Text(_))) = socket.recv().await {
+                sockets.tokens.lock().unwrap().push(token.clone());
+                if token == "Bearer dropped" {
+                    let _ = socket
+                        .send(Message::Text(
+                            json!({"type":"response.created","response":{"id":"resp_drop"}}).to_string().into(),
+                        ))
+                        .await;
+                    let _ = socket.send(Message::Close(None)).await;
+                    return;
+                }
+                for event in hello(&token) {
+                    if socket.send(Message::Text(event.to_string().into())).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        })
+    }
+    let sockets = Sockets::default();
+    let (_upstream, proxy, _dir) = proxy(&sockets, drop_first, &["dropped", "ready"], FILL_FIRST).await;
+    let mut ws = connect(&proxy).await;
+    let events = turn(&mut ws, "question").await;
+    let completed = events.last().unwrap();
+    assert_eq!(completed["type"], "response.completed", "{events:?}");
+    assert_eq!(sockets.tokens(), ["Bearer dropped", "Bearer ready"]);
+}

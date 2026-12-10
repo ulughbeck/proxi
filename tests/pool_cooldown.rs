@@ -76,3 +76,59 @@ async fn an_error_event_waits_as_its_nested_headers_say() {
     assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "{text}");
     assert_eq!(retry_after(&headers), 326, "{text}");
 }
+
+#[tokio::test]
+async fn an_overload_waits_for_the_soonest_account_rather_than_the_last_one() {
+    let upstream = start(vec![
+        ("a-soon", reply(|_, _| overloaded(json!({"retry-after":"30"})))),
+        ("b-later", reply(|_, _| overloaded(json!({"retry-after":"600"})))),
+    ])
+    .await;
+    let accounts = [("openai-oauth", "a-soon"), ("openai-oauth", "b-later")];
+    let (gateway, _dir) = gateway(&upstream, &accounts, "[routing]\nstrategy = \"fill-first\"\n");
+    let (code, headers, text) = call(&gateway, "/v1/responses", json!({"model":"gpt-5.4","input":"question"})).await;
+    assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "{text}");
+    assert_eq!(upstream.calls(), ["a-soon", "b-later"]);
+    assert!((29..=31).contains(&retry_after(&headers)), "{headers:?}");
+}
+
+#[tokio::test]
+async fn an_overload_with_an_untried_account_left_asks_for_no_wait() {
+    let upstream = start(vec![
+        ("a-overloaded", reply(|_, _| overloaded(json!({"retry-after":"600"})))),
+        ("b-ok", reply(|_, _| overloaded(json!({})))),
+    ])
+    .await;
+    let accounts = [("openai-oauth", "a-overloaded"), ("openai-oauth", "b-ok")];
+    let config = "[routing]\nstrategy = \"fill-first\"\nmax-attempts = 1\n";
+    let (gateway, _dir) = gateway(&upstream, &accounts, config);
+    let (code, headers, text) = call(&gateway, "/v1/responses", json!({"model":"gpt-5.4","input":"question"})).await;
+    assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "{text}");
+    assert_eq!(upstream.calls(), ["a-overloaded"]);
+    assert!(!headers.contains_key("retry-after"), "{headers:?}");
+}
+
+#[tokio::test]
+async fn a_relayed_overload_body_drops_the_wait_when_an_untried_account_is_ready() {
+    let overloaded = || {
+        let wait = json!({"retry-after":"600","retry-after-ms":"600000"});
+        let mut response = status(
+            503,
+            json!({"headers":wait,"error":{"type":"service_unavailable_error","code":"server_is_overloaded",
+                "message":"overloaded","headers":wait}}),
+        );
+        response.headers_mut().insert("retry-after", "600".parse().unwrap());
+        response
+    };
+    let upstream = start(vec![("a-overloaded", reply(move |_, _| overloaded())), ("b-ok", common::chatgpt())]).await;
+    let accounts = [("openai-oauth", "a-overloaded"), ("openai-oauth", "b-ok")];
+    let config = "[routing]\nstrategy = \"fill-first\"\nmax-attempts = 1\n";
+    let (gateway, _dir) = gateway(&upstream, &accounts, config);
+    let (code, headers, text) = call(&gateway, "/v1/responses", json!({"model":"gpt-5.4","input":"question"})).await;
+    assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "{text}");
+    assert!(!headers.contains_key("retry-after"), "{headers:?}");
+    // The body the native client reads names no wait either.
+    let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(body["error"]["code"], "server_is_overloaded", "{text}");
+    assert!(body.get("headers").is_none() && body["error"].get("headers").is_none(), "{text}");
+}

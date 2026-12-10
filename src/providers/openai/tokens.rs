@@ -3,15 +3,27 @@
 use serde_json::Value;
 
 pub fn count(body: &Value, model: &str) -> usize {
-    let mut segments = Vec::new();
-    let mut push = |value: &Value| {
-        let text = value
-            .as_str()
-            .map(String::from)
-            .unwrap_or_else(|| if value.is_null() { String::new() } else { value.to_string() });
-        let text = text.trim();
-        if !text.is_empty() {
-            segments.push(text.to_string());
+    let mut text = String::new();
+    let mut push = |value: &Value| match value {
+        Value::Null => {}
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(trimmed);
+            }
+        }
+        other => {
+            let serialized = other.to_string();
+            let trimmed = serialized.trim();
+            if !trimmed.is_empty() {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(trimmed);
+            }
         }
     };
     push(&body["instructions"]);
@@ -45,7 +57,6 @@ pub fn count(body: &Value, model: &str) -> usize {
     }
     push(&body["text"]["format"]["name"]);
     push(&body["text"]["format"]["schema"]);
-    let text = segments.join("\n");
     let encoder = if model.starts_with("gpt-5")
         || model.starts_with("gpt-6")
         || model.starts_with("gpt-4o")

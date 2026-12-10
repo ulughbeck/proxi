@@ -638,3 +638,36 @@ async fn prompt_prefix_changes_are_located_within_a_session() {
     let text = db.trace(&ids[2]).unwrap().to_string();
     assert!(!text.contains("\"x\""), "prompt items are hashed, not stored");
 }
+
+#[tokio::test]
+async fn open_without_prune_preserves_older_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("logs.sqlite");
+    {
+        let logs =
+            LogStore::open(&path, &proxi::config::Observability { retention_days: 365, ..Default::default() }).unwrap();
+        logs.flush().await.unwrap();
+    }
+    // Insert a row older than the default 30-day retention window.
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "INSERT INTO requests(id,started_at,path,transport,client,outcome,detail) VALUES('old-row',1,'/','http','c','completed','{}')",
+            [],
+        )
+        .unwrap();
+    let logs = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            match LogStore::open_without_prune(&path) {
+                Ok(logs) => break logs,
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+            }
+        }
+    })
+    .await
+    .unwrap();
+    logs.flush().await.unwrap();
+    drop(logs);
+    let db = Database::open(&path).unwrap();
+    assert!(db.trace("old-row").is_ok());
+}

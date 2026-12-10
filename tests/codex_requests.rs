@@ -114,3 +114,139 @@ async fn an_image_generation_user_error_is_a_bad_request_for_every_account() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
     assert_eq!(upstream.calls().len(), 1);
 }
+
+/// The values of every `name` line a request carried, in order.
+fn lines(headers: &axum::http::HeaderMap, name: &str) -> Vec<String> {
+    headers.get_all(name).iter().map(|value| value.to_str().unwrap().to_string()).collect()
+}
+
+#[tokio::test]
+async fn repeated_codex_exclude_headers_reach_the_backend_trimmed_and_nonblank() {
+    let upstream = start(vec![("ready", chatgpt()), ("plan", chatgpt())]).await;
+    for provider in ["openai-oauth", "openai-siwc"] {
+        let token = if provider == "openai-oauth" { "ready" } else { "plan" };
+        let (gateway, _dir) = gateway(&upstream, &[(provider, token)], "");
+        let request = common::request("/v1/responses")
+            .header("x-codex-exclude", " reasoning ")
+            .header("X-Codex-Exclude", "")
+            .header("x-codex-exclude", "web_search")
+            .header("x-codex-exclude-stream-fields", "obfuscation")
+            .header("x-codex-exclude-stream-fields", "logprobs")
+            .body(axum::body::Body::from(json!({"model":"gpt-5.4","input":"hi"}).to_string()))
+            .unwrap();
+        let (status, _, text) = common::send(&gateway, request).await;
+        assert_eq!(status, StatusCode::OK, "{provider}: {text}");
+    }
+    let received = upstream.received();
+    assert_eq!(lines(&received[0].headers, "x-codex-exclude"), ["reasoning", "web_search"]);
+    assert_eq!(lines(&received[0].headers, "x-codex-exclude-stream-fields"), ["obfuscation", "logprobs"]);
+    // Sign in with ChatGPT carries no Codex client's headers.
+    assert!(lines(&received[1].headers, "x-codex-exclude").is_empty());
+    assert!(lines(&received[1].headers, "x-codex-exclude-stream-fields").is_empty());
+}
+
+#[tokio::test]
+async fn repeated_codex_exclude_headers_reach_the_backend_over_a_websocket() {
+    use axum::extract::ws::{Message, WebSocketUpgrade};
+    type Seen = std::sync::Arc<std::sync::Mutex<Option<axum::http::HeaderMap>>>;
+    let seen = Seen::default();
+    let route = axum::routing::get({
+        let seen = seen.clone();
+        move |headers: axum::http::HeaderMap, ws: WebSocketUpgrade| async move {
+            *seen.lock().unwrap() = Some(headers.clone());
+            ws.on_upgrade(|mut socket| async move {
+                while let Some(Ok(Message::Text(_))) = socket.recv().await {
+                    let done =
+                        json!({"type":"response.completed","response":{"id":"resp","status":"completed","output":[]}});
+                    if socket.send(Message::Text(done.to_string().into())).await.is_err() {
+                        return;
+                    }
+                }
+            })
+        }
+    });
+    let upstream = common::serve(axum::Router::new().route("/responses", route)).await;
+    let (gateway, _dir) = gateway(&upstream, &[("openai-oauth", "ready")], "");
+    let proxy = common::serve(gateway.router()).await;
+    let mut lines_sent = wreq::header::HeaderMap::new();
+    for (name, value) in [
+        ("x-codex-exclude", "reasoning"),
+        ("x-codex-exclude", "  "),
+        ("x-codex-exclude", "web_search"),
+        ("x-codex-exclude-stream-fields", "obfuscation"),
+    ] {
+        lines_sent.append(name, value.parse().unwrap());
+    }
+    let response = proxi::gateway::http_client()
+        .unwrap()
+        .websocket(format!("{}/v1/responses", proxy.url.replace("http://", "ws://")))
+        .headers(lines_sent)
+        .send()
+        .await
+        .unwrap();
+    let mut ws = response.into_websocket().await.unwrap();
+    common::send_event(&mut ws, json!({"type":"response.create","model":"gpt-5.4","input":"hi"})).await;
+    common::until_done(&mut ws).await;
+    let headers = seen.lock().unwrap().clone().unwrap();
+    assert_eq!(lines(&headers, "x-codex-exclude"), ["reasoning", "web_search"]);
+    assert_eq!(lines(&headers, "x-codex-exclude-stream-fields"), ["obfuscation"]);
+}
+
+const IMAGES: &str = "[routing]\nstrategy = \"fill-first\"\n\n[accounts.off]\norder = 1\nimage-generation = \"off\"\n\n[accounts.client]\norder = 2\nimage-generation = \"client\"\n\n[accounts.auto]\norder = 3\n";
+
+fn asks_for_images() -> Value {
+    json!({"model":"gpt-5.4","input":"draw a cat","tools":[{"type":"image_generation","output_format":"png"}],
+        "tool_choice":{"type":"image_generation"}})
+}
+
+#[tokio::test]
+async fn an_account_with_image_generation_off_never_offers_the_tool_and_passes_explicit_requests_on() {
+    let upstream = start(vec![("off", chatgpt()), ("client", chatgpt()), ("auto", chatgpt())]).await;
+    let accounts = [("openai-oauth", "off"), ("openai-oauth", "client"), ("openai-oauth", "auto")];
+    let (gateway, _dir) = gateway(&upstream, &accounts, IMAGES);
+    // An ordinary request goes to the first account, which adds no image tool.
+    let (status, _, text) = call(&gateway, "/v1/responses", json!({"model":"gpt-5.4","input":"hi"})).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    // A request that asks for images goes to the next account that allows them, which keeps the client's tool.
+    let (status, _, text) = call(&gateway, "/v1/responses", asks_for_images()).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    // Passing it over cooled nothing: the next ordinary request is the first account's again.
+    let (status, _, text) = call(&gateway, "/v1/responses", json!({"model":"gpt-5.4","input":"again"})).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let received = upstream.received();
+    assert_eq!(upstream.calls(), ["off", "client", "off"]);
+    assert!(!has_image_tool(&received[0].body), "{}", received[0].body);
+    assert!(has_image_tool(&received[1].body), "{}", received[1].body);
+    assert_eq!(received[1].body["tool_choice"]["type"], "image_generation");
+    assert!(!has_image_tool(&received[2].body));
+}
+
+#[tokio::test]
+async fn client_image_generation_offers_the_tool_only_when_the_request_declares_it() {
+    let upstream = start(vec![("client", chatgpt()), ("auto", chatgpt())]).await;
+    for token in ["client", "auto"] {
+        let (gateway, _dir) = gateway(&upstream, &[("openai-oauth", token)], IMAGES);
+        let (status, _, text) = call(&gateway, "/v1/responses", json!({"model":"gpt-5.4","input":"hi"})).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let (status, _, text) = call(&gateway, "/v1/responses", asks_for_images()).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+    }
+    let received = upstream.received();
+    let offered: Vec<bool> = received.iter().map(|received| has_image_tool(&received.body)).collect();
+    assert_eq!(offered, [false, true, true, true]);
+}
+
+#[tokio::test]
+async fn with_only_image_generation_off_accounts_left_an_explicit_request_is_served_without_the_tool() {
+    let upstream = start(vec![("off", chatgpt())]).await;
+    let (gateway, _dir) = gateway(&upstream, &[("openai-oauth", "off")], IMAGES);
+    let mut body = asks_for_images();
+    body["input"] =
+        json!([{"type":"additional_tools","tools":[{"type":"image_generation"}]},{"role":"user","content":"hi"}]);
+    let (status, _, text) = call(&gateway, "/v1/responses", body).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let sent = &upstream.received()[0].body;
+    assert!(!has_image_tool(sent), "{sent}");
+    assert!(sent.get("tool_choice").is_none(), "{sent}");
+    assert!(sent["input"].as_array().unwrap().iter().all(|item| item["type"] != "additional_tools"), "{sent}");
+}

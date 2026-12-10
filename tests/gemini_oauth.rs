@@ -103,7 +103,7 @@ async fn mock(assigned_project: bool, free_tier: bool) -> (GeminiOAuth, Arc<Call
             "/v1internal:retrieveUserQuotaSummary",
             post(|headers: HeaderMap, Json(body): Json<Value>| async move {
                 assert_eq!(body["project"], "project");
-                assert!(headers["user-agent"].to_str().unwrap().starts_with("antigravity/hub/2.36.0 "));
+                assert!(headers["user-agent"].to_str().unwrap().starts_with("antigravity/hub/2.37.0 "));
                 Json(json!({"groups":[
                     {"displayName":"Claude and GPT Models","buckets":[
                         {"bucketId":"claude-weekly","window":"weekly","remainingFraction":0.0,
@@ -518,10 +518,10 @@ fn the_antigravity_user_agent_names_the_release_and_its_changelist() {
         .unwrap();
     assert_eq!(
         prepared.headers["user-agent"],
-        "antigravity/hub/2.36.0 (aidev_client; os_type=darwin; arch=arm64; cl=1031268331)"
+        "antigravity/hub/2.37.0 (aidev_client; os_type=darwin; arch=arm64; cl=1033035865)"
     );
-    assert_eq!(proxi::providers::ANTIGRAVITY_VERSION, "2.36.0");
-    assert_eq!(provider.client_version().as_deref(), Some("2.36.0+1031268331"));
+    assert_eq!(proxi::providers::ANTIGRAVITY_VERSION, "2.37.0");
+    assert_eq!(provider.client_version().as_deref(), Some("2.37.0+1033035865"));
 }
 
 #[test]
@@ -740,11 +740,13 @@ fn antigravity_guards_null_system_instruction_snake_case_configs_and_split_nativ
     assert!(inner.get("systemInstruction").is_none());
     assert!(inner.get("system_instruction").is_none());
     assert!(inner.get("tool_config").is_none());
-    assert!(inner["generation_config"].get("max_output_tokens").is_none());
-    assert!(inner["generation_config"].get("responseSchema").is_none());
-    assert!(inner["generation_config"].get("responseJsonSchema").is_none());
+    // A snake_case config moves under its camelCase name; the schema keeps the spelling it came with.
+    assert!(inner.get("generation_config").is_none());
+    assert!(inner["generationConfig"].get("max_output_tokens").is_none());
+    assert!(inner["generationConfig"].get("responseSchema").is_none());
+    assert!(inner["generationConfig"].get("responseJsonSchema").is_none());
 
-    let schema = &inner["generation_config"]["response_schema"];
+    let schema = &inner["generationConfig"]["response_schema"];
     assert_eq!(schema["type"], "object");
     let status = &schema["properties"]["status"];
     assert_eq!(status["type"], "string");
@@ -768,4 +770,210 @@ fn antigravity_guards_null_system_instruction_snake_case_configs_and_split_nativ
     assert_eq!(merged[0]["function_response"]["response"], json!({"output": "one"}));
     assert_eq!(merged[1]["function_response"]["id"], "c2");
     assert_eq!(merged[1]["function_response"]["response"], json!({"output": "two"}));
+}
+
+/// The request Antigravity receives for `body`, sent as a generation or a token count with a model the catalog has
+/// not described.
+fn prepared(body: Value, operation: Operation, credentials: &Credentials) -> Value {
+    GeminiOAuth::default()
+        .prepare(
+            Request {
+                model: "gemini-prepare-test",
+                headers: &HeaderMap::new(),
+                body,
+                stream: false,
+                operation,
+                session_id: "s",
+                client_session: false,
+                native: true,
+                listed: &[],
+            },
+            credentials,
+        )
+        .unwrap()
+        .body
+}
+
+fn project_credentials() -> Credentials {
+    Credentials {
+        access_token: Secret::new("access"),
+        project_id: Some("project".into()),
+        account_id: Some("a@example.test".into()),
+        ..Credentials::default()
+    }
+}
+
+#[test]
+fn thinking_aliases_merge_and_normalize_for_generation_and_token_counts() {
+    // A blank camelCase level must not hide the snake_case one, nor drop its flags. Reference: CLIProxyAPI 0d88003c,
+    // 69a29897, and 42436825.
+    let credentials = project_credentials();
+    let body = json!({"contents":[{"role":"user","parts":[{"text":"hi"}]}],
+        "generationConfig":{"temperature":0.5,"thinkingConfig":{"thinkingLevel":"  ","includeThoughts":null}},
+        "generation_config":{"temperature":0.1,"thinking_config":{"thinking_level":"high","include_thoughts":true}}});
+    for operation in [Operation::Generate, Operation::CountTokens] {
+        let request = prepared(body.clone(), operation, &credentials)["request"].clone();
+        assert!(request.get("generation_config").is_none(), "{request}");
+        assert_eq!(request["generationConfig"]["temperature"], 0.5, "{request}");
+        assert_eq!(
+            request["generationConfig"]["thinkingConfig"],
+            json!({"thinkingLevel":"HIGH","includeThoughts":true}),
+            "{operation:?}"
+        );
+    }
+}
+
+#[test]
+fn a_numeric_or_mixed_alias_none_tool_mode_keeps_search_off() {
+    // Reference: CLIProxyAPI 42436825, antigravityToolChoiceModeIsNoneDoc.
+    let credentials = project_credentials();
+    let search = |config: Value| {
+        let mut body = json!({"contents":[{"role":"user","parts":[{"text":"news"}]}],"tools":[{"googleSearch":{}}]});
+        if !config.is_null() {
+            body.as_object_mut().unwrap().extend(config.as_object().unwrap().clone());
+        }
+        prepared(body, Operation::Generate, &credentials)
+    };
+    assert_eq!(search(Value::Null)["requestType"], "web_search");
+    for config in [
+        json!({"tool_config":{"function_calling_config":{"mode":3}}}),
+        json!({"toolConfig":{"function_calling_config":{"mode":" none "}}}),
+        json!({"tool_config":{"functionCallingConfig":{"mode":"3"}}}),
+    ] {
+        let body = search(config.clone());
+        assert_eq!(body["requestType"], "agent", "{config}");
+        assert!(body["request"].get("tools").is_none(), "{config}");
+        let request = &body["request"];
+        let mode = ["toolConfig", "tool_config"]
+            .iter()
+            .flat_map(|key| {
+                ["functionCallingConfig", "function_calling_config"].map(|inner| &request[key][inner]["mode"])
+            })
+            .find(|mode| !mode.is_null())
+            .unwrap();
+        assert_eq!(mode, "NONE", "{config}");
+    }
+}
+
+#[test]
+fn content_session_ids_read_roleless_turns_as_the_users_and_skip_thoughts() {
+    // Reference: CLIProxyAPI 957ac8f3 and 6c779d14.
+    let credentials = project_credentials();
+    let session = |contents: Value| {
+        prepared(json!({"contents":contents}), Operation::Generate, &credentials)["request"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let plain = session(json!([{"role":"user","parts":[{"text":"first question"}]}]));
+    assert_eq!(plain, session(json!([{"parts":[{"text":"first question"}]}])));
+    assert_eq!(plain, session(json!([{"role":null,"parts":[{"text":"first question"}]}])));
+    assert_eq!(plain, session(json!([{"role":"User","parts":[{"text":"first question"}]}])));
+    assert_eq!(
+        plain,
+        session(json!([{"role":"user","parts":[{"text":"a thought","thought":true},{"text":"first question"}]}]))
+    );
+}
+
+#[test]
+fn a_refused_signature_is_scrubbed_from_nested_carriers_too() {
+    // Reference: CLIProxyAPI 99eb4a3b, scrubAntigravityPartDoc.
+    let provider = GeminiOAuth::default();
+    let body = json!({
+        "systemInstruction":{"parts":[{"text":"rules","extraContent":{"google":{"thought_signature":"sig-s"}}}]},
+        "contents":[
+            {"role":"user","parts":[{"text":"Hi"}]},
+            {"role":"model","parts":[{"functionCall":{"id":"c1","name":"one","args":{},"thoughtSignature":"sig-a"}}]},
+            {"role":"user","parts":[{"functionResponse":{"id":"c1","name":"one","response":{"output":"1"},
+                "thought_signature":"sig-b",
+                "parts":[{"inlineData":{"mimeType":"image/png","data":"AA=="},"thoughtSignature":"sig-c",
+                    "functionResponse":{"name":"inner","parts":[{"text":"deep","thoughtSignature":"sig-d"}]}}]}}]}]});
+    let error = json!({"error":{"code":400,"message":"Invalid thought_signature"}});
+    let repaired = provider.repair(400, &error, &body).unwrap();
+    let text = repaired.to_string();
+    for signature in ["sig-a", "sig-b", "sig-c", "sig-d", "sig-s"] {
+        assert!(!text.contains(signature), "{signature}: {text}");
+    }
+    // The call keeps the placeholder Gemini accepts, and the tool result keeps its media.
+    assert_eq!(repaired["contents"][1]["parts"][0]["thoughtSignature"], "skip_thought_signature_validator");
+    assert_eq!(repaired["contents"][2]["parts"][0]["functionResponse"]["parts"][0]["inlineData"]["data"], "AA==");
+}
+
+#[test]
+fn quota_waits_read_resets_in_and_localized_messages_and_capacity_cools_the_model() {
+    // Reference: CLIProxyAPI 60be7d9e and a9eeb938.
+    use std::time::Duration;
+    let provider = GeminiOAuth::default();
+    let mut header = HeaderMap::new();
+    header.insert("retry-after", "30".parse().unwrap());
+    let resets = json!({"error":{"code":429,"message":"Quota exhausted. Resets in 2h30m."}});
+    let localized = json!({"error":{"code":429,"message":"exhausted","details":[
+        {"@type":"type.googleapis.com/google.rpc.LocalizedMessage","locale":"en-US","message":"You can retry in 45s."}]}});
+    // Antigravity's own hints come before the header.
+    assert_eq!(provider.classify(429, &header, &resets).retry_after, Some(Duration::from_secs(9000)));
+    assert_eq!(provider.classify(429, &header, &localized).retry_after, Some(Duration::from_secs(45)));
+    // The public API keeps the header first.
+    let api = proxi::providers::GeminiApi::default();
+    assert_eq!(api.classify(429, &header, &localized).retry_after, Some(Duration::from_secs(30)));
+    assert_eq!(api.classify(429, &HeaderMap::new(), &localized).retry_after, Some(Duration::from_secs(45)));
+
+    let capacity = json!({"code":429,"message":"no capacity","details":[{"reason":"MODEL_CAPACITY_EXHAUSTED"}]});
+    assert_eq!(provider.classify(429, &HeaderMap::new(), &capacity).scope, proxi::providers::Scope::Model);
+}
+
+#[tokio::test]
+async fn project_lookup_errors_keep_their_wait_and_account_refusals() {
+    // Reference: CLIProxyAPI 64e7647d, missingAntigravityProjectIDError.
+    for (status, body) in [
+        (
+            429,
+            json!({"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"slow down","details":[
+                {"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"120s"}]}}),
+        ),
+        (
+            403,
+            json!({"error":{"code":403,"message":"suspended","details":[
+                {"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION",
+                 "metadata":{"appeal_url":"https://support.google.com/appeal?plt=secret-token"}}]}}),
+        ),
+    ] {
+        let onboarded = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route(
+                "/v1internal:loadCodeAssist",
+                post(move || async move { (axum::http::StatusCode::from_u16(status).unwrap(), Json(body.clone())) }),
+            )
+            .route(
+                "/v1internal:onboardUser",
+                post({
+                    let onboarded = onboarded.clone();
+                    move || {
+                        onboarded.fetch_add(1, Ordering::SeqCst);
+                        async { Json(json!({"done":true})) }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let provider = GeminiOAuth::with_endpoints(&url, format!("{url}/token"), format!("{url}/userinfo"));
+        let credentials = Credentials {
+            access_token: Secret::new("access"),
+            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            email: Some("a@example.test".into()),
+            ..Credentials::default()
+        };
+        let client = proxi::transport::client(provider.http_profile()).unwrap();
+        let error = provider.refresh(&client, &credentials, false).await.unwrap_err();
+        task.abort();
+        assert_eq!(onboarded.load(Ordering::SeqCst), 0);
+        if status == 429 {
+            assert_eq!(error.status(), 429, "{error}");
+            assert_eq!(error.retry_after(), Some(std::time::Duration::from_secs(120)), "{error}");
+        } else {
+            assert!(matches!(error, proxi::Error::Authentication(_)), "{error}");
+            assert!(error.to_string().contains("TOS_VIOLATION"), "{error}");
+            assert!(!error.to_string().contains("secret-token"), "{error}");
+        }
+    }
 }

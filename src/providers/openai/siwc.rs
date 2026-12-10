@@ -67,10 +67,6 @@ fn error_code(body: &Value) -> Option<String> {
 /// Reference: DevKit errors.ts and the errors-and-recovery guide.
 fn classify(status: u16, headers: &HeaderMap, body: &Value) -> Failure {
     match error_code(body).as_deref() {
-        // The plan's sharing allowance, or the limit the user set for proxi, is spent. The error names no reset time,
-        // and OpenAI asks apps not to guess one, so the account rests half an hour, as a spent Codex plan without one
-        // does.
-        Some("subscription_sharing_usage_limit_exceeded") => Failure::account(429, Some(Duration::from_secs(30 * 60))),
         Some("subscription_sharing_usage_unavailable" | "subscription_sharing_user_unavailable") => {
             Failure::account(503, None)
         }
@@ -91,6 +87,8 @@ fn classify(status: u16, headers: &HeaderMap, body: &Value) -> Failure {
             retry_after: Some(Duration::ZERO),
             plan_limit: Vec::new(),
         },
+        // A spent sharing allowance, or the limit the user set for proxi, is read as a spent Codex plan is: until the
+        // reset time the error names, or half an hour, since OpenAI asks apps not to guess one.
         _ => super::classify(status, headers, body),
     }
 }
@@ -212,7 +210,7 @@ impl Provider for OpenAiSiwc {
                 super::unstored(item);
             }
         }
-        super::schema::clean_tools(&mut body["tools"]);
+        super::schema::clean_body_tools(&mut body);
         let mut headers = HeaderMap::new();
         insert(&mut headers, "authorization", &format!("Bearer {}", credentials.access_token.expose()))?;
         insert(&mut headers, "user-agent", concat!("proxi/", env!("CARGO_PKG_VERSION")))?;
@@ -220,16 +218,21 @@ impl Provider for OpenAiSiwc {
         insert(&mut headers, "accept", "text/event-stream")?;
         // An organization or project would name a Platform account, which these tokens are not.
         if let Some(value) = header(request.headers, "x-client-request-id") {
-            insert(&mut headers, "x-client-request-id", &value)?;
+            insert(&mut headers, "x-client-request-id", value)?;
         }
         Ok(PreparedRequest { url: format!("{}/responses", self.base_url), headers, body, restore: None })
     }
 
+    fn fit_images(&self, body: &mut Value, sent: &Value, setting: crate::config::ImageGeneration) {
+        super::fit_images(body, sent, setting);
+    }
     fn classify(&self, status: u16, headers: &HeaderMap, body: &Value) -> Failure {
         classify(status, headers, body)
     }
     fn repair(&self, status: u16, error: &Value, body: &Value) -> Option<Value> {
-        super::without_foreign_reasoning(status, error, body).or_else(|| super::without_reasoning(status, error, body))
+        super::without_foreign_reasoning(status, error, body)
+            .or_else(|| super::without_reasoning(status, error, body))
+            .or_else(|| super::without_sampling(status, error, body))
     }
 
     /// The models this account's plan serves, which differ from an API key's list in shape.

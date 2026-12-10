@@ -42,13 +42,23 @@ pub struct LogStore {
 
 impl LogStore {
     pub fn open(path: &Path, config: &crate::config::Observability) -> Result<Self> {
+        Self::open_with(path, config, true)
+    }
+
+    /// Opens the log database without pruning historical rows, for short-lived startup error logging when the user's
+    /// configured retention could not be loaded.
+    pub fn open_without_prune(path: &Path) -> Result<Self> {
+        Self::open_with(path, &crate::config::Observability::default(), false)
+    }
+
+    fn open_with(path: &Path, config: &crate::config::Observability, retention: bool) -> Result<Self> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
         // One writer owns recovery and retention. Readers may open the database at any time.
         let lock_path = path.with_extension("sqlite.lock");
         let lock = private_file(&lock_path)?;
-        fs2::FileExt::try_lock_exclusive(&lock).context("another proxi owns this log database")?;
+        lock.try_lock().context("another proxi owns this log database")?;
         private_file(path)?;
         let connection = Connection::open(path).context("open log database")?;
         connection.busy_timeout(Duration::from_secs(2))?;
@@ -79,7 +89,7 @@ impl LogStore {
         let capture_content = config.capture_content;
         std::thread::Builder::new().name("proxi-logs".into()).spawn(move || {
             let _lock = lock;
-            writer(connection, &receiver, &worker_lost, &config);
+            writer(connection, &receiver, &worker_lost, &config, retention);
         })?;
         Ok(Self {
             path: path.to_path_buf(),
@@ -250,9 +260,10 @@ fn writer(
     receiver: &mpsc::Receiver<Write>,
     lost: &AtomicU64,
     config: &crate::config::Observability,
+    retention: bool,
 ) {
     let mut pruned = Instant::now();
-    if let Err(error) = prune(&db, config) {
+    if retention && let Err(error) = prune(&mut db, config) {
         eprintln!("proxi: log retention failed: {error}");
     }
     loop {
@@ -267,37 +278,52 @@ fn writer(
             batch.push(write);
         }
         let mut flushes = Vec::new();
+        // Keep only the latest snapshot for each request ID when multiple updates arrive in the same batch.
+        let mut latest_record = HashMap::<String, usize>::new();
+        for (index, write) in batch.iter().enumerate() {
+            if let Write::Record(record) = write {
+                latest_record.insert(record.id.clone(), index);
+            }
+        }
         match db.transaction() {
             Ok(transaction) => {
-                for write in batch {
+                for (index, write) in batch.into_iter().enumerate() {
                     let result = match write {
-                        Write::Record(record) => save_record(&transaction, &record),
+                        Write::Record(record) => {
+                            if latest_record.get(&record.id).copied() == Some(index) {
+                                save_record(&transaction, &record)
+                            } else {
+                                Ok(())
+                            }
+                        }
                         Write::Log { at, level, target, request_id, fields } => transaction
-                            .execute(
+                            .prepare_cached(
                                 "INSERT INTO logs(at,level,target,request_id,fields) VALUES(?1,?2,?3,?4,?5)",
-                                params![at, level, target, request_id, fields.to_string()],
                             )
+                            .and_then(|mut stmt| {
+                                stmt.execute(params![at, level, target, request_id, fields.to_string()])
+                            })
                             .map(|_| ()),
                         Write::Prices(prices) => transaction
-                            .execute(
-                                "INSERT OR REPLACE INTO prices(id,data) VALUES(1,?1)",
-                                [serde_json::to_string(&prices).unwrap_or_default()],
-                            )
+                            .prepare_cached("INSERT OR REPLACE INTO prices(id,data) VALUES(1,?1)")
+                            .and_then(|mut stmt| stmt.execute([serde_json::to_string(&prices).unwrap_or_default()]))
                             .map(|_| ()),
                         Write::Quota(sample) => transaction
-                            .execute(
+                            .prepare_cached(
                                 "INSERT INTO quota_samples(account,provider,at,windows)
-                             SELECT ?1,?2,?3,?4 WHERE NOT EXISTS (
-                               SELECT 1 FROM quota_samples WHERE account=?1 AND provider=?2
-                               AND at>?3-300000
-                             )",
-                                params![
+                                 SELECT ?1,?2,?3,?4 WHERE NOT EXISTS (
+                                   SELECT 1 FROM quota_samples WHERE account=?1 AND provider=?2
+                                   AND at>?3-300000
+                                 )",
+                            )
+                            .and_then(|mut stmt| {
+                                stmt.execute(params![
                                     sample.account,
                                     sample.provider,
                                     sample.at,
                                     serde_json::to_string(&sample.windows).unwrap_or_default()
-                                ],
-                            )
+                                ])
+                            })
                             .map(|_| ()),
                         Write::Flush(done) => {
                             flushes.push(done);
@@ -314,12 +340,17 @@ fn writer(
             }
             Err(error) => report_loss(lost, &error),
         }
-        if !flushes.is_empty() || pruned.elapsed() >= PRUNE_INTERVAL {
-            pruned = Instant::now();
-            let result = prune(&db, config).map_err(|error| error.to_string());
-            if let Err(error) = &result {
-                eprintln!("proxi: log retention failed: {error}");
-            }
+        if !flushes.is_empty() || (retention && pruned.elapsed() >= PRUNE_INTERVAL) {
+            let result = if retention {
+                pruned = Instant::now();
+                let result = prune(&mut db, config).map_err(|error| error.to_string());
+                if let Err(error) = &result {
+                    eprintln!("proxi: log retention failed: {error}");
+                }
+                result
+            } else {
+                Ok(())
+            };
             for done in flushes {
                 let _ = done.send(result.clone());
             }
@@ -330,33 +361,35 @@ fn writer(
 
 fn save_record(db: &Connection, record: &Record) -> rusqlite::Result<()> {
     let ms = |n: Option<u64>| n.and_then(|n| i64::try_from(n).ok());
-    db.execute(
+    let mut request_stmt = db.prepare_cached(
         "INSERT OR REPLACE INTO requests(id,parent_id,started_at,path,transport,operation,client,client_ip,user_agent,session_id,model,status,outcome,duration_ms,first_output_ms,detail)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
-        params![
-            record.id,
-            record.parent_id,
-            record.started_at,
-            record.path,
-            record.transport,
-            record.operation,
-            record.caller.client,
-            record.caller.client_ip.map(|ip| ip.to_string()),
-            record.caller.user_agent,
-            record.session_id,
-            record.requested_model,
-            record.status,
-            record.outcome.as_str(),
-            ms(record.duration_ms),
-            ms(record.first_output_ms),
-            serde_json::to_string(record).unwrap_or_default(),
-        ],
     )?;
-    for attempt in &record.attempts {
-        db.execute(
+    request_stmt.execute(params![
+        record.id,
+        record.parent_id,
+        record.started_at,
+        record.path,
+        record.transport,
+        record.operation,
+        record.caller.client,
+        record.caller.client_ip.map(|ip| ip.to_string()),
+        record.caller.user_agent,
+        record.session_id,
+        record.requested_model,
+        record.status,
+        record.outcome.as_str(),
+        ms(record.duration_ms),
+        ms(record.first_output_ms),
+        serde_json::to_string(record).unwrap_or_default(),
+    ])?;
+    if !record.attempts.is_empty() {
+        let mut attempt_stmt = db.prepare_cached(
             "INSERT OR REPLACE INTO attempts(request_id,number,account,billing,input_tokens,output_tokens,cache_read_tokens,estimated_usd,detail)
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-            params![
+        )?;
+        for attempt in &record.attempts {
+            attempt_stmt.execute(params![
                 record.id,
                 attempt.number as i64,
                 attempt.account,
@@ -366,26 +399,29 @@ fn save_record(db: &Connection, record: &Record) -> rusqlite::Result<()> {
                 ms(attempt.tokens.cache_read),
                 attempt.estimated_usd,
                 serde_json::to_string(attempt).unwrap_or_default(),
-            ],
-        )?;
+            ])?;
+        }
     }
     Ok(())
 }
 
-fn prune(db: &Connection, config: &crate::config::Observability) -> rusqlite::Result<()> {
+fn prune(db: &mut Connection, config: &crate::config::Observability) -> rusqlite::Result<()> {
     let before = chrono::Utc::now().timestamp_millis() - i64::from(config.retention_days) * 86400 * 1000;
-    db.execute("DELETE FROM quota_samples WHERE at<?1", [before])?;
-    db.execute(
+    let tx = db.transaction()?;
+    tx.execute("DELETE FROM quota_samples WHERE at<?1", [before])?;
+    let deleted_requests = tx.execute(
         "DELETE FROM requests WHERE started_at<?1 OR (outcome!='in_progress' AND id IN
-         (SELECT id FROM requests WHERE outcome!='in_progress' ORDER BY started_at DESC LIMIT -1 OFFSET ?2))",
+         (SELECT id FROM requests WHERE outcome!='in_progress' ORDER BY started_at DESC, rowid DESC LIMIT -1 OFFSET ?2))",
         params![before, config.max_requests],
     )?;
-    db.execute("DELETE FROM attempts WHERE request_id NOT IN (SELECT id FROM requests)", [])?;
-    db.execute(
+    if deleted_requests > 0 {
+        tx.execute("DELETE FROM attempts WHERE request_id NOT IN (SELECT id FROM requests)", [])?;
+    }
+    tx.execute(
         "DELETE FROM logs WHERE at<?1 OR id IN (SELECT id FROM logs ORDER BY id DESC LIMIT -1 OFFSET ?2)",
         params![before, i64::from(config.max_requests) * 10],
     )?;
-    Ok(())
+    tx.commit()
 }
 
 struct LogLayer(LogStore);
@@ -453,7 +489,8 @@ CREATE TABLE IF NOT EXISTS requests (
  operation TEXT, client TEXT NOT NULL, client_ip TEXT, user_agent TEXT, session_id TEXT, model TEXT,
  status INTEGER, outcome TEXT NOT NULL, duration_ms INTEGER, first_output_ms INTEGER, detail TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS requests_time ON requests(started_at);
+DROP INDEX IF EXISTS requests_time;
+CREATE INDEX IF NOT EXISTS requests_time_id ON requests(started_at, id);
 CREATE INDEX IF NOT EXISTS requests_parent ON requests(parent_id);
 CREATE TABLE IF NOT EXISTS attempts (
  request_id TEXT NOT NULL, number INTEGER NOT NULL, account TEXT NOT NULL, billing TEXT NOT NULL,

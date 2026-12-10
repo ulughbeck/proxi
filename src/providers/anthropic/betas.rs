@@ -34,6 +34,7 @@ const MANAGED: &[&str] = &[
     "inline-tools-2026-09-15",
     "advisor-tool-2026-03-01",
     "advanced-tool-use-2025-11-20",
+    "tool-provenance-2026-10-26",
     "mid-conversation-system-clear-at-2026-08-21",
     "dangerous-tool-use-2026-09-03",
     "effort-2025-11-24",
@@ -101,7 +102,12 @@ pub fn betas(body: &mut Value, headers: &HeaderMap, native: bool, count: bool) -
         let count = ["interleaved-thinking-2025-05-14", "context-management-2025-06-27", "token-counting-2024-11-01"];
         [CLAUDE_CODE, OAUTH].into_iter().chain(count).map(String::from).collect()
     } else {
-        let mut betas = claude_code_betas(body, &asked, helper, long_cache);
+        let mut betas = claude_code_betas(body, &asked, helper, long_cache, subagent);
+        // Without a one-hour breakpoint left in the body, as when the caller kept five minutes, the long TTL beta
+        // has nothing to do. Reference: CLIProxyAPI bb282dba.
+        if !long_cache {
+            betas.retain(|beta| beta != EXTENDED_CACHE_TTL);
+        }
         betas.extend(requested.iter().filter(|beta| !MANAGED.contains(&beta.as_str())).cloned());
         betas
     };
@@ -110,7 +116,7 @@ pub fn betas(body: &mut Value, headers: &HeaderMap, native: bool, count: bool) -
     let thinking = body["thinking"]["type"].as_str().unwrap_or_default();
     let mut remove = |name: &str| betas.retain(|beta| beta != name);
     if !preserved {
-        if !supports_effort(body) {
+        if !supports_effort(body, helper) {
             remove("effort-2025-11-24");
         }
         if helper && !short_helper {
@@ -148,22 +154,45 @@ fn requested(body: &mut Value, headers: &HeaderMap) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .map(String::from)
         .collect::<Vec<_>>();
-    if let Some(betas) = body.as_object_mut().and_then(|b| b.remove("betas")) {
-        requested.extend(betas.as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from));
+    if let Some(betas) = body.as_object_mut().and_then(|b| b.shift_remove("betas")) {
+        requested.extend(
+            betas
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from),
+        );
     }
     requested
 }
 
 /// The header value, each beta once, where it first appears.
-fn join(mut betas: Vec<String>) -> String {
-    let mut seen = HashSet::new();
-    betas.retain(|b| seen.insert(b.clone()));
-    betas.join(",")
+fn join(betas: Vec<String>) -> String {
+    let mut seen = HashSet::with_capacity(betas.len());
+    let mut out = String::new();
+    for beta in &betas {
+        if seen.insert(beta.as_str()) {
+            if !out.is_empty() {
+                out.push(',');
+            }
+            out.push_str(beta);
+        }
+    }
+    out
 }
 
 /// The betas Claude Code 2.1.321 sends for this body, in its order. `asked` says whether the caller asked for one.
 /// Reference: CLIProxyAPI b4e7dbd2 claudeCodeCLIBetas.
-fn claude_code_betas(body: &Value, asked: &dyn Fn(&str) -> bool, helper: bool, long_cache: bool) -> Vec<String> {
+fn claude_code_betas(
+    body: &Value,
+    asked: &dyn Fn(&str) -> bool,
+    helper: bool,
+    long_cache: bool,
+    is_subagent: bool,
+) -> Vec<String> {
     let model = body["model"].as_str().unwrap_or_default();
     // Quota probes omit the main beta. Haiku 5.5 sends it after the cache scope beta.
     let quota_probe = probe(body);
@@ -215,6 +244,8 @@ fn claude_code_betas(body: &Value, asked: &dyn Fn(&str) -> bool, helper: bool, l
         asked("advisor-tool-2026-03-01")
             || tools.iter().any(|t| t["type"].as_str().is_some_and(|s| s.starts_with("advisor_"))),
     );
+    // Native Claude Code sends it ahead of the thinking token count. Reference: CLIProxyAPI 704d76b3 and 53e6d28d.
+    add("tool-provenance-2026-10-26", (!quota_probe && !helper) || asked("tool-provenance-2026-10-26"));
     add("thinking-token-count-2026-05-13", !quota_probe || asked("thinking-token-count-2026-05-13"));
     add(
         "advanced-tool-use-2025-11-20",
@@ -233,7 +264,7 @@ fn claude_code_betas(body: &Value, asked: &dyn Fn(&str) -> bool, helper: bool, l
                 || family::progress_display(model)
                 || messages.iter().any(|m| m.get("clear_at").is_some())),
     );
-    add("effort-2025-11-24", supports_effort(body));
+    add("effort-2025-11-24", supports_effort(body, helper));
     add("dangerous-tool-use-2026-09-03", asked("dangerous-tool-use-2026-09-03") || body.get("safeguards").is_some());
     let fallbacks = body.get("fallbacks").is_some();
     add("server-side-fallback-2026-06-01", !helper && (asked("server-side-fallback-2026-06-01") || fallbacks));
@@ -249,7 +280,7 @@ fn claude_code_betas(body: &Value, asked: &dyn Fn(&str) -> bool, helper: bool, l
         BINDING,
         asked(BINDING)
             || body["thinking"].get("block_binding").is_some()
-            || (family::progress_display(model) && thinking == "adaptive"),
+            || (!helper && family::progress_display(model) && thinking != "disabled"),
     );
     add(
         "thinking-display-updates-2026-08-18",
@@ -260,7 +291,7 @@ fn claude_code_betas(body: &Value, asked: &dyn Fn(&str) -> bool, helper: bool, l
     add("thinking-resumption-2026-07-17", asked("thinking-resumption-2026-07-17"));
     add("fast-mode-2026-02-01", asked("fast-mode-2026-02-01") || body["speed"] == "fast");
     add("afk-mode-2026-01-31", asked("afk-mode-2026-01-31"));
-    add(EXTENDED_CACHE_TTL, !helper && (!subagent(body) || asked(EXTENDED_CACHE_TTL) || long_cache));
+    add(EXTENDED_CACHE_TTL, !helper && (!is_subagent || asked(EXTENDED_CACHE_TTL) || long_cache));
     add(
         "prompt-caching-evict-2026-05-12",
         asked("prompt-caching-evict-2026-05-12") || has_key(body, "evict_on_complete"),
@@ -281,11 +312,9 @@ fn has_key(value: &Value, key: &str) -> bool {
 }
 
 /// Claude Code sends no effort beta for Haiku before 5.5, with thinking off, or on its probes and helpers.
-fn supports_effort(body: &Value) -> bool {
+fn supports_effort(body: &Value, helper: bool) -> bool {
     let model = body["model"].as_str().unwrap_or_default();
-    !probe_or_helper(body)
-        && (!model.contains("haiku") || family::haiku_5_5(model))
-        && body["thinking"]["type"] != "disabled"
+    !helper && (!model.contains("haiku") || family::haiku_5_5(model)) && body["thinking"]["type"] != "disabled"
 }
 
 /// A cache breakpoint that asks for the one-hour TTL.
@@ -329,36 +358,39 @@ fn probe(body: &Value) -> bool {
                 .iter()
                 .filter(|part| !part["text"].as_str().unwrap_or_default().contains("<system-reminder>"))
                 .collect::<Vec<_>>();
-            let text = |part: &Value| part["text"].as_str().unwrap_or_default().trim().to_string();
-            parts.len() == 1
-                && (word(&text(parts[0])) || (text(parts[0]) == "Hi" && parts[0].get("cache_control").is_some()))
+            let [part] = parts[..] else { return false };
+            let text = part["text"].as_str().unwrap_or_default().trim();
+            word(text) || (text == "Hi" && part.get("cache_control").is_some())
         }
         _ => false,
     }
 }
 
+fn any_text(value: &Value, mut check: impl FnMut(&str) -> bool) -> bool {
+    match value {
+        Value::String(text) => check(text),
+        Value::Array(parts) => parts.iter().filter_map(|part| part["text"].as_str()).any(check),
+        _ => false,
+    }
+}
+
 fn title_helper(body: &Value) -> bool {
-    let texts = |value: &Value| match value {
-        Value::String(text) => vec![text.clone()],
-        Value::Array(parts) => parts.iter().filter_map(|part| part["text"].as_str().map(String::from)).collect(),
-        _ => Vec::new(),
-    };
     let messages = body["messages"].as_array().map_or(&[][..], Vec::as_slice);
-    let titles = |text: &String| {
+    let titles = |text: &str| {
         ["naming a coding session", "Return a short title", "Write the title in the predominant language"]
             .iter()
             .any(|phrase| text.contains(phrase))
     };
     if let Some(properties) = body["output_config"]["format"]["schema"]["properties"].as_object() {
         // A structured title request may carry its instructions in any message.
-        let mut all = texts(&body["system"]);
-        all.extend(messages.iter().flat_map(|m| texts(&m["content"])));
-        return properties.len() == 1
-            && properties.contains_key("title")
-            && all.iter().any(|text| titles(text) || text.contains("<session>"));
+        if properties.len() != 1 || !properties.contains_key("title") {
+            return false;
+        }
+        let matches = |text: &str| titles(text) || text.contains("<session>");
+        return any_text(&body["system"], matches) || messages.iter().any(|m| any_text(&m["content"], matches));
     }
-    texts(&body["system"]).iter().any(titles)
-        || messages.iter().filter(|m| m["role"] == "system").any(|m| texts(&m["content"]).iter().any(titles))
+    any_text(&body["system"], titles)
+        || messages.iter().filter(|m| m["role"] == "system").any(|m| any_text(&m["content"], titles))
 }
 
 /// Betas for an API key: the client's own, plus those its translated request needs.
@@ -382,4 +414,21 @@ pub fn api_betas(body: &mut Value, headers: &HeaderMap, native: bool) -> String 
         betas.push(BINDING.into());
     }
     join(betas)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn probe_with_empty_or_reminder_only_parts_does_not_panic() {
+        let empty = json!({"max_tokens": 1, "messages": [{"role": "user", "content": []}]});
+        assert!(!probe_or_helper(&empty));
+        let reminder = json!({
+            "max_tokens": 1,
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "<system-reminder>x</system-reminder>"}]}]
+        });
+        assert!(!probe_or_helper(&reminder));
+    }
 }

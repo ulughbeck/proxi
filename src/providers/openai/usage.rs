@@ -18,9 +18,10 @@ pub fn from_headers(headers: &HeaderMap) -> Option<Usage> {
             let minutes = field("window-minutes")?.parse::<u64>().ok()?;
             let resets_at = field("reset-after-seconds")
                 .and_then(|seconds| seconds.parse::<i64>().ok())
-                .map(|seconds| now + chrono::Duration::seconds(seconds))
+                .and_then(chrono::Duration::try_seconds)
+                .and_then(|duration| now.checked_add_signed(duration))
                 .or_else(|| field("reset-at").and_then(|at| at.parse::<i64>().ok()).and_then(timestamp))?;
-            window(used, minutes * 60, resets_at)
+            window(used, minutes.saturating_mul(60), resets_at)
         })
         .collect::<Vec<_>>();
     (!windows.is_empty()).then(|| reading(windows))
@@ -36,9 +37,10 @@ pub fn from_limits(limits: &Value) -> Option<Usage> {
             let limit = &limits[name];
             let resets_at = limit["reset_after_seconds"]
                 .as_i64()
-                .map(|seconds| now + chrono::Duration::seconds(seconds))
+                .and_then(chrono::Duration::try_seconds)
+                .and_then(|duration| now.checked_add_signed(duration))
                 .or_else(|| limit["reset_at"].as_i64().and_then(timestamp))?;
-            window(limit["used_percent"].as_f64()?, limit["window_minutes"].as_u64()? * 60, resets_at)
+            window(limit["used_percent"].as_f64()?, limit["window_minutes"].as_u64()?.saturating_mul(60), resets_at)
         })
         .collect::<Vec<_>>();
     (!windows.is_empty()).then(|| reading(windows))
@@ -59,10 +61,12 @@ pub fn from_usage(value: &Value) -> Usage {
         .iter()
         .filter_map(|name| {
             let window = &limit[name];
-            let resets_at = window["reset_at"]
-                .as_i64()
-                .and_then(timestamp)
-                .or_else(|| window["reset_after_seconds"].as_i64().map(|s| now + chrono::Duration::seconds(s)))?;
+            let resets_at = window["reset_at"].as_i64().and_then(timestamp).or_else(|| {
+                window["reset_after_seconds"]
+                    .as_i64()
+                    .and_then(chrono::Duration::try_seconds)
+                    .and_then(|d| now.checked_add_signed(d))
+            })?;
             self::window(window["used_percent"].as_f64()?, window["limit_window_seconds"].as_u64()?, resets_at)
         })
         .collect();
@@ -110,4 +114,32 @@ fn reading(windows: Vec<Window>) -> Usage {
 
 fn timestamp(seconds: i64) -> Option<DateTime<Utc>> {
     DateTime::from_timestamp(seconds, 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_reset_after_seconds_does_not_panic() {
+        for bad in [i64::MAX, 1_000_000_000_000_000] {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-codex-primary-used-percent", "50".parse().unwrap());
+            headers.insert("x-codex-primary-window-minutes", "300".parse().unwrap());
+            headers.insert("x-codex-primary-reset-after-seconds", bad.to_string().parse().unwrap());
+            assert!(from_headers(&headers).is_none());
+
+            let limits = serde_json::json!({
+                "primary": { "used_percent": 50.0, "window_minutes": u64::MAX, "reset_after_seconds": bad }
+            });
+            assert!(from_limits(&limits).is_none());
+
+            let usage = serde_json::json!({
+                "rate_limit": {
+                    "primary_window": { "used_percent": 50.0, "limit_window_seconds": 18000, "reset_after_seconds": bad }
+                }
+            });
+            assert!(from_usage(&usage).windows.is_empty());
+        }
+    }
 }

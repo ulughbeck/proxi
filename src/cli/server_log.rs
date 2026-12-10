@@ -23,7 +23,10 @@ pub fn show(home: &Path, lines: usize, follow: bool) -> Result<()> {
     if !follow {
         return Ok(());
     }
-    let mut after = shown.last().map_or(0, |line| line.id);
+    let mut after = match shown.last() {
+        Some(line) => line.id,
+        None => db.log_lines(&LogFilter { limit: 1, ..Default::default() })?.lines.last().map_or(0, |line| line.id),
+    };
     loop {
         std::thread::sleep(Duration::from_millis(500));
         for line in db.log_lines(&LogFilter { after: Some(after), limit: 1000, ..Default::default() })?.lines {

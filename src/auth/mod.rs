@@ -176,24 +176,8 @@ impl Store {
         credentials: &Credentials,
         link: Option<&crate::auth::native::Link>,
     ) -> Result<Option<AccountRecord>> {
-        fn same(a: Option<&str>, b: Option<&str>) -> bool {
-            a.is_some_and(|a| !a.is_empty() && Some(a) == b)
-        }
-        fn differ(a: Option<&str>, b: Option<&str>) -> bool {
-            matches!((a, b), (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b))
-        }
-        fn refresh(credentials: &Credentials) -> Option<&str> {
-            credentials.refresh_token.as_ref().map(Secret::expose)
-        }
-        Ok(self.list()?.into_iter().find(|account| {
-            let saved = &account.credentials;
-            link.is_some_and(|link| account.link.as_ref().is_some_and(|saved| saved.path == link.path))
-                || same(refresh(saved), refresh(credentials))
-                || same(Some(saved.access_token.expose()), Some(credentials.access_token.expose()))
-                || account.provider == provider
-                    && same(saved.account_id.as_deref(), credentials.account_id.as_deref())
-                    && !differ(saved.email.as_deref(), credentials.email.as_deref())
-        }))
+        let accounts = self.list()?;
+        Ok(find_holding(&accounts, provider, credentials, link).cloned())
     }
 
     pub fn insert(&self, provider: &str, credentials: Credentials, name: Option<&str>) -> Result<AccountRecord> {
@@ -257,7 +241,13 @@ impl Store {
 
     pub fn remove(&self, id: &str) -> Result<()> {
         validate_name(id)?;
-        std::fs::remove_file(self.path(id))?;
+        let path = self.path(id);
+        if !path.exists() {
+            return std::fs::remove_file(path).map_err(Into::into);
+        }
+        // Serialize with in-flight token refreshes so a finishing refresh cannot resurrect a deleted file.
+        let _lock = self.lock_file(id)?;
+        std::fs::remove_file(path)?;
         Ok(())
     }
 
@@ -303,30 +293,44 @@ impl Store {
             .map_err(|_| Error::Configuration("credential read task failed".into()))?
     }
 
-    async fn replace_async(&self, record: AccountRecord) -> Result<()> {
+    async fn replace_async(&self, record: AccountRecord, lock: &Arc<CredentialLock>) -> Result<()> {
         let store = self.clone();
-        tokio::task::spawn_blocking(move || store.write(&record, true))
-            .await
-            .map_err(|_| Error::Configuration("credential write task failed".into()))?
-    }
-
-    async fn lock(&self, id: &str) -> Result<CredentialLock> {
-        validate_name(id)?;
-        let path = self.dir.join(format!("{id}.lock"));
+        // Hold the file lock inside the blocking task so cancelling the async future cannot drop it before persist.
+        let _lock = lock.clone();
         tokio::task::spawn_blocking(move || {
-            let mut options = OpenOptions::new();
-            options.read(true).write(true).create(true).truncate(false);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
+            let _lock = _lock;
+            // Never recreate an account file that was deleted while a refresh was in flight.
+            if !store.path(&record.id).exists() {
+                return Ok(());
             }
-            let file = options.open(path)?;
-            fs2::FileExt::lock_exclusive(&file)?;
-            Ok(CredentialLock(file))
+            store.write(&record, true)
         })
         .await
-        .map_err(|_| Error::Configuration("credential lock task failed".into()))?
+        .map_err(|_| Error::Configuration("credential write task failed".into()))?
+    }
+
+    fn lock_file(&self, id: &str) -> Result<CredentialLock> {
+        validate_name(id)?;
+        let path = self.dir.join(format!("{id}.lock"));
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(path)?;
+        file.lock()?;
+        Ok(CredentialLock(file))
+    }
+
+    async fn lock(&self, id: &str) -> Result<Arc<CredentialLock>> {
+        validate_name(id)?;
+        let store = self.clone();
+        let id = id.to_string();
+        tokio::task::spawn_blocking(move || store.lock_file(&id).map(Arc::new))
+            .await
+            .map_err(|_| Error::Configuration("credential lock task failed".into()))?
     }
 }
 
@@ -334,7 +338,7 @@ struct CredentialLock(File);
 
 impl Drop for CredentialLock {
     fn drop(&mut self) {
-        let _ = fs2::FileExt::unlock(&self.0);
+        let _ = self.0.unlock();
     }
 }
 
@@ -450,9 +454,9 @@ impl Account {
     /// Takes credentials that changed on disk, as when the user signed in again in the linked client.
     pub async fn sync(&self) -> Result<()> {
         let mut record = self.record.lock().await;
-        let _file_lock = self.store.lock(&self.id).await?;
+        let file_lock = self.store.lock(&self.id).await?;
         *record = self.store.read_async(&self.id).await?;
-        self.follow_link(&mut record).await;
+        self.follow_link(&mut record, &file_lock).await;
         self.publish(&record.credentials, false);
         Ok(())
     }
@@ -470,15 +474,15 @@ impl Account {
             return Ok(record.credentials.clone());
         }
         // Read the owned file under its lock before deciding: another process may have rotated the refresh token.
-        let _file_lock = self.store.lock(&self.id).await?;
+        let file_lock = self.store.lock(&self.id).await?;
         *record = self.store.read_async(&self.id).await?;
-        self.follow_link(&mut record).await;
+        self.follow_link(&mut record, &file_lock).await;
         self.publish(&record.credentials, false);
         if self.usable(&record.credentials, rejected) {
             return Ok(record.credentials.clone());
         }
         let force = rejected.is_some_and(|token| token == record.credentials.access_token.expose());
-        match self.refresh(&mut record, client, force).await {
+        match self.refresh(&mut record, &file_lock, client, force).await {
             // A dead refresh token cannot renew the access token, but one that has not expired still works.
             // Reference: CLIProxyAPI 514d09f7, which keeps a valid access token available for inference.
             Err(error) if !force && oauth::is_spent(&error) && record.credentials.works() => {
@@ -486,6 +490,21 @@ impl Account {
             }
             result => result,
         }
+    }
+
+    /// Whether the current refresh token is latched as spent or uncertain.
+    pub(crate) fn is_spent(&self) -> bool {
+        let current = self.current.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.spent(&current).is_some()
+    }
+
+    /// Whether the current token is due for proactive renewal and its refresh token is not latched as spent.
+    pub(crate) fn needs_renewal(&self, lead: std::time::Duration) -> bool {
+        let lead = Duration::from_std(lead).unwrap_or(Duration::days(365));
+        let current = self.current.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        current.refresh_token.is_some()
+            && current.expires_at.is_some_and(|expiry| expiry <= Utc::now() + lead)
+            && self.spent(&current).is_none()
     }
 
     /// Refreshes a token that expires within `lead`, so requests rarely wait for a refresh. Returns whether it
@@ -500,21 +519,21 @@ impl Account {
         if !due(&record) {
             return Ok(false);
         }
-        let _file_lock = self.store.lock(&self.id).await?;
+        let file_lock = self.store.lock(&self.id).await?;
         *record = self.store.read_async(&self.id).await?;
-        self.follow_link(&mut record).await;
+        self.follow_link(&mut record, &file_lock).await;
         self.publish(&record.credentials, false);
         if !due(&record) {
             return Ok(false);
         }
-        self.refresh(&mut record, client, true).await?;
+        self.refresh(&mut record, &file_lock, client, true).await?;
         Ok(true)
     }
 
     /// Takes the tokens in the linked client's file when the client refreshed them, and its granted scopes for the
     /// next refresh. A file that cannot be read leaves the record as it is. Once the client signs in to another
     /// account, the two no longer share a login, so the account drops the link and keeps its own tokens.
-    async fn follow_link(&self, record: &mut AccountRecord) -> Linked {
+    async fn follow_link(&self, record: &mut AccountRecord, file_lock: &Arc<CredentialLock>) -> Linked {
         let Some(link) = record.link.clone() else { return Linked::Apart };
         let (provider, known, reader) = (self.provider.clone(), record.credentials.clone(), link.clone());
         let reading = tokio::task::spawn_blocking(move || reader.read(provider.as_ref(), &known)).await;
@@ -522,7 +541,7 @@ impl Account {
             Ok(Ok(crate::auth::native::Reading::Newer(credentials))) => {
                 tracing::info!(account = %self.id, "using the tokens {} refreshed", link.client());
                 record.credentials = credentials;
-                if let Err(error) = self.store.replace_async(record.clone()).await {
+                if let Err(error) = self.store.replace_async(record.clone(), file_lock).await {
                     tracing::warn!(account = %self.id, "could not save the adopted tokens: {error}");
                 }
                 Linked::Adopted
@@ -534,7 +553,7 @@ impl Account {
             Ok(Ok(crate::auth::native::Reading::OtherAccount)) => {
                 tracing::warn!(account = %self.id, "{} now holds another account; this one keeps its own login", link.path.display());
                 record.link = None;
-                if let Err(error) = self.store.replace_async(record.clone()).await {
+                if let Err(error) = self.store.replace_async(record.clone(), file_lock).await {
                     tracing::warn!(account = %self.id, "could not save the account without its link: {error}");
                 }
                 Linked::Apart
@@ -551,7 +570,13 @@ impl Account {
     /// Spends the refresh token and persists the result. The caller holds both locks. A linked account refreshes
     /// under its client's lock, and only when the client has not just refreshed, then writes the tokens back while
     /// the file still holds this login.
-    async fn refresh(&self, record: &mut AccountRecord, client: &wreq::Client, force: bool) -> Result<Credentials> {
+    async fn refresh(
+        &self,
+        record: &mut AccountRecord,
+        file_lock: &Arc<CredentialLock>,
+        client: &wreq::Client,
+        force: bool,
+    ) -> Result<Credentials> {
         let mut shared = None;
         let _client_lock = match record.link.clone() {
             Some(link) => {
@@ -559,7 +584,7 @@ impl Account {
                 let lock = tokio::task::spawn_blocking(move || locking.lock())
                     .await
                     .map_err(|_| Error::Configuration("client lock task failed".into()))??;
-                match self.follow_link(record).await {
+                match self.follow_link(record, file_lock).await {
                     Linked::Adopted => {
                         self.publish(&record.credentials, false);
                         return Ok(record.credentials.clone());
@@ -589,7 +614,7 @@ impl Account {
         }
         let refreshed = self.provider.refresh(client, &record.credentials, force).await;
         // Codex has no lock, so it may have spent the same token a moment earlier. Its new tokens are then in the file.
-        if refreshed.is_err() && matches!(self.follow_link(record).await, Linked::Adopted) {
+        if refreshed.is_err() && matches!(self.follow_link(record, file_lock).await, Linked::Adopted) {
             self.publish(&record.credentials, false);
             return Ok(record.credentials.clone());
         }
@@ -601,7 +626,13 @@ impl Account {
             *self.dead.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
                 Some(Spent { token: token.expose().into(), rejected });
             // Said once: until new credentials arrive, every later refresh is skipped without a message.
-            if rejected {
+            if oauth::is_on_hold(error) {
+                tracing::warn!(
+                    account = %self.id,
+                    "Anthropic has put this account on hold ({error}); proxi sends no more refreshes for it until new \
+                     credentials arrive"
+                );
+            } else if rejected {
                 tracing::warn!(
                     account = %self.id,
                     "the refresh token was rejected for good ({error}); sign in again with `proxi login`, or in the \
@@ -620,17 +651,20 @@ impl Account {
         let credentials =
             refreshed.inspect_err(|error| tracing::warn!(account = %self.id, "token refresh failed: {error}"))?;
         credentials.validate()?;
-        tracing::info!(account = %self.id, "token refreshed");
         if self.provider.needs_credential_update(&credentials) && !credentials.needs_refresh() {
             *self.lookup_retry.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
                 Some(std::time::Instant::now() + std::time::Duration::from_secs(600));
         }
+        if same_persisted(&record.credentials, &credentials) {
+            return Ok(record.credentials.clone());
+        }
+        tracing::info!(account = %self.id, "token refreshed");
         let rotated = credentials.access_token.expose() != record.credentials.access_token.expose();
         record.credentials = credentials;
         self.publish(&record.credentials, true);
         // The old refresh token is spent now. A failed save must not keep the new one from the linked client, whose
         // file would be left with a token that signs it out.
-        let saved = self.store.replace_async(record.clone()).await;
+        let saved = self.store.replace_async(record.clone(), file_lock).await;
         if let (Some(link), Some(spent)) = (record.link.clone(), shared)
             && rotated
         {
@@ -652,6 +686,20 @@ impl Account {
     }
 }
 
+/// Whether two credentials hold identical persisted fields, so an unchanged refresh skips disk writes.
+fn same_persisted(a: &Credentials, b: &Credentials) -> bool {
+    a.access_token.expose() == b.access_token.expose()
+        && a.refresh_token.as_ref().map(Secret::expose) == b.refresh_token.as_ref().map(Secret::expose)
+        && a.expires_at == b.expires_at
+        && a.account_id == b.account_id
+        && a.project_id == b.project_id
+        && a.email == b.email
+        && a.device_id == b.device_id
+        && a.client_id == b.client_id
+        && a.issued.as_ref().and_then(|issued| issued.earliest_refresh_at)
+            == b.issued.as_ref().and_then(|issued| issued.earliest_refresh_at)
+}
+
 /// A refresh token that is not sent again.
 struct Spent {
     token: String,
@@ -671,20 +719,60 @@ enum Linked {
     Shared(String),
 }
 
-/// Reads a credential file as `provider`'s login. A native client's file comes with its link.
-pub fn read_login(provider: &dyn Provider, source: &Path) -> Result<(Credentials, Option<crate::auth::native::Link>)> {
+pub(crate) fn find_holding<'a>(
+    accounts: &'a [AccountRecord],
+    provider: &str,
+    credentials: &Credentials,
+    link: Option<&crate::auth::native::Link>,
+) -> Option<&'a AccountRecord> {
+    fn same(a: Option<&str>, b: Option<&str>) -> bool {
+        a.is_some_and(|a| !a.is_empty() && Some(a) == b)
+    }
+    fn differ(a: Option<&str>, b: Option<&str>) -> bool {
+        matches!((a, b), (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b))
+    }
+    fn refresh(credentials: &Credentials) -> Option<&str> {
+        credentials.refresh_token.as_ref().map(Secret::expose)
+    }
+    accounts.iter().find(|account| {
+        let saved = &account.credentials;
+        link.is_some_and(|link| account.link.as_ref().is_some_and(|saved| saved.path == link.path))
+            || same(refresh(saved), refresh(credentials))
+            || same(Some(saved.access_token.expose()), Some(credentials.access_token.expose()))
+            || account.provider == provider
+                && same(saved.account_id.as_deref(), credentials.account_id.as_deref())
+                && !differ(saved.email.as_deref(), credentials.email.as_deref())
+    })
+}
+
+/// Reads and parses a credential file once so callers checking several providers avoid re-reading disk.
+pub(crate) fn read_login_file(source: &Path) -> Result<(Value, Option<crate::auth::native::Link>)> {
     let raw = std::fs::read(source)?;
     if raw.len() > 1024 * 1024 {
         return Err(Error::InvalidRequest("credential file exceeds 1 MiB".into()));
     }
     let value: Value = serde_json::from_slice(&raw)?;
     let link = crate::auth::native::Link::detect(source, &value);
+    Ok((value, link))
+}
+
+pub(crate) fn parse_login_value(
+    provider: &dyn Provider,
+    value: Value,
+    link: Option<crate::auth::native::Link>,
+) -> Result<(Credentials, Option<crate::auth::native::Link>)> {
     let mut credentials = provider.import_credentials(value)?;
     credentials.validate()?;
     if let Some(link) = &link {
         link.identify(&mut credentials);
     }
     Ok((credentials, link))
+}
+
+/// Reads a credential file as `provider`'s login. A native client's file comes with its link.
+pub fn read_login(provider: &dyn Provider, source: &Path) -> Result<(Credentials, Option<crate::auth::native::Link>)> {
+    let (value, link) = read_login_file(source)?;
+    parse_login_value(provider, value, link)
 }
 
 pub fn validate_name(name: &str) -> Result<()> {

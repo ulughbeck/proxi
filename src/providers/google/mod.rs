@@ -21,15 +21,15 @@ const CLIENT_SECRET: &str = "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";
 // Reference: CLIProxyAPI 7c627ffb, which adds the aicode scope the current Antigravity sign-in asks for.
 const SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/aicode https://www.googleapis.com/auth/cclog https://www.googleapis.com/auth/experimentsandconfigs";
 // The Antigravity release proxi presents as, and that release's changelist. Each release has its own changelist, so
-// they change together. Reference: CLIProxyAPI antigravityFallbackVersion and its changelist map, commit 99bc0001.
+// they change together. Reference: CLIProxyAPI antigravityFallbackVersion and its changelist map, commit 95392e51.
 macro_rules! release {
     () => {
-        "2.36.0"
+        "2.37.0"
     };
 }
 macro_rules! changelist {
     () => {
-        "1031268331"
+        "1033035865"
     };
 }
 pub const ANTIGRAVITY_VERSION: &str = release!();
@@ -120,6 +120,9 @@ impl Provider for GeminiApi {
 
     fn classify(&self, status: u16, headers: &HeaderMap, body: &Value) -> Failure {
         classify(status, headers, body, false)
+    }
+    fn denied(&self, _status: u16, body: &Value) -> Option<super::Denied> {
+        denied(body)
     }
     fn repair(&self, status: u16, error: &Value, body: &Value) -> Option<Value> {
         without_signatures(status, error, body)
@@ -272,7 +275,7 @@ impl GeminiOAuth {
 
     async fn discover_project(&self, client: &wreq::Client, credentials: &Credentials) -> Result<String> {
         // Reference: CLIProxyAPI AntigravityAuth.doLoadCodeAssist and onboardUserWithEndpoint, commit b90c5a58.
-        let value = super::json(
+        let value = code_assist(
             self.account_request(client, "loadCodeAssist", credentials)
                 .json(&json!({"metadata":{"ideType":"ANTIGRAVITY"},"mode":"FULL_ELIGIBILITY_CHECK"}))
                 .send()
@@ -299,7 +302,7 @@ impl GeminiOAuth {
         // A free-tier onboarding can assign a managed project. Paid tiers may activate billing and are never started.
         // The Hub posts once and then polls the operation it gets back, since a second post could start another
         // onboarding. Reference: CLIProxyAPI onboardUserAtBaseURL and onboardPollingConfig, commit b90c5a58.
-        let mut operation = super::json(
+        let mut operation = code_assist(
             self.account_request(client, "onboardUser", credentials)
                 .json(&json!({"tierId":"free-tier","metadata":{"ideType":"ANTIGRAVITY"}}))
                 .send()
@@ -318,7 +321,7 @@ impl GeminiOAuth {
                     Error::Authentication("Google Code Assist onboarding returned no operation to follow".into())
                 })?;
             tokio::time::sleep(Duration::from_secs(1)).await;
-            operation = super::json(
+            operation = code_assist(
                 client
                     .get(url)
                     .bearer_auth(credentials.access_token.expose())
@@ -419,6 +422,7 @@ impl Provider for GeminiOAuth {
         insert(&mut headers, "accept", if request.stream { "text/event-stream" } else { "application/json" })?;
         // Reference: CLIProxyAPI geminiToAntigravity and AntigravityExecutor.CountTokens, commit 9717e325.
         let mut inner = request.body;
+        merge_aliases(&mut inner);
         let variant = thinking_variant(request.model, &mut inner, request.listed);
         let model = variant.as_deref().unwrap_or(request.model);
         if request.native {
@@ -426,6 +430,19 @@ impl Provider for GeminiOAuth {
         }
         content_boundaries(&mut inner, request.operation == Operation::Generate);
         schema::private_request(&mut inner, model)?;
+        // Antigravity takes the protobuf enum names, or their numbers, whether it generates or counts. Reference:
+        // CLIProxyAPI 127c50bc, 07dea1d0, and normalizeAntigravityV1InternalThinkingLevelDoc in 0d88003c.
+        if let Some(level) = inner
+            .get_mut("generationConfig")
+            .and_then(|config| config.get_mut("thinkingConfig"))
+            .and_then(|thinking| thinking.get_mut("thinkingLevel"))
+            && let Some(name) = level.as_str().map(str::trim)
+        {
+            *level = match name.parse::<i64>() {
+                Ok(number) => number.into(),
+                Err(_) => name.to_ascii_uppercase().into(),
+            };
+        }
         let body = if request.operation == Operation::CountTokens {
             if let Some(object) = inner.as_object_mut() {
                 // Reference: CLIProxyAPI AntigravityExecutor.CountTokens, commit f5d017af.
@@ -449,13 +466,12 @@ impl Provider for GeminiOAuth {
         } else {
             if let Some(object) = inner.as_object_mut() {
                 object.remove("safetySettings");
+                object.remove("safety_settings");
             }
             // Reference: CLIProxyAPI ba4ca1c2.
-            for config_key in ["generationConfig", "generation_config"] {
-                if let Some(config) = inner.get_mut(config_key).and_then(Value::as_object_mut) {
-                    config.remove("maxOutputTokens");
-                    config.remove("max_output_tokens");
-                }
+            if let Some(config) = inner.get_mut("generationConfig").and_then(Value::as_object_mut) {
+                config.remove("maxOutputTokens");
+                config.remove("max_output_tokens");
             }
             // Reference: CLIProxyAPI stripAntigravityServerSideToolInvocations (9717e325) and ba4ca1c2.
             for config_key in ["toolConfig", "tool_config"] {
@@ -468,21 +484,23 @@ impl Provider for GeminiOAuth {
                     object.remove(config_key);
                 }
             }
-            // Antigravity takes the protobuf enum names. Reference: CLIProxyAPI 127c50bc.
-            if let Some(level) = inner.pointer_mut("/generationConfig/thinkingConfig/thinkingLevel")
-                && let Some(name) = level.as_str().map(|name| name.trim().to_ascii_uppercase())
-            {
-                *level = name.into();
-            }
             let image = model.contains("image");
-            let search = !image && search_only(&inner);
+            let search = !image && search_only(&mut inner) && searches(model, request.model);
             if search {
                 web_search(&mut inner);
             } else {
                 drop_search(&mut inner);
             }
             normalize_antigravity_request(&mut inner);
-            let incoming = inner["sessionId"].as_str().map(str::trim).filter(|id| !id.is_empty()).map(String::from);
+            let incoming = inner["sessionId"]
+                .as_str()
+                .or_else(|| inner["session_id"].as_str())
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(String::from);
+            if let Some(object) = inner.as_object_mut() {
+                object.remove("session_id");
+            }
             let client = request.client_session.then_some(request.session_id);
             // Image and search requests carry a session only when the client sent one. Reference: CLIProxyAPI
             // geminiToAntigravityDocForAuth, commit 14e12fb5.
@@ -503,9 +521,9 @@ impl Provider for GeminiOAuth {
         Ok(PreparedRequest { url: format!("{}/v1internal:{action}", self.base_url), headers, body, restore: None })
     }
 
-    fn output(&self, operation: Operation, value: Value, _model: &str, _body: &Value) -> Result<Value> {
+    fn output(&self, operation: Operation, mut value: Value, _model: &str, _body: &Value) -> Result<Value> {
         if operation == Operation::Generate {
-            Ok(value.get("response").cloned().unwrap_or(value))
+            Ok(value.get_mut("response").map(Value::take).unwrap_or(value))
         } else if operation == Operation::CountTokens {
             count_tokens_output(value)
         } else {
@@ -515,6 +533,9 @@ impl Provider for GeminiOAuth {
 
     fn classify(&self, status: u16, headers: &HeaderMap, body: &Value) -> Failure {
         classify(status, headers, body, true)
+    }
+    fn denied(&self, _status: u16, body: &Value) -> Option<super::Denied> {
+        denied(body)
     }
     fn repair(&self, status: u16, error: &Value, body: &Value) -> Option<Value> {
         without_signatures(status, error, body)
@@ -545,11 +566,25 @@ impl Provider for GeminiOAuth {
                 retry_after: None,
             })?;
             let enabled = |id: &str| models.get(id).is_some_and(available);
+            // The catalog names the models that serve dedicated search requests. Without that list, search support
+            // stays unknown. A thinking group's member supports search when the catalog names it or its group.
+            // Reference: CLIProxyAPI parseAntigravityModelCapabilityHints and antigravityThinkingWebSearch, a5f818fb.
+            let search_ids = value["webSearchModelIds"].as_array().map(|ids| {
+                ids.iter().filter_map(Value::as_str).map(str::trim).collect::<std::collections::HashSet<_>>()
+            });
+            let groups = value["groupedModels"].as_object();
+            let search = |id: &str| {
+                let ids = search_ids.as_ref()?;
+                let group = groups.into_iter().flatten().map(|(group, _)| group.as_str()).find(|group| {
+                    id.strip_prefix(*group).and_then(|rest| rest.strip_prefix('-')).and_then(Level::parse).is_some()
+                });
+                Some(ids.contains(id) || group.is_some_and(|group| ids.contains(group)))
+            };
             let mut listed = models
                 .iter()
                 .filter(|(id, _)| gemini_model(id) && enabled(id))
                 .map(|(id, model)| {
-                    json!({"id":id,"display_name":model["displayName"],
+                    json!({"id":id,"display_name":model["displayName"],"web_search":search(id),
                         "thinking":crate::thinking::gemini_capabilities(id, model["thinking"].as_bool())})
                 })
                 .collect::<Vec<_>>();
@@ -577,7 +612,12 @@ impl Provider for GeminiOAuth {
                     thinking = json!({});
                 }
                 thinking["levels"] = levels.iter().map(|level| level.as_str()).collect::<Vec<_>>().into();
-                listed.push(json!({"id":group,"display_name":entry["displayName"],"thinking":thinking}));
+                let web_search = search_ids.as_ref().map(|ids| {
+                    ids.contains(group.as_str())
+                        || levels.iter().any(|level| ids.contains(format!("{group}-{}", level.as_str()).as_str()))
+                });
+                listed.push(json!({"id":group,"display_name":entry["displayName"],"thinking":thinking,
+                    "web_search":web_search}));
             }
             Ok(Some(listed))
         })
@@ -723,9 +763,20 @@ impl Provider for GeminiOAuth {
 fn session_id(body: &Value, client_session: Option<&str>, incoming: Option<&str>, credentials: &Credentials) -> String {
     use sha2::{Digest, Sha256};
     let account = credentials.account_id.as_deref().unwrap_or_default();
+    // A content without a role, or with a null or blank one, is the user's, and a thought is no text of theirs.
+    // Reference: CLIProxyAPI isAntigravityUserTurnRole (42436825), isGeminiUserRole (957ac8f3), and 6c779d14.
+    let user = |content: &Value| match &content["role"] {
+        Value::Null => true,
+        Value::String(role) => role.trim().is_empty() || role.trim().eq_ignore_ascii_case("user"),
+        _ => false,
+    };
     let first_text = || {
-        body["contents"].as_array()?.iter().filter(|content| content["role"] == "user").find_map(|content| {
-            content["parts"].as_array()?.iter().find_map(|part| part["text"].as_str().filter(|text| !text.is_empty()))
+        body["contents"].as_array()?.iter().filter(|content| content.is_object() && user(content)).find_map(|content| {
+            content["parts"]
+                .as_array()?
+                .iter()
+                .filter(|part| part["thought"] != true)
+                .find_map(|part| part["text"].as_str().filter(|text| !text.is_empty()))
         })
     };
     let identity = client_session
@@ -741,15 +792,45 @@ fn session_id(body: &Value, client_session: Option<&str>, incoming: Option<&str>
     i64::from_be_bytes(digest).to_string()
 }
 
-/// Whether Google Search is the request's only tool, which Antigravity serves as a dedicated search request.
-/// Reference: CLIProxyAPI shouldBuildAntigravityOpenAIWebSearchRequest, commit 28134004. CLIProxyAPI also checks
-/// the model's search capability; proxi has no catalog at this point and sends any Gemini text model.
-fn search_only(body: &Value) -> bool {
+/// Whether Google Search is the request's only tool, which Antigravity serves as a dedicated search request. A
+/// function-calling mode of NONE, in any spelling or as its ProtoJSON number 3, turns tools off, and is written
+/// back as `NONE`. Reference: CLIProxyAPI shouldBuildAntigravityOpenAIWebSearchRequest (28134004) and
+/// antigravityToolChoiceModeIsNoneDoc (42436825).
+fn search_only(body: &mut Value) -> bool {
+    let mut none = false;
+    for config_key in ["toolConfig", "tool_config"] {
+        for calling_key in ["functionCallingConfig", "function_calling_config"] {
+            let Some(mode) =
+                body.get_mut(config_key).and_then(|config| config.get_mut(calling_key)).and_then(|c| c.get_mut("mode"))
+            else {
+                continue;
+            };
+            let is_none = match &*mode {
+                Value::String(text) => text.trim().eq_ignore_ascii_case("NONE") || text.trim() == "3",
+                Value::Number(number) => number.as_i64() == Some(3),
+                _ => false,
+            };
+            if is_none {
+                *mode = "NONE".into();
+                none = true;
+            }
+        }
+    }
     let Some([tool]) = body["tools"].as_array().map(Vec::as_slice) else { return false };
     let search = tool.as_object().is_some_and(|tool| {
         tool.len() == 1 && (tool.contains_key("googleSearch") || tool.contains_key("google_search"))
     });
-    search && body["toolConfig"]["functionCallingConfig"]["mode"] != "NONE"
+    search && !none
+}
+
+/// Whether the model serves dedicated search requests, by its catalog entry's `web_search`, or else its thinking
+/// group's when `model` is a group member the catalog does not describe. A model no catalog has described keeps the
+/// dedicated route. `list_models` gives members their group's support, as CLIProxyAPI gives thinking variants their
+/// static group's, and an entry's own `false` is a veto. Reference: CLIProxyAPI
+/// AntigravityStaticThinkingVariantSupportsWebSearch and TranslationModelInfo, commit a5f818fb.
+fn searches(model: &str, group: &str) -> bool {
+    let support = |id: &str| crate::models::with(id, |entry| entry["web_search"].as_bool()).flatten();
+    support(model).or_else(|| support(group)).unwrap_or(true)
 }
 
 /// Reference: CLIProxyAPI buildAntigravityOpenAIWebSearchRequest, commit 28134004.
@@ -770,10 +851,14 @@ fn web_search(body: &mut Value) {
         *system = json!({"role":"user","parts":[]});
     }
     system["parts"].as_array_mut().expect("parts").push(json!({"text":INSTRUCTION}));
-    if let Some(config) = body.get_mut("toolConfig").and_then(Value::as_object_mut) {
-        config.remove("functionCallingConfig");
-        if config.is_empty() {
-            body.as_object_mut().expect("request object").remove("toolConfig");
+    for config_key in ["toolConfig", "tool_config"] {
+        let empty = body.get_mut(config_key).and_then(Value::as_object_mut).is_some_and(|config| {
+            config.remove("functionCallingConfig");
+            config.remove("function_calling_config");
+            config.is_empty()
+        });
+        if empty && let Some(object) = body.as_object_mut() {
+            object.remove(config_key);
         }
     }
 }
@@ -782,7 +867,15 @@ fn web_search(body: &mut Value) {
 /// Reference: CLIProxyAPI convertOpenAIRequestToAntigravityChat, commit 28134004.
 fn drop_search(body: &mut Value) {
     let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) else { return };
-    tools.retain(|tool| tool.get("googleSearch").or_else(|| tool.get("google_search")).is_none());
+    tools.retain_mut(|tool| {
+        if let Some(object) = tool.as_object_mut() {
+            object.remove("googleSearch");
+            object.remove("google_search");
+            !object.is_empty()
+        } else {
+            true
+        }
+    });
     if tools.is_empty() {
         body.as_object_mut().expect("request object").remove("tools");
     }
@@ -849,21 +942,97 @@ fn thinking_variant(model: &str, body: &mut Value, listed: &[String]) -> Option<
         return None;
     }
     levels.sort();
-    let config = &body["generationConfig"]["thinkingConfig"];
-    let requested = config["thinkingLevel"]
-        .as_str()
-        .and_then(Level::parse)
+    let generation = body.get("generationConfig").or_else(|| body.get("generation_config"));
+    let config = generation.and_then(|g| g.get("thinkingConfig").or_else(|| g.get("thinking_config")));
+    let level = config.map(|c| if c["thinkingLevel"].is_null() { &c["thinking_level"] } else { &c["thinkingLevel"] });
+    let requested = level
+        .and_then(|level| match level {
+            Value::String(name) => name.trim().parse::<i64>().ok().map_or_else(|| Level::parse(name), numbered_level),
+            level => level.as_i64().and_then(numbered_level),
+        })
         .or_else(|| {
-            config["thinkingBudget"].as_u64().map(|budget| Level::from_budget(budget.min(u32::MAX.into()) as u32))
+            config
+                .and_then(|c| c["thinkingBudget"].as_u64().or_else(|| c["thinking_budget"].as_u64()))
+                .map(|budget| Level::from_budget(budget.min(u32::MAX.into()) as u32))
         })
         .unwrap_or(Level::High);
     let level = crate::thinking::Support { levels, ..Default::default() }.nearest(requested);
     if let Some(request) = body.as_object_mut() {
-        let thinking = object_at(object_at(request, "generationConfig"), "thinkingConfig");
+        let gen_key = if request.contains_key("generation_config") && !request.contains_key("generationConfig") {
+            "generation_config"
+        } else {
+            "generationConfig"
+        };
+        let generation = object_at(request, gen_key);
+        let thinking_key = if generation.contains_key("thinking_config") && !generation.contains_key("thinkingConfig") {
+            "thinking_config"
+        } else {
+            "thinkingConfig"
+        };
+        let thinking = object_at(generation, thinking_key);
         thinking.remove("thinkingBudget");
+        thinking.remove("thinking_budget");
+        thinking.remove("thinking_level");
         thinking.insert("thinkingLevel".into(), level.as_str().into());
     }
     Some(format!("{model}-{}", level.as_str()))
+}
+
+/// The level a numeric ProtoJSON `thinkingLevel` stands for. Reference: CLIProxyAPI 34be002e
+/// NormalizeThinkingLevelInt.
+fn numbered_level(number: i64) -> Option<Level> {
+    match number {
+        1 => Some(Level::Low),
+        2 => Some(Level::Medium),
+        3 => Some(Level::High),
+        4 => Some(Level::Minimal),
+        5 | 7 | 100 => Some(Level::XHigh),
+        6 => Some(Level::Max),
+        _ => None,
+    }
+}
+
+/// Puts snake_case generation and thinking settings under their camelCase names before anything reads them, so
+/// that a blank or null value under one spelling cannot shadow a real one under the other, and flags such as
+/// `include_thoughts` survive. Where both spellings hold a value, camelCase wins. Reference: CLIProxyAPI
+/// canonicalizeAICodeThinkingConfigAtDoc and pruneBlankAICodeThinkingLevelAtDoc (42436825), and 69a29897.
+fn merge_aliases(body: &mut Value) {
+    let Some(request) = body.as_object_mut() else { return };
+    merge_alias(request, "generationConfig", "generation_config");
+    let Some(generation) = request.get_mut("generationConfig").and_then(Value::as_object_mut) else { return };
+    merge_alias(generation, "thinkingConfig", "thinking_config");
+    let Some(thinking) = generation.get_mut("thinkingConfig").and_then(Value::as_object_mut) else { return };
+    for (camel, snake) in [
+        ("thinkingLevel", "thinking_level"),
+        ("thinkingBudget", "thinking_budget"),
+        ("includeThoughts", "include_thoughts"),
+    ] {
+        merge_alias(thinking, camel, snake);
+    }
+}
+
+fn merge_alias(object: &mut serde_json::Map<String, Value>, camel: &str, snake: &str) {
+    let blank = |value: &Value| value.is_null() || value.as_str().is_some_and(|text| text.trim().is_empty());
+    if object.get(camel).is_some_and(blank) {
+        object.remove(camel);
+    }
+    let Some(alias) = object.remove(snake).filter(|alias| !blank(alias)) else { return };
+    match (object.get_mut(camel), alias) {
+        (Some(Value::Object(target)), Value::Object(source)) => {
+            for (key, value) in source {
+                match target.get(&key) {
+                    Some(existing) if !blank(existing) => {}
+                    _ => {
+                        target.insert(key, value);
+                    }
+                }
+            }
+        }
+        (None, alias) => {
+            object.insert(camel.into(), alias);
+        }
+        _ => {}
+    }
 }
 
 /// The object at `key`, replacing anything else there.
@@ -905,6 +1074,30 @@ fn project_id(raw: &str) -> Option<String> {
     (!id.is_empty() && !placeholder && !id.chars().any(char::is_control)).then(|| id.into())
 }
 
+/// A Code Assist account call's JSON, or its error with what the body says: a wait in its RetryInfo or message for a
+/// timeout, rate limit, or outage, and an account refusal, such as a suspension, as an authentication error that
+/// keeps the account out of rotation until its login changes. Reference: CLIProxyAPI missingAntigravityProjectIDError,
+/// commit 64e7647d.
+async fn code_assist(response: wreq::Response) -> Result<Value> {
+    let status = response.status().as_u16();
+    if (200..300).contains(&status) {
+        return super::json(response).await;
+    }
+    let header = super::header(response.headers(), "retry-after").and_then(super::retry_after);
+    let body = crate::auth::oauth::read_body(response, 8 * 1024 * 1024).await?;
+    let mut value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    crate::error::redact_value(&mut value);
+    let message = super::error_message(&value).map_or_else(|| format!("upstream returned HTTP {status}"), String::from);
+    if let Some((reason, _, Denial::Account)) = policy_denial(&value) {
+        return Err(Error::Authentication(format!("Google refuses this account ({reason}): {message}")));
+    }
+    let retry_after = matches!(status, 408 | 429 | 503)
+        .then(|| structured_delay(&value).or_else(|| message_delay(&value)))
+        .flatten()
+        .or(header);
+    Err(Error::Upstream { status, message, retry_after })
+}
+
 /// The URL that reports on a long-running operation, if its name is a plain resource path under the same host.
 /// Reference: CLIProxyAPI buildOnboardLROPollURL, commit b90c5a58.
 fn operation_url(base_url: &str, name: &str) -> Option<String> {
@@ -937,21 +1130,22 @@ fn available(model: &Value) -> bool {
 const ZERO_OUTPUT: &str = "PROXI_ZERO_OUTPUT";
 
 fn classify(status: u16, headers: &HeaderMap, body: &Value, body_first: bool) -> Failure {
+    let error = error_of(body);
     // Google reports a rejected API key as 400, although other accounts can still serve the request.
     if status == 400
-        && body["error"]["details"]
+        && error["details"]
             .as_array()
             .is_some_and(|details| details.iter().any(|detail| detail["reason"] == "API_KEY_INVALID"))
     {
         return Failure::account(401, None);
     }
-    if status == 404 || (status == 400 && body["error"]["status"] == "NOT_FOUND") {
+    if status == 404 || (status == 400 && error["status"] == "NOT_FOUND") {
         return Failure::unsupported_model(status);
     }
     // The model answered with nothing, which is not the account's fault. The empty close is a 502 and the abnormal
     // finish a 422, as `formats/gemini.rs` sets them. A real 502 from a gateway still cools the account.
     // Reference: CLIProxyAPI 7e82d0d1.
-    if matches!(status, 502 | 422) && body["error"]["status"] == ZERO_OUTPUT {
+    if matches!(status, 502 | 422) && error["status"] == ZERO_OUTPUT {
         return Failure::once(status);
     }
     // A policy reason decides before the status does, since Google sends them with several statuses.
@@ -971,7 +1165,7 @@ fn classify(status: u16, headers: &HeaderMap, body: &Value, body_first: bool) ->
         return Failure::request(status);
     }
     let mut failure = Failure::from_status(status, headers);
-    if status == 429 && body["error"]["status"] == "RESOURCE_EXHAUSTED" {
+    if status == 429 && (error["status"] == "RESOURCE_EXHAUSTED" || capacity_exhausted(body)) {
         failure.scope = Scope::Model;
     }
     if matches!(status, 429 | 503) {
@@ -996,13 +1190,28 @@ fn classify(status: u16, headers: &HeaderMap, body: &Value, body_first: bool) ->
 /// them only after Google refuses one.
 fn without_signatures(status: u16, error: &Value, body: &Value) -> Option<Value> {
     const SKIP_SIGNATURE: &str = "skip_thought_signature_validator";
+    if status != 400 {
+        return None;
+    }
     let text = error.to_string().to_ascii_lowercase();
-    if status != 400 || !["thoughtsignature", "thought signature", "thought_signature"].iter().any(|s| text.contains(s))
-    {
+    if !["thoughtsignature", "thought signature", "thought_signature"].iter().any(|s| text.contains(s)) {
         return None;
     }
     let mut repaired = body.clone();
+    // Signatures nested in calls, tool results, and a tool result's own parts are as foreign as a part's, in any
+    // turn and in the system instruction. Reference: CLIProxyAPI scrubAntigravityPartDoc and
+    // scrubAntigravityNestedFunctionResponsePartsDoc, commit 99eb4a3b.
+    for key in ["systemInstruction", "system_instruction"] {
+        for part in repaired[key]["parts"].as_array_mut().into_iter().flatten() {
+            scrub_nested_signatures(part, 0);
+        }
+    }
     let contents = repaired.get_mut("contents")?.as_array_mut()?;
+    for content in contents.iter_mut() {
+        for part in content.get_mut("parts").and_then(Value::as_array_mut).into_iter().flatten() {
+            scrub_nested_signatures(part, 0);
+        }
+    }
     for content in contents.iter_mut().filter(|content| content["role"] == "model") {
         let Some(parts) = content.get_mut("parts").and_then(Value::as_array_mut) else { continue };
         parts.retain_mut(|part| {
@@ -1023,6 +1232,44 @@ fn without_signatures(status: u16, error: &Value, body: &Value) -> Option<Value>
     }
     contents.retain(|content| content["role"] != "model" || content["parts"].as_array().is_none_or(|p| !p.is_empty()));
     (repaired != *body).then_some(repaired)
+}
+
+/// Removes the thought signatures a part carries inside its call, tool result, or `extraContent.google`, and those
+/// of a tool result's nested parts down to a bounded depth. The part's own signature is left to the caller.
+fn scrub_nested_signatures(part: &mut Value, depth: usize) {
+    const CARRIERS: [&str; 8] = [
+        "functionCall",
+        "function_call",
+        "functionResponse",
+        "function_response",
+        "toolCall",
+        "tool_call",
+        "toolResponse",
+        "tool_response",
+    ];
+    let Some(object) = part.as_object_mut() else { return };
+    for key in CARRIERS {
+        let Some(carrier) = object.get_mut(key).and_then(Value::as_object_mut) else { continue };
+        carrier.remove("thoughtSignature");
+        carrier.remove("thought_signature");
+        if depth < 8 && matches!(key, "functionResponse" | "function_response") {
+            for nested in carrier.get_mut("parts").and_then(Value::as_array_mut).into_iter().flatten() {
+                if let Some(nested_object) = nested.as_object_mut() {
+                    nested_object.remove("thoughtSignature");
+                    nested_object.remove("thought_signature");
+                }
+                scrub_nested_signatures(nested, depth + 1);
+            }
+        }
+    }
+    for key in ["extraContent", "extra_content"] {
+        if let Some(google) =
+            object.get_mut(key).and_then(|extra| extra.get_mut("google")).and_then(Value::as_object_mut)
+        {
+            google.remove("thoughtSignature");
+            google.remove("thought_signature");
+        }
+    }
 }
 
 /// Validates a `countTokens` JSON response, rejecting non-objects, in-band errors, and missing or non-integer
@@ -1085,7 +1332,8 @@ fn normalize_antigravity_request(body: &mut Value) {
         }
     }
     for content in body["contents"].as_array_mut().into_iter().flatten() {
-        for part in content["parts"].as_array_mut().into_iter().flatten() {
+        // Native requests arrive unchecked, so a content may not be an object.
+        for part in content.get_mut("parts").and_then(Value::as_array_mut).into_iter().flatten() {
             for field in ["functionResponse", "function_response"] {
                 if let Some(response) =
                     part.get_mut(field).and_then(|value| value.get_mut("response")).and_then(Value::as_object_mut)
@@ -1130,39 +1378,34 @@ fn group_native_function_responses(body: &mut Value) {
             let mut used = vec![false; responses.len()];
             let mut ordered = Vec::with_capacity(responses.len());
             for (call_id, call_name) in pending_calls.iter() {
-                let exact = !call_id.is_empty()
-                    && !call_name.is_empty()
-                    && responses.iter().enumerate().any(|(i, part)| {
-                        !used[i]
-                            && part_response(part).is_some_and(|r| {
-                                r["id"].as_str() == Some(call_id.as_str())
-                                    && r["name"].as_str().map(str::trim) == Some(call_name.as_str())
-                            })
-                    });
-                let picked = if exact {
-                    responses.iter().enumerate().position(|(i, part)| {
-                        !used[i]
-                            && part_response(part).is_some_and(|r| {
-                                r["id"].as_str() == Some(call_id.as_str())
-                                    && r["name"].as_str().map(str::trim) == Some(call_name.as_str())
-                            })
-                    })
-                } else if !call_id.is_empty() {
-                    responses.iter().enumerate().position(|(i, part)| {
-                        !used[i] && part_response(part).is_some_and(|r| r["id"].as_str() == Some(call_id.as_str()))
-                    })
-                } else {
-                    None
-                }
-                .or_else(|| {
-                    (!call_name.is_empty()).then(|| {
+                let picked = (!call_id.is_empty() && !call_name.is_empty())
+                    .then(|| {
                         responses.iter().enumerate().position(|(i, part)| {
                             !used[i]
-                                && part_response(part)
-                                    .is_some_and(|r| r["name"].as_str().map(str::trim) == Some(call_name.as_str()))
+                                && part_response(part).is_some_and(|r| {
+                                    r["id"].as_str() == Some(call_id.as_str())
+                                        && r["name"].as_str().map(str::trim) == Some(call_name.as_str())
+                                })
                         })
-                    })?
-                });
+                    })
+                    .flatten()
+                    .or_else(|| {
+                        (!call_id.is_empty()).then(|| {
+                            responses.iter().enumerate().position(|(i, part)| {
+                                !used[i]
+                                    && part_response(part).is_some_and(|r| r["id"].as_str() == Some(call_id.as_str()))
+                            })
+                        })?
+                    })
+                    .or_else(|| {
+                        (!call_name.is_empty()).then(|| {
+                            responses.iter().enumerate().position(|(i, part)| {
+                                !used[i]
+                                    && part_response(part)
+                                        .is_some_and(|r| r["name"].as_str().map(str::trim) == Some(call_name.as_str()))
+                            })
+                        })?
+                    });
                 if let Some(index) = picked {
                     used[index] = true;
                     ordered.push(responses[index].clone());
@@ -1254,6 +1497,9 @@ enum Denial {
 fn policy_denial(body: &Value) -> Option<(&'static str, &Value, Denial)> {
     const ACCOUNT: &[&str] = &[
         "TOS_VIOLATION",
+        // Reference: CLIProxyAPI 720de54a.
+        "TOS_VIOLATION_CONTACT_SUPPORT",
+        "WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT",
         "VALIDATION_REQUIRED",
         "ACCOUNT_SUSPENDED",
         "SERVICE_SUSPENDED",
@@ -1305,6 +1551,26 @@ fn policy_denial(body: &Value) -> Option<(&'static str, &Value, Denial)> {
     found
 }
 
+/// A terms-of-service suspension as the client sees it once no account is left: a 403 with its appeal link, free of
+/// the token Google puts in it. Reference: CLIProxyAPI ParseStructuredTOSViolationBody and
+/// BuildErrorResponseBodyWithError, commit 7d3e9b88.
+fn denied(body: &Value) -> Option<super::Denied> {
+    let (reason, info, Denial::Account) = policy_denial(body)? else { return None };
+    if !matches!(reason, "TOS_VIOLATION" | "TOS_VIOLATION_CONTACT_SUPPORT" | "WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT")
+    {
+        return None;
+    }
+    let appeal_url = info["metadata"]["appeal_url"]
+        .as_str()
+        .map(|url| crate::error::redact_credentials(url.trim()).into_owned())
+        .filter(|url| !url.is_empty());
+    let message = error_of(body)["message"].as_str().map(str::trim).filter(|message| !message.is_empty()).map_or_else(
+        || format!("account suspended for {reason}"),
+        |m| crate::error::redact_credentials(m).into_owned(),
+    );
+    Some(super::Denied { status: 403, code: "tos_violation", reason, message, appeal_url })
+}
+
 /// Reference: CLIProxyAPI EnsureGeminiLeadingUserContent, DropGeminiTrailingThoughtOnlyContent,
 /// and EnsureGeminiBoundaryUserContent, commits 9717e325 and 389ded43.
 fn content_boundaries(body: &mut Value, generate: bool) {
@@ -1337,31 +1603,84 @@ fn content_boundaries(body: &mut Value, generate: bool) {
     }
 }
 
-/// The error of a Google error body, which some endpoints wrap in a one-element array.
+/// The error of a Google error body. Streaming endpoints wrap it in an array, where it need not be the first element.
+/// Reference: CLIProxyAPI 0b5e85c4.
 fn error_of(body: &Value) -> &Value {
-    if body["error"].is_object() { &body["error"] } else { &body[0]["error"] }
+    if body["error"].is_object() {
+        return &body["error"];
+    }
+    let found = body.as_array().into_iter().flatten().find_map(|element| {
+        [&element["error"], &element["response"]["error"]]
+            .into_iter()
+            .find(|error| error.as_object().is_some_and(|error| !error.is_empty()))
+    });
+    found.unwrap_or(&body[0]["error"])
 }
 
-/// The wait in a RetryInfo detail, or else in an ErrorInfo's quota reset delay.
+/// The wait in a RetryInfo detail, or else in an ErrorInfo's quota reset delay, in either field spelling.
+/// Reference: CLIProxyAPI 251c401d.
 fn structured_delay(body: &Value) -> Option<Duration> {
     let details = error_of(body)["details"].as_array()?;
-    let find = |kind: &str, field: &dyn Fn(&Value) -> &Value| {
+    let find = |kind: &str, field: &dyn Fn(&Value) -> [&Value; 2]| {
         details.iter().find_map(|detail| {
-            (detail["@type"] == kind).then(|| field(detail).as_str().and_then(google_duration)).flatten()
+            (detail["@type"] == kind)
+                .then(|| field(detail).into_iter().find_map(|value| value.as_str().and_then(google_duration)))
+                .flatten()
         })
     };
-    find("type.googleapis.com/google.rpc.RetryInfo", &|detail| &detail["retryDelay"])
-        .or_else(|| find("type.googleapis.com/google.rpc.ErrorInfo", &|detail| &detail["metadata"]["quotaResetDelay"]))
+    find("type.googleapis.com/google.rpc.RetryInfo", &|detail| [&detail["retryDelay"], &detail["retry_delay"]]).or_else(
+        || {
+            find("type.googleapis.com/google.rpc.ErrorInfo", &|detail| {
+                [&detail["metadata"]["quotaResetDelay"], &detail["metadata"]["quota_reset_delay"]]
+            })
+        },
+    )
 }
 
-/// A wait the error message states in words, such as "Please retry in 41.2s".
+/// A wait the error message states in words, such as "Please retry in 41.2s" or "Resets in 3h", or else one a
+/// LocalizedMessage detail states. Reference: CLIProxyAPI parseGoogleMessageRetryDelay, commit 60be7d9e.
 fn message_delay(body: &Value) -> Option<Duration> {
     static WAIT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)\b(?:after|retry\s+in)\s+(\d+(?:\.\d+)?(?:h|ms|m|s)(?:\d+(?:\.\d+)?(?:ms|m|s))*)\b")
-            .expect("valid pattern")
+        regex::Regex::new(
+            r"(?i)\b(?:after|retry\s+in|resets?\s+in)\s+(\d+(?:\.\d+)?(?:h|ms|m|s)(?:\d+(?:\.\d+)?(?:ms|m|s))*)\b",
+        )
+        .expect("valid pattern")
     });
-    let message = error_of(body)["message"].as_str()?;
-    WAIT.captures_iter(message).find_map(|captures| google_duration(&captures[1]))
+    let error = error_of(body);
+    let localized = error["details"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|detail| detail["@type"] == "type.googleapis.com/google.rpc.LocalizedMessage")
+        .map(|detail| &detail["message"]);
+    std::iter::once(&error["message"])
+        .chain(localized)
+        .filter_map(Value::as_str)
+        .find_map(|message| WAIT.captures_iter(message).find_map(|captures| google_duration(&captures[1])))
+}
+
+/// Whether Google ran out of capacity for the model, in an ErrorInfo under `error`, `response.error`, or the body's
+/// own `details`. Reference: CLIProxyAPI hasAntigravityModelCapacityExhausted, commit a9eeb938.
+fn capacity_exhausted(body: &Value) -> bool {
+    let roots = match body.as_array() {
+        Some(items) => items.iter().collect::<Vec<_>>(),
+        None => vec![body],
+    };
+    roots
+        .into_iter()
+        .flat_map(|root| [&root["error"]["details"], &root["response"]["error"]["details"], &root["details"]])
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter(|detail| {
+            detail["@type"]
+                .as_str()
+                .is_none_or(|kind| kind.is_empty() || kind == "type.googleapis.com/google.rpc.ErrorInfo")
+        })
+        .any(|detail| {
+            detail["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.trim().eq_ignore_ascii_case("MODEL_CAPACITY_EXHAUSTED"))
+        })
 }
 
 /// A positive duration written as Go writes them, such as `41.2s`, `1h30m` or `500ms`.
@@ -1407,5 +1726,47 @@ mod tests {
         };
         assert_eq!(prepare(1_048_576), 65536);
         assert_eq!(prepare(1024), 1024);
+    }
+
+    #[test]
+    fn drop_search_preserves_function_declarations_and_classify_reads_array_errors() {
+        let mut body = json!({
+            "tools": [
+                {"googleSearch": {}, "functionDeclarations": [{"name": "lookup"}]},
+                {"google_search": {}}
+            ]
+        });
+        drop_search(&mut body);
+        assert_eq!(body["tools"], json!([{"functionDeclarations": [{"name": "lookup"}]}]));
+
+        let quota = classify(429, &HeaderMap::new(), &json!([{"error":{"status":"RESOURCE_EXHAUSTED"}}]), true);
+        assert_eq!(quota.scope, Scope::Model);
+
+        let bad_key =
+            classify(400, &HeaderMap::new(), &json!([{"error":{"details":[{"reason":"API_KEY_INVALID"}]}}]), false);
+        assert_eq!(bad_key.status, 401);
+        assert_eq!(bad_key.scope, Scope::Account);
+    }
+
+    #[test]
+    fn newer_error_shapes_and_numeric_thinking_levels_are_read() {
+        let info = |reason: &str| json!({"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":reason});
+        let banned = json!({"error":{"code":403,"details":[info("TOS_VIOLATION_CONTACT_SUPPORT")]}});
+        assert_eq!(classify(403, &HeaderMap::new(), &banned, false).scope, Scope::Credentials);
+
+        // The error can sit after other elements of a streamed array, and its delay can be snake_case.
+        let quota = json!([{"candidates":[]},{"error":{"status":"RESOURCE_EXHAUSTED","details":[
+            {"@type":"type.googleapis.com/google.rpc.RetryInfo","retry_delay":"41s"}]}}]);
+        let failure = classify(429, &HeaderMap::new(), &quota, true);
+        assert_eq!(failure.scope, Scope::Model);
+        assert_eq!(structured_delay(&quota), Some(Duration::from_secs(41)));
+
+        assert_eq!(numbered_level(1), Some(Level::Low));
+        assert_eq!(numbered_level(100), Some(Level::XHigh));
+        assert_eq!(numbered_level(0), None);
+
+        // A native request's contents are unchecked; a malformed one must not panic.
+        let mut body = json!({"contents":["text", 7, [], {"role":"user","parts":[{"text":"hi"}]}]});
+        normalize_antigravity_request(&mut body);
     }
 }

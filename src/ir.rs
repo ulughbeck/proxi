@@ -3,7 +3,7 @@
 //! Every client format parses into [`Request`] and every provider stream is
 //! decoded into [`Event`]s, so N formats need 2N translators instead of N².
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde_json::Value;
 
@@ -30,13 +30,13 @@ pub enum Upstream {
 }
 
 impl Upstream {
-    /// The same wire format as a client speaks it, if one exists.
-    pub fn format(self) -> Option<Format> {
+    /// The same wire format as a client speaks it.
+    pub fn format(self) -> Format {
         match self {
-            Upstream::Chat => Some(Format::Chat),
-            Upstream::Responses => Some(Format::Responses),
-            Upstream::Claude => Some(Format::Claude),
-            Upstream::Gemini => Some(Format::Gemini),
+            Upstream::Chat => Format::Chat,
+            Upstream::Responses => Format::Responses,
+            Upstream::Claude => Format::Claude,
+            Upstream::Gemini => Format::Gemini,
         }
     }
 }
@@ -207,7 +207,7 @@ impl Image {
         if let Some(rest) = url.strip_prefix("data:")
             && let Some((meta, data)) = rest.split_once(',')
         {
-            let mime = meta.trim_end_matches(";base64").to_string();
+            let mime = meta.strip_suffix(";base64").unwrap_or(meta).to_string();
             return Image::Base64 { mime, data: data.to_string() };
         }
         Image::Url(url.to_string())
@@ -298,7 +298,6 @@ impl Usage {
 
 #[derive(Debug, Clone)]
 pub enum Event {
-    Start,
     Text(String),
     Refusal(String),
     Reasoning(String),
@@ -382,7 +381,7 @@ impl Aggregate {
                 self.parts.push(Part::Image(Image::Base64 { mime: mime.clone(), data: data.clone() }))
             }
             Event::WebSearch(search) => self.parts.push(Part::WebSearch(search.clone())),
-            Event::Start | Event::ToolEnd { .. } | Event::Error { .. } => {}
+            Event::ToolEnd { .. } | Event::Error { .. } => {}
             Event::Usage(u) => self.usage.merge(u),
             Event::Finish(f) => self.finish = Some(*f),
         }
@@ -477,7 +476,12 @@ pub fn merge_adjacent(messages: Vec<Message>) -> Vec<Message> {
 /// user input. A user message with other content closes the open calls itself, with the error results ahead of that
 /// content, because Chat and Gemini upstreams reject a result that follows user text.
 /// Reference: CLIProxyAPI repairClaudeToolPairing, commit 2bcebaa8.
-pub fn pair_tool_calls(messages: &mut Vec<Message>) {
+///
+/// Responses takes a result anywhere after its call, so with `late` a call whose ID no other call shares stays open
+/// past the batch when a later message answers it, and that answer arrives as the result it is. A call without an ID,
+/// or with one another call reuses, is answered within its batch or not at all. Reference: CLIProxyAPI c8c22496,
+/// explicitPendingBySourceID in codex_openai_request.go.
+pub fn pair_tool_calls(messages: &mut Vec<Message>, late: bool) {
     let interrupted = |open: &mut Vec<String>| -> Vec<Part> {
         open.drain(..)
             .map(|id| Part::ToolResult {
@@ -488,6 +492,12 @@ pub fn pair_tool_calls(messages: &mut Vec<Message>) {
             .collect()
     };
     let unanswered = |open: &mut Vec<String>| Message { role: Role::User, parts: interrupted(open) };
+    let answered_later = if late { answered_later(messages) } else { HashSet::new() };
+    // Calls a later message answers, open past their batch.
+    let mut carried: Vec<String> = Vec::new();
+    let carry = |open: &mut Vec<String>, carried: &mut Vec<String>| {
+        carried.extend(open.extract_if(.., |id| answered_later.contains(id)));
+    };
     let mut out = Vec::with_capacity(messages.len() + 1);
     let mut open: Vec<String> = Vec::new();
     for mut message in std::mem::take(messages) {
@@ -495,6 +505,9 @@ pub fn pair_tool_calls(messages: &mut Vec<Message>) {
             Role::Assistant => {
                 // Consecutive assistant messages are one turn, so its calls are answered after the last of them.
                 let continues = out.last().is_some_and(|last: &Message| last.role == Role::Assistant);
+                if !continues {
+                    carry(&mut open, &mut carried);
+                }
                 if !continues && !open.is_empty() {
                     out.push(unanswered(&mut open));
                 }
@@ -511,6 +524,9 @@ pub fn pair_tool_calls(messages: &mut Vec<Message>) {
                             if let Some(at) = open.iter().position(|call| *call == id) {
                                 open.remove(at);
                                 parts.push(Part::ToolResult { id, content, is_error });
+                            } else if let Some(at) = carried.iter().position(|call| *call == id) {
+                                carried.remove(at);
+                                parts.push(Part::ToolResult { id, content, is_error });
                             } else if content.is_empty() {
                                 parts.push(Part::Text("Tool result was empty.".into()));
                             } else {
@@ -522,6 +538,9 @@ pub fn pair_tool_calls(messages: &mut Vec<Message>) {
                 }
                 // Results the client sent come first; a message of results alone leaves the other calls open.
                 let results = parts.iter().take_while(|part| matches!(part, Part::ToolResult { .. })).count();
+                if results < parts.len() {
+                    carry(&mut open, &mut carried);
+                }
                 if results < parts.len() && !open.is_empty() {
                     parts.splice(results..results, interrupted(&mut open));
                 }
@@ -531,10 +550,37 @@ pub fn pair_tool_calls(messages: &mut Vec<Message>) {
         }
         out.push(message);
     }
+    open.append(&mut carried);
     if !open.is_empty() {
         out.push(unanswered(&mut open));
     }
     *messages = out;
+}
+
+/// The IDs of calls that no other call shares and that a later message answers.
+fn answered_later(messages: &[Message]) -> HashSet<String> {
+    let mut calls: HashMap<&str, Option<usize>> = HashMap::new();
+    for (index, message) in messages.iter().enumerate() {
+        for part in &message.parts {
+            if let Part::ToolCall { id, .. } = part
+                && !id.is_empty()
+            {
+                // A second call with the ID makes it ambiguous.
+                calls.entry(id).and_modify(|at| *at = None).or_insert(Some(index));
+            }
+        }
+    }
+    let mut later = HashSet::new();
+    for (index, message) in messages.iter().enumerate() {
+        for part in &message.parts {
+            if let Part::ToolResult { id, .. } = part
+                && calls.get(id.as_str()).copied().flatten().is_some_and(|at| at < index)
+            {
+                later.insert(id.clone());
+            }
+        }
+    }
+    later
 }
 
 #[cfg(test)]
@@ -560,7 +606,7 @@ mod tests {
             user(vec![result("a")]),
             user(vec![Part::Text("never mind".into())]),
         ];
-        pair_tool_calls(&mut messages);
+        pair_tool_calls(&mut messages, false);
         assert_eq!(messages.len(), 3);
         assert!(matches!(&messages[1].parts[..], [Part::ToolResult { id, is_error: false, .. }] if id == "a"));
         assert!(matches!(
@@ -576,7 +622,7 @@ mod tests {
             user(vec![result("a")]),
             user(vec![result("b")]),
         ];
-        pair_tool_calls(&mut messages);
+        pair_tool_calls(&mut messages, false);
         assert_eq!(messages.len(), 3);
         assert!(matches!(&messages[2].parts[..], [Part::ToolResult { id, is_error: false, .. }] if id == "b"));
     }

@@ -5,6 +5,28 @@ use std::path::Path;
 use anyhow::Result;
 use proxi::observability::{Database, Filter, GroupBy, device_names};
 
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(super) enum CliGroupBy {
+    Ip,
+    Client,
+    Model,
+    // The client application, from its user agent. A plain comment, so `stats --help` lists the values compactly.
+    Agent,
+    Account,
+}
+
+impl From<CliGroupBy> for GroupBy {
+    fn from(value: CliGroupBy) -> Self {
+        match value {
+            CliGroupBy::Ip => GroupBy::Ip,
+            CliGroupBy::Client => GroupBy::Client,
+            CliGroupBy::Model => GroupBy::Model,
+            CliGroupBy::Agent => GroupBy::Agent,
+            CliGroupBy::Account => GroupBy::Account,
+        }
+    }
+}
+
 #[derive(clap::Args)]
 pub(super) struct LogFilter {
     /// How far back to look, as in 30m, 1h, or 7d.
@@ -104,9 +126,10 @@ pub(super) async fn requests(path: &Path, id: Option<&str>, filter: &LogFilter) 
     Ok(())
 }
 
-pub(super) async fn stats(path: &Path, filter: &LogFilter, group_by: &GroupBy) -> Result<()> {
-    let mut stats = Database::open(path)?.stats(&filter.filter(), *group_by)?;
-    if *group_by == GroupBy::Ip
+pub(super) async fn stats(path: &Path, filter: &LogFilter, group_by: CliGroupBy) -> Result<()> {
+    let domain = GroupBy::from(group_by);
+    let mut stats = Database::open(path)?.stats(&filter.filter(), domain)?;
+    if domain == GroupBy::Ip
         && let Some(groups) = stats["groups"].as_array_mut()
     {
         let names = device_names(groups.iter().filter_map(|group| group["group"].as_str())).await;
@@ -121,7 +144,7 @@ pub(super) async fn stats(path: &Path, filter: &LogFilter, group_by: &GroupBy) -
         return Ok(());
     }
     // The first column is named for what the rows are grouped by, such as MODEL or ACCOUNT.
-    let group = clap::ValueEnum::to_possible_value(group_by)
+    let group = clap::ValueEnum::to_possible_value(&group_by)
         .map_or_else(|| "GROUP".into(), |value| value.get_name().to_uppercase());
     let mut table = vec![
         [

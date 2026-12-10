@@ -53,16 +53,21 @@ pub(super) async fn history(
     let from = query.from.unwrap_or(now - crate::quota::HISTORY).clamp(0, now);
     let path = gateway.settings.logs.as_ref().map(|logs| logs.path().to_path_buf());
     let available = path.is_some();
-    let (samples, earliest) = tokio::task::spawn_blocking(move || -> ApiResult<_> {
-        let Some(path) = path else { return Ok((Vec::new(), None)) };
-        let database = Database::open(&path)?;
-        // Burn rates read the last few hours even when the requested range starts later.
-        let since = from.min(now - 6 * 3_600_000) - 20 * 60_000;
-        Ok((database.quota_samples(since)?, database.earliest_quota_sample()?))
+    let history = tokio::task::spawn_blocking(move || -> ApiResult<_> {
+        let (samples, earliest) = match path {
+            Some(path) => {
+                let database = Database::open(&path)?;
+                // Burn rates read the last few hours even when the requested range starts later.
+                let since = from.min(now - 6 * 3_600_000) - 20 * 60_000;
+                (database.quota_samples(since)?, database.earliest_quota_sample()?)
+            }
+            None => (Vec::new(), None),
+        };
+        let mut history = crate::quota::history(&accounts, &samples, period, hours, from, now);
+        history.available = available;
+        history.earliest = earliest;
+        Ok(history)
     })
     .await??;
-    let mut history = crate::quota::history(&accounts, &samples, period, hours, from, now);
-    history.available = available;
-    history.earliest = earliest;
     Ok(Json(history))
 }

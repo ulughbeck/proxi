@@ -33,7 +33,10 @@ pub struct Link {
 }
 
 fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from)
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()))
+        .map(PathBuf::from)
 }
 
 /// A typed path, with a leading `~` meaning the home directory.
@@ -52,7 +55,10 @@ impl Format {
             Self::Codex => ("CODEX_HOME", ".codex", "auth.json"),
             Self::ClaudeCode => ("CLAUDE_CONFIG_DIR", ".claude", ".credentials.json"),
         };
-        let dir = std::env::var_os(variable).map(PathBuf::from).or_else(|| Some(home()?.join(dir)))?;
+        let dir = std::env::var_os(variable)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| Some(home()?.join(dir)))?;
         Some(dir.join(file))
     }
 }
@@ -307,7 +313,7 @@ fn open_dir(path: &Path) -> std::io::Result<std::fs::File> {
 
 /// Takes a lock directory, waiting for a live holder and breaking a stale one. Returns its modification time.
 fn acquire(path: &Path) -> Result<SystemTime> {
-    let deadline = SystemTime::now() + Duration::from_secs(15);
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
     loop {
         match std::fs::create_dir(path) {
             Ok(()) => return Ok(modified(path)?),
@@ -316,7 +322,7 @@ fn acquire(path: &Path) -> Result<SystemTime> {
                     let _ = std::fs::remove_dir(path);
                     continue;
                 }
-                if SystemTime::now() > deadline {
+                if std::time::Instant::now() > deadline {
                     return Err(Error::Authentication(format!(
                         "{} is held by another process that is refreshing the login",
                         path.display()

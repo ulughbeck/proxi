@@ -20,13 +20,13 @@ const RESET_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 /// would take that reading for a limit the first reset did not clear and spend a second grant on the same limit.
 const RESET_SETTLE: Duration = Duration::from_secs(10 * 60);
 
-/// How long before a banked reset expires proxi starts trying to spend it. Expiry is checked against the wall clock
-/// every minute, so each minute of this lead is another try if a reading or the redeem fails, and a Mac that wakes
-/// inside it still spends the reset.
 /// How long a provider may keep a banked reset list between readings, so a reset granted and another spent between
 /// two readings still shows up.
 const RESET_LIST_STALE: Duration = Duration::from_secs(6 * 3600);
 
+/// How long before a banked reset expires proxi starts trying to spend it. Expiry is checked against the wall clock
+/// every minute, so each minute of this lead is another try if a reading or the redeem fails, and a Mac that wakes
+/// inside it still spends the reset.
 pub(crate) const EXPIRY_LEAD: Duration = Duration::from_secs(10 * 60);
 
 /// Why proxi would spend a banked reset.
@@ -345,8 +345,7 @@ impl Gateway {
         };
         // The settings and accounts may have changed during the reading.
         let config = self.config();
-        let loaded = self.accounts().iter().any(|loaded| std::ptr::eq(loaded.as_ref(), account));
-        let due = if loaded { self.reset_due(account, &usage, why, &config) } else { None };
+        let due = if self.loaded(account) { self.reset_due(account, &usage, why, &config) } else { None };
         let Some(reset) = due else {
             if usage.redeemable == Some(0) && !usage.resets.is_empty() {
                 tracing::info!(account = %account.id, "a banked reset would refresh nothing now; keeping it");
@@ -362,7 +361,13 @@ impl Gateway {
             tracing::warn!(account = %account.id, "could not spend a banked reset: {error}");
             return false;
         }
-        self.routing().reset_spent.insert(account.id.clone(), Instant::now());
+        {
+            let _usage = self.usage.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !self.loaded(account) {
+                return true;
+            }
+            self.routing().reset_spent.insert(account.id.clone(), Instant::now());
+        }
         let reason = why.reason();
         // Only the limits this grant refreshes end. A weekly grant leaves a used-up session in place, and a model's
         // weekly grant leaves every shared limit in place, so `extra-usage = "never"` still holds for them.
@@ -376,20 +381,27 @@ impl Gateway {
                 // The upstream confirmed the reset, so the limits it refreshes no longer hold. Responses report new
                 // ones.
                 let mut usage = self.usage.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-                let exhausted = usage.get_mut(&account.id).is_none_or(|usage| {
-                    usage.refresh(reset.kind);
-                    if let Some(spent) = usage.resets.iter().position(|other| other.id == reset.id) {
-                        usage.resets.remove(spent);
-                    }
-                    usage.redeemable = None;
-                    // A reset the vendor does not label may have refreshed one window only, so nothing lifts.
-                    reset.kind == ResetKind::Any || usage.exhausted(chrono::Utc::now())
-                });
+                let exhausted = if self.loaded(account) {
+                    usage.get_mut(&account.id).is_none_or(|usage| {
+                        usage.refresh(reset.kind);
+                        if let Some(spent) = usage.resets.iter().position(|other| other.id == reset.id) {
+                            usage.resets.remove(spent);
+                        }
+                        usage.redeemable = None;
+                        // A reset the vendor does not label may have refreshed one window only, so nothing lifts.
+                        reset.kind == ResetKind::Any || usage.exhausted(chrono::Utc::now())
+                    })
+                } else {
+                    true
+                };
                 tracing::warn!(account = %account.id, "spent a banked reset, as {reason}");
                 exhausted
             }
         };
-        self.routing().lift_after_reset(&account.id, reset.kind, exhausted);
+        let _usage = self.usage.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.loaded(account) {
+            self.routing().lift_after_reset(&account.id, reset.kind, exhausted);
+        }
         true
     }
 

@@ -128,13 +128,22 @@ const DEAD_GRANTS: &[&str] = &[
 /// The end of the error for a refresh token that can never work again. [`is_dead_grant`] looks for it.
 pub const SIGN_IN_AGAIN: &str = "this account must sign in again";
 
+/// The end of the error for a Claude account that Anthropic has put on hold. Its refresh token is dead too, but new
+/// credentials cannot renew it until Anthropic lifts the hold. Reference: CLIProxyAPI e171b9ec.
+pub const ON_HOLD: &str = "Anthropic has put this account on hold, so signing in again cannot help";
+
 /// The end of the error for a refresh that may have rotated the token without a usable answer. [`is_unknown_outcome`]
 /// looks for it.
 pub const OUTCOME_UNKNOWN: &str = "this account may need to sign in again";
 
 /// Whether the token endpoint rejected the refresh token for good, so only new credentials can renew the account.
 pub fn is_dead_grant(error: &Error) -> bool {
-    matches!(error, Error::Authentication(message) if message.ends_with(SIGN_IN_AGAIN))
+    matches!(error, Error::Authentication(message) if message.ends_with(SIGN_IN_AGAIN) || message.ends_with(ON_HOLD))
+}
+
+/// Whether the token endpoint refused the refresh because the account is on hold.
+pub fn is_on_hold(error: &Error) -> bool {
+    matches!(error, Error::Authentication(message) if message.ends_with(ON_HOLD))
 }
 
 /// Whether a refresh request may have reached the token endpoint and rotated the refresh token, but no usable answer
@@ -180,8 +189,8 @@ pub(crate) async fn request_token(
             retry_after: None,
         });
     }
-    let retry_after = crate::providers::header(response.headers(), "retry-after")
-        .and_then(|text| crate::providers::retry_after(&text));
+    let retry_after =
+        crate::providers::header(response.headers(), "retry-after").and_then(crate::providers::retry_after);
     if status == 429 || status >= 500 {
         return Err(Error::Upstream { status, message: format!("token endpoint returned HTTP {status}"), retry_after });
     }
@@ -197,7 +206,11 @@ pub(crate) async fn request_token(
         None => format!("token endpoint returned HTTP {status}"),
     };
     if code.is_some_and(|code| DEAD_GRANTS.contains(&code)) {
-        message.push_str(&format!("; {SIGN_IN_AGAIN}"));
+        // Claude reports a held account as `invalid_grant` with this description or a restricted-page URI. The URI
+        // carries a reference code, so it stays out of the message.
+        let on_hold = body["error_description"] == "account_on_hold"
+            || body["error_uri"].as_str().is_some_and(|uri| uri.starts_with("https://claude.ai/restricted"));
+        message.push_str(&format!("; {}", if on_hold { ON_HOLD } else { SIGN_IN_AGAIN }));
     }
     Err(Error::Authentication(message))
 }

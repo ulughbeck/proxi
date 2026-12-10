@@ -31,12 +31,11 @@ pub struct Filter {
     pub limit: u32,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum GroupBy {
     Ip,
     Client,
     Model,
-    // The client application, from its user agent. A plain comment, so `stats --help` lists the values compactly.
     Agent,
     Account,
 }
@@ -47,11 +46,9 @@ const RECORD: &str = "SELECT json_set(r.detail,'$.attempts',json((SELECT json_gr
 const REQUEST_SUMMARY_SELECT: &str = "SELECT r.id,r.started_at,r.client,r.client_ip,r.user_agent,
     json_extract(r.detail,'$.caller.tailscale_user'),r.model,r.path,r.transport,r.operation,
     json_extract(r.detail,'$.stream'),r.status,r.outcome,r.duration_ms,r.first_output_ms,
-    (SELECT SUM(input_tokens) FROM attempts WHERE request_id=r.id),
-    (SELECT SUM(output_tokens) FROM attempts WHERE request_id=r.id),
-    (SELECT SUM(cache_read_tokens) FROM attempts WHERE request_id=r.id),
-    (SELECT SUM(json_extract(detail,'$.tokens.cache_write')) FROM attempts WHERE request_id=r.id),
-    (SELECT SUM(estimated_usd) FROM attempts WHERE request_id=r.id),
+    (SELECT json_array(SUM(input_tokens),SUM(output_tokens),SUM(cache_read_tokens),
+        SUM(json_extract(detail,'$.tokens.cache_write')),SUM(estimated_usd))
+        FROM attempts WHERE request_id=r.id),
     r.session_id,
     (SELECT json_extract(event.value,'$.data') FROM json_each(r.detail,'$.events') event
         WHERE json_extract(event.value,'$.kind')='affinity' ORDER BY CAST(event.key AS INTEGER) DESC LIMIT 1),
@@ -73,17 +70,24 @@ const FILTER: &str = "r.started_at>=?1 AND (?2 IS NULL OR r.client=?2) AND (?3 I
     AND (?4 IS NULL OR r.model=?4)";
 
 fn decode_request_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<RequestSummary> {
-    let affinity_json: Option<String> = row.get(21)?;
+    #[derive(serde::Deserialize)]
+    struct Totals(Option<i64>, Option<i64>, Option<i64>, Option<i64>, Option<f64>);
+    let totals_json: String = row.get(15)?;
+    let Totals(input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, estimated_usd) =
+        serde_json::from_str(&totals_json).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(15, rusqlite::types::Type::Text, Box::new(error))
+        })?;
+    let affinity_json: Option<String> = row.get(17)?;
     let affinity = affinity_json
         .map(|value| {
             serde_json::from_str(&value).map_err(|error| {
-                rusqlite::Error::FromSqlConversionFailure(21, rusqlite::types::Type::Text, Box::new(error))
+                rusqlite::Error::FromSqlConversionFailure(17, rusqlite::types::Type::Text, Box::new(error))
             })
         })
         .transpose()?;
-    let attempts_json: String = row.get(22)?;
+    let attempts_json: String = row.get(18)?;
     let attempts = serde_json::from_str(&attempts_json)
-        .map_err(|error| rusqlite::Error::FromSqlConversionFailure(22, rusqlite::types::Type::Text, Box::new(error)))?;
+        .map_err(|error| rusqlite::Error::FromSqlConversionFailure(18, rusqlite::types::Type::Text, Box::new(error)))?;
     let mut request = RequestSummary {
         id: row.get(0)?,
         cursor: String::new(),
@@ -102,12 +106,12 @@ fn decode_request_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<RequestSu
         outcome: row.get(12)?,
         duration_ms: row.get(13)?,
         first_output_ms: row.get(14)?,
-        input_tokens: row.get(15)?,
-        output_tokens: row.get(16)?,
-        cache_read_tokens: row.get(17)?,
-        cache_write_tokens: row.get(18)?,
-        estimated_usd: row.get(19)?,
-        session_id: row.get(20)?,
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+        estimated_usd,
+        session_id: row.get(16)?,
         affinity,
         attempts,
     };
@@ -511,6 +515,8 @@ struct Group {
 
 impl Group {
     fn report(mut self, name: Option<String>) -> Value {
+        self.durations.sort_unstable();
+        self.first_outputs.sort_unstable();
         json!({
             "group": name,
             "requests": self.requests,
@@ -530,10 +536,10 @@ impl Group {
             // Total output over total writing time, so short replies do not dominate the rate.
             "output_tokens_per_second": (self.writing_ms > 0)
                 .then(|| self.written as f64 * 1000.0 / self.writing_ms as f64),
-            "p50_duration_ms": percentile(&mut self.durations, 50),
-            "p95_duration_ms": percentile(&mut self.durations, 95),
-            "p50_first_output_ms": percentile(&mut self.first_outputs, 50),
-            "p95_first_output_ms": percentile(&mut self.first_outputs, 95),
+            "p50_duration_ms": percentile_sorted(&self.durations, 50),
+            "p95_duration_ms": percentile_sorted(&self.durations, 95),
+            "p50_first_output_ms": percentile_sorted(&self.first_outputs, 50),
+            "p95_first_output_ms": percentile_sorted(&self.first_outputs, 95),
         })
     }
 }
@@ -544,11 +550,17 @@ fn add<T: std::ops::Add<Output = T> + Copy>(total: &mut Option<T>, value: Option
     }
 }
 
-/// Nearest-rank percentile.
-fn percentile(values: &mut [i64], percent: usize) -> Option<i64> {
-    values.sort_unstable();
+/// Nearest-rank percentile on an already-sorted slice.
+fn percentile_sorted(values: &[i64], percent: usize) -> Option<i64> {
     let rank = (values.len() * percent).div_ceil(100);
     values.get(rank.max(1) - 1).copied()
+}
+
+/// Nearest-rank percentile.
+#[cfg(test)]
+fn percentile(values: &mut [i64], percent: usize) -> Option<i64> {
+    values.sort_unstable();
+    percentile_sorted(values, percent)
 }
 
 /// The product in a user agent, without its version: `claude-cli/2.0.14 (external, cli)` is `claude-cli`.
@@ -561,20 +573,21 @@ fn agent(user_agent: &str) -> String {
 }
 
 /// The service runs with a minimal PATH, so also look where the Tailscale app and package managers install it.
-fn tailscale() -> &'static Path {
-    static PROGRAM: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-    PROGRAM.get_or_init(|| {
-        let known = [
-            "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
-            "/opt/homebrew/bin/tailscale",
-            "/usr/local/bin/tailscale",
-        ];
-        let on_path = std::env::var_os("PATH")
-            .and_then(|path| std::env::split_paths(&path).map(|dir| dir.join("tailscale")).find(|p| p.is_file()));
-        on_path
-            .or_else(|| known.iter().map(std::path::PathBuf::from).find(|p| p.is_file()))
-            .unwrap_or("tailscale".into())
-    })
+/// Returns `None` when Tailscale is not installed so device lookups skip spawning a missing binary repeatedly.
+fn tailscale() -> Option<&'static Path> {
+    static PROGRAM: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    PROGRAM
+        .get_or_init(|| {
+            let known = [
+                "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+                "/opt/homebrew/bin/tailscale",
+                "/usr/local/bin/tailscale",
+            ];
+            let on_path = std::env::var_os("PATH")
+                .and_then(|path| std::env::split_paths(&path).map(|dir| dir.join("tailscale")).find(|p| p.is_file()));
+            on_path.or_else(|| known.iter().map(std::path::PathBuf::from).find(|p| p.is_file()))
+        })
+        .as_deref()
 }
 
 /// Device names for addresses, from Tailscale for tailnet addresses. Unknown addresses are left out.
@@ -588,9 +601,10 @@ pub async fn device_names<'a>(ips: impl IntoIterator<Item = &'a str>) -> BTreeMa
         if !tailnet.iter().any(|net| net.contains(&parsed)) {
             return None;
         }
+        let program = tailscale()?;
         let output = tokio::time::timeout(
             Duration::from_secs(3),
-            tokio::process::Command::new(tailscale()).args(["whois", "--json", ip]).kill_on_drop(true).output(),
+            tokio::process::Command::new(program).args(["whois", "--json", ip]).kill_on_drop(true).output(),
         )
         .await
         .ok()?

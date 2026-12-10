@@ -414,11 +414,15 @@ pub fn build_request(req: &Request, model: &str) -> Value {
         }
         let role = if m.role == Role::Assistant { "assistant" } else { "user" };
         match messages.last_mut() {
-            // A reminder and the user turn around it are one turn, and tool_result blocks must lead it.
-            Some(last) if last["role"] == role && role == "user" => {
+            // Consecutive turns with the same role merge; for user turns, tool_result blocks must lead.
+            Some(last) if last["role"] == role => {
                 let content = last["content"].as_array_mut().expect("content array");
-                let at = content.iter().take_while(|block| block["type"] == "tool_result").count();
-                content.splice(at..at, results);
+                if role == "user" {
+                    let at = content.iter().take_while(|block| block["type"] == "tool_result").count();
+                    content.splice(at..at, results);
+                } else {
+                    content.extend(results);
+                }
                 content.extend(blocks);
             }
             _ => {
@@ -685,8 +689,10 @@ fn cache_breakpoints(body: &mut Value) {
 
 #[derive(Default)]
 pub struct Parser {
-    started: bool,
     tools: std::collections::HashSet<usize>,
+    /// Thinking signatures buffered per block index until `content_block_stop`. Reference: CLIProxyAPI
+    /// claude_content_stream.go.
+    signatures: std::collections::HashMap<usize, String>,
     /// Open web search calls by block index, with their ID and the input so far.
     searching: std::collections::HashMap<usize, (String, String)>,
     /// Each finished web search call's query, by ID, until its result arrives.
@@ -771,7 +777,11 @@ impl StreamParser for Parser {
 
     fn failed(&self, ev: &SseEvent) -> bool {
         ev.event.as_deref() == Some("error")
-            || serde_json::from_str::<Value>(&ev.data).is_ok_and(|value| value["type"] == "error")
+            || serde_json::from_str::<Value>(&ev.data).is_ok_and(|value| self.failed_value(ev.event.as_deref(), &value))
+    }
+
+    fn failed_value(&self, event: Option<&str>, value: &Value) -> bool {
+        event == Some("error") || value["type"] == "error"
     }
 
     fn holdable(&self, ev: &SseEvent) -> bool {
@@ -779,7 +789,11 @@ impl StreamParser for Parser {
             return true;
         }
         let Ok(value) = serde_json::from_str::<Value>(&ev.data) else { return false };
-        match value["type"].as_str().or(ev.event.as_deref()) {
+        self.holdable_value(ev.event.as_deref(), &value)
+    }
+
+    fn holdable_value(&self, event: Option<&str>, value: &Value) -> bool {
+        match value["type"].as_str().or(event) {
             Some("ping") => true,
             Some("message_start") => value["message"]["content"].as_array().is_none_or(Vec::is_empty),
             Some("content_block_start") => {
@@ -797,14 +811,14 @@ impl StreamParser for Parser {
 
     fn feed(&mut self, ev: &SseEvent, out: &mut Vec<Event>) {
         let Ok(v) = serde_json::from_str::<Value>(&ev.data) else { return };
-        let kind = v["type"].as_str().or(ev.event.as_deref()).unwrap_or_default();
+        self.feed_value(ev.event.as_deref(), &v, out);
+    }
+
+    fn feed_value(&mut self, event: Option<&str>, v: &Value, out: &mut Vec<Event>) {
+        let kind = v["type"].as_str().or(event).unwrap_or_default();
         match kind {
             "message_start" => {
                 let m = &v["message"];
-                if !self.started {
-                    self.started = true;
-                    out.push(Event::Start);
-                }
                 out.push(Event::Usage(usage_of(&m["usage"])));
             }
             "content_block_start" => {
@@ -819,6 +833,9 @@ impl StreamParser for Parser {
                     Some("thinking") => {
                         if let Some(t) = b["thinking"].as_str().filter(|t| !t.is_empty()) {
                             out.push(Event::Reasoning(t.to_string()));
+                        }
+                        if let Some(sig) = b["signature"].as_str().filter(|s| !s.is_empty()) {
+                            self.signatures.entry(key).or_default().push_str(sig);
                         }
                     }
                     Some("redacted_thinking") => {
@@ -856,9 +873,11 @@ impl StreamParser for Parser {
                     Some("thinking_delta") => {
                         out.push(Event::Reasoning(d["thinking"].as_str().unwrap_or_default().to_string()))
                     }
-                    Some("signature_delta") => out.push(Event::ReasoningSig(Sig::Claude(
-                        d["signature"].as_str().unwrap_or_default().to_string(),
-                    ))),
+                    Some("signature_delta") => {
+                        if let Some(sig) = d["signature"].as_str().filter(|s| !s.is_empty()) {
+                            self.signatures.entry(key).or_default().push_str(sig);
+                        }
+                    }
                     Some("input_json_delta") if self.searching.contains_key(&key) => {
                         if let Some((_, input)) = self.searching.get_mut(&key) {
                             input.push_str(d["partial_json"].as_str().unwrap_or_default());
@@ -875,11 +894,25 @@ impl StreamParser for Parser {
             }
             "content_block_stop" => {
                 let key = v["index"].as_u64().unwrap_or(0) as usize;
+                if let Some(sig) = self.signatures.remove(&key).filter(|s| !s.is_empty()) {
+                    out.push(Event::ReasoningSig(Sig::Claude(sig)));
+                }
                 if self.tools.remove(&key) {
                     out.push(Event::ToolEnd { key });
                 }
                 if let Some((id, input)) = self.searching.remove(&key) {
                     self.queries.insert(id, parse_args(&input)["query"].as_str().unwrap_or_default().to_string());
+                }
+            }
+            "message_stop" => {
+                if !self.signatures.is_empty() {
+                    let mut remaining: Vec<_> = self.signatures.drain().collect();
+                    remaining.sort_by_key(|(key, _)| *key);
+                    for (_, sig) in remaining {
+                        if !sig.is_empty() {
+                            out.push(Event::ReasoningSig(Sig::Claude(sig)));
+                        }
+                    }
                 }
             }
             "message_delta" => {
@@ -903,7 +936,7 @@ impl StreamParser for Parser {
 }
 
 pub fn full_to_events(v: &Value) -> Vec<Event> {
-    let mut out = vec![Event::Start];
+    let mut out = Vec::new();
     let mut queries = std::collections::HashMap::new();
     for (i, b) in v["content"].as_array().into_iter().flatten().enumerate() {
         match b["type"].as_str() {
@@ -1104,7 +1137,7 @@ impl StreamRenderer for Renderer {
     fn push(&mut self, ev: &Event, out: &mut Vec<Frame>) {
         if let Some(streaming) = self.streaming_tool {
             let own = matches!(ev, Event::ToolArgs { key, .. } | Event::ToolEnd { key } if *key == streaming);
-            let passive = matches!(ev, Event::Usage(_) | Event::Finish(_) | Event::Start | Event::Error { .. });
+            let passive = matches!(ev, Event::Usage(_) | Event::Finish(_) | Event::Error { .. });
             if !own && !passive {
                 self.held.push(ev.clone());
                 return;
@@ -1136,9 +1169,6 @@ impl Renderer {
     fn render(&mut self, ev: &Event, out: &mut Vec<Frame>) {
         if let Event::Usage(u) = ev {
             self.usage.merge(u);
-            return;
-        }
-        if let Event::Start = ev {
             return;
         }
         self.ensure_started(out);
@@ -1285,4 +1315,62 @@ pub fn render_full(agg: &Aggregate, model: &str) -> Value {
             "cache_creation_input_tokens": agg.usage.cache_write
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sse::SseEvent;
+
+    #[test]
+    fn chunked_signature_deltas_assemble_on_content_block_stop() {
+        let mut parser = Parser::default();
+        let mut events = Vec::new();
+        for (kind, data) in [
+            (
+                "content_block_start",
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+            ),
+            (
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm"}}),
+            ),
+            (
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-"}}),
+            ),
+            (
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"part2"}}),
+            ),
+            ("content_block_stop", json!({"type":"content_block_stop","index":0})),
+        ] {
+            parser.feed(&SseEvent { event: Some(kind.into()), data: data.to_string() }, &mut events);
+        }
+        let sigs: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::ReasoningSig(Sig::Claude(s)) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sigs, vec!["sig-part2"]);
+    }
+
+    #[test]
+    fn consecutive_assistant_messages_merge_into_one_turn() {
+        let req = Request {
+            messages: vec![
+                Message { role: Role::User, parts: vec![Part::Text("hi".into())] },
+                Message { role: Role::Assistant, parts: vec![Part::Text("part 1".into())] },
+                Message { role: Role::Assistant, parts: vec![Part::Text("part 2".into())] },
+            ],
+            ..Request::default()
+        };
+        let built = build_request(&req, "claude-sonnet-4-6");
+        let msgs = built["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[1]["role"], "assistant");
+        assert_eq!(msgs[1]["content"].as_array().unwrap().len(), 2);
+    }
 }

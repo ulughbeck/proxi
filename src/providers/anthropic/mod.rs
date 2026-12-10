@@ -143,6 +143,11 @@ impl Provider for AnthropicOAuth {
             messages_body(&mut body, request.model, request.operation, request.stream, !request.native)?;
         let native = request.native
             && header(request.headers, "user-agent").is_some_and(|agent| agent.starts_with("claude-cli/"));
+        let session = if native {
+            request.session_id.to_string()
+        } else {
+            cloak::account_session(request.session_id, credentials)
+        };
         if count_tokens {
             policy::count_body(&mut body);
         } else {
@@ -151,7 +156,7 @@ impl Provider for AnthropicOAuth {
                 policy::progress_display(&mut body);
                 cloak::cloak_body(&mut body, request.session_id, CLAUDE_CODE_VERSION, &self.dates);
             }
-            cloak::identify(&mut body, credentials, request.session_id);
+            cloak::identify(&mut body, credentials, &session, native);
             if !native {
                 policy::materialize_cache_control(&mut body);
                 if !explicit_cache {
@@ -179,6 +184,8 @@ impl Provider for AnthropicOAuth {
                             | "x-claude-code-agent-id"
                             | "x-claude-code-parent-agent-id"
                             | "x-claude-code-request-class"
+                            | "x-claude-code-prompt-id"
+                            | "x-claude-code-sandy-plover"
                             | "x-claude-code-agent-type"
                             | "x-claude-code-prev-tool-durations"
                             | "x-claude-code-compaction"
@@ -217,7 +224,24 @@ impl Provider for AnthropicOAuth {
             insert(&mut headers, "x-client-request-id", &uuid::Uuid::new_v4().to_string())?;
         }
         if !headers.contains_key("x-claude-code-session-id") {
-            insert(&mut headers, "x-claude-code-session-id", request.session_id)?;
+            insert(&mut headers, "x-claude-code-session-id", &session)?;
+        }
+        // Claude Code's main-loop requests name their class and carry this list, which subagents and its Haiku helpers
+        // leave out. Reference: CLIProxyAPI 704d76b3. Its `x-claude-code-prompt-id` is left out, since one prompt's
+        // turns share it and proxi does not track prompts; a new ID on every turn would be stranger than none.
+        let helper = betas::probe_or_helper(&body)
+            || (native
+                && header(request.headers, "anthropic-beta").is_some_and(|betas| !betas.contains("claude-code-")));
+        if !count_tokens && !helper {
+            let subagent = betas::subagent(&body)
+                || header(request.headers, "x-claude-code-agent-id").is_some()
+                || header(request.headers, "x-claude-code-parent-agent-id").is_some();
+            if !subagent && !headers.contains_key("x-claude-code-request-class") {
+                insert(&mut headers, "x-claude-code-request-class", "main")?;
+            }
+            if !headers.contains_key("x-claude-code-sandy-plover") {
+                insert(&mut headers, "x-claude-code-sandy-plover", "[]")?;
+            }
         }
         if !headers.contains_key("anthropic-version") {
             insert(&mut headers, "anthropic-version", "2023-06-01")?;
@@ -393,7 +417,7 @@ impl Provider for AnthropicOAuth {
         id: &'a str,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let request = self.account_request(client, wreq::Method::GET, "/api/oauth/profile", credentials);
+            let request = self.profile_request(client, credentials);
             let profile = super::json(request.send().await.map_err(Error::Transport)?).await?;
             let organization = profile["organization"]["uuid"]
                 .as_str()
@@ -479,8 +503,11 @@ fn input(source: Format, operation: Operation, body: Value) -> Result<Value> {
 /// Thinking signatures only verify for the account that produced them. After a failover, the conversation
 /// continues without the earlier thinking.
 fn without_foreign_thinking(status: u16, error: &Value, body: &Value) -> Option<Value> {
+    if status != 400 {
+        return None;
+    }
     let text = error.to_string().to_ascii_lowercase();
-    if status != 400 || !(text.contains("signature") && text.contains("thinking")) {
+    if !(text.contains("signature") && text.contains("thinking")) {
         return None;
     }
     let mut body = body.clone();
@@ -692,8 +719,8 @@ fn messages_body(body: &mut Value, model: &str, operation: Operation, stream: bo
     body["model"] = model.into();
     if let Some(object) = body.as_object_mut() {
         if count_tokens {
-            object.remove("stream");
-            object.remove("max_tokens");
+            object.shift_remove("stream");
+            object.shift_remove("max_tokens");
         } else {
             object.insert("stream".into(), stream.into());
         }
@@ -716,15 +743,12 @@ fn messages_body(body: &mut Value, model: &str, operation: Operation, stream: bo
 /// The key the client called proxi with, which keeps one caller's tool aliases the same on every account. Reference:
 /// CLIProxyAPI resolveClaudeMCPAliasOptions.
 fn client_key(headers: &HeaderMap) -> &str {
-    header_str(headers, "authorization")
+    let raw = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    raw("authorization")
         .and_then(|value| value.strip_prefix("Bearer ").or(value.strip_prefix("bearer ")))
-        .or_else(|| header_str(headers, "x-api-key"))
+        .or_else(|| raw("x-api-key"))
         .filter(|key| !key.trim().is_empty())
         .unwrap_or("proxi-claude-mcp-default-caller")
-}
-
-fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    headers.get(name).and_then(|value| value.to_str().ok())
 }
 
 /// Anthropic API key. Requests go to the Messages API without Claude Code identity or subscription betas.
@@ -785,7 +809,7 @@ impl Provider for AnthropicApi {
         insert(
             &mut headers,
             "anthropic-version",
-            &header(request.headers, "anthropic-version").unwrap_or_else(|| "2023-06-01".into()),
+            header(request.headers, "anthropic-version").unwrap_or("2023-06-01"),
         )?;
         insert(&mut headers, "content-type", "application/json")?;
         insert(&mut headers, "accept", if request.stream { "text/event-stream" } else { "application/json" })?;
@@ -841,8 +865,8 @@ async fn list_models(request: impl Fn() -> wreq::RequestBuilder) -> Result<Vec<V
         }
         let value = super::model_list(page.send().await.map_err(Error::Transport)?).await?;
         models.extend(value["data"].as_array().into_iter().flatten().filter_map(model_entry));
-        match value["last_id"].as_str() {
-            Some(last) if value["has_more"] == true => after = Some(last.to_string()),
+        match value["last_id"].as_str().filter(|last| !last.is_empty()) {
+            Some(last) if value["has_more"] == true && after.as_deref() != Some(last) => after = Some(last.to_string()),
             _ => break,
         }
     }
@@ -948,9 +972,11 @@ fn strip_foreign_thinking(body: &mut Value) {
             blocks.retain_mut(|b| {
                 let signature = b["signature"].as_str().filter(|_| b["type"] == "thinking").unwrap_or_default();
                 if signature.trim() == COMMENTARY_SIG {
-                    let text = b["thinking"].as_str().unwrap_or_default().to_string();
+                    let text = b["thinking"].as_str().unwrap_or_default();
                     let keep = !text.trim().is_empty();
-                    *b = json!({ "type": "text", "text": text });
+                    if keep {
+                        *b = json!({ "type": "text", "text": text });
+                    }
                     keep
                 } else {
                     !signature.starts_with("cpx-")

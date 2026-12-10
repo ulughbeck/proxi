@@ -315,6 +315,30 @@ async fn a_server_listening_outside_loopback_serves_the_dashboard_through_a_prox
         )
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+    // Reverse proxies that include the default HTTPS port in Host still match an Origin without `:443`.
+    let (status, _, body) = fixture
+        .request(
+            Method::GET,
+            "/admin/providers",
+            json!({}),
+            &[&signed_in[..], &[("origin", "https://proxi.example")]].concat(),
+            "172.18.0.2:1",
+            "proxi.example:443",
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // Explicit mismatched port is still rejected.
+    let (status, _, _) = fixture
+        .request(
+            Method::GET,
+            "/admin/providers",
+            json!({}),
+            &[&signed_in[..], &[("origin", "https://proxi.example")]].concat(),
+            "172.18.0.2:1",
+            "proxi.example:80",
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test(start_paused = true)]

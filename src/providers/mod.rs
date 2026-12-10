@@ -70,6 +70,19 @@ pub enum Scope {
     Request,
 }
 
+/// An account refusal the client sees as it is: a status, a short machine-readable code, a message, and where to
+/// appeal. Every text is free of credentials.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Denied {
+    pub status: u16,
+    /// Such as `tos_violation`.
+    pub code: &'static str,
+    /// The upstream's reason, such as `TOS_VIOLATION`, for clients that read Google's own error details.
+    pub reason: &'static str,
+    pub message: String,
+    pub appeal_url: Option<String>,
+}
+
 /// A provider's reading of an upstream error response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure {
@@ -104,7 +117,7 @@ impl Failure {
             retryable: matches!(status, 401 | 402 | 403 | 408 | 429 | 500 | 502 | 503 | 504 | 529),
             // 402 is an account out of credit or with billing to settle, so no model on it will work.
             scope: if matches!(status, 401..=403) { Scope::Account } else { Scope::Model },
-            retry_after: header(headers, "retry-after").and_then(|text| retry_after(&text)),
+            retry_after: header(headers, "retry-after").and_then(retry_after),
             plan_limit: Vec::new(),
         }
     }
@@ -212,6 +225,9 @@ pub trait Provider: Send + Sync {
         Ok(None)
     }
     fn prepare(&self, request: Request<'_>, credentials: &Credentials) -> Result<PreparedRequest>;
+    /// Fits a prepared body to the account's image generation setting. `sent` is the body [`Self::prepare`] was
+    /// given. Only an upstream with a hosted image tool has anything to change.
+    fn fit_images(&self, _body: &mut Value, _sent: &Value, _setting: crate::config::ImageGeneration) {}
     /// Last change to the serialized body before it is sent, such as a signature over its exact bytes.
     fn finalize(&self, _operation: Operation, body: Vec<u8>) -> Result<Vec<u8>> {
         Ok(body)
@@ -224,6 +240,11 @@ pub trait Provider: Send + Sync {
     /// Classify a non-success response. `body` is the parsed error body, or null when it is not JSON.
     fn classify(&self, status: u16, headers: &HeaderMap, _body: &Value) -> Failure {
         Failure::from_status(status, headers)
+    }
+    /// A refusal of the account that the client should read as it is, such as a terms-of-service suspension with
+    /// its appeal link, when no other account is left to take the request.
+    fn denied(&self, _status: u16, _body: &Value) -> Option<Denied> {
+        None
     }
     /// Models this account can use, read from the upstream, as entries described in `crate::models`. `None` means
     /// the upstream has no list.
@@ -356,14 +377,14 @@ pub(crate) fn signed_in(email: Option<&str>, plan: Option<&str>) -> Option<Strin
     }
 }
 
-pub(crate) fn header(headers: &HeaderMap, name: &str) -> Option<String> {
-    headers.get(name)?.to_str().ok().map(str::trim).filter(|value| !value.is_empty()).map(String::from)
+pub(crate) fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name)?.to_str().ok().map(str::trim).filter(|value| !value.is_empty())
 }
 
 pub(crate) fn insert(headers: &mut HeaderMap, name: &'static str, value: &str) -> Result<()> {
     let mut value = axum::http::HeaderValue::from_str(value)
         .map_err(|_| Error::InvalidRequest(format!("invalid {name} header")))?;
-    if name == "authorization" {
+    if matches!(name, "authorization" | "x-api-key" | "x-goog-api-key") {
         value.set_sensitive(true);
     }
     headers.insert(name, value);
@@ -384,6 +405,7 @@ pub(crate) fn import_api_key(value: &Value, fields: &[&str]) -> Result<Credentia
 pub(crate) fn error_message(body: &Value) -> Option<&str> {
     body["error"]["message"]
         .as_str()
+        .or_else(|| body[0]["error"]["message"].as_str())
         .or_else(|| body["error"].as_str())
         .or_else(|| body["detail"].as_str())
         .or_else(|| body["message"].as_str())
@@ -394,7 +416,7 @@ pub(crate) fn error_message(body: &Value) -> Option<&str> {
 /// Reads a JSON response, or the upstream's error for it.
 pub(crate) async fn json(response: wreq::Response) -> Result<Value> {
     let status = response.status().as_u16();
-    let retry_after = header(response.headers(), "retry-after").and_then(|text| retry_after(&text));
+    let retry_after = header(response.headers(), "retry-after").and_then(retry_after);
     let body = crate::auth::oauth::read_body(response, 8 * 1024 * 1024).await?;
     let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     if !(200..300).contains(&status) {

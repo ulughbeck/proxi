@@ -4,7 +4,7 @@
 //! answers, `http` and `websocket` serve the endpoints, and `upkeep` and `resets` run in the background.
 
 mod attempt;
-mod http;
+pub(crate) mod http;
 mod resets;
 mod routing;
 mod stream;
@@ -23,7 +23,7 @@ use crate::{Error, Result};
 pub(crate) use attempt::{codex_client, review_parent, routed, session_identity, upstream_message};
 pub(crate) use http::{client_name, still_authorized};
 pub(crate) use routing::{Attempt, Busy, Tries};
-pub(crate) use stream::event_error;
+pub(crate) use upkeep::file_stamp;
 
 /// The most a whole upstream response may hold when proxi reads it, rather than relaying it.
 const MAX_RESPONSE: usize = 64 * 1024 * 1024;
@@ -56,9 +56,9 @@ pub struct Gateway {
     reloading: tokio::sync::Mutex<()>,
     /// Account files that could not be loaded, so each is reported once.
     unloadable: std::sync::Mutex<std::collections::HashSet<String>>,
-    pub(crate) clients: crate::transport::Clients,
+    pub(crate) clients: Arc<crate::transport::Clients>,
     pub(crate) settings: Settings,
-    routing: std::sync::Mutex<routing::Routing>,
+    routing: Arc<std::sync::Mutex<routing::Routing>>,
     /// Numbers upstream requests in the order they are sent.
     dispatches: std::sync::atomic::AtomicU64,
     pub(crate) history: crate::history::Shared,
@@ -67,7 +67,7 @@ pub struct Gateway {
     /// Held while the model cache file is written.
     saving: std::sync::Mutex<()>,
     /// Held while the compaction writers are copied and written to disk.
-    saving_compactions: std::sync::Mutex<()>,
+    saving_compactions: Arc<std::sync::Mutex<()>>,
     /// The latest usage reading for each subscription, by account ID.
     usage: std::sync::RwLock<HashMap<String, crate::usage::Usage>>,
     /// Held while deciding on and spending a banked reset, so concurrent requests do not spend two.
@@ -99,14 +99,14 @@ impl Gateway {
             store,
             accounts: std::sync::RwLock::new(Vec::new()),
             unloadable: std::sync::Mutex::new(Default::default()),
-            clients: crate::transport::Clients::new()?,
+            clients: Arc::new(crate::transport::Clients::new()?),
             settings,
-            routing: std::sync::Mutex::new(routing::Routing::default()),
+            routing: Arc::new(std::sync::Mutex::new(routing::Routing::default())),
             dispatches: std::sync::atomic::AtomicU64::new(0),
             history: Arc::new(std::sync::Mutex::new(crate::history::History::default())),
             listed: std::sync::RwLock::new(Default::default()),
             saving: std::sync::Mutex::new(()),
-            saving_compactions: std::sync::Mutex::new(()),
+            saving_compactions: Arc::new(std::sync::Mutex::new(())),
             usage: std::sync::RwLock::new(HashMap::new()),
             redeeming: tokio::sync::Mutex::new(()),
             reloading: tokio::sync::Mutex::new(()),

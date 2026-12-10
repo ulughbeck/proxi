@@ -203,6 +203,18 @@ impl Routing {
     }
 }
 
+/// What [`Gateway::pool_state`] found for a model.
+pub(super) enum PoolState {
+    /// An account the request has not been to can take it now.
+    Open,
+    /// Only accounts the request already went to can take it now.
+    Retried,
+    /// No account can take it until this wait ends; the headers describe an account-wide plan limit behind it.
+    Recovers(Duration, Vec<(String, String)>),
+    /// No wait ends with an account available, as when only suspended accounts are left.
+    Stuck,
+}
+
 /// When the soonest cooling account recovers, and the plan-limit headers when an account-wide cooldown that ends
 /// then speaks for the whole wait.
 fn recovery(
@@ -262,6 +274,13 @@ impl From<Error> for Attempt {
 
 /// One request in flight on an account, which ranking uses to break ties.
 pub(crate) struct Busy(Arc<AtomicUsize>);
+
+#[cfg(test)]
+impl Busy {
+    pub(super) fn inert() -> Self {
+        Self(Arc::new(AtomicUsize::new(1)))
+    }
+}
 
 impl Drop for Busy {
     fn drop(&mut self) {
@@ -326,38 +345,48 @@ impl Gateway {
     /// another one fails the request or answers without the conversation it summarized. The first request carrying
     /// it comes from the session that compacted, so the account that session is on wrote it. Reference: magpie
     /// native_compaction.go.
-    pub(crate) fn compacted_on(&self, binding: Option<&str>, body: &serde_json::Value) -> Option<String> {
+    pub(crate) async fn compacted_on(&self, binding: Option<&str>, body: &serde_json::Value) -> Option<String> {
         let key = compaction_key(body)?;
-        let mut routing = self.routing();
-        if let Some(writer) = routing.compactions.get_mut(&key) {
-            writer.used = Instant::now();
-            return Some(writer.account.clone());
+        let (account, save) = {
+            let mut routing = self.routing();
+            if let Some(writer) = routing.compactions.get_mut(&key) {
+                writer.used = Instant::now();
+                return Some(writer.account.clone());
+            }
+            let binding = binding?;
+            let session = binding.rsplit_once(':').map_or(binding, |(_, session)| session);
+            let account = routing
+                .bindings
+                .get(binding)
+                .or_else(|| routing.threads.get(session))
+                .filter(|pin| pin.used.elapsed() < PIN_TTL)?
+                .account
+                .clone();
+            tracing::info!(account = %account, "conversation compacted; it stays on the account that compacted it");
+            pin(&mut routing.compactions, &key, &account);
+            (account, true)
+        };
+        if save {
+            self.save_compactions().await;
         }
-        let binding = binding?;
-        let session = binding.rsplit_once(':').map_or(binding, |(_, session)| session);
-        let account = routing
-            .bindings
-            .get(binding)
-            .or_else(|| routing.threads.get(session))
-            .filter(|pin| pin.used.elapsed() < PIN_TTL)?
-            .account
-            .clone();
-        tracing::info!(account = %account, "conversation compacted; it stays on the account that compacted it");
-        pin(&mut routing.compactions, &key, &account);
-        drop(routing);
-        self.save_compactions();
         Some(account)
     }
 
     /// Notes the account a WebSocket turn carrying a compaction went to, since later turns on the connection reuse
     /// its account without being routed.
-    pub(crate) fn compacted_with(&self, account: &Account, body: &serde_json::Value) {
+    pub(crate) async fn compacted_with(&self, account: &Account, body: &serde_json::Value) {
         if let Some(key) = compaction_key(body) {
-            let mut routing = self.routing();
-            if !routing.compactions.contains_key(&key) {
-                pin(&mut routing.compactions, &key, &account.id);
-                drop(routing);
-                self.save_compactions();
+            let save = {
+                let mut routing = self.routing();
+                if !routing.compactions.contains_key(&key) {
+                    pin(&mut routing.compactions, &key, &account.id);
+                    true
+                } else {
+                    false
+                }
+            };
+            if save {
+                self.save_compactions().await;
             }
         }
     }
@@ -391,28 +420,38 @@ impl Gateway {
         }
     }
 
-    /// Writes the compaction writers, each with when it was last used.
-    fn save_compactions(&self) {
-        let Some(path) = &self.settings.compactions else { return };
-        let _saving = self.saving_compactions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = unix_now();
-        let saved: HashMap<String, (String, u64)> = self
-            .routing()
-            .compactions
-            .iter()
-            .map(|(key, pin)| (key.clone(), (pin.account.clone(), now.saturating_sub(pin.used.elapsed().as_secs()))))
-            .collect();
-        let write = || -> Result<()> {
-            let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
-            std::fs::create_dir_all(dir)?;
-            let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-            serde_json::to_writer(&mut temp, &saved)?;
-            temp.persist(path).map_err(|error| error.error)?;
-            Ok(())
-        };
-        if let Err(error) = write() {
-            tracing::warn!("could not save the compaction file {}: {error}", path.display());
-        }
+    /// Writes the compaction writers off the async worker threads, each with when it was last used.
+    async fn save_compactions(&self) {
+        let Some(path) = self.settings.compactions.clone() else { return };
+        let lock = self.saving_compactions.clone();
+        let routing = self.routing.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _saving = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mono_now = Instant::now();
+            let now = unix_now();
+            let saved: HashMap<String, (String, u64)> = routing
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .compactions
+                .iter()
+                .map(|(key, pin)| {
+                    let age = mono_now.saturating_duration_since(pin.used).as_secs();
+                    (key.clone(), (pin.account.clone(), now.saturating_sub(age)))
+                })
+                .collect();
+            let write = || -> Result<()> {
+                let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+                std::fs::create_dir_all(dir)?;
+                let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+                serde_json::to_writer(&mut temp, &saved)?;
+                temp.persist(&path).map_err(|error| error.error)?;
+                Ok(())
+            };
+            if let Err(error) = write() {
+                tracing::warn!("could not save the compaction file {}: {error}", path.display());
+            }
+        })
+        .await;
     }
 
     /// Splits the accounts that serve `model` into those that can take a request now, those cooling down until a
@@ -476,7 +515,22 @@ impl Gateway {
         writer: Option<&str>,
         operation: Operation,
     ) -> Option<(Duration, Vec<(String, String)>)> {
-        let (provider, model) = self.route_model(model).ok()?;
+        match self.pool_state(model, writer, operation, &[]) {
+            PoolState::Recovers(wait, headers) => Some((wait, headers)),
+            PoolState::Open | PoolState::Retried | PoolState::Stuck => None,
+        }
+    }
+
+    /// Whether an account can take a request for `model` now, and if not, when one can. `tried` are the accounts
+    /// this request already went to.
+    pub(super) fn pool_state(
+        &self,
+        model: &str,
+        writer: Option<&str>,
+        operation: Operation,
+        tried: &[String],
+    ) -> PoolState {
+        let Ok((provider, model)) = self.route_model(model) else { return PoolState::Stuck };
         let config = &self.config();
         let usage = self.usage.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         let (now, wall) = (Instant::now(), chrono::Utc::now());
@@ -492,16 +546,28 @@ impl Gateway {
                 .chain(cooling.iter().map(|(account, _)| account))
                 .any(|account| account.id == *id)
         });
+        let open = |candidates: &mut dyn Iterator<Item = &Arc<Account>>| {
+            let mut found = PoolState::Stuck;
+            for account in candidates {
+                if !tried.contains(&account.id) {
+                    return PoolState::Open;
+                }
+                found = PoolState::Retried;
+            }
+            found
+        };
         if let Some(id) = writer {
-            if candidates.iter().any(|account| account.id == id) {
-                return None;
+            if let state @ (PoolState::Open | PoolState::Retried) =
+                open(&mut candidates.iter().filter(|account| account.id == id))
+            {
+                return state;
             }
             cooling.retain(|(account, _)| account.id == id);
-        } else if !candidates.is_empty() {
-            return None;
+        } else if let state @ (PoolState::Open | PoolState::Retried) = open(&mut candidates.iter()) {
+            return state;
         }
-        let (until, plan_limit) = recovery(&routing, &cooling, now)?;
-        Some((until - now, if writer.is_some() { Vec::new() } else { plan_limit }))
+        let Some((until, plan_limit)) = recovery(&routing, &cooling, now) else { return PoolState::Stuck };
+        PoolState::Recovers(until - now, if writer.is_some() { Vec::new() } else { plan_limit })
     }
 
     /// The accounts to try, best first. `writer` is the only account that can read a compaction the request carries,
@@ -520,8 +586,8 @@ impl Gateway {
         let now = Instant::now();
         let wall = chrono::Utc::now();
         let mut routing = self.routing();
-        routing.bindings.retain(|_, pin| pin.used.elapsed() < PIN_TTL);
-        routing.threads.retain(|_, pin| pin.used.elapsed() < PIN_TTL);
+        routing.bindings.retain(|_, pin| now.saturating_duration_since(pin.used) < PIN_TTL);
+        routing.threads.retain(|_, pin| now.saturating_duration_since(pin.used) < PIN_TTL);
         let Pool { mut candidates, mut cooling, mut unauthorized, mut suspended } =
             self.pool(config, &mut routing, &usage, provider.as_ref(), model, operation, now, wall);
         let writer = writer.filter(|id| {
@@ -821,10 +887,15 @@ impl Gateway {
             &mut cooldowns.account
         } else {
             // Clients choose model names, so the names are bounded. Ended cooldowns go first, at the cost of
-            // their backoff history.
+            // their backoff history; if still full, evict the soonest-expiring entry.
             if cooldowns.models.len() >= 64 && !cooldowns.models.contains_key(model) {
                 let now = Instant::now();
                 cooldowns.models.retain(|_, cooldown| cooldown.active(now).is_some());
+                if cooldowns.models.len() >= 64
+                    && let Some(evict) = cooldowns.models.iter().min_by_key(|(_, c)| c.until).map(|(k, _)| k.clone())
+                {
+                    cooldowns.models.remove(&evict);
+                }
             }
             cooldowns.models.entry(model.into()).or_default()
         };
@@ -857,6 +928,10 @@ impl Gateway {
     /// Clears the backoff for this account and model, and keeps the client session on the account. `dispatch` is
     /// the successful request's number from `dispatch()`.
     pub(crate) fn succeeded(&self, account: &Account, model: &str, binding: Option<&str>, dispatch: u64) {
+        let _usage = self.usage.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.loaded(account) {
+            return;
+        }
         tracing::info!(account = %account.id, model, "account accepted request");
         let now = Instant::now();
         let mut routing = self.routing();
@@ -940,10 +1015,33 @@ impl Gateway {
 
     /// Cools the account down after its credentials could not be loaded or refreshed, until they change.
     pub(super) fn credentials_unavailable(&self, account: &Account, failure: &Failure) {
-        self.cool_down(account, account.login(), "", failure);
-        if let Some(cooldowns) = self.routing().cooldowns.get_mut(&account.id) {
-            cooldowns.account.credentials = Some(account.generation());
+        let _usage = self.usage.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.loaded(account) {
+            return;
         }
+        let now = Instant::now();
+        let mut routing = self.routing();
+        let cooldowns = routing.cooldowns.entry(account.id.clone()).or_default();
+        cooldowns.probed = Some(now);
+        let cooldown = &mut cooldowns.account;
+        if cooldown.active(now).is_none() {
+            cooldown.strikes = cooldown.strikes.saturating_add(1);
+        }
+        cooldown.after = self.dispatches.load(std::sync::atomic::Ordering::SeqCst);
+        let delay =
+            failure.retry_after.unwrap_or_else(|| default_cooldown(failure.status, cooldown.strikes)).min(MAX_COOLDOWN);
+        let until = now + delay;
+        // Only mark the cooldown as credential-caused when no unrelated active cooldown is running, so a credential
+        // reload can never prematurely clear an active plan limit.
+        let credential_only = cooldown.active(now).is_none() || cooldown.credentials.is_some();
+        if cooldown.until.is_none_or(|current| until >= current) {
+            cooldown.until = Some(until);
+            if credential_only {
+                cooldown.plan_limit = Vec::new();
+                cooldown.credentials = Some(account.generation());
+            }
+        }
+        tracing::info!(account = %account.id, scope = "all models", seconds = delay.as_secs(), "account cooling down");
     }
 
     /// A token the upstream rejected where it could not be refreshed at once, as after output began or within a

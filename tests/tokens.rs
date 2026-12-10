@@ -156,6 +156,12 @@ async fn token_refresh_retries_rate_limits_but_not_server_errors_and_reports_a_d
                     Some("limited") => Json(json!({"access_token":"fresh","expires_in":3600})).into_response(),
                     Some("broken") => StatusCode::BAD_GATEWAY.into_response(),
                     Some("rapt") => (StatusCode::BAD_REQUEST, Json(json!({"error":"invalid_rapt"}))).into_response(),
+                    Some("held") => (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error":"invalid_grant","error_description":"account_on_hold",
+                            "error_uri":"https://claude.ai/restricted?ref=TS-secret"})),
+                    )
+                        .into_response(),
                     _ => (StatusCode::BAD_REQUEST, Json(json!({"error":"invalid_grant"}))).into_response(),
                 }
             }
@@ -182,6 +188,11 @@ async fn token_refresh_retries_rate_limits_but_not_server_errors_and_reports_a_d
     let rapt = Credentials { refresh_token: Some(Secret::new("rapt")), ..credentials("old") };
     let error = proxi::auth::oauth::refresh_token(standard, &config, &rapt).await.unwrap_err();
     assert!(proxi::auth::oauth::is_dead_grant(&error), "{error}");
+    // A held account is dead as well, but the message says why signing in again cannot help, without the reference.
+    let held = Credentials { refresh_token: Some(Secret::new("held")), ..credentials("old") };
+    let error = proxi::auth::oauth::refresh_token(standard, &config, &held).await.unwrap_err();
+    assert!(proxi::auth::oauth::is_dead_grant(&error) && proxi::auth::oauth::is_on_hold(&error), "{error}");
+    assert!(!error.to_string().contains("TS-secret") && !error.to_string().contains("sign in again"), "{error}");
 }
 
 #[tokio::test]

@@ -50,7 +50,7 @@ pub(super) fn password_digest(password: &str) -> [u8; 32] {
 }
 
 pub(super) fn constant_time_equal(left: &[u8; 32], right: &[u8; 32]) -> bool {
-    left.iter().zip(right).fold(0u8, |difference, (a, b)| difference | (a ^ b)) == 0
+    crate::gateway::http::constant_time_equal(left, right)
 }
 
 fn digest(value: &[u8]) -> [u8; 32] {

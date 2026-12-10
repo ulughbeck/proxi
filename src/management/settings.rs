@@ -183,12 +183,12 @@ pub(super) async fn save_account(
         let account = account.as_table_mut().ok_or_else(|| invalid("account settings must be tables"))?;
         set(account, "disabled", input.disabled);
         let text = document.to_string();
-        Config::parse(&text).map_err(|_| invalid("account settings are invalid"))?;
+        let parsed = Config::parse(&text).map_err(|_| invalid("account settings are invalid"))?;
         atomic_write(&path, text.as_bytes())?;
+        writer.apply_config(parsed, crate::gateway::file_stamp(&path));
         Ok((id, previous_revision, revision_for(text.as_bytes())))
     })
     .await??;
-    tokio::task::spawn_blocking(move || gateway.reload_config()).await?;
     Ok(Json(serde_json::json!({
         "id": id,
         "disabled": input.disabled,
@@ -219,6 +219,7 @@ pub(super) async fn save_config(
         let text = document.to_string();
         let parsed = Config::parse(&text).map_err(|_| invalid("configuration values are invalid"))?;
         atomic_write(&path, text.as_bytes())?;
+        writer.apply_config(parsed.clone(), crate::gateway::file_stamp(&path));
         let revision = revision_for(text.as_bytes());
         let mut restart_required = Vec::new();
         if current.server != parsed.server {
@@ -235,8 +236,6 @@ pub(super) async fn save_config(
         Ok::<_, ApiError>((revision, parsed, restart_required))
     })
     .await??;
-    let reloader = Arc::clone(&gateway);
-    tokio::task::spawn_blocking(move || reloader.reload_config()).await?;
     Ok(Json(SavedConfigView { view: config_view(result.0, &result.1), restart_required: result.2 }))
 }
 
@@ -268,12 +267,11 @@ pub(super) async fn save_quota(
         let parsed = Config::parse(&text).map_err(|_| invalid("quota settings are invalid"))?;
         let records = writer.store().list().map_err(|_| unavailable("could not read saved accounts"))?;
         atomic_write(&path, text.as_bytes())?;
+        writer.apply_config(parsed.clone(), crate::gateway::file_stamp(&path));
         Ok::<_, ApiError>((revision_for(text.as_bytes()), parsed, records))
     })
     .await
     .map_err(ApiError::from)??;
-    let reloader = Arc::clone(&gateway);
-    tokio::task::spawn_blocking(move || reloader.reload_config()).await?;
     Ok(Json(quota_view(&gateway, revision, config, records)))
 }
 
@@ -550,7 +548,10 @@ fn strategy_name(strategy: Strategy) -> &'static str {
 
 fn duration_text(duration: Duration) -> String {
     let seconds = duration.as_secs();
-    for (suffix, unit) in [("d", 86_400), ("h", 3_600), ("m", 60), ("s", 1)] {
+    if seconds == 0 {
+        return "0s".into();
+    }
+    for (suffix, unit) in [("d", 86_400), ("h", 3_600), ("m", 60)] {
         if seconds.is_multiple_of(unit) {
             return format!("{}{suffix}", seconds / unit);
         }

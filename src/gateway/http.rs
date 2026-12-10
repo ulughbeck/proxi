@@ -76,9 +76,7 @@ async fn script() -> impl IntoResponse {
     )
 }
 
-fn constant_eq(left: &str, right: &str) -> bool {
-    let left = Sha256::digest(left.as_bytes());
-    let right = Sha256::digest(right.as_bytes());
+pub(crate) fn constant_time_equal(left: &[u8; 32], right: &[u8; 32]) -> bool {
     left.iter().zip(right.iter()).fold(0u8, |difference, (left, right)| difference | (left ^ right)) == 0
 }
 
@@ -115,9 +113,11 @@ pub(crate) fn client_name(config: &crate::config::Config, headers: &HeaderMap) -
         .or_else(|| headers.get("x-api-key").and_then(|value| value.to_str().ok()))
         // Gemini SDKs send their key in this header.
         .or_else(|| headers.get("x-goog-api-key").and_then(|value| value.to_str().ok()));
+    let provided: [u8; 32] = Sha256::digest(provided?.as_bytes()).into();
     let mut client = None;
     for (name, key) in &config.keys {
-        if provided.is_some_and(|provided| constant_eq(key.expose(), provided)) {
+        let expected: [u8; 32] = Sha256::digest(key.expose().as_bytes()).into();
+        if constant_time_equal(&expected, &provided) {
             client = Some(name.clone());
         }
     }

@@ -55,9 +55,19 @@ pub enum End {
 /// failure, or may be held back before any output.
 pub trait StreamParser: Send {
     fn feed(&mut self, ev: &SseEvent, out: &mut Vec<Event>);
+    /// [`feed`](Self::feed) for an event whose JSON data is already parsed.
+    fn feed_value(&mut self, event: Option<&str>, value: &Value, out: &mut Vec<Event>) {
+        let ev = SseEvent { event: event.map(String::from), data: value.to_string() };
+        self.feed(&ev, out);
+    }
     /// Rewrites an event before it is decoded or relayed.
     fn normalize(&mut self, _ev: &mut SseEvent) -> crate::Result<()> {
         Ok(())
+    }
+    /// [`normalize`](Self::normalize) for an already-parsed JSON event. Returns whether `value` was mutated and needs
+    /// re-serialization before relaying.
+    fn normalize_value(&mut self, _event: Option<&str>, _raw_len: usize, _value: &mut Value) -> crate::Result<bool> {
+        Ok(false)
     }
     /// How the event ends the stream, or `None` when more follow.
     fn end(&self, ev: &SseEvent) -> Option<End>;
@@ -65,10 +75,20 @@ pub trait StreamParser: Send {
     fn end_value(&self, event: Option<&str>, value: &Value) -> Option<End>;
     /// Whether the event reports a failure. A failure need not end the stream.
     fn failed(&self, ev: &SseEvent) -> bool;
+    /// [`failed`](Self::failed) for an already-parsed JSON event.
+    fn failed_value(&self, event: Option<&str>, value: &Value) -> bool {
+        let ev = SseEvent { event: event.map(String::from), data: value.to_string() };
+        self.failed(&ev)
+    }
     /// Whether an event before the first output may be held back, so that a later error can still go to another
     /// account. The list is closed: any other event, such as a server-side web search starting, may already have had
     /// effects upstream that another account would repeat. Reference: CLIProxyAPI isCodexBootstrapBufferableEvent.
     fn holdable(&self, ev: &SseEvent) -> bool;
+    /// [`holdable`](Self::holdable) for an already-parsed JSON event.
+    fn holdable_value(&self, event: Option<&str>, value: &Value) -> bool {
+        let ev = SseEvent { event: event.map(String::from), data: value.to_string() };
+        self.holdable(&ev)
+    }
     /// The upstream's own final response in a terminal event, which a native client receives in place of one rendered
     /// from the IR, with the fields the IR does not model.
     fn response(&self, _ev: &SseEvent) -> Option<Value> {
@@ -118,7 +138,13 @@ pub fn renderer(format: Format, model: &str, req: &Request) -> Box<dyn StreamRen
     if req.json_text {
         renderer = Box::new(translate::JsonRenderer { inner: renderer, fenced: None, held: String::new() });
     }
-    if format == Format::Responses && !req.responses_tools.identities.is_empty() {
+    let needs_tool_restore = format == Format::Responses
+        && req
+            .responses_tools
+            .identities
+            .iter()
+            .any(|(wire, identity)| wire != &identity.name || identity.namespace.is_some() || identity.search);
+    if needs_tool_restore {
         Box::new(translate::ToolRenderer {
             inner: renderer,
             identities: req.responses_tools.identities.clone(),
@@ -205,6 +231,43 @@ pub fn error_body(format: Format, status: u16, message: &str) -> Value {
         }
         Format::Gemini => json!({ "error": { "code": status, "message": message, "status": google_status(status) } }),
     }
+}
+
+/// The error body for an account refusal no retry fixes, such as a terms-of-service suspension: `code` names it,
+/// `retryable` is false, and the appeal link rides in the message as well as its own field. Gemini clients get it
+/// as Google's ErrorInfo. Reference: CLIProxyAPI BuildErrorResponseBodyWithError and
+/// applyResponsesWebsocketTOSViolationDoc, commit 7d3e9b88.
+pub fn denial_body(
+    format: Format,
+    status: u16,
+    code: &str,
+    reason: &str,
+    message: &str,
+    appeal_url: Option<&str>,
+) -> Value {
+    use serde_json::json;
+    let message = match appeal_url {
+        Some(url) if !message.contains(url) => format!("{message} (appeal: {url})"),
+        _ => message.to_string(),
+    };
+    let mut body = match format {
+        Format::Gemini => {
+            let mut info = json!({"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":reason});
+            if let Some(url) = appeal_url {
+                info["metadata"] = json!({"appeal_url": url});
+            }
+            return json!({"error":{"code":status,"message":message,"status":google_status(status),"details":[info]}});
+        }
+        Format::Claude => json!({"type":"error","error":{"type":"permission_error","message":message,"code":code}}),
+        Format::Chat | Format::Responses => {
+            json!({"error":{"message":message,"type":"permission_error","code":code}})
+        }
+    };
+    body["error"]["retryable"] = false.into();
+    if let Some(url) = appeal_url {
+        body["error"]["appeal_url"] = url.into();
+    }
+    body
 }
 
 /// Whether an upstream error says the input does not fit the model's context window, in Claude's, OpenAI's, or

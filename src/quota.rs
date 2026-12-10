@@ -138,6 +138,10 @@ pub(crate) fn history(
     now: i64,
 ) -> History {
     let to = now + HISTORY;
+    let mut by_account = HashMap::<(&str, &str), Vec<&Sample>>::new();
+    for sample in samples {
+        by_account.entry((sample.account.as_str(), sample.provider.as_str())).or_default().push(sample);
+    }
     let mut providers = BTreeMap::<&str, Vec<&Account>>::new();
     for account in accounts {
         providers.entry(&account.provider).or_default().push(account);
@@ -165,7 +169,10 @@ pub(crate) fn history(
                 .zip(&current)
                 .map(|(account, window)| {
                     let window = window.as_ref()?;
-                    burn(account, samples, period, window, hours, now)
+                    let account_samples = by_account
+                        .get(&(account.id.as_str(), account.provider.as_str()))
+                        .map_or(&[][..], Vec::as_slice);
+                    burn(account, account_samples, period, window, hours, now)
                 })
                 .collect::<Vec<_>>();
             let burn_per_hour = rates.iter().copied().sum::<Option<f64>>();
@@ -186,7 +193,7 @@ pub(crate) fn history(
                 burn_per_hour,
                 next_reset,
                 empty_at,
-                recorded: recorded(&accounts, samples, period, from, now),
+                recorded: recorded(&accounts, &by_account, period, from, now),
                 projected,
             }
         })
@@ -196,48 +203,62 @@ pub(crate) fn history(
 }
 
 fn ended(samples: &[Sample], period: Period, from: i64, now: i64) -> Vec<Ended> {
-    let mut readings = samples
-        .iter()
-        .filter_map(|sample| period.window(sample).map(|window| (sample, window)))
-        .filter(|(_, window)| window.resets_at > from && window.resets_at <= now)
-        .collect::<Vec<_>>();
-    readings
-        .sort_by(|(a, x), (b, y)| a.account.cmp(&b.account).then(x.resets_at.cmp(&y.resets_at)).then(a.at.cmp(&b.at)));
-    let mut ended = Vec::<Ended>::new();
+    let mut readings =
+        samples.iter().filter_map(|sample| period.window(sample).map(|window| (sample, window))).collect::<Vec<_>>();
+    readings.sort_by(|(a, x), (b, y)| {
+        a.account
+            .cmp(&b.account)
+            .then(a.provider.cmp(&b.provider))
+            .then(x.resets_at.cmp(&y.resets_at))
+            .then(a.at.cmp(&b.at))
+    });
+    // Group readings of the same window before filtering by `(from, now]` so a newer reading that moves the reset
+    // time across `now` or `from` decides whether the window ended, and chained small drifts stay in one group.
+    let mut ended = Vec::<(Ended, &str, i64, i64)>::new();
     for (sample, window) in readings {
-        if let Some(last) = ended.last_mut()
+        if let Some((last, provider, last_at, max_reset)) = ended.last_mut()
             && last.account == sample.account
-            && window.resets_at - last.resets_at <= RESET_DRIFT
+            && *provider == sample.provider.as_str()
+            && window.resets_at - *max_reset <= RESET_DRIFT
         {
-            last.resets_at = window.resets_at;
-            last.used = window.used;
+            *max_reset = (*max_reset).max(window.resets_at);
+            if sample.at >= *last_at {
+                last.resets_at = window.resets_at;
+                last.used = window.used;
+                *last_at = sample.at;
+            }
             continue;
         }
-        ended.push(Ended {
-            account: sample.account.clone(),
-            length_seconds: window.length_seconds,
-            resets_at: window.resets_at,
-            used: window.used,
-        });
+        ended.push((
+            Ended {
+                account: sample.account.clone(),
+                length_seconds: window.length_seconds,
+                resets_at: window.resets_at,
+                used: window.used,
+            },
+            sample.provider.as_str(),
+            sample.at,
+            window.resets_at,
+        ));
     }
     ended
+        .into_iter()
+        .map(|(entry, _, _, _)| entry)
+        .filter(|entry| entry.resets_at > from && entry.resets_at <= now)
+        .collect()
 }
 
 fn left(used: f64, weight: f64) -> f64 {
     (1.0 - used).clamp(0.0, 1.0) * 100.0 * weight
 }
 
-fn burn(account: &Account, samples: &[Sample], period: Period, window: &Window, hours: u32, now: i64) -> Option<f64> {
+fn burn(account: &Account, samples: &[&Sample], period: Period, window: &Window, hours: u32, now: i64) -> Option<f64> {
     let current = account.current.as_ref()?;
     let mut readings = samples
         .iter()
+        .copied()
         .chain(std::iter::once(current))
-        .filter(|sample| {
-            sample.account == account.id
-                && sample.provider == account.provider
-                && sample.at >= now - i64::from(hours) * HOUR
-                && sample.at <= current.at
-        })
+        .filter(|sample| sample.at >= now - i64::from(hours) * HOUR && sample.at <= current.at)
         .filter_map(|sample| {
             period
                 .window(sample)
@@ -261,15 +282,24 @@ fn burn(account: &Account, samples: &[Sample], period: Period, window: &Window, 
         .then(|| ((window.used - baseline.1).max(0.0) * 100.0 * account.weight) / (elapsed as f64 / HOUR as f64))
 }
 
-fn recorded(accounts: &[&Account], samples: &[Sample], period: Period, from: i64, now: i64) -> Vec<Point> {
-    let mut readings = samples
+fn recorded(
+    accounts: &[&Account],
+    by_account: &HashMap<(&str, &str), Vec<&Sample>>,
+    period: Period,
+    from: i64,
+    now: i64,
+) -> Vec<Point> {
+    let mut readings = accounts
         .iter()
-        .chain(accounts.iter().filter_map(|account| account.current.as_ref()))
-        .filter(|sample| {
-            sample.at >= from - MAX_AGE
-                && sample.at <= now
-                && accounts.iter().any(|account| account.id == sample.account && account.provider == sample.provider)
+        .flat_map(|account| {
+            by_account
+                .get(&(account.id.as_str(), account.provider.as_str()))
+                .into_iter()
+                .flatten()
+                .copied()
+                .chain(account.current.as_ref())
         })
+        .filter(|sample| sample.at >= from - MAX_AGE && sample.at <= now)
         .collect::<Vec<_>>();
     readings.sort_by_key(|sample| sample.at);
     let mut latest = HashMap::<&str, &Sample>::new();
@@ -332,6 +362,7 @@ fn project(accounts: &[&Account], windows: &[Option<&Window>], rates: &[Option<f
     let mut reset = 0;
     let mut at = now;
     let mut points = vec![Point { at, remaining: Some(levels.iter().sum()) }];
+    let mut allocation = vec![0.0; levels.len()];
     while at < to {
         let active_rate =
             rates.iter().zip(&levels).filter(|(_, left)| **left > 0.000_001).map(|(rate, _)| rate).sum::<f64>();
@@ -343,21 +374,17 @@ fn project(accounts: &[&Account], windows: &[Option<&Window>], rates: &[Option<f
             .sum::<f64>();
         // Keep the measured total burn when an account empties. This estimates the pool, rather than assuming
         // that requests stop instead of moving to another account. It does not simulate the routing strategy.
-        let allocation = levels
-            .iter()
-            .enumerate()
-            .map(|(index, left)| {
-                if *left <= 0.000_001 {
-                    0.0
-                } else if active_rate > 0.0 {
-                    rates[index] / active_rate * total_rate
-                } else if active_capacity > 0.0 {
-                    capacities[index] / active_capacity * total_rate
-                } else {
-                    0.0
-                }
-            })
-            .collect::<Vec<_>>();
+        for (index, left) in levels.iter().enumerate() {
+            allocation[index] = if *left <= 0.000_001 {
+                0.0
+            } else if active_rate > 0.0 {
+                rates[index] / active_rate * total_rate
+            } else if active_capacity > 0.0 {
+                capacities[index] / active_capacity * total_rate
+            } else {
+                0.0
+            };
+        }
         let next_reset = resets.get(reset).map_or(to, |(at, _)| *at);
         let mut next = (now + ((at - now) / HOUR + 1) * HOUR).min(next_reset).min(to);
         for (level, rate) in levels.iter().zip(&allocation) {
@@ -494,5 +521,24 @@ mod tests {
         assert_eq!(report.ended[0].used, 0.7);
         let report = history(&[], &samples, Period::Week, 3, second - HOUR, NOW);
         assert_eq!(report.ended.iter().map(|window| window.resets_at).collect::<Vec<_>>(), [second, first + 30_000]);
+    }
+
+    #[test]
+    fn ended_windows_keep_the_latest_sample_when_reset_drifts_backwards() {
+        let reset = NOW - 2 * 24 * HOUR;
+        // Chained drifts exceeding RESET_DRIFT end-to-end stay merged, keeping the newest reading.
+        let samples = [
+            sample("one", reset - 4 * HOUR, 0.1, reset + 12 * 60_000),
+            sample("one", reset - 3 * HOUR, 0.2, reset + 6 * 60_000),
+            sample("one", reset - HOUR, 0.85, reset),
+            // A window whose newer reading pushed its reset past `now` has not ended yet.
+            sample("two", NOW - 2 * HOUR, 0.4, NOW - 60_000),
+            sample("two", NOW - HOUR, 0.6, NOW + 60_000),
+        ];
+        let report = history(&[], &samples, Period::Week, 3, NOW - HISTORY, NOW);
+        assert_eq!(report.ended.len(), 1);
+        assert_eq!(report.ended[0].account, "one");
+        assert_eq!(report.ended[0].used, 0.85);
+        assert_eq!(report.ended[0].resets_at, reset);
     }
 }

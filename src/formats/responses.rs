@@ -332,12 +332,29 @@ fn orphan_output_message(item: &Value) -> Value {
     json!({ "type": "message", "role": "user", "content": content })
 }
 
+/// A tool that generates images: the hosted image tool, or Codex's own image tool by its name or namespace.
+pub fn image_tool(tool: &Value) -> bool {
+    tool["type"] == "image_generation"
+        || tool["name"] == "image_gen.imagegen"
+        || (tool["type"] == "namespace" && tool["name"] == "image_gen")
+}
+
+/// Whether a Responses request asks for image generation itself: it declares an image tool, top-level or in an
+/// `additional_tools` item, or makes the model use one.
+pub fn requests_images(body: &Value) -> bool {
+    let additional = body["input"].as_array().into_iter().flatten().filter(|item| item["type"] == "additional_tools");
+    body["tools"].as_array().into_iter().flatten().any(image_tool)
+        || additional.flat_map(|item| item["tools"].as_array().into_iter().flatten()).any(image_tool)
+        || body["tool_choice"]["type"] == "image_generation"
+}
+
 /// Rewrites tool outputs that answer no call, such as the Companion Page context Codex Desktop injects as a
 /// `function_call_output` with no `call_id`, into user messages. Strict backends refuse them with HTTP 400. An output
 /// right after a call that has no id of its own, and Codex Desktop's delegation outputs, stay. Reference:
 /// CLIProxyAPI 05e668cf, SanitizeOrphanResponsesToolOutputsInputDoc.
 pub fn sanitize_orphan_outputs(items: &mut [Value]) {
-    let original: Vec<Value> = items.to_vec();
+    let original_call_ids: Vec<Option<String>> =
+        items.iter().map(|item| item["call_id"].as_str().map(|id| id.trim().to_string())).collect();
     pair_tool_outputs(items);
     let mut pending_output: Option<&str> = None;
     for (i, item) in items.iter_mut().enumerate() {
@@ -364,7 +381,7 @@ pub fn sanitize_orphan_outputs(items: &mut [Value]) {
             .map(str::to_string);
         if let Some(id) = explicit {
             pending_output = None;
-            if original[i]["call_id"].as_str().map(str::trim) != Some(id.as_str()) {
+            if original_call_ids[i].as_deref() != Some(id.as_str()) {
                 item["call_id"] = id.into();
             }
             continue;
@@ -745,12 +762,27 @@ pub(crate) struct OutputItems {
 
 impl OutputItems {
     pub(crate) fn normalize(&mut self, event: &mut SseEvent) -> crate::Result<()> {
-        const MAX_BYTES: usize = 32 * 1024 * 1024;
         let Ok(mut value) = serde_json::from_str::<Value>(&event.data) else { return Ok(()) };
+        if self.normalize_value(event.data.len(), &mut value)? {
+            event.data = value.to_string();
+            if event.data.len() > 32 * 1024 * 1024 {
+                return Err(crate::Error::Upstream {
+                    status: 502,
+                    message: "upstream completed output exceeds 32 MiB".into(),
+                    retry_after: None,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn normalize_value(&mut self, raw_len: usize, value: &mut Value) -> crate::Result<bool> {
+        const MAX_BYTES: usize = 32 * 1024 * 1024;
+        let mut changed = false;
         match value["type"].as_str() {
             Some("response.created") => *self = Self::default(),
             Some("response.output_item.done") if value["item"].is_object() => {
-                self.bytes = self.bytes.saturating_add(event.data.len());
+                self.bytes = self.bytes.saturating_add(raw_len);
                 if self.bytes > MAX_BYTES {
                     return Err(crate::Error::Upstream {
                         status: 502,
@@ -758,7 +790,7 @@ impl OutputItems {
                         retry_after: None,
                     });
                 }
-                let item = value["item"].take();
+                let item = value["item"].clone();
                 if let Some(index) = value["output_index"].as_u64() {
                     self.indexed.insert(index, item);
                 } else {
@@ -770,6 +802,7 @@ impl OutputItems {
                 if response["output"].as_array().is_none_or(Vec::is_empty) {
                     if !self.indexed.is_empty() || !self.unindexed.is_empty() {
                         response["output"] = self.indexed.values().chain(&self.unindexed).cloned().collect();
+                        changed = true;
                     }
                 } else if let Some(items) = response["output"].as_array_mut() {
                     // Preserve terminal items, but restore IDs omitted from their final copies.
@@ -779,12 +812,14 @@ impl OutputItems {
                             && !id.trim().is_empty()
                         {
                             item["id"] = id.into();
+                            changed = true;
                         }
                     }
                 }
-                event.data = value.to_string();
                 *self = Self::default();
-                if event.data.len() > MAX_BYTES {
+                let oversized =
+                    if changed { crate::history::json_byte_len(value) > MAX_BYTES } else { raw_len > MAX_BYTES };
+                if oversized {
                     return Err(crate::Error::Upstream {
                         status: 502,
                         message: "upstream completed output exceeds 32 MiB".into(),
@@ -794,19 +829,21 @@ impl OutputItems {
             }
             _ => {}
         }
-        Ok(())
+        Ok(changed)
     }
 }
 
 #[derive(Default)]
 pub struct Parser {
-    started: bool,
+    started_tools: HashSet<usize>,
     had_args: HashSet<usize>,
     reasoning_parts: HashMap<usize, u64>,
     text_seen: HashSet<usize>,
     reasoning_seen: HashSet<usize>,
     /// Message items in the commentary phase, by output index.
     commentary: HashSet<usize>,
+    /// The output index of the last visible message with text.
+    visible: Option<usize>,
     output: OutputItems,
 }
 
@@ -895,7 +932,10 @@ fn status_of_code(code: &str) -> u16 {
         | "usage_limit_reached"
         | "insufficient_quota"
         | "credit_balance_exhausted"
-        | "quota_exhausted" => 429,
+        | "quota_exhausted"
+        // A plan's shared allowance is spent. Reference: CLIProxyAPI 4b6f627d, codexTerminalFailureStatus.
+        | "subscription_sharing_usage_limit_exceeded"
+        | "subscription_sharing_v2_usage_limit_exceeded" => 429,
         "invalid_prompt"
         | "invalid_request_error"
         | "invalid_request"
@@ -961,17 +1001,27 @@ fn commentary_events(item: &Value, streamed: bool, out: &mut Vec<Event>) {
     out.push(Event::ReasoningEnd);
 }
 
-/// The text and refusal content of a finished message item.
-fn message_events(item: &Value, out: &mut Vec<Event>) {
+/// The text and refusal content of a finished message item, the one at `index` of the output.
+fn message_events(item: &Value, index: usize, visible: &mut Option<usize>, out: &mut Vec<Event>) {
     for c in item["content"].as_array().into_iter().flatten() {
         if c["type"] == "refusal" {
             if let Some(t) = c["refusal"].as_str().filter(|t| !t.is_empty()) {
                 out.push(Event::Refusal(t.to_string()));
             }
         } else if let Some(t) = c["text"].as_str().filter(|t| !t.is_empty()) {
-            out.push(Event::Text(t.to_string()));
+            visible_text(index, visible, t.to_string(), out);
         }
     }
+}
+
+/// Text of the visible message at `index` of the output. A message after another starts a new paragraph, since a
+/// client shows the joined text as one message. Reference: CLIProxyAPI 93ee0b48, prepareVisibleMessageDelta.
+fn visible_text(index: usize, visible: &mut Option<usize>, text: String, out: &mut Vec<Event>) {
+    if visible.is_some_and(|last| last != index) {
+        out.push(Event::Text("\n\n".into()));
+    }
+    *visible = Some(index);
+    out.push(Event::Text(text));
 }
 
 /// A generated image from the hosted image tool, which ChatGPT adds to Codex requests.
@@ -984,6 +1034,10 @@ fn image_event(item: &Value) -> Option<Event> {
 impl StreamParser for Parser {
     fn normalize(&mut self, ev: &mut SseEvent) -> crate::Result<()> {
         self.output.normalize(ev)
+    }
+
+    fn normalize_value(&mut self, _event: Option<&str>, raw_len: usize, value: &mut Value) -> crate::Result<bool> {
+        self.output.normalize_value(raw_len, value)
     }
 
     fn end(&self, ev: &SseEvent) -> Option<super::End> {
@@ -1013,6 +1067,13 @@ impl StreamParser for Parser {
             return true;
         }
         let Ok(value) = serde_json::from_str::<Value>(&ev.data) else { return false };
+        self.failed_value(ev.event.as_deref(), &value)
+    }
+
+    fn failed_value(&self, event: Option<&str>, value: &Value) -> bool {
+        if event == Some("error") {
+            return true;
+        }
         match value["type"].as_str() {
             Some("error" | "response.failed") => true,
             Some("response.incomplete") => {
@@ -1028,7 +1089,11 @@ impl StreamParser for Parser {
             return true;
         }
         let Ok(value) = serde_json::from_str::<Value>(&ev.data) else { return false };
-        match value["type"].as_str().or(ev.event.as_deref()) {
+        self.holdable_value(ev.event.as_deref(), &value)
+    }
+
+    fn holdable_value(&self, event: Option<&str>, value: &Value) -> bool {
+        match value["type"].as_str().or(event) {
             Some(
                 "response.created"
                 | "response.in_progress"
@@ -1051,17 +1116,18 @@ impl StreamParser for Parser {
 
     fn feed(&mut self, ev: &SseEvent, out: &mut Vec<Event>) {
         let Ok(v) = serde_json::from_str::<Value>(&ev.data) else { return };
-        let kind = v["type"].as_str().or(ev.event.as_deref()).unwrap_or_default();
+        self.feed_value(ev.event.as_deref(), &v, out);
+    }
+
+    fn feed_value(&mut self, event: Option<&str>, v: &Value, out: &mut Vec<Event>) {
+        let kind = v["type"].as_str().or(event).unwrap_or_default();
         let idx = v["output_index"].as_u64().unwrap_or(0) as usize;
         match kind {
-            "response.created" | "response.in_progress" if !self.started => {
-                self.started = true;
-                out.push(Event::Start);
-            }
             "response.output_item.added" => {
                 let item = &v["item"];
                 match item["type"].as_str() {
                     Some("function_call") | Some("custom_tool_call") => {
+                        self.started_tools.insert(idx);
                         out.push(Event::ToolStart {
                             key: idx,
                             id: item["call_id"].as_str().unwrap_or_default().to_string(),
@@ -1081,11 +1147,11 @@ impl StreamParser for Parser {
             "response.output_text.delta" => {
                 self.text_seen.insert(idx);
                 if let Some(d) = v["delta"].as_str().filter(|d| !d.is_empty()) {
-                    out.push(if self.commentary.contains(&idx) {
-                        Event::Reasoning(d.to_string())
+                    if self.commentary.contains(&idx) {
+                        out.push(Event::Reasoning(d.to_string()));
                     } else {
-                        Event::Text(d.to_string())
-                    });
+                        visible_text(idx, &mut self.visible, d.to_string(), out);
+                    }
                 }
             }
             "response.refusal.delta" => {
@@ -1128,12 +1194,27 @@ impl StreamParser for Parser {
                         }
                     }
                     Some("function_call") => {
-                        if !self.had_args.contains(&idx) {
+                        let recovered = !self.started_tools.remove(&idx);
+                        if recovered {
+                            out.push(Event::ToolStart {
+                                key: idx,
+                                id: item["call_id"].as_str().unwrap_or_default().to_string(),
+                                name: item["name"].as_str().unwrap_or_default().to_string(),
+                            });
+                        }
+                        if recovered || !self.had_args.contains(&idx) {
                             out.push(Event::ToolArgs { key: idx, delta: args_string(&item["arguments"]) });
                         }
                         out.push(Event::ToolEnd { key: idx });
                     }
                     Some("custom_tool_call") => {
+                        if !self.started_tools.remove(&idx) {
+                            out.push(Event::ToolStart {
+                                key: idx,
+                                id: item["call_id"].as_str().unwrap_or_default().to_string(),
+                                name: item["name"].as_str().unwrap_or_default().to_string(),
+                            });
+                        }
                         let input = item["input"].as_str().unwrap_or_default();
                         out.push(Event::ToolArgs { key: idx, delta: json!({ "input": input }).to_string() });
                         out.push(Event::ToolEnd { key: idx });
@@ -1141,7 +1222,9 @@ impl StreamParser for Parser {
                     Some("message") if self.commentary.remove(&idx) || commentary(item) => {
                         commentary_events(item, self.text_seen.contains(&idx), out)
                     }
-                    Some("message") if !self.text_seen.contains(&idx) => message_events(item, out),
+                    Some("message") if !self.text_seen.contains(&idx) => {
+                        message_events(item, idx, &mut self.visible, out)
+                    }
                     Some("image_generation_call") => out.extend(image_event(item)),
                     Some("web_search_call") => out.push(Event::WebSearch(web_search(item))),
                     _ => {}
@@ -1162,9 +1245,9 @@ impl StreamParser for Parser {
                 });
             }
             "error" => {
-                let e = error_object(&v);
+                let e = error_object(v);
                 out.push(Event::Error {
-                    status: frame_status(&v).unwrap_or_else(|| status_of_error(e)),
+                    status: frame_status(v).unwrap_or_else(|| status_of_error(e)),
                     message: e["message"].as_str().unwrap_or("upstream error").to_string(),
                 });
             }
@@ -1188,7 +1271,7 @@ fn reasoning_text(item: &Value) -> Option<String> {
 
 pub fn full_to_events(v: &Value) -> Vec<Event> {
     let r = if v["response"].is_object() { &v["response"] } else { v };
-    let mut out = vec![Event::Start];
+    let mut out = Vec::new();
     // A failed response can still arrive with HTTP 200, and must not read as an empty success.
     if r["status"] == "failed" {
         let e = &r["error"];
@@ -1197,6 +1280,7 @@ pub fn full_to_events(v: &Value) -> Vec<Event> {
             message: e["message"].as_str().unwrap_or("response failed").to_string(),
         });
     }
+    let mut visible = None;
     for (i, item) in r["output"].as_array().into_iter().flatten().enumerate() {
         match item["type"].as_str() {
             Some("reasoning") => {
@@ -1208,7 +1292,7 @@ pub fn full_to_events(v: &Value) -> Vec<Event> {
                 }
             }
             Some("message") if commentary(item) => commentary_events(item, false, &mut out),
-            Some("message") => message_events(item, &mut out),
+            Some("message") => message_events(item, i, &mut visible, &mut out),
             Some("image_generation_call") => out.extend(image_event(item)),
             Some("web_search_call") => out.push(Event::WebSearch(web_search(item))),
             Some("function_call") => {
@@ -1225,7 +1309,8 @@ pub fn full_to_events(v: &Value) -> Vec<Event> {
                     id: item["call_id"].as_str().unwrap_or_default().to_string(),
                     name: item["name"].as_str().unwrap_or_default().to_string(),
                 });
-                out.push(Event::ToolArgs { key: i, delta: json!({ "input": item["input"] }).to_string() });
+                let input = item["input"].as_str().unwrap_or_default();
+                out.push(Event::ToolArgs { key: i, delta: json!({ "input": input }).to_string() });
             }
             _ => {}
         }
@@ -1572,7 +1657,6 @@ impl StreamRenderer for Renderer {
         match ev {
             Event::Usage(u) => return self.usage.merge(u),
             Event::Finish(f) => return self.finish = Some(*f),
-            Event::Start => return,
             _ => {}
         }
         self.ensure_started(out);

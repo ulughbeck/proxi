@@ -38,7 +38,7 @@ const FAILED_SIGN_IN_DELAY: Duration = Duration::from_secs(1);
 pub(crate) struct Admin {
     token: String,
     started: Instant,
-    config_lock: Mutex<()>,
+    pub(crate) config_lock: Mutex<()>,
     logins: accounts::LoginSessions,
     sessions: session::Sessions,
     device_names: Mutex<std::collections::HashMap<String, (Instant, Option<String>)>>,
@@ -151,10 +151,10 @@ pub(crate) fn router(gateway: &Arc<Gateway>) -> Router<Arc<Gateway>> {
         .route_layer(middleware::from_fn_with_state(gateway.clone(), authorize))
 }
 
-/// The `Host` the request names, as a URL without a path or credentials.
-fn authority(headers: &HeaderMap) -> Option<url::Url> {
+/// The `Host` the request names, parsed under `scheme` without a path or credentials.
+fn authority_with_scheme(headers: &HeaderMap, scheme: &str) -> Option<url::Url> {
     let authority = headers.get("host")?.to_str().ok()?;
-    let url = url::Url::parse(&format!("http://{authority}")).ok()?;
+    let url = url::Url::parse(&format!("{scheme}://{authority}")).ok()?;
     if url.path() != "/"
         || url.query().is_some()
         || url.fragment().is_some()
@@ -165,6 +165,11 @@ fn authority(headers: &HeaderMap) -> Option<url::Url> {
     }
     url.host()?;
     Some(url)
+}
+
+/// The `Host` the request names, as a URL without a path or credentials.
+fn authority(headers: &HeaderMap) -> Option<url::Url> {
+    authority_with_scheme(headers, "http")
 }
 
 fn is_local(url: &url::Url) -> bool {
@@ -204,12 +209,20 @@ async fn authorize(State(gateway): State<Arc<Gateway>>, request: Request<Body>, 
         {
             return Err(ApiError(StatusCode::FORBIDDEN, "Cross-origin management requests are not allowed".into()));
         }
-        // The scheme is not compared: a reverse proxy serves HTTPS while proxi sees plain HTTP.
+        // The scheme is not compared: a reverse proxy serves HTTPS while proxi sees plain HTTP. Parsing `Host` under
+        // `Origin`'s scheme normalizes default ports so `Host: example.com:443` matches `Origin: https://example.com`.
         if let Some(provided) = request.headers().get("origin") {
-            let provided = provided.to_str().ok().and_then(|value| url::Url::parse(value).ok());
-            if provided
-                .is_none_or(|provided| provided.host_str() != origin.host_str() || provided.port() != origin.port())
-            {
+            let provided = provided
+                .to_str()
+                .ok()
+                .and_then(|value| url::Url::parse(value).ok())
+                .filter(|url| matches!(url.scheme(), "http" | "https"));
+            let matches = provided.is_some_and(|provided| {
+                authority_with_scheme(request.headers(), provided.scheme()).is_some_and(|expected| {
+                    provided.host_str() == expected.host_str() && provided.port() == expected.port()
+                })
+            });
+            if !matches {
                 return Err(ApiError(StatusCode::FORBIDDEN, "Cross-origin management requests are not allowed".into()));
             }
         }
@@ -382,7 +395,15 @@ async fn doctor(
     let config = gateway.config();
     let key = config.keys.values().next().map(|key| key.expose());
     Ok(Json(
-        crate::diagnostics::check_all(gateway.registry(), gateway.store(), &gateway.accounts(), address, key).await?,
+        crate::diagnostics::check_all_with_clients(
+            gateway.registry(),
+            gateway.store(),
+            &gateway.accounts(),
+            address,
+            key,
+            gateway.clients.clone(),
+        )
+        .await?,
     ))
 }
 

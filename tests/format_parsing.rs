@@ -67,6 +67,22 @@ fn trailing_empty_gemini_finish_reason_keeps_the_refusal() {
 }
 
 #[test]
+fn an_unspecified_gemini_finish_reason_does_not_end_the_turn() {
+    let usage = json!({"promptTokenCount":3,"candidatesTokenCount":1});
+    let placeholder = SseEvent {
+        event: None,
+        data: json!({"candidates":[{"content":{"parts":[{"text":"Hel"}]},"finishReason":"FINISH_REASON_UNSPECIFIED"}],
+            "usageMetadata":usage})
+        .to_string(),
+    };
+    let mut parser = formats::parser(Upstream::Gemini);
+    let mut events = Vec::new();
+    parser.feed(&placeholder, &mut events);
+    assert_eq!(parser.end(&placeholder), None);
+    assert!(!events.iter().any(|event| matches!(event, Event::Finish(_))));
+}
+
+#[test]
 fn response_done_ends_a_responses_stream_by_its_status() {
     let parser = formats::parser(Upstream::Responses);
     for (status, end) in [("completed", End::Completed), ("incomplete", End::Incomplete), ("failed", End::Failed)] {

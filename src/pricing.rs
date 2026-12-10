@@ -36,7 +36,6 @@ pub fn usage(value: &Value) -> &Value {
 impl Tokens {
     pub fn observe(&mut self, format: crate::ir::Upstream, value: &Value) {
         let usage = usage(value);
-        let one_hour = usage["cache_creation"]["ephemeral_1h_input_tokens"].as_u64();
         let (input, output, read, write, reasoning, one_hour) = match format {
             crate::ir::Upstream::Claude => {
                 // Compaction and server-tool loops report each sampling pass in `iterations`, and the top-level
@@ -66,7 +65,7 @@ impl Tokens {
                     Some(passes) if passes.iter().any(|pass| pass["cache_creation"].is_object()) => {
                         Some(total(passes, &|pass| pass["cache_creation"]["ephemeral_1h_input_tokens"].as_u64()))
                     }
-                    _ => one_hour,
+                    _ => usage["cache_creation"]["ephemeral_1h_input_tokens"].as_u64(),
                 };
                 (input, count("output_tokens"), read, write, thinking, one_hour)
             }
@@ -84,7 +83,7 @@ impl Tokens {
                 usage["input_tokens_details"]["cached_tokens"].as_u64(),
                 None,
                 usage["output_tokens_details"]["reasoning_tokens"].as_u64(),
-                one_hour,
+                None,
             ),
             crate::ir::Upstream::Gemini => {
                 // Tokens read from tool results count as input. Reference: CLIProxyAPI bd5ec531.
@@ -217,8 +216,11 @@ impl Price {
         let write = usage.cache_write.unwrap_or(0);
         let uncached = input.checked_sub(read.checked_add(write)?)?;
         let reasoning_rate = cost["reasoning"].as_f64();
-        let reasoning =
-            if reasoning_rate.is_some_and(|rate| cost["output"].as_f64() != Some(rate)) { usage.reasoning? } else { 0 };
+        let reasoning = if reasoning_rate.is_some_and(|rate| cost["output"].as_f64() != Some(rate)) {
+            if output == 0 { 0 } else { usage.reasoning? }
+        } else {
+            0
+        };
         let visible_output = output.checked_sub(reasoning)?;
         let mut total = 0.0;
         for (tokens, name) in [

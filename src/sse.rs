@@ -39,10 +39,12 @@ impl SseDecoder {
                 continue;
             }
             self.after_cr = ending == b'\r';
-            let line = String::from_utf8_lossy(&self.buf[start..end]).into_owned();
+            let slice = &self.buf[start..end];
+            let line = String::from_utf8_lossy(slice);
+            let started = std::mem::replace(&mut self.started, true);
+            process_line(&line, started, &mut self.event, &mut self.data, &mut out);
             start = end + 1;
             from = start;
-            self.line(&line, &mut out);
         }
         if start < self.buf.len() {
             self.after_cr = false;
@@ -56,46 +58,66 @@ impl SseDecoder {
     pub fn finish(&mut self) -> Vec<SseEvent> {
         let mut out = Vec::new();
         if !self.buf.is_empty() {
-            let line = String::from_utf8_lossy(&std::mem::take(&mut self.buf)).into_owned();
-            self.line(&line, &mut out);
+            let bytes = std::mem::take(&mut self.buf);
+            let line = String::from_utf8_lossy(&bytes);
+            let started = std::mem::replace(&mut self.started, true);
+            process_line(&line, started, &mut self.event, &mut self.data, &mut out);
         }
         self.scanned = 0;
-        self.dispatch(&mut out);
+        dispatch(&mut self.event, &mut self.data, &mut out);
         out
-    }
-
-    fn line(&mut self, line: &str, out: &mut Vec<SseEvent>) {
-        let line = if std::mem::replace(&mut self.started, true) { line } else { line.trim_start_matches('\u{feff}') };
-        if line.is_empty() {
-            self.dispatch(out);
-            return;
-        }
-        if line.starts_with(':') {
-            return;
-        }
-        let (field, value) = match line.split_once(':') {
-            Some((f, v)) => (f, v.strip_prefix(' ').unwrap_or(v)),
-            None => (line, ""),
-        };
-        match field {
-            "event" => self.event = Some(value.to_string()),
-            "data" => self.data.push(value.to_string()),
-            _ => {}
-        }
-    }
-
-    fn dispatch(&mut self, out: &mut Vec<SseEvent>) {
-        if self.data.is_empty() {
-            self.event = None;
-            return;
-        }
-        out.push(SseEvent { event: self.event.take(), data: self.data.join("\n") });
-        self.data.clear();
     }
 }
 
+fn process_line(
+    line: &str,
+    started: bool,
+    event: &mut Option<String>,
+    data: &mut Vec<String>,
+    out: &mut Vec<SseEvent>,
+) {
+    let line = if started { line } else { line.trim_start_matches('\u{feff}') };
+    if line.is_empty() {
+        dispatch(event, data, out);
+        return;
+    }
+    if line.starts_with(':') {
+        return;
+    }
+    let (field, value) = match line.split_once(':') {
+        Some((f, v)) => (f, v.strip_prefix(' ').unwrap_or(v)),
+        None => (line, ""),
+    };
+    match field {
+        "event" => *event = Some(value.to_string()),
+        "data" => data.push(value.to_string()),
+        _ => {}
+    }
+}
+
+fn dispatch(event: &mut Option<String>, data: &mut Vec<String>, out: &mut Vec<SseEvent>) {
+    if data.is_empty() {
+        *event = None;
+        return;
+    }
+    let payload = if data.len() == 1 {
+        data.pop().expect("one data line")
+    } else {
+        let joined = data.join("\n");
+        data.clear();
+        joined
+    };
+    out.push(SseEvent { event: event.take(), data: payload });
+}
+
 pub fn frame(event: Option<&str>, data: &str) -> String {
-    let mut frame = event.map(|event| format!("event: {event}\n")).unwrap_or_default();
+    let extra = event.map_or(0, |name| name.len() + 8);
+    let mut frame = String::with_capacity(extra + data.len() + 8);
+    if let Some(event) = event {
+        frame.push_str("event: ");
+        frame.push_str(event);
+        frame.push('\n');
+    }
     for line in data.split('\n') {
         frame.push_str("data: ");
         frame.push_str(line);

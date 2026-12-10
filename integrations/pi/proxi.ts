@@ -48,7 +48,7 @@ interface Gateway {
 
 // pi's own metadata for these models: thinking levels, prompt caching, image limits, and API quirks.
 const known = new Map<string, Model<any>>();
-for (const vendor of ["anthropic", "openai"] as const) {
+for (const vendor of ["anthropic", "openai", "google"] as const) {
 	for (const model of getModels(vendor) as Model<any>[]) known.set(`${vendor}/${model.id}`, model);
 }
 
@@ -60,7 +60,8 @@ function normalize(url: string): string {
 function gateway(credential?: ApiKeyCredential): Gateway {
 	return {
 		url: normalize(credential?.env?.PROXI_URL || process.env.PROXI_URL || DEFAULT_URL),
-		key: credential?.key || process.env.PROXI_API_KEY || undefined,
+		// A stored login (even keyless, with an empty key) takes precedence over PROXI_API_KEY from the environment.
+		key: credential ? credential.key || undefined : process.env.PROXI_API_KEY || undefined,
 	};
 }
 
@@ -73,11 +74,16 @@ function isClaude(listed: Listed): boolean {
 	return listed.owned_by === "anthropic" || listed.id.startsWith("claude-");
 }
 
+function isGoogle(listed: Listed): boolean {
+	return listed.owned_by === "google" || listed.id.startsWith("gemini-");
+}
+
 function entry(listed: Listed, url: string): Model<any> {
 	const claude = isClaude(listed);
 	const api = claude ? "anthropic-messages" : "openai-responses";
 	const baseUrl = claude ? url : `${url}/v1`;
-	const base = known.get(`${claude ? "anthropic" : "openai"}/${listed.id}`);
+	const vendor = claude ? "anthropic" : isGoogle(listed) ? "google" : "openai";
+	const base = known.get(`${vendor}/${listed.id}`);
 	const common = {
 		id: listed.id,
 		name: listed.display_name || base?.name || listed.id,
@@ -149,6 +155,7 @@ function routed(streams: ProviderStreams, path: string): ProviderStreams {
 export default function (pi: ExtensionAPI) {
 	let models: Model<any>[] = [];
 	let restored = false;
+	let isConfigured = Boolean(process.env.PROXI_API_KEY);
 	// pi reads model lists from the network only in interactive sessions, but proxi is usually local and cheap to
 	// ask, so every run reads the list once.
 	let fetchedAt = 0;
@@ -184,12 +191,14 @@ export default function (pi: ExtensionAPI) {
 					} catch (error) {
 						if (!(error instanceof Unreachable)) throw error;
 					}
+					isConfigured = true;
 					return { type: "api_key", ...(key ? { key } : {}), env: { PROXI_URL: url } };
 				},
 				// A gateway with client keys refuses requests without one, so only a login or PROXI_API_KEY
 				// configures the provider.
 				async resolve({ credential }) {
-					if (!configured(credential)) return undefined;
+					isConfigured = configured(credential);
+					if (!isConfigured) return undefined;
 					const { url, key } = gateway(credential);
 					return {
 						// pi's Anthropic client requires some key; a gateway without [keys] ignores it.
@@ -211,7 +220,8 @@ export default function (pi: ExtensionAPI) {
 			const offline = process.env.PI_OFFLINE !== undefined;
 			if ((!context.allowNetwork && (fetchedAt > 0 || offline)) || context.signal.aborted) return;
 			const credential = context.credential?.type === "api_key" ? context.credential : undefined;
-			if (!configured(credential)) return;
+			isConfigured = configured(credential);
+			if (!isConfigured) return;
 			const listed = await load(gateway(credential), context.signal);
 			if (context.signal.aborted) return;
 			fetchedAt = Date.now();
@@ -229,7 +239,8 @@ export default function (pi: ExtensionAPI) {
 	// pi's RPC mode, which T3 Code uses, reads model lists only when it starts, so a long session would miss a model
 	// proxi starts serving later. A finished run asks again once the list is a few minutes old.
 	pi.on("agent_end", (_event, ctx) => {
-		if (refreshing || process.env.PI_OFFLINE !== undefined || Date.now() - fetchedAt < STALE_MS) return;
+		if (!isConfigured || refreshing || process.env.PI_OFFLINE !== undefined || Date.now() - fetchedAt < STALE_MS)
+			return;
 		refreshing = true;
 		void ctx.modelRegistry
 			.refresh({ providers: ["proxi"], allowNetwork: true, signal: AbortSignal.timeout(10_000) })

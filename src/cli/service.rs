@@ -105,11 +105,12 @@ fn systemd(launch: &Launch) -> Result<()> {
         let _ = Command::new("systemctl").args(["--user", "disable", "--now", NAME]).output();
     })?;
     // User services start with the first login unless the user lingers, which starts them at boot.
-    let user = std::env::var("USER").unwrap_or_default();
-    let lingers = Path::new("/var/lib/systemd/linger").join(&user).exists()
+    let user = std::env::var("USER").ok().filter(|user| !user.is_empty());
+    let lingers = user.as_deref().is_some_and(|user| Path::new("/var/lib/systemd/linger").join(user).exists())
         || Command::new("loginctl").arg("enable-linger").output().is_ok_and(|output| output.status.success());
     report(launch, ready, if lingers { "and starts again at every boot" } else { "and starts again at every login" });
     if !lingers {
+        let user = user.as_deref().unwrap_or("$USER");
         println!("To start it at boot instead, run `sudo loginctl enable-linger {user}`.");
     }
     Ok(())

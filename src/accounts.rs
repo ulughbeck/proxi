@@ -100,10 +100,19 @@ pub fn matching_providers<'a>(
     providers: impl IntoIterator<Item = &'a Arc<dyn Provider>>,
     path: &Path,
 ) -> Result<Vec<Arc<dyn Provider>>> {
+    let Ok((value, link)) = crate::auth::read_login_file(path) else {
+        return Err(Error::InvalidRequest("not a login or API key file proxi can read".into()));
+    };
+    let saved = store.list().ok();
     let mut fits = Vec::new();
     for provider in providers {
-        let Ok((credentials, link)) = crate::auth::read_login(provider.as_ref(), path) else { continue };
-        if let Ok(Some(account)) = store.holding(provider.id(), &credentials, link.as_ref()) {
+        let Ok((credentials, link)) = crate::auth::parse_login_value(provider.as_ref(), value.clone(), link.clone())
+        else {
+            continue;
+        };
+        if let Some(accounts) = &saved
+            && let Some(account) = crate::auth::find_holding(accounts, provider.id(), &credentials, link.as_ref())
+        {
             return Err(Error::InvalidRequest(format!("this login is already saved as {}", account.id)));
         }
         fits.push(provider.clone());

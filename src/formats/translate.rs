@@ -27,13 +27,8 @@ pub fn translate(
     if source == Format::Gemini {
         return Err(Error::InvalidRequest(super::gemini::CLIENT_ONLY.into()));
     }
-    let codex;
-    let body = if source == Format::Responses {
-        codex = codex_items(body)?;
-        &codex
-    } else {
-        body
-    };
+    let codex = if source == Format::Responses { codex_items(body)? } else { Cow::Borrowed(body) };
+    let body: &Value = &codex;
     if body.get("tools").is_some_and(|value| !value.is_null() && !value.is_array()) {
         return Err(Error::InvalidRequest("tools must be an array".into()));
     }
@@ -47,7 +42,7 @@ pub fn translate(
     }
     request.responses_tools.identities = identities;
     shorten_tool_names(&mut request);
-    crate::ir::pair_tool_calls(&mut request.messages);
+    crate::ir::pair_tool_calls(&mut request.messages, target == Upstream::Responses);
     // Anthropic's structured output needs a closed schema, so JSON mode becomes an instruction. Reference: CLIProxyAPI
     // BuildClaudeStructuredOutputInstruction.
     if target == Upstream::Claude && matches!(request.response_format, Some(crate::ir::ResponseFormat::JsonObject)) {
@@ -106,12 +101,18 @@ pub fn build(format: Upstream, request: &Request, model: &str) -> Value {
 }
 
 /// Codex input that only proxi gives meaning to, as ordinary input: subagent tasks and proxi's own compaction
-/// capsules.
-fn codex_items(body: &Value) -> Result<Value> {
+/// capsules. Borrows `body` unchanged when neither is present.
+fn codex_items(body: &Value) -> Result<Cow<'_, Value>> {
+    let needs_expand = body["input"].as_array().is_some_and(|items| {
+        items.iter().any(|item| matches!(item["type"].as_str(), Some("agent_message" | "compaction")))
+    });
+    if !needs_expand {
+        return Ok(Cow::Borrowed(body));
+    }
     let mut body = body.clone();
     agent_messages(&mut body);
     crate::compaction::expand(&mut body)?;
-    Ok(body)
+    Ok(Cow::Owned(body))
 }
 
 /// Codex subagents receive their task as `agent_message` items. Other formats get them as user messages, with each
@@ -265,12 +266,11 @@ fn validate_part(format: Format, part: &Value) -> Result<()> {
     }
     if matches!(kind, "input_file" | "file") {
         let file = if kind == "file" { &part["file"] } else { part };
-        if crate::document::Document::from_openai(file).is_none() {
+        if !crate::document::Document::is_valid_openai(file) {
             return Err(unsupported("provider file ID or malformed file"));
         }
     }
-    if kind == "document" && part["source"]["type"] != "text" && crate::document::Document::from_claude(part).is_none()
-    {
+    if kind == "document" && part["source"]["type"] != "text" && !crate::document::Document::is_valid_claude(part) {
         return Err(unsupported("malformed document"));
     }
     if kind == "tool_result" {
@@ -564,6 +564,9 @@ impl JsonRenderer {
 
     /// Ends the answer's text, dropping a closing fence.
     fn flush(&mut self, output: &mut Vec<Frame>) {
+        if self.held.is_empty() && self.fenced.is_none() {
+            return;
+        }
         let held = std::mem::take(&mut self.held);
         let text = match self.fenced {
             Some(true) => {
@@ -583,7 +586,7 @@ impl StreamRenderer for JsonRenderer {
     fn push(&mut self, event: &Event, output: &mut Vec<Frame>) {
         match event {
             Event::Text(delta) => self.text(delta, output),
-            Event::Usage(_) | Event::Start => self.inner.push(event, output),
+            Event::Usage(_) => self.inner.push(event, output),
             _ => {
                 self.flush(output);
                 self.inner.push(event, output);
@@ -674,6 +677,28 @@ pub(super) struct ToolRenderer {
 impl ToolRenderer {
     fn rewrite(&mut self, frames: Vec<Frame>, output: &mut Vec<Frame>) {
         for mut frame in frames {
+            let skip = match frame.event.as_deref() {
+                // Text and reasoning delta/part frames never carry tool names or tool_search items.
+                Some(
+                    "response.output_text.delta"
+                    | "response.output_text.done"
+                    | "response.reasoning_summary_text.delta"
+                    | "response.reasoning_summary_text.done"
+                    | "response.content_part.added"
+                    | "response.content_part.done"
+                    | "response.reasoning_summary_part.added"
+                    | "response.reasoning_summary_part.done"
+                    | "error",
+                ) => true,
+                Some("response.function_call_arguments.delta" | "response.function_call_arguments.done") => {
+                    self.search_items.is_empty()
+                }
+                _ => false,
+            };
+            if skip {
+                output.push(frame);
+                continue;
+            }
             if let Ok(mut value) = serde_json::from_str::<Value>(&frame.data) {
                 if value["item"]["name"]
                     .as_str()

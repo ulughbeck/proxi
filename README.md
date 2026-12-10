@@ -137,7 +137,7 @@ The first command writes `~/.proxi/config.toml` with every setting, its default,
 | `[banked-resets]` | Whether and when to automatically spend a saved one-time rate-limit reset (by default 30m before it expires). |
 | `[keys]` | The keys clients send to reach proxi, by client name. |
 | `[observability]` | Request log retention, content capture, and trusted proxies. |
-| `[accounts.<name>]` | Weight, fill order, and an off switch for each account. Added and removed with the account. |
+| `[accounts.<name>]` | Weight, fill order, an off switch, and Codex image generation for each account. Added and removed with the account. |
 
 ## Routing
 

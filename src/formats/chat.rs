@@ -331,7 +331,6 @@ impl StreamRenderer for Renderer {
                 self.errored = true;
                 out.push(Frame::data(super::error_body(crate::ir::Format::Chat, *status, message).to_string()));
             }
-            Event::Start => {}
             Event::ReasoningSig(Sig::Chat(details)) => {
                 let frame = self.chunk(delta("reasoning_details", json!(details)), None);
                 out.push(frame);
@@ -565,7 +564,6 @@ fn read_usage(value: &Value) -> Usage {
 
 #[derive(Default)]
 pub struct Parser {
-    started: bool,
     terminal: Option<super::End>,
     failed: bool,
     tools: std::collections::BTreeMap<usize, (String, String, String, bool)>,
@@ -627,10 +625,6 @@ impl Parser {
             });
             return;
         }
-        if !self.started {
-            self.started = true;
-            out.push(Event::Start);
-        }
         if value["usage"].is_object() {
             out.push(Event::Usage(read_usage(&value["usage"])));
         }
@@ -681,10 +675,10 @@ impl Parser {
                 if let (Some(target), Some(source)) = (existing.as_object_mut(), detail.as_object()) {
                     for (key, value) in source {
                         if matches!(key.as_str(), "text" | "summary" | "data" | "signature")
-                            && let (Some(prior), Some(next)) =
-                                (target.get(key).and_then(Value::as_str).map(String::from), value.as_str())
+                            && let Some(next) = value.as_str()
+                            && let Some(Value::String(prior)) = target.get_mut(key)
                         {
-                            target.insert(key.clone(), format!("{prior}{next}").into());
+                            prior.push_str(next);
                         } else {
                             target.insert(key.clone(), value.clone());
                         }
@@ -753,6 +747,9 @@ impl super::StreamParser for Parser {
             }
         }
     }
+    fn feed_value(&mut self, _event: Option<&str>, value: &Value, out: &mut Vec<Event>) {
+        self.value(value, out);
+    }
     fn end(&self, event: &crate::sse::SseEvent) -> Option<super::End> {
         if event.data.trim() == "[DONE]" {
             Some(if self.failed || self.tools.values().any(|entry| !entry.3) {
@@ -771,17 +768,19 @@ impl super::StreamParser for Parser {
     }
     // Only this event counts. An error found earlier already produced its own error event.
     fn failed(&self, event: &crate::sse::SseEvent) -> bool {
-        serde_json::from_str::<Value>(&event.data)
-            .ok()
-            .is_some_and(|value| value.get("error").is_some_and(|error| !error.is_null()))
+        serde_json::from_str::<Value>(&event.data).ok().is_some_and(|value| self.failed_value(None, &value))
+    }
+    fn failed_value(&self, _event: Option<&str>, value: &Value) -> bool {
+        value.get("error").is_some_and(|error| !error.is_null())
     }
     fn holdable(&self, event: &crate::sse::SseEvent) -> bool {
-        serde_json::from_str::<Value>(&event.data).ok().is_some_and(|value| {
-            value["choices"].as_array().is_some_and(|choices| {
-                choices.iter().all(|choice| {
-                    choice["delta"].as_object().is_some_and(|delta| {
-                        delta.iter().all(|(key, value)| key == "role" || value.is_null() || value.as_str() == Some(""))
-                    })
+        serde_json::from_str::<Value>(&event.data).ok().is_some_and(|value| self.holdable_value(None, &value))
+    }
+    fn holdable_value(&self, _event: Option<&str>, value: &Value) -> bool {
+        value["choices"].as_array().is_some_and(|choices| {
+            choices.iter().all(|choice| {
+                choice["delta"].as_object().is_some_and(|delta| {
+                    delta.iter().all(|(key, value)| key == "role" || value.is_null() || value.as_str() == Some(""))
                 })
             })
         })
@@ -794,20 +793,25 @@ impl super::StreamParser for Parser {
 pub fn full_to_events(value: &Value) -> Vec<Event> {
     let mut parser = Parser::default();
     let mut out = Vec::new();
-    let mut value = value.clone();
-    if let Some(tools) = value
-        .get_mut("choices")
-        .and_then(Value::as_array_mut)
-        .and_then(|choices| choices.first_mut())
-        .and_then(|choice| choice.get_mut("message"))
-        .and_then(|message| message.get_mut("tool_calls"))
-        .and_then(Value::as_array_mut)
-    {
-        for (index, tool) in tools.iter_mut().enumerate() {
-            tool["index"] = index.into();
+    let needs_tool_indices = value
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|choices| choices.first())
+        .and_then(|choice| choice.get("message"))
+        .and_then(|message| message.get("tool_calls"))
+        .and_then(Value::as_array)
+        .is_some_and(|tools| !tools.is_empty());
+    if needs_tool_indices {
+        let mut value = value.clone();
+        if let Some(tools) = value["choices"][0]["message"]["tool_calls"].as_array_mut() {
+            for (index, tool) in tools.iter_mut().enumerate() {
+                tool["index"] = index.into();
+            }
         }
+        parser.value(&value, &mut out);
+    } else {
+        parser.value(value, &mut out);
     }
-    parser.value(&value, &mut out);
     parser.flush_details(&mut out);
     if !parser.failed && (parser.terminal.is_none() || parser.tools.values().any(|entry| !entry.3)) {
         out.push(Event::Error { status: 502, message: "Incomplete Chat upstream response".into() });

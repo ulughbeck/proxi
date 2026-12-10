@@ -44,15 +44,26 @@ pub fn learn_no_reasoning(model: &str) {
     learn(&[json!({ "id": model, "thinking": false })]);
 }
 
-/// The entry for a model ID, or for an undated alias of one dated ID, such as `claude-sonnet-4-5`.
-pub fn get(model: &str) -> Option<Value> {
+/// Runs `f` on the borrowed entry for a model ID, or for the newest dated snapshot of an undated alias such as
+/// `claude-sonnet-4-5`, without cloning the entry's `client` blob.
+pub fn with<R>(model: &str, f: impl FnOnce(&Value) -> R) -> Option<R> {
     let known = known().read().unwrap_or_else(std::sync::PoisonError::into_inner);
-    known.get(model).cloned().or_else(|| {
-        known.iter().find_map(|(id, entry)| {
+    if let Some(entry) = known.get(model) {
+        return Some(f(entry));
+    }
+    known
+        .iter()
+        .filter_map(|(id, entry)| {
             let date = id.strip_prefix(model)?.strip_prefix('-')?;
-            (date.len() == 8 && date.bytes().all(|byte| byte.is_ascii_digit())).then(|| entry.clone())
+            (date.len() == 8 && date.bytes().all(|byte| byte.is_ascii_digit())).then_some((date, entry))
         })
-    })
+        .max_by_key(|(date, _)| *date)
+        .map(|(_, entry)| f(entry))
+}
+
+/// The entry for a model ID, or for the newest dated snapshot of an undated alias such as `claude-sonnet-4-5`.
+pub fn get(model: &str) -> Option<Value> {
+    with(model, Value::clone)
 }
 
 /// One account's model list, as last read from its upstream.

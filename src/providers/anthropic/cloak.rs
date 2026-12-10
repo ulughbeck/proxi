@@ -20,25 +20,31 @@ pub fn billing_header(first_user_text: &str, version: &str) -> String {
 
 /// JavaScript-compatible 3-char build fingerprint Claude Code puts in its billing header.
 fn cc_fingerprint(message: &str, version: &str) -> String {
-    let units: Vec<u16> = message.encode_utf16().collect();
-    let sampled: Vec<u16> = [4usize, 7, 20].iter().map(|&i| units.get(i).copied().unwrap_or(b'0' as u16)).collect();
+    let mut sampled = [b'0' as u16; 3];
+    for (i, unit) in message.encode_utf16().take(21).enumerate() {
+        match i {
+            4 => sampled[0] = unit,
+            7 => sampled[1] = unit,
+            20 => sampled[2] = unit,
+            _ => {}
+        }
+    }
     let input = format!("{CC_FINGERPRINT_SALT}{}{version}", String::from_utf16_lossy(&sampled));
     format!("{:x}", Sha256::digest(input.as_bytes()))[..3].to_string()
 }
 
-pub fn first_user_text(body: &Value) -> (Option<usize>, String) {
-    let Some(msgs) = body["messages"].as_array() else { return (None, String::new()) };
-    let Some(idx) = msgs.iter().position(|m| m["role"] == "user") else { return (None, String::new()) };
+pub fn first_user_text(body: &Value) -> (Option<usize>, &str) {
+    let Some(msgs) = body["messages"].as_array() else { return (None, "") };
+    let Some(idx) = msgs.iter().position(|m| m["role"] == "user") else { return (None, "") };
     let text = match &msgs[idx]["content"] {
-        Value::String(s) => s.clone(),
+        Value::String(s) => s.as_str(),
         Value::Array(blocks) => blocks
             .iter()
             .filter(|b| b["type"] == "text")
             .filter_map(|b| b["text"].as_str())
             .find(|t| !t.starts_with("<system-reminder>"))
-            .unwrap_or_default()
-            .to_string(),
-        _ => String::new(),
+            .unwrap_or_default(),
+        _ => "",
     };
     (Some(idx), text)
 }
@@ -81,7 +87,7 @@ pub fn cloak_body(body: &mut Value, session_id: &str, version: &str, dates: &Ses
         .collect();
 
     let (first_user, text) = first_user_text(body);
-    let billing = billing_header(&text, version);
+    let billing = billing_header(text, version);
     body["system"] = json!([
         { "type": "text", "text": billing },
         { "type": "text", "text": CC_IDENTITY }
@@ -125,12 +131,13 @@ pub fn cloak_body(body: &mut Value, session_id: &str, version: &str, dates: &Ses
         if ttl_conflict {
             // Keep the original system-cache order before any earlier assistant
             // or leading tool-result block with a shorter cache lifetime.
-            body["system"] = cloaked_system_in_original_order(&original, &body["system"], caller.clone());
+            body["system"] = cloaked_system_in_original_order(&original, &body["system"], caller);
+            body["messages"][idx]["content"] = Value::Array(blocks);
         } else if !modern {
-            blocks.splice(at..at, caller.clone());
-        }
-        body["messages"][idx]["content"] = Value::Array(blocks);
-        if modern && !ttl_conflict {
+            blocks.splice(at..at, caller);
+            body["messages"][idx]["content"] = Value::Array(blocks);
+        } else {
+            body["messages"][idx]["content"] = Value::Array(blocks);
             let messages = body["messages"].as_array_mut().expect("messages array");
             let insert_at = idx + messages[idx..].iter().take_while(|m| m["role"] == "user").count();
             let inserted = caller
@@ -151,7 +158,7 @@ pub fn cloak_body(body: &mut Value, session_id: &str, version: &str, dates: &Ses
             }
         }
     } else if first_user.is_none() {
-        body["system"] = cloaked_system_in_original_order(&original, &body["system"], caller.clone());
+        body["system"] = cloaked_system_in_original_order(&original, &body["system"], caller);
     }
 
     let caller = caller_date(body);
@@ -168,10 +175,17 @@ pub fn cloak_body(body: &mut Value, session_id: &str, version: &str, dates: &Ses
 /// Names the account's own device and account in `metadata.user_id`, as its own Claude Code would. A caller's value,
 /// even Claude Code's own, names the caller's login, and sent to every account it would tie them all to one device.
 /// The caller's session and any other fields stay. Reference: CLIProxyAPI ApplyClaudeCredentialMetadata.
-pub fn identify(body: &mut Value, credentials: &Credentials, session_id: &str) {
-    let existing = body["metadata"]["user_id"].as_str().and_then(|s| serde_json::from_str::<Value>(s).ok());
+pub fn identify(body: &mut Value, credentials: &Credentials, session_id: &str, native: bool) {
+    let existing = match &body["metadata"]["user_id"] {
+        Value::Object(_) => Some(body["metadata"]["user_id"].clone()),
+        Value::String(s) => serde_json::from_str::<Value>(s).ok(),
+        _ => None,
+    };
+    // Only Claude Code itself keeps the session it names. Any other caller's session is already folded into
+    // `session_id`, which is scoped to this account.
     let session = existing
         .as_ref()
+        .filter(|_| native)
         .and_then(|v| v["session_id"].as_str())
         .filter(|s| !s.is_empty())
         .unwrap_or(session_id)
@@ -187,6 +201,24 @@ pub fn identify(body: &mut Value, credentials: &Credentials, session_id: &str) {
         body["metadata"] = json!({});
     }
     body["metadata"]["user_id"] = Value::Object(user_id).to_string().into();
+}
+
+/// The session ID a translated request presents to one account: a UUIDv4, as Claude Code sends, derived from the
+/// client's session and the account. A conversation that fails over to another account appears there as a different
+/// session, so the two accounts are not tied together. Reference: CLIProxyAPI 901b3aa6
+/// ClaudeAgentSessionUUIDForRequestWithCredential.
+pub fn account_session(session: &str, credentials: &Credentials) -> String {
+    use sha2::{Digest, Sha256};
+    let scope = match (credentials.account_id.as_deref(), credentials.device_id.as_deref()) {
+        (Some(account), _) if !account.is_empty() => format!("account:{account}"),
+        (_, Some(device)) if !device.is_empty() => format!("device:{device}"),
+        _ => String::new(),
+    };
+    let digest = Sha256::digest(format!("proxi\0claude\0agent-conversation\0cred\0{scope}\0{session}"));
+    let mut bytes: [u8; 16] = digest[..16].try_into().expect("a SHA-256 digest has 32 bytes");
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    uuid::Uuid::from_bytes(bytes).to_string()
 }
 
 /// The date each session started, so its first message, and with it the prompt cache, stays the same across
@@ -207,11 +239,13 @@ impl SessionDates {
                 dates.clear();
             }
         }
-        let entry = dates
-            .entry(session.to_string())
-            .or_insert_with(|| (caller.unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d").to_string()), now));
-        entry.1 = now;
-        entry.0.clone()
+        if let Some(entry) = dates.get_mut(session) {
+            entry.1 = now;
+            return entry.0.clone();
+        }
+        let date = caller.unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d").to_string());
+        dates.insert(session.to_string(), (date.clone(), now));
+        date
     }
 }
 

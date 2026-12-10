@@ -12,7 +12,7 @@ use crate::models::Listed;
 use crate::{Error, Result};
 
 /// A file's modification time and size, which change when it is written.
-pub(super) fn file_stamp(path: &std::path::Path) -> Option<(std::time::SystemTime, u64)> {
+pub(crate) fn file_stamp(path: &std::path::Path) -> Option<(std::time::SystemTime, u64)> {
     let metadata = std::fs::metadata(path).ok()?;
     Some((metadata.modified().ok()?, metadata.len()))
 }
@@ -121,6 +121,11 @@ impl Gateway {
     /// Reads the settings file again when it changed. Settings that requests read apply at once: routing, banked
     /// resets, accounts, client keys, and trusted proxies. A file that does not load keeps the previous settings.
     pub fn reload_config(&self) {
+        let _guard = self.admin.config_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.reload_config_locked();
+    }
+
+    fn reload_config_locked(&self) {
         let Some(path) = &self.settings.config_path else { return };
         let stamp = file_stamp(path);
         {
@@ -132,32 +137,44 @@ impl Gateway {
         }
         match crate::config::Config::load(path) {
             Ok(config) => {
-                let previous = self.config();
-                // These are set up once when `up` starts.
-                if previous.server != config.server {
-                    tracing::warn!("restart `proxi up` to apply changes to [server]");
-                }
-                // Trusted proxies apply at once; the rest of [observability] is set up when `up` starts.
-                let observability = |config: &crate::config::Config| crate::config::Observability {
-                    trusted_proxies: Vec::new(),
-                    ..config.observability.clone()
-                };
-                if observability(&previous) != observability(&config) {
-                    tracing::warn!("restart `proxi up` to apply changes to [observability]");
-                }
-                *self.config.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(config);
+                self.install_config(config);
                 tracing::info!("settings reloaded from {}", path.display());
             }
             Err(error) => tracing::warn!("keeping the previous settings: {error}"),
         }
     }
 
+    /// Applies an already-validated configuration written by the dashboard and records its file stamp, so same-length
+    /// edits within one filesystem mtime tick still take effect immediately. Callers must hold `admin.config_lock`.
+    pub(crate) fn apply_config(&self, config: crate::config::Config, stamp: Option<(std::time::SystemTime, u64)>) {
+        *self.config_seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = stamp;
+        self.install_config(config);
+    }
+
+    fn install_config(&self, config: crate::config::Config) {
+        let previous = self.config();
+        // These are set up once when `up` starts.
+        if previous.server != config.server {
+            tracing::warn!("restart `proxi up` to apply changes to [server]");
+        }
+        // Trusted proxies apply at once; the rest of [observability] is set up when `up` starts.
+        let observability = |config: &crate::config::Config| crate::config::Observability {
+            trusted_proxies: Vec::new(),
+            ..config.observability.clone()
+        };
+        if observability(&previous) != observability(&config) {
+            tracing::warn!("restart `proxi up` to apply changes to [observability]");
+        }
+        *self.config.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(config);
+    }
+
     /// Gives each saved account a section in the settings file, and removes the sections of removed accounts.
     fn sync_config_accounts(&self) {
         let Some(path) = &self.settings.config_path else { return };
+        let _guard = self.admin.config_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let result = self.store.names().and_then(|names| crate::config::Config::sync_accounts(path, &names));
         match result {
-            Ok((added, removed)) if !added.is_empty() || !removed.is_empty() => self.reload_config(),
+            Ok((added, removed)) if !added.is_empty() || !removed.is_empty() => self.reload_config_locked(),
             Ok(_) => {}
             Err(error) => tracing::warn!("could not update the accounts in {}: {error}", path.display()),
         }
@@ -248,10 +265,17 @@ impl Gateway {
     /// them again, so signing in again in its linked client brings it back.
     pub async fn renew_tokens(&self) {
         let now = Instant::now();
+        let config = self.config();
         let accounts = self.accounts();
         let failed = {
             let routing = self.routing();
-            accounts.iter().filter(|account| routing.credentials_failed(account)).cloned().collect::<Vec<_>>()
+            accounts
+                .iter()
+                .filter(|account| {
+                    !config.account(&account.id).disabled && (routing.credentials_failed(account) || account.is_spent())
+                })
+                .cloned()
+                .collect::<Vec<_>>()
         };
         for account in failed {
             if let Err(error) = account.sync().await {
@@ -262,8 +286,11 @@ impl Gateway {
             let routing = self.routing();
             accounts
                 .into_iter()
+                .filter(|account| !config.account(&account.id).disabled)
                 .filter_map(|account| Some((account.provider.refresh_lead()?, account)))
-                .filter(|(_, account)| routing.renewals.get(&account.id).is_none_or(|retry| *retry <= now))
+                .filter(|(lead, account)| {
+                    account.needs_renewal(*lead) && routing.renewals.get(&account.id).is_none_or(|retry| *retry <= now)
+                })
                 .collect::<Vec<_>>()
         };
         // Request-triggered refreshes skip this check: a request in flight proves the machine is awake.
@@ -273,7 +300,7 @@ impl Gateway {
         }
         let renewals = due.iter().map(|(lead, account)| async move {
             let client = self.clients.get(account.provider.http_profile());
-            if account.renew(client, *lead).await.is_err() {
+            if account.renew(client, *lead).await.is_err() && self.loaded(account) {
                 self.routing().renewals.insert(account.id.clone(), Instant::now() + Duration::from_secs(5 * 60));
             }
         });

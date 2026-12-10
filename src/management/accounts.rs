@@ -228,34 +228,34 @@ pub(super) async fn start_login(
         status: std::sync::Mutex::new(LoginStatus::Pending),
         task: std::sync::Mutex::new(None),
     });
-    let client = crate::transport::client(provider.http_profile()).map_err(|_| unavailable())?;
     let (url, user_code) = match method {
         "manual" => {
             let oauth = provider.oauth().ok_or_else(|| bad("This provider has no browser sign-in"))?;
             let login = Login::new(&oauth).map_err(|_| bad("Could not start sign-in"))?;
             let url = login.url.clone();
-            insert_session(&gateway, session.clone()).await?;
+            insert_session(&gateway, session.clone())?;
             *session.login.lock().await = Some(login);
             (Some(url), None)
         }
         "browser" => {
             let oauth = provider.oauth().ok_or_else(|| bad("This provider has no browser sign-in"))?;
             let browser = BrowserLogin::start(&oauth).await.map_err(|_| bad("Could not start browser sign-in"))?;
-            insert_session(&gateway, session.clone()).await?;
+            insert_session(&gateway, session.clone())?;
             let url = browser.url().to_string();
-            let client_for_auth = client.clone();
+            let client = gateway.clients.get(provider.http_profile()).clone();
             spawn_credentials_task(&gateway, session.clone(), provider.clone(), session.name.clone(), async move {
-                browser.finish(provider.as_ref(), &client_for_auth).await
+                browser.finish(provider.as_ref(), &client).await
             });
             (Some(url), None)
         }
         "device" => {
             let oauth = provider.oauth().ok_or_else(|| bad("This provider has no device sign-in"))?;
             let device = provider.device().ok_or_else(|| bad("This provider has no device sign-in"))?;
+            let client = gateway.clients.get(provider.http_profile()).clone();
             let challenge = oauth::start_device(&client, &oauth, &device)
                 .await
                 .map_err(|_| bad("Could not start device sign-in"))?;
-            insert_session(&gateway, session.clone()).await?;
+            insert_session(&gateway, session.clone())?;
             let url = challenge.verification_url.clone();
             let code = challenge.user_code.clone();
             spawn_credentials_task(&gateway, session.clone(), provider.clone(), session.name.clone(), async move {
@@ -272,7 +272,7 @@ pub(super) async fn login_status(
     State(gateway): State<Arc<Gateway>>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<Json<Value>> {
-    let session = find_session(&gateway, &id).await?;
+    let session = find_session(&gateway, &id)?;
     Ok(Json(status_json(&session)))
 }
 
@@ -286,12 +286,12 @@ pub(super) async fn complete_login(
     AxumPath(id): AxumPath<String>,
     JsonBody(input): JsonBody<CompleteLogin>,
 ) -> ApiResult<Json<Value>> {
-    let session = find_session(&gateway, &id).await?;
+    let session = find_session(&gateway, &id)?;
     if session.method != "manual" {
         return Err(bad("Only manual sign-in accepts a redirect"));
     }
     let provider = gateway.registry().get(&session.provider).ok_or_else(unavailable)?;
-    let client = crate::transport::client(provider.http_profile()).map_err(|_| unavailable())?;
+    let client = gateway.clients.get(provider.http_profile()).clone();
     let mut login_slot = session.login.lock().await;
     let status = session.status.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if !matches!(*status, LoginStatus::Pending) {
@@ -318,7 +318,7 @@ pub(super) async fn cancel_login(
     State(gateway): State<Arc<Gateway>>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<Json<Value>> {
-    let session = find_session(&gateway, &id).await?;
+    let session = find_session(&gateway, &id)?;
     let status = {
         let mut status = session.status.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if matches!(*status, LoginStatus::Saving) {
@@ -336,7 +336,7 @@ pub(super) async fn cancel_login(
     Ok(Json(json!({"id":id, "status":status})))
 }
 
-async fn insert_session(gateway: &Gateway, session: Arc<Session>) -> ApiResult<()> {
+fn insert_session(gateway: &Gateway, session: Arc<Session>) -> ApiResult<()> {
     let mut sessions = gateway.admin.logins.sessions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     prune_sessions(&mut sessions);
     if sessions.len() >= SESSION_LIMIT {
@@ -370,7 +370,7 @@ async fn insert_session(gateway: &Gateway, session: Arc<Session>) -> ApiResult<(
     Ok(())
 }
 
-async fn find_session(gateway: &Gateway, id: &str) -> ApiResult<Arc<Session>> {
+fn find_session(gateway: &Gateway, id: &str) -> ApiResult<Arc<Session>> {
     let mut sessions = gateway.admin.logins.sessions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     prune_sessions(&mut sessions);
     sessions.get(id).cloned().ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "Sign-in session not found".into()))

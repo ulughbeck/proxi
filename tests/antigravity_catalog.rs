@@ -167,3 +167,82 @@ async fn a_thinking_group_level_reaches_the_member_that_serves_it() {
     let (account, model, _) = last(&seen);
     assert_eq!((account, model.as_str()), ("subscription", "gemini-3.8-flash-medium"));
 }
+
+#[tokio::test]
+async fn dedicated_search_goes_only_to_models_the_catalog_names_for_it() {
+    // Reference: CLIProxyAPI a5f818fb, where thinking variants inherit their group's search support and a variant's
+    // own lack of it stands.
+    type Sent = Arc<Mutex<Vec<(String, Value)>>>;
+    let seen: Sent = Default::default();
+    let catalog = json!({
+        "models": {
+            "gemini-3.5-flash-lite": {},
+            "gemini-search-yes": {},
+            "gemini-3.8-flash-low": {}, "gemini-3.8-flash-high": {},
+            "gemini-3.9-pro-low": {}, "gemini-3.9-pro-high": {}
+        },
+        "groupedModels": {
+            "gemini-3.8-flash": {"supportedThinkingLevels":[{"thinkingSuffix":"low"},{"thinkingSuffix":"high"}]},
+            "gemini-3.9-pro": {"supportedThinkingLevels":[{"thinkingSuffix":"low"},{"thinkingSuffix":"high"}]}
+        },
+        "webSearchModelIds": ["gemini-search-yes", "gemini-3.8-flash", "gemini-3.9-pro-high"]
+    });
+    let upstream = serve(
+        Router::new()
+            .route("/v1internal:fetchAvailableModels", post(move || async move { Json(catalog.clone()) }))
+            .route(
+                "/v1internal:streamGenerateContent",
+                post(|State(seen): State<Sent>, Json(body): Json<Value>| async move {
+                    seen.lock().unwrap().push((body["model"].as_str().unwrap().into(), body.clone()));
+                    sse(json!({"response":answer()}))
+                }),
+            )
+            .with_state(seen.clone()),
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("auth"));
+    let subscription = Credentials {
+        access_token: proxi::auth::Secret::new("google-token"),
+        project_id: Some("project".into()),
+        email: Some("search@example.invalid".into()),
+        ..Credentials::default()
+    };
+    store.insert("gemini-oauth", subscription, Some("subscription")).unwrap();
+    let mut registry = Registry::default();
+    registry
+        .register(Arc::new(GeminiOAuth::with_endpoints(
+            &upstream.url,
+            format!("{}/unused-token", upstream.url),
+            format!("{}/unused-userinfo", upstream.url),
+        )))
+        .unwrap();
+    let gateway = Gateway::load(registry, store, Settings::default()).unwrap();
+    assert!(gateway.refresh_models().await.is_empty());
+
+    for (model, level, member, dedicated) in [
+        ("gemini-search-yes", None, "gemini-search-yes", true),
+        ("gemini-3.5-flash-lite", None, "gemini-3.5-flash-lite", false),
+        ("gemini-3.8-flash", Some("LOW"), "gemini-3.8-flash-low", true),
+        ("gemini-3.9-pro", Some("HIGH"), "gemini-3.9-pro-high", true),
+        ("gemini-3.9-pro", Some("LOW"), "gemini-3.9-pro-low", false),
+    ] {
+        let mut body =
+            json!({"contents":[{"role":"user","parts":[{"text":"news today"}]}],"tools":[{"googleSearch":{}}]});
+        if let Some(level) = level {
+            body["generationConfig"] = json!({"thinkingConfig":{"thinkingLevel":level}});
+        }
+        let (status, _, text) = call(&gateway, &format!("/v1beta/models/{model}:streamGenerateContent"), body).await;
+        assert!(status.is_success(), "{model}: {text}");
+        let (sent, request) = seen.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(sent, member);
+        let label = format!("{member}: {request}");
+        if dedicated {
+            assert_eq!(request["requestType"], "web_search", "{label}");
+            assert!(request["request"]["tools"][0]["googleSearch"].is_object(), "{label}");
+        } else {
+            assert_eq!(request["requestType"], "agent", "{label}");
+            assert!(request["request"].get("tools").is_none(), "{label}");
+        }
+    }
+}

@@ -39,6 +39,15 @@ pub(super) fn private_request(body: &mut Value, model: &str) -> Result<()> {
     }
     for config_key in ["generationConfig", "generation_config"] {
         if let Some(config) = body.get_mut(config_key).and_then(Value::as_object_mut) {
+            // A null schema under one spelling must not shadow a real one under another. Reference: CLIProxyAPI
+            // fa297351.
+            config.retain(|key, value| {
+                value.is_object()
+                    || !matches!(
+                        key.as_str(),
+                        "responseSchema" | "response_schema" | "responseJsonSchema" | "response_json_schema"
+                    )
+            });
             // Skip writing `responseSchema` when snake_case `response_schema` already exists so proto-JSON never sees
             // duplicate schema keys. Reference: CLIProxyAPI 9b7bbcc5.
             if config.contains_key("response_schema") {
@@ -58,9 +67,12 @@ pub(super) fn private_request(body: &mut Value, model: &str) -> Result<()> {
     Ok(())
 }
 
+/// Moves `from` onto `to` unless `to` already holds a value. A null under either name gives way to the other.
+/// Reference: CLIProxyAPI sanitizeAntigravityDeclaration, commit 1e9aa8e8.
 fn rename(object: &mut Map<String, Value>, from: &str, to: &str) {
-    if let Some(value) = object.remove(from) {
-        object.entry(to).or_insert(value);
+    let Some(value) = object.remove(from).filter(|value| !value.is_null()) else { return };
+    if object.get(to).is_none_or(Value::is_null) {
+        object.insert(to.into(), value);
     }
 }
 
@@ -131,11 +143,10 @@ fn visit(
     }
 
     // A conjunction of object fields can be projected without losing its required names.
-    if let Some(branches) = object.remove("allOf").and_then(|value| value.as_array().cloned()) {
+    if let Some(Value::Array(branches)) = object.remove("allOf") {
         for branch in branches {
-            let branch = visit(branch, root, usage, refs, count, depth + 1)?;
-            let Some(mut branch) = branch.as_object().cloned() else { continue };
-            if let Some(properties) = branch.remove("properties").and_then(|value| value.as_object().cloned()) {
+            let Value::Object(mut branch) = visit(branch, root, usage, refs, count, depth + 1)? else { continue };
+            if let Some(Value::Object(properties)) = branch.remove("properties") {
                 let target = object.entry("properties").or_insert_with(|| Value::Object(Map::new()));
                 if let Some(target) = target.as_object_mut() {
                     for (name, value) in properties {
@@ -143,7 +154,7 @@ fn visit(
                     }
                 }
             }
-            if let Some(required) = branch.remove("required").and_then(|value| value.as_array().cloned()) {
+            if let Some(Value::Array(required)) = branch.remove("required") {
                 let target = object.entry("required").or_insert_with(|| Value::Array(Vec::new()));
                 if let Some(target) = target.as_array_mut() {
                     for name in required {
@@ -154,20 +165,66 @@ fn visit(
                 }
             }
             for (key, value) in branch {
-                object.entry(key).or_insert(value);
+                if key == "description" {
+                    if let Some(text) = value.as_str().filter(|text| !text.is_empty()) {
+                        hint(object, text.to_string());
+                    }
+                } else {
+                    object.entry(key).or_insert(value);
+                }
             }
+        }
+    }
+
+    if object.get("type").is_some_and(Value::is_array)
+        && let Some(Value::Array(types)) = object.remove("type")
+    {
+        // A protobuf enum number names a type here as well, and a list of only null stays null. Reference:
+        // CLIProxyAPI flattenTypeArrays and isArraySchemaTypeResult, commit 3390e40c.
+        let mut names = types
+            .into_iter()
+            .filter_map(|value| match value {
+                Value::String(name) => Some(name),
+                Value::Number(code) => code.as_u64().and_then(proto_schema_type).map(String::from),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let nullable = names.iter().any(|name| name == "null");
+        names.retain(|name| name != "null");
+        names.dedup();
+        // A schema with `items` or `properties` is projected onto the type they describe.
+        let shaped = [("items", "array"), ("properties", "object")]
+            .into_iter()
+            .find(|(key, kind)| object.contains_key(*key) && names.iter().any(|name| name == kind))
+            .and_then(|(_, kind)| names.iter().position(|name| name == kind));
+        if let Some(at) = shaped {
+            let kind = names.remove(at);
+            names.insert(0, kind);
+        }
+        if nullable {
+            object.insert("nullable".into(), Value::Bool(true));
+        }
+        if let Some(first) = names.first() {
+            object.insert("type".into(), Value::String(first.clone()));
+        } else if nullable {
+            object.insert("type".into(), Value::String("null".into()));
+        }
+        if names.len() > 1 {
+            hint(object, format!("Also allowed types: {}", names[1..].join(", ")));
         }
     }
 
     if let Some(properties) = object.get_mut("properties").and_then(Value::as_object_mut) {
         for value in properties.values_mut() {
-            *value = visit(value.clone(), root, usage, refs, count, depth + 1)?;
+            let taken = std::mem::take(value);
+            *value = visit(taken, root, usage, refs, count, depth + 1)?;
         }
         object.entry("type").or_insert_with(|| Value::String("object".into()));
     }
     single_items(object, usage);
     if let Some(items) = object.get_mut("items") {
-        *items = visit(items.clone(), root, usage, refs, count, depth + 1)?;
+        let taken = std::mem::take(items);
+        *items = visit(taken, root, usage, refs, count, depth + 1)?;
         object.entry("type").or_insert_with(|| Value::String("array".into()));
     } else if usage != Usage::Response
         && object.get("type").and_then(Value::as_str).is_some_and(|kind| kind.eq_ignore_ascii_case("array"))
@@ -176,7 +233,7 @@ fn visit(
     }
 
     for key in ["anyOf", "oneOf"] {
-        let Some(branches) = object.remove(key).and_then(|value| value.as_array().cloned()) else { continue };
+        let Some(Value::Array(branches)) = object.remove(key) else { continue };
         let mut variants = Vec::with_capacity(branches.len());
         let mut nullable = false;
         for branch in branches {
@@ -190,30 +247,19 @@ fn visit(
             object.insert("nullable".into(), Value::Bool(true));
         }
         if variants.len() == 1 {
-            if let Some(fields) = variants.pop().and_then(|value| value.as_object().cloned()) {
+            if let Some(Value::Object(fields)) = variants.pop() {
                 for (name, value) in fields {
-                    object.entry(name).or_insert(value);
+                    if name == "description" {
+                        if let Some(text) = value.as_str().filter(|text| !text.is_empty()) {
+                            hint(object, text.to_string());
+                        }
+                    } else {
+                        object.entry(name).or_insert(value);
+                    }
                 }
             }
         } else if !variants.is_empty() {
             object.insert(key.into(), Value::Array(variants));
-        }
-    }
-
-    if let Some(types) = object.get("type").and_then(Value::as_array).cloned() {
-        let mut names = types.into_iter().filter_map(|value| value.as_str().map(String::from)).collect::<Vec<_>>();
-        let nullable = names.iter().any(|name| name == "null");
-        names.retain(|name| name != "null");
-        if nullable {
-            object.insert("nullable".into(), Value::Bool(true));
-        }
-        if let Some(first) = names.first() {
-            object.insert("type".into(), Value::String(first.clone()));
-        } else {
-            object.remove("type");
-        }
-        if names.len() > 1 {
-            hint(object, format!("Also allowed types: {}", names[1..].join(", ")));
         }
     }
 
@@ -332,12 +378,21 @@ fn visit(
         object.remove(key);
     }
     object.retain(|key, _| !key.starts_with("x-"));
-    let property_names = object
-        .get("properties")
-        .and_then(Value::as_object)
-        .map(|properties| properties.keys().cloned().collect::<std::collections::BTreeSet<_>>());
-    if let (Some(required), Some(names)) = (object.get_mut("required").and_then(Value::as_array_mut), property_names) {
-        required.retain(|name| name.as_str().is_some_and(|name| names.contains(name)));
+    // `required` keeps each name once and only names, and with `properties`, only names it defines. Reference:
+    // CLIProxyAPI sanitizeJSONSchemaRequired and cleanupRequiredFields, commit 3390e40c.
+    if object.get("required").is_some_and(Value::is_array)
+        && let Some(Value::Array(mut required)) = object.remove("required")
+    {
+        let properties = object.get("properties").and_then(Value::as_object);
+        let mut seen = std::collections::HashSet::new();
+        required.retain(|name| {
+            name.as_str().is_some_and(|name| {
+                properties.is_none_or(|properties| properties.contains_key(name)) && seen.insert(name.to_string())
+            })
+        });
+        if !required.is_empty() || properties.is_some() {
+            object.insert("required".into(), Value::Array(required));
+        }
     }
     Ok(schema)
 }
@@ -347,14 +402,17 @@ fn visit(
 fn single_items(object: &mut Map<String, Value>, usage: Usage) {
     let placeholder =
         || if usage == Usage::Response { serde_json::json!({}) } else { serde_json::json!({"type":"string"}) };
-    let items = match object.get("items").filter(|items| !items.is_object()).cloned() {
+    if object.get("items").is_none_or(Value::is_object) {
+        return;
+    }
+    let items = match object.remove("items") {
         None => return,
         Some(Value::Array(branches)) => {
             let nullable = branches.iter().any(|branch| branch["type"] == "null");
             let mut unique = Vec::<Value>::new();
-            for branch in branches.iter().filter(|branch| branch["type"] != "null") {
-                if !unique.contains(branch) {
-                    unique.push(branch.clone());
+            for branch in branches {
+                if branch["type"] != "null" && !unique.contains(&branch) {
+                    unique.push(branch);
                 }
             }
             let single = unique.len() == 1;
@@ -454,6 +512,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_null_schema_does_not_shadow_the_real_one() {
+        let schema = json!({"type":"object","properties":{"answer":{"type":"string"}}});
+        let mut body = json!({"generationConfig":{"responseSchema":null,"responseJsonSchema":schema}});
+        private_request(&mut body, "gemini-3-flash").unwrap();
+        assert_eq!(body["generationConfig"]["responseSchema"]["properties"]["answer"]["type"], "string");
+        assert!(body["generationConfig"].get("responseJsonSchema").is_none());
+    }
+
+    #[test]
     fn a_recursive_reference_becomes_a_typed_hint() {
         let schema = json!({"type":"object","$defs":{"Node":{"type":"object","description":"A tree node",
             "properties":{"value":{"type":"string"},"child":{"$ref":"#/$defs/Node"}}}},
@@ -504,5 +571,35 @@ mod tests {
         // A property named `items` is user data, not a schema keyword.
         assert_eq!(properties["items"], json!({"type":"string"}));
         assert_eq!(body["generationConfig"]["responseSchema"]["items"], json!({}));
+    }
+
+    #[test]
+    fn type_lists_required_names_and_parameter_spellings_are_cleaned() {
+        // Reference: CLIProxyAPI 3390e40c and 1e9aa8e8.
+        let schema = json!({"type":"object","properties":{
+            "tags":{"type":[5,"null"],"items":{"type":1}},
+            "nothing":{"type":["null"]},
+            "either":{"type":["string","array"],"items":{"type":"string"}},
+            "inner":{"type":"object","required":["a","a",7,null]}},
+            "required":["tags","tags",3,"missing"]});
+        let mut body = json!({"tools":[{"functionDeclarations":[
+            {"name":"t","parameters":null,"parametersJsonSchema":schema},
+            {"name":"kept","parameters":{"type":"object","properties":{"x":{"type":"string"}}},
+                "parametersJsonSchema":{"type":"object","properties":{"y":{"type":"string"}}}},
+            {"name":"none","parametersJsonSchema":null}]}]});
+        private_request(&mut body, "gemini-3-flash").unwrap();
+        let declarations = &body["tools"][0]["functionDeclarations"];
+        let cleaned = &declarations[0]["parameters"];
+        assert_eq!(cleaned["required"], json!(["tags"]));
+        assert_eq!(cleaned["properties"]["tags"]["type"], "array");
+        assert_eq!(cleaned["properties"]["tags"]["nullable"], true);
+        assert_eq!(cleaned["properties"]["tags"]["items"]["type"], "string");
+        assert_eq!(cleaned["properties"]["nothing"]["type"], "null");
+        assert_eq!(cleaned["properties"]["either"]["type"], "array");
+        assert_eq!(cleaned["properties"]["inner"]["required"], json!(["a"]));
+        // The parameters a declaration already has stay, and a null schema adds nothing.
+        assert!(declarations[1]["parameters"]["properties"]["x"].is_object());
+        assert!(declarations[1].get("parametersJsonSchema").is_none());
+        assert!(declarations[2].get("parameters").is_none() && declarations[2].get("parametersJsonSchema").is_none());
     }
 }

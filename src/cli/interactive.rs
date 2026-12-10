@@ -481,8 +481,10 @@ fn import_menu(
                         .with_help_message("a path, esc to go back")
                         .with_validator(move |path: &str| {
                             let path = native::expand(path);
+                            if !path.is_file() {
+                                return Ok(Validation::Invalid("no file at this path".into()));
+                            }
                             Ok(match matching_providers(&validate.0, &validate.1, &path) {
-                                _ if !path.is_file() => Validation::Invalid("no file at this path".into()),
                                 Err(reason) => Validation::Invalid(reason.to_string().into()),
                                 Ok(_) => Validation::Valid,
                             })

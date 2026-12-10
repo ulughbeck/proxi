@@ -39,7 +39,7 @@ fn password<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<O
 impl Config {
     /// Parses and validates settings text. Management writes use this before replacing the file.
     pub(crate) fn parse(text: &str) -> Result<Self> {
-        let config: Self = toml::from_str(text).map_err(|error: toml::de::Error| {
+        let config: Self = toml_edit::de::from_str(text).map_err(|error| {
             let position = error.span().and_then(|span| text.get(..span.start)).map(|before| {
                 let line = before.bytes().filter(|byte| *byte == b'\n').count() + 1;
                 let column = before.rsplit('\n').next().unwrap_or_default().chars().count() + 1;
@@ -284,6 +284,7 @@ const ACCOUNTS_NOTE: &str = "
 #   weight = 4       relative plan size, such as Max 20x next to Max 5x
 #   order = 1        position for fill-first
 #   disabled = true  kept but not used
+#   image-generation = 'off'  ChatGPT's image tool: auto (on paid plans), client (when the request asks), or off
 ";
 
 #[derive(Debug, Clone, Deserialize)]
@@ -386,12 +387,28 @@ pub struct AccountConfig {
     pub order: Option<i64>,
     /// The account is kept but not used.
     pub disabled: bool,
+    pub image_generation: ImageGeneration,
 }
 
 impl Default for AccountConfig {
     fn default() -> Self {
-        Self { weight: 1.0, order: None, disabled: false }
+        Self { weight: 1.0, order: None, disabled: false, image_generation: ImageGeneration::Auto }
     }
+}
+
+/// Whether an account's requests may generate images with ChatGPT's hosted image tool. Reference: CLIProxyAPI
+/// a44702ef, the per-credential disable-image-generation, whose `chat` mode is `off` here since proxi serves no
+/// images endpoint.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ImageGeneration {
+    /// The tool goes on paid plans' requests, as Codex adds it.
+    #[default]
+    Auto,
+    /// Only a request that declares the tool itself has it.
+    Client,
+    /// No request has it. One that asks for it goes to another account when one allows it.
+    Off,
 }
 
 /// `90s`, `30m`, `24h`, or `2d`.
@@ -466,12 +483,12 @@ mod tests {
 
     #[test]
     fn an_empty_file_is_the_defaults_and_settings_are_checked() {
-        let config: Config = toml::from_str("").unwrap();
+        let config: Config = toml_edit::de::from_str("").unwrap();
         assert_eq!(config.routing.strategy, Strategy::UseExpiring);
         assert!(config.banked_resets.when_usage_exhausted);
         assert!(config.banked_resets.when_reset_expiring);
         assert_eq!(config.banked_resets.before_expiry_above, 0.0);
-        let config: Config = toml::from_str(
+        let config: Config = toml_edit::de::from_str(
             "[routing]\nstrategy = \"fill-first\"\n[banked-resets]\nwhen-usage-exhausted = false\n\
              when-reset-expiring = true\nredeem-if-reset-farther-than = \"2d\"\n\
              [accounts.max]\nweight = 4\norder = 1\n",
@@ -483,8 +500,8 @@ mod tests {
         assert_eq!(config.banked_resets.redeem_if_reset_farther_than, Duration::from_secs(2 * 86_400));
         assert_eq!(config.account("max").weight, 4.0);
         assert_eq!(config.account("other").weight, 1.0);
-        assert!(toml::from_str::<Config>("[routing]\nstratgy = \"balanced\"\n").is_err());
-        assert!(toml::from_str::<Config>("[banked-resets]\nredeem-if-reset-farther-than = \"24\"\n").is_err());
+        assert!(toml_edit::de::from_str::<Config>("[routing]\nstratgy = \"balanced\"\n").is_err());
+        assert!(toml_edit::de::from_str::<Config>("[banked-resets]\nredeem-if-reset-farther-than = \"24\"\n").is_err());
     }
 
     #[test]

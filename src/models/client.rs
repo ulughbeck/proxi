@@ -41,11 +41,13 @@ pub(crate) fn list(models: Vec<Value>, headers: &HeaderMap, query: &HashMap<Stri
 pub(crate) fn detail(models: Vec<Value>, id: &str, headers: &HeaderMap) -> Option<Value> {
     let native = unalias(id).unwrap_or_else(|| id.to_string());
     let model = models.into_iter().find(|model| model["id"] == native)?;
-    Some(if headers.contains_key("anthropic-version") || id != native {
-        anthropic_model(model, Some(id.to_string()))
-    } else {
-        public(model)
-    })
+    Some(
+        if headers.contains_key("anthropic-version") || user_agent_starts_with(headers, "claude-cli/") || id != native {
+            anthropic_model(model, Some(id.to_string()))
+        } else {
+            public(model)
+        },
+    )
 }
 
 /// A model entry for any client other than the upstream's own.

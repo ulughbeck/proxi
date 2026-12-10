@@ -65,3 +65,60 @@ impl Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Replaces Google OAuth tokens, `sk-` API keys, and `plt=` appeal-link tokens in upstream text with `[REDACTED]`,
+/// so an error that names one never carries it to a client or the request log. Reference: CLIProxyAPI
+/// util.RedactCredentialSecrets, commit 7d3e9b88.
+pub fn redact_credentials(text: &str) -> std::borrow::Cow<'_, str> {
+    static PATTERNS: std::sync::OnceLock<[(regex::Regex, &str); 2]> = std::sync::OnceLock::new();
+    let [(plt, plt_with), (tokens, tokens_with)] = PATTERNS.get_or_init(|| {
+        [
+            (
+                regex::Regex::new(r#"(?i)(^|[?&\s"'(=,:;\[]|\\u0026|\\u003f)plt=(?:\[redacted\]|[^\s&"'<>\\,;)}\]])+"#)
+                    .expect("valid pattern"),
+                "${1}plt=[REDACTED]",
+            ),
+            (
+                regex::Regex::new(r"\bya29\.[A-Za-z0-9._-]+|\b1//[A-Za-z0-9._-]+|\bsk-[A-Za-z0-9._-]{16,}")
+                    .expect("valid pattern"),
+                "[REDACTED]",
+            ),
+        ]
+    });
+    match plt.replace_all(text, *plt_with) {
+        std::borrow::Cow::Borrowed(text) => tokens.replace_all(text, *tokens_with),
+        std::borrow::Cow::Owned(text) => std::borrow::Cow::Owned(tokens.replace_all(&text, *tokens_with).into_owned()),
+    }
+}
+
+/// [`redact_credentials`] on every string in a JSON value.
+pub fn redact_value(value: &mut Value) {
+    match value {
+        Value::String(text) => {
+            if let std::borrow::Cow::Owned(redacted) = redact_credentials(text) {
+                *text = redacted;
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(redact_value),
+        Value::Object(fields) => fields.values_mut().for_each(redact_value),
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credentials_in_upstream_text_are_redacted_and_redaction_is_idempotent() {
+        let text =
+            r#"appeal https://x.test/a?plt=abc123&hl=en, token ya29.a0Secret and "plt=xyz" sk-0123456789abcdefXYZ"#;
+        let once = redact_credentials(text).into_owned();
+        assert_eq!(
+            once,
+            r#"appeal https://x.test/a?plt=[REDACTED]&hl=en, token [REDACTED] and "plt=[REDACTED]" [REDACTED]"#
+        );
+        assert_eq!(redact_credentials(&once), once);
+        assert!(matches!(redact_credentials("nothing secret"), std::borrow::Cow::Borrowed(_)));
+    }
+}

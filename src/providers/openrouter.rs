@@ -66,7 +66,7 @@ impl Provider for OpenRouter {
         object.insert("model".into(), request.model.into());
         object.insert("stream".into(), request.stream.into());
         // Reference: OpenRouter reasoning tokens API uses reasoning.effort rather than reasoning_effort.
-        if let Some(effort) = object.remove("reasoning_effort") {
+        if let Some(effort) = object.remove("reasoning_effort").filter(|effort| !effort.is_null()) {
             let reasoning = object.entry("reasoning").or_insert_with(|| json!({}));
             let reasoning =
                 reasoning.as_object_mut().ok_or_else(|| Error::InvalidRequest("reasoning must be an object".into()))?;

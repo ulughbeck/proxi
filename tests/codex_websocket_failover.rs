@@ -1,5 +1,6 @@
 //! A Codex Responses WebSocket turn that its account refuses before the client sees any of it moves to another
-//! account on the same socket, and Codex request fields that depend on the account's models are fitted to them.
+//! account on the same socket, and Codex request fields that depend on the account's models are fitted to them. A
+//! refusal no account takes ends the socket with the close code that tells the client how to come back.
 
 mod common;
 
@@ -247,14 +248,25 @@ async fn a_later_turn_with_output_already_sent_is_never_moved() {
 
 #[tokio::test]
 async fn a_turn_that_continues_an_earlier_response_stays_on_its_connection() {
+    // Another account is ready, so the client is asked to reconnect and send the conversation whole.
     let upstream = Upstream::default();
     upstream.script("a", vec![hello("a"), limit()]);
     let (_server, proxy, _dir) = proxy(&upstream, &["a", "b"], FILL_FIRST).await;
     let mut ws = connect(&proxy).await;
     turn(&mut ws, create("first")).await;
-    let mut next = create("second");
-    next["previous_response_id"] = "resp_ws".into();
-    let events = turn(&mut ws, next).await;
+    send_event(&mut ws, continuation()).await;
+    assert_eq!(close_code(&mut ws).await, 1012);
+    assert_eq!(upstream.accounts(), ["Bearer a", "Bearer a"]);
+}
+
+#[tokio::test]
+async fn a_continuation_refused_with_no_account_left_shows_the_refusal() {
+    let upstream = Upstream::default();
+    upstream.script("a", vec![hello("a"), limit()]);
+    let (_server, proxy, _dir) = proxy(&upstream, &["a"], FILL_FIRST).await;
+    let mut ws = connect(&proxy).await;
+    turn(&mut ws, create("first")).await;
+    let events = turn(&mut ws, continuation()).await;
     assert_eq!(events.last().unwrap()["type"], "error", "{events:?}");
     assert_eq!(events.last().unwrap()["status"], 429);
     assert_eq!(upstream.accounts(), ["Bearer a", "Bearer a"]);
@@ -414,4 +426,131 @@ async fn billing_quota_errors_fail_over_during_bootstrap_buffering() {
         Some("Bearer third")
     );
     assert_eq!(upstream.accounts(), ["Bearer first", "Bearer second", "Bearer third"]);
+}
+
+/// The code of the close frame that ends a socket, after any text frames still on it.
+async fn close_code(ws: &mut wreq::WebSocket) -> u16 {
+    let message = tokio::time::timeout(std::time::Duration::from_secs(5), ws.recv()).await.unwrap();
+    match message {
+        Some(Ok(wreq::Message::Close(Some(frame)))) => frame.code.0,
+        other => panic!("expected a close frame, got {other:?}"),
+    }
+}
+
+/// ChatGPT's spent sharing allowance, named in the event itself rather than in a nested error.
+fn shared_limit() -> Vec<Value> {
+    vec![json!({"type":"error","code":"subscription_sharing_usage_limit_exceeded",
+        "message":"You have reached your usage limit.","resets_in_seconds":7200})]
+}
+
+#[tokio::test]
+async fn a_spent_shared_allowance_moves_the_turn_and_keeps_the_account_out_for_other_models() {
+    let upstream = Upstream::default();
+    upstream.script("a", vec![shared_limit()]);
+    let (_server, proxy, _dir) = proxy(&upstream, &["a", "b"], FILL_FIRST).await;
+    let mut ws = connect(&proxy).await;
+    let events = turn(&mut ws, create("first")).await;
+    assert_eq!(kinds(&events), ["response.created", "response.output_text.delta", "response.completed"]);
+    assert_eq!(events[1]["delta"], "Bearer b");
+    // The limit covers the account, so another model's turn goes straight to b.
+    let mut other = connect(&proxy).await;
+    let events = turn(&mut other, json!({"type":"response.create","model":"gpt-5.5","input":"other"})).await;
+    assert_eq!(events[1]["delta"], "Bearer b");
+    assert_eq!(upstream.accounts(), ["Bearer a", "Bearer b", "Bearer b"]);
+}
+
+/// An overloaded Codex backend, which names its own wait at the top of the frame and with the error.
+fn overloaded(seconds: u64) -> Vec<Value> {
+    let wait = json!({"retry-after":seconds.to_string(),"retry-after-ms":(seconds * 1000).to_string()});
+    vec![json!({"type":"error","status":502,"headers":wait,"error":{"type":"service_unavailable_error",
+        "code":"server_is_overloaded","message":"Our servers are currently overloaded.","headers":wait}})]
+}
+
+fn waits(frame: &Value) -> [Value; 3] {
+    [
+        frame["headers"]["retry-after"].clone(),
+        frame["headers"]["retry-after-ms"].clone(),
+        frame["error"]["headers"].clone(),
+    ]
+}
+
+#[tokio::test]
+async fn an_overload_with_a_ready_account_left_asks_for_no_wait_and_closes_for_backoff() {
+    let upstream = Upstream::default();
+    upstream.script("a", vec![overloaded(347)]);
+    let config = format!("{FILL_FIRST}max-attempts = 1\n");
+    let (_server, proxy, _dir) = proxy(&upstream, &["a", "b"], &config).await;
+    let mut ws = connect(&proxy).await;
+    let events = turn(&mut ws, create("first")).await;
+    assert_eq!(kinds(&events), ["error"]);
+    // Account b could take the next try at once, so neither the frame nor its error keeps a's wait.
+    assert_eq!(waits(&events[0]), [Value::Null, Value::Null, Value::Null], "{}", events[0]);
+    assert_eq!(close_code(&mut ws).await, 1013);
+    assert_eq!(upstream.accounts(), ["Bearer a"]);
+}
+
+#[tokio::test]
+async fn an_overload_on_every_account_waits_for_the_soonest_recovery() {
+    let upstream = Upstream::default();
+    upstream.script("a", vec![overloaded(30)]);
+    upstream.script("b", vec![overloaded(600)]);
+    let (_server, proxy, _dir) = proxy(&upstream, &["a", "b"], FILL_FIRST).await;
+    let mut ws = connect(&proxy).await;
+    let events = turn(&mut ws, create("first")).await;
+    assert_eq!(kinds(&events), ["error"]);
+    let [top, top_ms, nested] = waits(&events[0]);
+    for wait in [&top, &nested["retry-after"]] {
+        let seconds: u64 = wait.as_str().unwrap().parse().unwrap();
+        assert!((29..=31).contains(&seconds), "{}", events[0]);
+    }
+    assert_eq!((top_ms, nested.get("retry-after-ms")), (Value::Null, None), "{}", events[0]);
+    assert_eq!(close_code(&mut ws).await, 1013);
+    assert_eq!(upstream.accounts(), ["Bearer a", "Bearer b"]);
+}
+
+/// A turn that continues `resp_ws` and fails with `error` after the client has seen output.
+fn continued_failure(error: Vec<Value>) -> Vec<Value> {
+    let mut events = vec![
+        json!({"type":"response.created","response":{"id":"resp_next"}}),
+        json!({"type":"response.output_text.delta","output_index":0,"delta":"partial"}),
+    ];
+    events.extend(error);
+    events
+}
+
+fn continuation() -> Value {
+    let mut next = create("second");
+    next["previous_response_id"] = "resp_ws".into();
+    next
+}
+
+#[tokio::test]
+async fn a_continuation_that_fails_after_output_asks_the_client_to_reconnect_without_a_replay() {
+    let upstream = Upstream::default();
+    upstream.script("a", vec![hello("a"), continued_failure(overloaded(347))]);
+    let (_server, proxy, _dir) = proxy(&upstream, &["a", "b"], FILL_FIRST).await;
+    let mut ws = connect(&proxy).await;
+    turn(&mut ws, create("first")).await;
+    send_event(&mut ws, continuation()).await;
+    // The output already sent stays, the error frame does not follow it, and the socket closes for a reconnect.
+    assert_eq!(next_event(&mut ws).await["type"], "response.created");
+    assert_eq!(next_event(&mut ws).await["delta"], "partial");
+    assert_eq!(close_code(&mut ws).await, 1012);
+    // No other account was sent the turn.
+    assert_eq!(upstream.accounts(), ["Bearer a", "Bearer a"]);
+}
+
+#[tokio::test]
+async fn a_continuation_overload_with_no_account_left_shows_the_error_then_closes_for_backoff() {
+    let upstream = Upstream::default();
+    upstream.script("a", vec![hello("a"), continued_failure(overloaded(347))]);
+    let (_server, proxy, _dir) = proxy(&upstream, &["a"], FILL_FIRST).await;
+    let mut ws = connect(&proxy).await;
+    turn(&mut ws, create("first")).await;
+    send_event(&mut ws, continuation()).await;
+    let events = until_done(&mut ws).await;
+    assert_eq!(kinds(&events), ["response.created", "response.output_text.delta", "error"]);
+    assert_eq!(events[2]["error"]["code"], "server_is_overloaded");
+    assert_eq!(close_code(&mut ws).await, 1013);
+    assert_eq!(upstream.accounts(), ["Bearer a", "Bearer a"]);
 }

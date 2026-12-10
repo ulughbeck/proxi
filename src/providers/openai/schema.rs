@@ -25,6 +25,15 @@ const VALUE_KEYWORDS: &[&str] = &[
     "else",
 ];
 
+pub fn clean_body_tools(body: &mut Value) {
+    clean_tools(&mut body["tools"]);
+    for item in body["input"].as_array_mut().into_iter().flatten() {
+        if item["type"] == "additional_tools" {
+            clean_tools(&mut item["tools"]);
+        }
+    }
+}
+
 pub fn clean_tools(tools: &mut Value) {
     for tool in tools.as_array_mut().into_iter().flatten() {
         match tool["type"].as_str() {

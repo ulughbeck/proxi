@@ -1,11 +1,8 @@
 //! CLIProxyAPI-compatible context capsules. The fixed key is a wire encoding, not a user secret.
 
 use crate::{Error, Result};
-use aes_gcm::{
-    Aes256Gcm, Nonce,
-    aead::{Aead, KeyInit},
-};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use boring2::symm::{Cipher, decrypt_aead, encrypt_aead};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -17,8 +14,8 @@ pub(crate) fn triggered(body: &Value) -> bool {
     body["input"].as_array().into_iter().flatten().any(|item| item["type"] == "compaction_trigger")
 }
 
-fn cipher() -> Aes256Gcm {
-    Aes256Gcm::new(&Sha256::digest(b"CLIProxyAPI"))
+fn key() -> [u8; 32] {
+    Sha256::digest(b"CLIProxyAPI").into()
 }
 fn invalid() -> Error {
     Error::InvalidRequest("invalid compaction capsule".into())
@@ -28,9 +25,13 @@ pub fn seal(summary: &str, model: &str) -> Result<String> {
     let nonce = rand::random::<[u8; 12]>();
     let data =
         serde_json::to_vec(&json!({"summary":summary,"model":model,"created_at":chrono::Utc::now().timestamp()}))?;
-    let ciphertext = cipher().encrypt(Nonce::from_slice(&nonce), data.as_slice()).map_err(|_| invalid())?;
-    let mut encoded = nonce.to_vec();
-    encoded.extend(ciphertext);
+    let mut tag = [0u8; 16];
+    let ciphertext =
+        encrypt_aead(Cipher::aes_256_gcm(), &key(), Some(&nonce), &[], &data, &mut tag).map_err(|_| invalid())?;
+    let mut encoded = Vec::with_capacity(12 + ciphertext.len() + 16);
+    encoded.extend_from_slice(&nonce);
+    encoded.extend_from_slice(&ciphertext);
+    encoded.extend_from_slice(&tag);
     Ok(format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(encoded)))
 }
 
@@ -40,7 +41,10 @@ pub fn unseal(value: &str) -> Result<String> {
     if data.len() < 28 {
         return Err(invalid());
     }
-    let plaintext = cipher().decrypt(Nonce::from_slice(&data[..12]), &data[12..]).map_err(|_| invalid())?;
+    let split = data.len() - 16;
+    let plaintext =
+        decrypt_aead(Cipher::aes_256_gcm(), &key(), Some(&data[..12]), &[], &data[12..split], &data[split..])
+            .map_err(|_| invalid())?;
     let value: Value = serde_json::from_slice(&plaintext).map_err(|_| invalid())?;
     value["summary"].as_str().map(String::from).ok_or_else(invalid)
 }
@@ -169,17 +173,18 @@ pub fn stream(mut response: Value, model: &str) -> Vec<u8> {
     response["object"] = "response".into();
     response["model"] = model.into();
     response["status"] = "completed".into();
-    let item = response["output"][0].clone();
+    let items = response["output"].as_array().cloned().unwrap_or_default();
     let mut started = response.clone();
     started["status"] = "in_progress".into();
     started["output"] = json!([]);
-    let values = [
-        json!({"type":"response.created","response":started}),
-        json!({"type":"response.in_progress","response":started}),
-        json!({"type":"response.output_item.added","output_index":0,"item":item}),
-        json!({"type":"response.output_item.done","output_index":0,"item":item}),
-        json!({"type":"response.completed","response":response}),
-    ];
+    let mut values = Vec::with_capacity(items.len() * 2 + 3);
+    values.push(json!({"type":"response.created","response":started}));
+    values.push(json!({"type":"response.in_progress","response":started}));
+    for (index, item) in items.into_iter().enumerate() {
+        values.push(json!({"type":"response.output_item.added","output_index":index,"item":item}));
+        values.push(json!({"type":"response.output_item.done","output_index":index,"item":item}));
+    }
+    values.push(json!({"type":"response.completed","response":response}));
     values
         .into_iter()
         .enumerate()
@@ -189,4 +194,34 @@ pub fn stream(mut response: Value, model: &str) -> Vec<u8> {
         })
         .collect::<String>()
         .into_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capsules_match_fixed_aes_256_gcm_layout_and_reject_tampering() {
+        // Fixed 12-byte nonce + AES-256-GCM(key=SHA256("CLIProxyAPI"), plaintext={"summary":"hello"}) + 16-byte tag.
+        let nonce = [0u8; 12];
+        let plaintext = br#"{"summary":"hello"}"#;
+        let mut tag = [0u8; 16];
+        let ciphertext = encrypt_aead(Cipher::aes_256_gcm(), &key(), Some(&nonce), &[], plaintext, &mut tag).unwrap();
+        let mut wire = Vec::with_capacity(12 + ciphertext.len() + 16);
+        wire.extend_from_slice(&nonce);
+        wire.extend_from_slice(&ciphertext);
+        wire.extend_from_slice(&tag);
+        let capsule = format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(&wire));
+        // Independently produced vector (Node crypto / Go cipher.NewGCM AES-256-GCM).
+        let expected = "cpa-ag-compact-v1:AAAAAAAAAAAAAAAABZritBxr4IzuC75fKKjbBwu3lausOrSQhhEiaKjwagHOq1c";
+        assert_eq!(capsule, expected);
+        assert_eq!(unseal(expected).unwrap(), "hello");
+        // Verify seal/unseal round-trip and tampered tag rejection.
+        let sealed = seal("summary text", "gpt-5.4").unwrap();
+        assert_eq!(unseal(&sealed).unwrap(), "summary text");
+        let mut tampered = URL_SAFE_NO_PAD.decode(sealed.strip_prefix(PREFIX).unwrap()).unwrap();
+        *tampered.last_mut().unwrap() ^= 1;
+        let bad = format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(&tampered));
+        assert!(unseal(&bad).is_err());
+    }
 }
