@@ -222,6 +222,47 @@ async fn a_list_read_under_another_client_version_is_read_again() {
 }
 
 #[tokio::test]
+async fn codex_sees_only_the_reasoning_levels_its_version_reads() {
+    // Reference: CLIProxyAPI d059100f. Persistent needs Codex 0.177 and its instructions and turn budget.
+    let models = Router::new().route(
+        "/models",
+        get(|| async {
+            let levels = |efforts: &[&str]| efforts.iter().map(|effort| json!({"effort": effort})).collect::<Vec<_>>();
+            let all = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
+            Json(json!({"models":[
+                {"slug":"gpt-6.3-astra","default_reasoning_level":"persistent","supported_reasoning_levels":levels(&all),
+                 "model_messages":{"persistent_instructions":"keep going","persistent_turn_budget":{"budget_seconds":3600}}},
+                {"slug":"gpt-5.5","default_reasoning_level":"medium","supported_reasoning_levels":levels(&all),
+                 "model_messages":{}}
+            ]}))
+        }),
+    );
+    let upstream = start_with(vec![], models).await;
+    let (gateway, _dir) = gateway(&upstream, &[("openai-oauth", "ready")], "");
+    assert!(gateway.refresh_models().await.is_empty());
+    let efforts = |list: &Value, slug: &str| {
+        let entry = list["models"].as_array().unwrap().iter().find(|model| model["slug"] == slug).unwrap().clone();
+        let levels = entry["supported_reasoning_levels"].as_array().unwrap();
+        let efforts = levels.iter().map(|level| level["effort"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        (efforts, entry["default_reasoning_level"].clone())
+    };
+
+    let current = get_json(&gateway, "/v1/models?client_version=0.177.1").await;
+    let (astra, default) = efforts(&current, "gpt-6.3-astra");
+    assert_eq!(astra, ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]);
+    assert_eq!(default, "low", "a mode is never the default");
+    // Without its instructions and turn budget, Persistent is left out.
+    assert_eq!(efforts(&current, "gpt-5.5").0, ["low", "medium", "high", "xhigh", "max", "ultra"]);
+
+    let older = get_json(&gateway, "/v1/models?client_version=0.169.0").await;
+    assert_eq!(efforts(&older, "gpt-6.3-astra").0, ["low", "medium", "high", "xhigh", "max", "ultra"]);
+    let legacy = get_json(&gateway, "/v1/models?client_version=0.140.2").await;
+    let (levels, default) = efforts(&legacy, "gpt-5.5");
+    assert_eq!(levels, ["low", "medium", "high", "xhigh"]);
+    assert_eq!(default, "medium");
+}
+
+#[tokio::test]
 async fn account_checks_read_without_generating() {
     let upstream = upstream().await;
     let client = proxi::gateway::http_client().unwrap();

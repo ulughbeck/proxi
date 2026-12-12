@@ -21,15 +21,15 @@ const CLIENT_SECRET: &str = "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";
 // Reference: CLIProxyAPI 7c627ffb, which adds the aicode scope the current Antigravity sign-in asks for.
 const SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/aicode https://www.googleapis.com/auth/cclog https://www.googleapis.com/auth/experimentsandconfigs";
 // The Antigravity release proxi presents as, and that release's changelist. Each release has its own changelist, so
-// they change together. Reference: CLIProxyAPI antigravityFallbackVersion and its changelist map, commit 95392e51.
+// they change together. Reference: CLIProxyAPI antigravityFallbackVersion and its changelist map, commit b7a6ad14.
 macro_rules! release {
     () => {
-        "2.37.0"
+        "2.39.0"
     };
 }
 macro_rules! changelist {
     () => {
-        "1033035865"
+        "1038497264"
     };
 }
 pub const ANTIGRAVITY_VERSION: &str = release!();

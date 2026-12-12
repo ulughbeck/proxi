@@ -481,6 +481,23 @@ pub fn cache_limits(body: &mut Value, normalize_ttl: bool) {
             }
         }
     }
+    // A global scope is valid only when every earlier breakpoint is global too. Cloaking puts an unscoped breakpoint
+    // on Claude Code's identity and moves the caller's globally scoped system blocks after it, so those fall back to
+    // the default scope. Reference: CLIProxyAPI normalizeCacheControlScopeDoc, commit 30828f57.
+    let mut narrower = false;
+    for &slot in tools.iter().chain(&system).chain(&messages) {
+        if let Some(cache) =
+            slot.block_mut(body).and_then(|block| block.get_mut("cache_control")).and_then(Value::as_object_mut)
+        {
+            if cache.get("scope").is_some_and(|scope| scope == "global") {
+                if narrower {
+                    cache.shift_remove("scope");
+                }
+            } else {
+                narrower = true;
+            }
+        }
+    }
 }
 
 #[cfg(test)]

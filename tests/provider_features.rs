@@ -897,6 +897,35 @@ fn claude_betas_follow_the_2_1_321_order_for_fable_5_2_and_haiku_5_5() {
 }
 
 #[test]
+fn a_global_cache_scope_after_a_narrower_breakpoint_falls_back_to_the_default_scope() {
+    let global = json!({"type":"ephemeral","ttl":"1h","scope":"global"});
+    let body = json!({"model":"claude-opus-5-5","max_tokens":64,
+        "system":[
+            {"type":"text","text":"You are Claude Code, Anthropic's official CLI for Claude.","cache_control":{"type":"ephemeral","ttl":"1h"}},
+            {"type":"text","text":"house rules","cache_control":global}],
+        "messages":[{"role":"user","content":[{"type":"text","text":"question"}]}]});
+    // Cloaking keeps the identity's breakpoint and moves the globally scoped rules after it.
+    let prepared = prepare(&AnthropicOAuth::default(), body, Operation::Generate, &HeaderMap::new()).unwrap();
+    assert_eq!(prepared.body["system"][1]["cache_control"], json!({"type":"ephemeral","ttl":"1h"}));
+    let moved = prepared.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| message["content"].as_array().unwrap())
+        .find(|block| block["text"].as_str().is_some_and(|text| text.contains("house rules")))
+        .unwrap();
+    assert_eq!(moved["cache_control"], json!({"type":"ephemeral","ttl":"1h"}));
+    // A layout Anthropic accepts keeps its scope.
+    let body = json!({"model":"claude-opus-5-5","max_tokens":64,
+        "system":[{"type":"text","text":"house rules","cache_control":global}],
+        "messages":[{"role":"user","content":[{"type":"text","text":"question","cache_control":{"type":"ephemeral"}}]}]});
+    let mut headers = HeaderMap::new();
+    headers.insert("user-agent", "claude-cli/2.1.341 (external, cli)".parse().unwrap());
+    let prepared = prepare(&AnthropicOAuth::default(), body, Operation::Generate, &headers).unwrap();
+    assert_eq!(prepared.body["system"][1]["cache_control"], global, "{}", prepared.body);
+}
+
+#[test]
 fn a_top_level_cache_control_moves_to_the_last_block_before_the_cache_limits() {
     let cache = json!({"type":"ephemeral"});
     let body = json!({"model":"claude-opus-5-5","max_tokens":64,"cache_control":{"type":"ephemeral","ttl":"1h"},

@@ -25,7 +25,13 @@ pub(crate) fn list(models: Vec<Value>, headers: &HeaderMap, query: &HashMap<Stri
         // A listed model's own entry is the template, preferring one Codex shows in its picker.
         let clients = models.iter().map(|model| &model["client"]).filter(|client| client.is_object());
         let template = clients.clone().find(|client| client["visibility"] == "list").or_else(|| clients.clone().next());
-        return json!({"models": models.iter().map(|model| codex_model(model, template)).collect::<Vec<_>>()});
+        let version = query.get("client_version").map(String::as_str).or_else(|| codex_version(headers));
+        let entries = models.iter().map(|model| {
+            let mut entry = codex_model(model, template);
+            fit_reasoning_levels(&mut entry, version);
+            entry
+        });
+        return json!({"models": entries.collect::<Vec<_>>()});
     }
     if headers.contains_key("anthropic-version") || user_agent_starts_with(headers, "claude-cli/") {
         let data = models.into_iter().map(|model| anthropic_model(model, None)).collect::<Vec<_>>();
@@ -164,6 +170,59 @@ fn gemini_model(model: &Value) -> Option<Value> {
         entry["thinking"] = (model["thinking"] != false).into();
     }
     Some(entry)
+}
+
+/// The version in a Codex user agent such as `codex-tui/0.177.1 (...)`.
+fn codex_version(headers: &HeaderMap) -> Option<&str> {
+    let agent = headers.get("user-agent")?.to_str().ok()?;
+    let (client, rest) = agent.split_once('/')?;
+    client.starts_with("codex").then(|| rest.split_whitespace().next()).flatten()
+}
+
+/// Keeps the reasoning levels the requesting Codex can read. ChatGPT lists them for proxi's own Codex version, and an
+/// older client rejects a level it does not know: `max` and `ultra` came in 0.144, and Persistent, which also needs
+/// its instructions and turn budget, in 0.177. Ultra and Persistent are modes the user picks, never the default.
+/// Reference: CLIProxyAPI sanitizeCodexClientReasoningMetadata and normalizeCodexClientReasoningLevel, commit d059100f.
+fn fit_reasoning_levels(entry: &mut Value, version: Option<&str>) {
+    // A version that does not parse is treated as current, as CLIProxyAPI does.
+    let at_least = |floor: &str| {
+        let parse = |text: &str| text.trim().split('.').map(str::parse::<u64>).collect::<Result<Vec<_>, _>>().ok();
+        match (version.and_then(parse), parse(floor)) {
+            (Some(version), Some(floor)) => version >= floor,
+            _ => true,
+        }
+    };
+    let messages = &entry["model_messages"];
+    let persistent = at_least("0.177.0")
+        && messages["persistent_instructions"].as_str().is_some_and(|text| !text.is_empty())
+        && messages["persistent_turn_budget"]["budget_seconds"].as_i64().is_some_and(|seconds| seconds > 0);
+    let extended = at_least("0.144.0");
+    let Some(levels) = entry.get_mut("supported_reasoning_levels").and_then(Value::as_array_mut) else { return };
+    levels.retain_mut(|level| {
+        let Some(effort) = level["effort"].as_str().map(|effort| effort.trim().to_ascii_lowercase()) else {
+            return false;
+        };
+        let known = match effort.as_str() {
+            "none" | "minimal" | "low" | "medium" | "high" | "xhigh" => true,
+            "max" | "ultra" => extended,
+            "persistent" => extended && persistent,
+            _ => false,
+        };
+        level["effort"] = effort.into();
+        known
+    });
+    let efforts = levels.iter().filter_map(|level| level["effort"].as_str().map(String::from)).collect::<Vec<_>>();
+    let object = entry.as_object_mut().expect("model entry object");
+    let level = |level: &String| level != "ultra" && level != "persistent";
+    let current =
+        object.get("default_reasoning_level").and_then(Value::as_str).map(|level| level.trim().to_ascii_lowercase());
+    let default = current
+        .filter(|current| level(current) && efforts.contains(current))
+        .or_else(|| efforts.iter().find(|effort| level(effort)).or(efforts.first()).cloned());
+    match default {
+        Some(default) => object.insert("default_reasoning_level".into(), default.into()),
+        None => object.remove("default_reasoning_level"),
+    };
 }
 
 fn user_agent_starts_with(headers: &HeaderMap, prefix: &str) -> bool {

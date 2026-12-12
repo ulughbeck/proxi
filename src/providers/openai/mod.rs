@@ -20,8 +20,9 @@ mod usage;
 
 pub use siwc::OpenAiSiwc;
 
-/// The Codex version proxi presents as. ChatGPT lists only the models this version may use. Reference: CLIProxyAPI a5e8f69, where gpt-6.2 needs 0.166.0.
-pub const CODEX_VERSION: &str = "0.169.0";
+/// The Codex version proxi presents as. ChatGPT lists only the models this version may use. Reference: CLIProxyAPI
+/// ffe3be24, where gpt-6.3-astra needs 0.177.0.
+pub const CODEX_VERSION: &str = "0.177.1";
 
 pub struct OpenAiOAuth {
     base_url: String,

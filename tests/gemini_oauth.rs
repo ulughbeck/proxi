@@ -103,7 +103,7 @@ async fn mock(assigned_project: bool, free_tier: bool) -> (GeminiOAuth, Arc<Call
             "/v1internal:retrieveUserQuotaSummary",
             post(|headers: HeaderMap, Json(body): Json<Value>| async move {
                 assert_eq!(body["project"], "project");
-                assert!(headers["user-agent"].to_str().unwrap().starts_with("antigravity/hub/2.37.0 "));
+                assert!(headers["user-agent"].to_str().unwrap().starts_with("antigravity/hub/2.39.0 "));
                 Json(json!({"groups":[
                     {"displayName":"Claude and GPT Models","buckets":[
                         {"bucketId":"claude-weekly","window":"weekly","remainingFraction":0.0,
@@ -518,10 +518,10 @@ fn the_antigravity_user_agent_names_the_release_and_its_changelist() {
         .unwrap();
     assert_eq!(
         prepared.headers["user-agent"],
-        "antigravity/hub/2.37.0 (aidev_client; os_type=darwin; arch=arm64; cl=1033035865)"
+        "antigravity/hub/2.39.0 (aidev_client; os_type=darwin; arch=arm64; cl=1038497264)"
     );
-    assert_eq!(proxi::providers::ANTIGRAVITY_VERSION, "2.37.0");
-    assert_eq!(provider.client_version().as_deref(), Some("2.37.0+1033035865"));
+    assert_eq!(proxi::providers::ANTIGRAVITY_VERSION, "2.39.0");
+    assert_eq!(provider.client_version().as_deref(), Some("2.39.0+1038497264"));
 }
 
 #[test]
