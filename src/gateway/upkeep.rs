@@ -221,7 +221,18 @@ impl Gateway {
                 continue;
             }
             match result {
-                Ok(Some(models)) => {
+                Ok(Some(mut models)) => {
+                    let mut variants = std::collections::BTreeMap::new();
+                    for model in &mut models {
+                        if let Some(Value::Array(members)) = model.as_object_mut().and_then(|m| m.remove("variants"))
+                            && let Some(id) = model["id"].as_str()
+                        {
+                            variants.insert(
+                                id.to_owned(),
+                                members.iter().filter_map(|m| m.as_str().map(String::from)).collect(),
+                            );
+                        }
+                    }
                     crate::models::learn(&models);
                     let mut ids =
                         models.iter().filter_map(|model| model["id"].as_str().map(String::from)).collect::<Vec<_>>();
@@ -232,6 +243,7 @@ impl Gateway {
                         read: chrono::Utc::now(),
                         client_version: account.provider.client_version(),
                         ids,
+                        variants,
                     };
                     self.listed.write().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id, list);
                 }

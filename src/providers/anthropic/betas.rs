@@ -184,7 +184,7 @@ fn join(betas: Vec<String>) -> String {
     out
 }
 
-/// The betas Claude Code 2.1.321 sends for this body, in its order. `asked` says whether the caller asked for one.
+/// The betas Claude Code 2.1.351 sends for this body, in its order. `asked` says whether the caller asked for one.
 /// Reference: CLIProxyAPI b4e7dbd2 claudeCodeCLIBetas.
 fn claude_code_betas(
     body: &Value,

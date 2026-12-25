@@ -1,10 +1,11 @@
 //! What the upstreams say about each model, learned from the accounts' model lists, and the file that keeps those
 //! lists between runs. Proxi ships no model list of its own.
 //!
-//! An entry has `id`, and may have `display_name`, `context_length`, `max_completion_tokens`, `thinking`, and
-//! `client`. Without `thinking`, reasoning support is unknown; `false` means it does not reason; `true` means its
-//! controls are unknown; an object describes its controls (see [`crate::thinking::Support`]). `client` is the
-//! upstream's own entry, served unchanged to that upstream's client.
+//! An entry has `id`, and may have `display_name`, `context_length`, `max_completion_tokens`, `thinking`,
+//! `input_modalities`, and `client`. Without `thinking`, reasoning support is unknown; `false` means it does not
+//! reason; `true` means its controls are unknown; an object describes its controls (see
+//! [`crate::thinking::Support`]). `input_modalities` lists the inputs the upstream says the model reads. `client` is
+//! the upstream's own entry, served unchanged to that upstream's client.
 //!
 //! A model is the same on every account, so the file keeps one entry per model and only IDs for each account.
 
@@ -75,6 +76,9 @@ pub struct Listed {
     #[serde(default)]
     pub client_version: Option<String>,
     pub ids: Vec<String>,
+    /// A family may resolve to different upstream models on each plan.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub variants: BTreeMap<String, Vec<String>>,
 }
 
 impl Listed {

@@ -11,9 +11,9 @@ const CC_IDENTITY: &str = "You are Claude Code, Anthropic's official CLI for Cla
 const CC_FINGERPRINT_SALT: &str = "59cf53e54c78";
 
 /// Claude Code's billing system block. The signature is added when the request is finalized.
-pub fn billing_header(first_user_text: &str, version: &str) -> String {
+pub fn billing_header(first_user_text: &str, version: &str, entrypoint: &str) -> String {
     format!(
-        "x-anthropic-billing-header: cc_version={version}.{}; cc_entrypoint=cli;",
+        "x-anthropic-billing-header: cc_version={version}.{}; cc_entrypoint={entrypoint};",
         cc_fingerprint(first_user_text, version)
     )
 }
@@ -36,7 +36,12 @@ fn cc_fingerprint(message: &str, version: &str) -> String {
 pub fn first_user_text(body: &Value) -> (Option<usize>, &str) {
     let Some(msgs) = body["messages"].as_array() else { return (None, "") };
     let Some(idx) = msgs.iter().position(|m| m["role"] == "user") else { return (None, "") };
-    let text = match &msgs[idx]["content"] {
+    (Some(idx), message_text(&msgs[idx]))
+}
+
+/// A message's first text that is not a reminder.
+fn message_text(message: &Value) -> &str {
+    match &message["content"] {
         Value::String(s) => s.as_str(),
         Value::Array(blocks) => blocks
             .iter()
@@ -45,8 +50,7 @@ pub fn first_user_text(body: &Value) -> (Option<usize>, &str) {
             .find(|t| !t.starts_with("<system-reminder>"))
             .unwrap_or_default(),
         _ => "",
-    };
-    (Some(idx), text)
+    }
 }
 
 /// Claude Code's identity line, or the Agent SDK's, which the CLI identity replaces. Reference: CLIProxyAPI
@@ -87,7 +91,7 @@ pub fn cloak_body(body: &mut Value, session_id: &str, version: &str, dates: &Ses
         .collect();
 
     let (first_user, text) = first_user_text(body);
-    let billing = billing_header(text, version);
+    let billing = billing_header(text, version, "cli");
     body["system"] = json!([
         { "type": "text", "text": billing },
         { "type": "text", "text": CC_IDENTITY }
@@ -174,7 +178,7 @@ pub fn cloak_body(body: &mut Value, session_id: &str, version: &str, dates: &Ses
 
 /// Names the account's own device and account in `metadata.user_id`, as its own Claude Code would. A caller's value,
 /// even Claude Code's own, names the caller's login, and sent to every account it would tie them all to one device.
-/// The caller's session and any other fields stay. Reference: CLIProxyAPI ApplyClaudeCredentialMetadata.
+/// Only the native session survives. Reference: CLIProxyAPI 1fb379b7, rebuildClaudeMetadataUserID.
 pub fn identify(body: &mut Value, credentials: &Credentials, session_id: &str, native: bool) {
     let existing = match &body["metadata"]["user_id"] {
         Value::Object(_) => Some(body["metadata"]["user_id"].clone()),
@@ -194,9 +198,6 @@ pub fn identify(body: &mut Value, credentials: &Credentials, session_id: &str, n
     user_id.insert("device_id".into(), credentials.device_id.as_deref().unwrap_or_default().into());
     user_id.insert("account_uuid".into(), credentials.account_id.as_deref().unwrap_or_default().into());
     user_id.insert("session_id".into(), session.into());
-    for (key, value) in existing.as_ref().and_then(Value::as_object).into_iter().flatten() {
-        user_id.entry(key.clone()).or_insert_with(|| value.clone());
-    }
     if !body["metadata"].is_object() {
         body["metadata"] = json!({});
     }
@@ -208,13 +209,34 @@ pub fn identify(body: &mut Value, credentials: &Credentials, session_id: &str, n
 /// session, so the two accounts are not tied together. Reference: CLIProxyAPI 901b3aa6
 /// ClaudeAgentSessionUUIDForRequestWithCredential.
 pub fn account_session(session: &str, credentials: &Credentials) -> String {
-    use sha2::{Digest, Sha256};
     let scope = match (credentials.account_id.as_deref(), credentials.device_id.as_deref()) {
         (Some(account), _) if !account.is_empty() => format!("account:{account}"),
         (_, Some(device)) if !device.is_empty() => format!("device:{device}"),
         _ => String::new(),
     };
-    let digest = Sha256::digest(format!("proxi\0claude\0agent-conversation\0cred\0{scope}\0{session}"));
+    derived_uuid(&format!("proxi\0claude\0agent-conversation\0cred\0{scope}\0{session}"))
+}
+
+/// The ID of the prompt a request works on, shared by every step of its tool loop, as Claude Code's is. It is derived
+/// from the session the account sees, the prompt's place in the conversation, and its text, so nothing is stored and
+/// two accounts never send the same one. `None` when the request holds no prompt, as a Threads continuation with only
+/// tool results. Reference: CLIProxyAPI IsClaudeNewPromptTurn and de9cd278, deriveClaudeDeterministicPromptID, which
+/// derives it from the first message because it also signs the ID into the billing block, ahead of the cached prefix.
+/// proxi sends only the header, so a new prompt can have a new ID without touching the prompt cache.
+pub fn prompt_id(body: &Value, session: &str, credentials: &Credentials) -> Option<String> {
+    let result = |block: &Value| block["type"] == "tool_result";
+    let prompts = body["messages"].as_array()?.iter().filter(|message| {
+        message["role"] == "user" && !message["content"].as_array().is_some_and(|blocks| blocks.iter().any(result))
+    });
+    let (index, prompt) = prompts.enumerate().last()?;
+    let text = message_text(prompt);
+    // The session alone would do for a cloaked request, whose session is already scoped to the account.
+    let session = account_session(session, credentials);
+    Some(derived_uuid(&format!("proxi\0claude\0prompt\0{session}\0{index}\0{text}")))
+}
+
+fn derived_uuid(seed: &str) -> String {
+    let digest = Sha256::digest(seed);
     let mut bytes: [u8; 16] = digest[..16].try_into().expect("a SHA-256 digest has 32 bytes");
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;

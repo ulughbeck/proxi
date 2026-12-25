@@ -15,6 +15,7 @@ enum Usage {
 /// Reference: CLIProxyAPI sanitizeAntigravityDeclaration, sanitizeAntigravityGenerationSchemas,
 /// and util.CleanJSONSchemaForAntigravityTool/Response, commit 9717e325.
 pub(super) fn private_request(body: &mut Value, model: &str) -> Result<()> {
+    structured_output(body, model)?;
     let tool_usage =
         if model.contains("gemini-3-pro") || model.contains("gemini-3.1-pro") { Usage::ProTool } else { Usage::Tool };
     if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
@@ -61,6 +62,64 @@ pub(super) fn private_request(body: &mut Value, model: &str) -> Result<()> {
                 if let Some(schema) = config.get_mut(schema_key).filter(|value| value.is_object()) {
                     *schema = clean(schema, Usage::Response)?;
                 }
+            }
+        }
+    }
+    Ok(())
+}
+
+// Reference: CLIProxyAPI 0a50e349, PrepareAntigravityClaudeStructuredOutputDoc. These models refuse forced tools.
+fn structured_output(body: &mut Value, model: &str) -> Result<()> {
+    static MODEL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^(?:claude-)?(?:(?:opus|sonnet)-5-[56](?:-(?:low|medium|high|xhigh|max|reasoning))?(?:-[0-9]{8})?|fable-[a-z0-9][a-z0-9._-]*)(?:\[[^\[\]]+\])?$").unwrap()
+    });
+    if !MODEL.is_match(model) {
+        return Ok(());
+    }
+    let Some(config) = body.get_mut("generationConfig").and_then(Value::as_object_mut) else {
+        return Ok(());
+    };
+    let keys = ["responseSchema", "responseJsonSchema", "response_schema", "response_json_schema"];
+    let Some(schema) = keys.iter().find_map(|key| config.get(*key).filter(|v| v.is_object())) else {
+        return Ok(());
+    };
+    let instruction = format!("Return only valid JSON matching this JSON schema:\n{schema}");
+    for key in keys.into_iter().chain(["responseMimeType", "response_mime_type"]) {
+        config.remove(key);
+    }
+    let key = if body.get("systemInstruction").is_none() && body.get("system_instruction").is_some() {
+        "system_instruction"
+    } else {
+        "systemInstruction"
+    };
+    if body[key].is_null() {
+        body[key] = serde_json::json!({});
+    }
+    let parts = body[key]
+        .as_object_mut()
+        .ok_or_else(|| Error::InvalidRequest("systemInstruction must be an object".into()))?
+        .entry("parts")
+        .or_insert(Value::Null);
+    if parts.is_null() {
+        *parts = Value::Array(Vec::new());
+    }
+    parts
+        .as_array_mut()
+        .ok_or_else(|| Error::InvalidRequest("systemInstruction.parts must be an array".into()))?
+        .push(serde_json::json!({"text":instruction}));
+    for key in ["toolConfig", "tool_config"] {
+        for calling in ["functionCallingConfig", "function_calling_config"] {
+            if let Some(tool) = body.get_mut(key).and_then(|v| v.get_mut(calling)).and_then(Value::as_object_mut)
+                && tool.get("mode").is_some_and(|v| {
+                    matches!(
+                        v.as_str().unwrap_or_default().to_ascii_uppercase().as_str(),
+                        "ANY" | "VALIDATED" | "2" | "4"
+                    ) || matches!(v.as_u64(), Some(2 | 4))
+                })
+            {
+                tool.insert("mode".into(), "AUTO".into());
+                tool.remove("allowedFunctionNames");
+                tool.remove("allowed_function_names");
             }
         }
     }
@@ -510,6 +569,18 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn claude_56_schemas_go_into_the_existing_instruction() {
+        let mut body = json!({"system_instruction":{"parts":[{"text":"keep"}]},
+            "generationConfig":{"responseJsonSchema":{"type":"object"},"responseMimeType":"application/json","temperature":0.2},
+            "toolConfig":{"functionCallingConfig":{"mode":"VALIDATED","allowedFunctionNames":["call"]}}});
+        private_request(&mut body, "claude-sonnet-5-6-high").unwrap();
+        assert_eq!(body["generationConfig"], json!({"temperature":0.2}));
+        assert_eq!(body["toolConfig"]["functionCallingConfig"], json!({"mode":"AUTO"}));
+        assert_eq!(body["system_instruction"]["parts"][0]["text"], "keep");
+        assert!(body["system_instruction"]["parts"][1]["text"].as_str().unwrap().contains("object"));
+    }
 
     #[test]
     fn a_null_schema_does_not_shadow_the_real_one() {

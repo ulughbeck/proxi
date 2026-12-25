@@ -460,3 +460,56 @@ async fn web_pages_cannot_use_a_gateway_without_client_keys() {
         .unwrap();
     assert_eq!(send(&gateway, request).await.0, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn chat_cache_keys_are_caller_scoped_and_explicit_keys_win() {
+    let upstream = start(vec![("ready", chatgpt())]).await;
+    let (gateway, _dir) = gateway(&upstream, &[("openai-oauth", "ready")], "[keys]\na='client-a'\nb='client-b'\n");
+    let mut body = json!({"model":"gpt-5.4","messages":[{"role":"user","content":"hello"}]});
+    for key in ["client-a", "client-a", "client-b", "client-b"] {
+        if upstream.received().len() == 3 {
+            body["prompt_cache_key"] = "explicit".into();
+        }
+        let req = request("/v1/chat/completions")
+            .header("x-api-key", key)
+            .header("x-session-id", "one")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let (status, _, text) = send(&gateway, req).await;
+        assert_eq!(status, 200, "{text}");
+    }
+    let received = upstream.received();
+    let keys: Vec<_> = received.iter().map(|r| r.body["prompt_cache_key"].as_str().unwrap()).collect();
+    assert_eq!(keys[0], keys[1]);
+    assert_ne!(keys[0], keys[2]);
+    assert_eq!(keys[3], "explicit");
+    body["messages"][0]["content"] =
+        json!([{"type":"text","text":"describe"},{"type":"video_url","video_url":{"url":"https://example.com/video"}}]);
+    let req =
+        request("/v1/chat/completions").header("x-api-key", "client-a").body(Body::from(body.to_string())).unwrap();
+    let (status, _, text) = send(&gateway, req).await;
+    assert_eq!(status, 400, "{text}");
+    assert!(text.contains("video_url"));
+    assert_eq!(upstream.received().len(), 4);
+}
+
+#[tokio::test]
+async fn claude_56_keeps_adaptive_thinking_with_tools() {
+    let upstream = start(vec![("ready", claude())]).await;
+    let (gateway, _dir) = gateway(&upstream, &[("anthropic-oauth", "ready")], "");
+    for model in ["claude-opus-5-6", "claude-sonnet-5-6"] {
+        let body = json!({"model":model,"messages":[{"role":"user","content":"search"}],"max_tokens":4096,
+            "thinking":{"type":"enabled","budget_tokens":1024},"tool_choice":{"type":"any"},
+            "tools":[{"type":"web_search_20250305","name":"web_search"}]});
+        let (status, _, text) = call(&gateway, "/v1/messages", body).await;
+        assert_eq!(status, 200, "{text}");
+        let received = upstream.received();
+        let sent = received.last().unwrap();
+        assert_eq!(sent.body["thinking"]["type"], "adaptive");
+        assert!(sent.body["thinking"]["budget_tokens"].is_null());
+        assert_eq!(sent.body["tool_choice"]["type"], "auto");
+        assert_eq!(sent.body["tools"][0]["name"], "web_search");
+        let betas = sent.headers["anthropic-beta"].to_str().unwrap();
+        assert!(betas.contains("per-turn-control") && betas.contains("mid-conversation-tool-changes"), "{betas}");
+    }
+}

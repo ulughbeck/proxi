@@ -187,6 +187,7 @@ fn content_parts(v: &Value) -> Vec<Part> {
         Value::String(s) => vec![Part::Text(s.clone())],
         Value::Array(items) => openai::blocks(items, |it| match it["type"].as_str() {
             Some("text") | Some("input_text") => it["text"].as_str().map(|t| Part::Text(t.to_string())),
+            Some("input_audio") => openai::audio(it),
             Some("file") => crate::document::Document::from_openai(&it["file"]).map(Part::Document),
             Some("image_url") => it["image_url"]["url"]
                 .as_str()
@@ -398,7 +399,7 @@ pub fn render_full(agg: &Aggregate, model: &str, req: &Request) -> Value {
         .filter_map(|p| match p {
             // A custom tool takes raw input. A streamed chunk has no shape for one, so the stream keeps `function`.
             // CLIProxyAPI answers with `function` in both.
-            Part::ToolCall { id, name, args, .. } if req.custom_tools.contains(name) => Some(json!({
+            Part::ToolCall { id, name, args, .. } if req.custom_tools.contains_key(name) => Some(json!({
                 "id": id, "type": "custom", "custom": { "name": name, "input": super::responses::custom_input(args) }
             })),
             Part::ToolCall { id, name, args, .. } => Some(json!({
@@ -440,6 +441,7 @@ pub fn build_request(req: &Request, model: &str) -> Value {
             .iter()
             .filter_map(|part| match part {
                 Part::Text(text) | Part::Refusal(text) => Some(json!({"type":"text","text":text})),
+                Part::Audio { data, format } => Some(openai::audio_part(data, format)),
                 Part::Image(image) => Some(json!({"type":"image_url","image_url":{"url":image.to_url()}})),
                 Part::Document(document) => {
                     let mut file = document.openai();
@@ -451,6 +453,13 @@ pub fn build_request(req: &Request, model: &str) -> Value {
             })
             .collect()
     }
+    // Reference: CLIProxyAPI ShouldNormalizeOpenAIToolResultsForModel. Unknown capabilities keep images.
+    let omit_images = crate::models::with(model, |entry| {
+        entry["input_modalities"]
+            .as_array()
+            .is_some_and(|inputs| !inputs.is_empty() && !inputs.iter().any(|kind| kind == "image"))
+    })
+    .unwrap_or(false);
     let mut messages = Vec::new();
     for system in &req.system {
         messages.push(json!({"role":"system","content":system}));
@@ -487,9 +496,51 @@ pub fn build_request(req: &Request, model: &str) -> Value {
         } else if !reasoning.is_empty() {
             wire["reasoning_content"] = reasoning.into();
         }
+        // Chat tool messages carry only text, so tool-result images and files follow in a user message.
+        // Reference: CLIProxyAPI insertRelayedToolMediaMessages, commit d039fe22.
+        let mut relayed = Vec::new();
+        let mut outputs = 0;
         for part in &message.parts {
             if let Part::ToolResult { id, content: parts, .. } = part {
-                messages.push(json!({"role":"tool","tool_call_id":id,"content":content(parts)}));
+                let (text, media): (Vec<_>, Vec<_>) = content(parts)
+                    .into_iter()
+                    .map(|item| {
+                        if omit_images && item["type"] == "image_url" {
+                            json!({"type":"text","text":"[image omitted: unsupported by upstream]"})
+                        } else {
+                            item
+                        }
+                    })
+                    .partition(|item| item["type"] == "text");
+                let text = text.iter().filter_map(|item| item["text"].as_str()).collect::<Vec<_>>().join("\n");
+                let text =
+                    if text.trim().is_empty() && !media.is_empty() { relay_text(media.iter()).1.into() } else { text };
+                messages.push(json!({"role":"tool","tool_call_id":id,"content":text}));
+                outputs += 1;
+                if !media.is_empty() {
+                    relayed.push((id, media));
+                }
+            }
+        }
+        if !relayed.is_empty() {
+            let all = relayed.iter().flat_map(|(_, media)| media.iter());
+            let mut items = vec![json!({"type":"text","text":relay_text(all).0})];
+            let labels = relayed.len() > 1 || outputs > 1;
+            for (id, media) in relayed {
+                if labels && !id.is_empty() {
+                    items.push(json!({"type":"text","text":format!("Tool call {id}:")}));
+                }
+                items.extend(media);
+            }
+            // Only a user turn of non-blank text absorbs the relay; one with its own media keeps it separate.
+            let parts = wire["content"].as_array_mut().expect("content array");
+            let text_only = parts.iter().all(|item| item["type"] == "text")
+                && parts.iter().any(|item| item["text"].as_str().is_some_and(|text| !text.trim().is_empty()));
+            if message.role == Role::User && text_only {
+                items.append(parts);
+                *parts = items;
+            } else {
+                messages.push(json!({"role":"user","content":items}));
             }
         }
         if wire["content"].as_array().is_some_and(Vec::is_empty) {
@@ -541,6 +592,27 @@ pub fn build_request(req: &Request, model: &str) -> Value {
     out
 }
 
+/// The relay notice and the tool message's stand-in text for relayed tool media.
+/// Reference: CLIProxyAPI responsesToolResultRelayNoticeText and responsesToolResultRelayPlaceholder, commit d039fe22.
+fn relay_text<'a>(mut media: impl Iterator<Item = &'a Value> + Clone) -> (&'static str, &'static str) {
+    let image = media.clone().any(|item| item["type"] == "image_url");
+    let file = media.any(|item| item["type"] == "file");
+    match (image, file) {
+        (false, true) => (
+            "Documents returned by the preceding tool call(s):",
+            "[Tool returned document content; the documents follow in the next user message.]",
+        ),
+        (true, true) => (
+            "Media returned by the preceding tool call(s):",
+            "[Tool returned media content; the attachments follow in the next user message.]",
+        ),
+        _ => (
+            "Images returned by the preceding tool call(s):",
+            "[Tool returned image content; the images follow in the next user message.]",
+        ),
+    }
+}
+
 fn finish_of(value: &str) -> Finish {
     match value {
         "length" => Finish::Length,
@@ -564,11 +636,23 @@ fn read_usage(value: &Value) -> Usage {
 
 #[derive(Default)]
 pub struct Parser {
+    custom_patch: bool,
     terminal: Option<super::End>,
     failed: bool,
-    tools: std::collections::BTreeMap<usize, (String, String, String, bool)>,
+    tools: std::collections::BTreeMap<usize, ToolStream>,
     details: Vec<Value>,
     details_sent: bool,
+}
+
+#[derive(Default)]
+struct ToolStream {
+    id: String,
+    name: String,
+    arguments: String,
+    sent: usize,
+    started: bool,
+    ended: bool,
+    conflict: bool,
 }
 
 /// Reads typed content parts in order. Unknown part types are dropped.
@@ -605,7 +689,100 @@ fn reasoning_text(value: &Value) -> Option<&str> {
     }
 }
 
+// Reference: CLIProxyAPI recoverBareApplyPatch. Each file and each update hunk must be complete.
+fn bare_patch(input: &str) -> bool {
+    let mut lines = input.lines().peekable();
+    if lines.next() != Some("*** Begin Patch") {
+        return false;
+    }
+    let named = |line: &str, prefix: &str| line.strip_prefix(prefix).is_some_and(|s| !s.trim().is_empty());
+    lines.next_if(|line| named(line, "*** Environment ID: "));
+    let mut files = false;
+    while let Some(line) = lines.next() {
+        if line == "*** End Patch" {
+            return files && lines.next().is_none();
+        }
+        files = true;
+        if named(line, "*** Delete File: ") {
+            continue;
+        }
+        if named(line, "*** Add File: ") {
+            if lines.next_if(|l| l.starts_with('+')).is_none() {
+                return false;
+            }
+            while lines.next_if(|l| l.starts_with('+')).is_some() {}
+            continue;
+        }
+        if !named(line, "*** Update File: ") {
+            return false;
+        }
+        lines.next_if(|l| named(l, "*** Move to: "));
+        loop {
+            lines.next_if(|l| *l == "@@" || l.starts_with("@@ "));
+            if lines.next_if(|l| l.starts_with(['+', '-', ' '])).is_none() {
+                return false;
+            }
+            while lines.next_if(|l| l.starts_with(['+', '-', ' '])).is_some() {}
+            if !lines.peek().is_some_and(|l| *l == "@@" || l.starts_with("@@ ")) {
+                break;
+            }
+        }
+        lines.next_if_eq(&"*** End of File");
+    }
+    false
+}
+
 impl Parser {
+    pub(crate) fn for_request(request: &Request) -> Self {
+        Self {
+            custom_patch: request.custom_tools.contains_key("apply_patch")
+                && request.tools.iter().filter(|tool| tool.name == "apply_patch").count() == 1,
+            ..Self::default()
+        }
+    }
+
+    // Reference: CLIProxyAPI eaa49395. Only a complete response can establish that the patch has no trailing fragments.
+    fn finish_patches(&mut self, out: &mut Vec<Event>) {
+        if !self.custom_patch || self.failed {
+            return;
+        }
+        for tool in self.tools.values() {
+            if tool.name != "apply_patch" || tool.ended {
+                continue;
+            }
+            let args = tool.arguments.trim();
+            let reason = if self.terminal != Some(super::End::Completed) {
+                "incomplete response"
+            } else if !tool.started
+                || tool.conflict
+                || self.tools.values().filter(|other| other.id == tool.id).count() != 1
+            {
+                "conflicting call identity"
+            } else if bare_patch(args) {
+                continue;
+            } else {
+                "invalid patch"
+            };
+            tracing::warn!(reason, bytes = args.len(), "Rejected upstream apply_patch arguments");
+            self.failed = true;
+            out.push(Event::Error {
+                status: 502,
+                message: "Invalid apply_patch tool arguments received from upstream.".into(),
+            });
+            return;
+        }
+        for (&key, tool) in &mut self.tools {
+            if tool.name == "apply_patch" && !tool.ended {
+                out.push(Event::ToolArgs {
+                    key,
+                    delta: serde_json::json!({"input":tool.arguments.trim()}).to_string(),
+                });
+                out.push(Event::ToolEnd { key });
+                tool.ended = true;
+            }
+        }
+    }
+
     fn flush_details(&mut self, out: &mut Vec<Event>) {
         if !self.details_sent && !self.details.is_empty() {
             out.push(Event::ReasoningSig(Sig::Chat(self.details.clone())));
@@ -691,25 +868,35 @@ impl Parser {
         for tool in delta["tool_calls"].as_array().into_iter().flatten() {
             let key = tool["index"].as_u64().unwrap_or(0) as usize;
             let entry = self.tools.entry(key).or_default();
-            if let Some(id) = tool["id"].as_str() {
-                entry.0.push_str(id);
+            if entry.ended {
+                continue;
             }
-            if let Some(name) = tool["function"]["name"].as_str() {
-                entry.1.push_str(name);
+            if entry.started && self.custom_patch {
+                entry.conflict |= [(&tool["id"], &entry.id), (&tool["function"]["name"], &entry.name)]
+                    .iter()
+                    .any(|(value, prior)| value.as_str().is_some_and(|s| !s.is_empty() && s != prior.as_str()));
             }
-            if !entry.3 && !entry.0.is_empty() && !entry.1.is_empty() {
-                out.push(Event::ToolStart { key, id: entry.0.clone(), name: entry.1.clone() });
-                entry.3 = true;
+            if !entry.started {
+                entry.id.push_str(tool["id"].as_str().unwrap_or_default());
+                entry.name.push_str(tool["function"]["name"].as_str().unwrap_or_default());
+                if !entry.id.is_empty() && !entry.name.is_empty() {
+                    out.push(Event::ToolStart { key, id: entry.id.clone(), name: entry.name.clone() });
+                    entry.started = true;
+                }
             }
-            if let Some(args) = tool["function"]["arguments"].as_str() {
-                entry.2.push_str(args);
+            entry.arguments.push_str(tool["function"]["arguments"].as_str().unwrap_or_default());
+            if self.custom_patch && entry.name == "apply_patch" && !entry.arguments.trim_start().starts_with('{') {
+                continue;
             }
-            if entry.3 && !entry.2.is_empty() {
-                out.push(Event::ToolArgs { key, delta: std::mem::take(&mut entry.2) });
+            if entry.started && entry.sent < entry.arguments.len() {
+                out.push(Event::ToolArgs { key, delta: entry.arguments[entry.sent..].into() });
+                entry.sent = entry.arguments.len();
             }
         }
-        if let Some(reason) = choice["finish_reason"].as_str() {
-            if self.tools.values().any(|entry| !entry.3) {
+        if let Some(reason) = choice["finish_reason"].as_str().filter(|s| !s.is_empty())
+            && self.terminal != Some(super::End::Incomplete)
+        {
+            if self.tools.values().any(|entry| !entry.started) {
                 self.failed = true;
                 out.push(Event::Error { status: 502, message: "Incomplete Chat upstream tool call".into() });
             }
@@ -719,12 +906,25 @@ impl Parser {
                 super::End::Completed
             });
             self.flush_details(out);
-            for (key, (_, _, _, started)) in &self.tools {
-                if *started {
-                    out.push(Event::ToolEnd { key: *key });
+            out.push(Event::Finish(finish_of(reason)));
+        }
+        // Reference: CLIProxyAPI d65cad05. Some Chat streams finish before the last argument fragment.
+        if let Some(end) = self.terminal {
+            for (&key, tool) in &mut self.tools {
+                if self.custom_patch && tool.name == "apply_patch" && !tool.arguments.trim_start().starts_with('{') {
+                    continue;
+                }
+                if tool.started
+                    && !tool.ended
+                    && (end == super::End::Incomplete
+                        || tool.arguments.trim().is_empty()
+                        || serde_json::from_str::<serde::de::IgnoredAny>(&tool.arguments).is_ok())
+                {
+                    tool.ended = true;
+                    tool.arguments = String::new();
+                    out.push(Event::ToolEnd { key });
                 }
             }
-            out.push(Event::Finish(finish_of(reason)));
         }
     }
 }
@@ -732,7 +932,11 @@ impl Parser {
 impl super::StreamParser for Parser {
     fn feed(&mut self, event: &crate::sse::SseEvent, out: &mut Vec<Event>) {
         if event.data.trim() == "[DONE]" {
-            if self.terminal.is_none() || self.tools.values().any(|entry| !entry.3) {
+            self.finish_patches(out);
+            if self.failed {
+                return;
+            }
+            if self.terminal.is_none() || self.tools.values().any(|entry| !entry.ended) {
                 self.failed = true;
                 out.push(Event::Error { status: 502, message: "Incomplete Chat upstream response".into() });
             }
@@ -752,11 +956,21 @@ impl super::StreamParser for Parser {
     }
     fn end(&self, event: &crate::sse::SseEvent) -> Option<super::End> {
         if event.data.trim() == "[DONE]" {
-            Some(if self.failed || self.tools.values().any(|entry| !entry.3) {
-                super::End::Failed
-            } else {
-                self.terminal.unwrap_or(super::End::Failed)
-            })
+            Some(
+                if self.failed
+                    || self.tools.values().any(|entry| {
+                        !entry.ended
+                            && !(self.custom_patch
+                                && entry.name == "apply_patch"
+                                && !entry.conflict
+                                && bare_patch(entry.arguments.trim()))
+                    })
+                {
+                    super::End::Failed
+                } else {
+                    self.terminal.unwrap_or(super::End::Failed)
+                },
+            )
         } else {
             serde_json::from_str::<Value>(&event.data)
                 .ok()
@@ -786,12 +1000,16 @@ impl super::StreamParser for Parser {
         })
     }
     fn eof(&self) -> Option<super::End> {
-        if self.failed || self.tools.values().any(|entry| !entry.3) { None } else { self.terminal }
+        if self.failed || self.tools.values().any(|entry| !entry.ended) { None } else { self.terminal }
     }
 }
 
 pub fn full_to_events(value: &Value) -> Vec<Event> {
-    let mut parser = Parser::default();
+    full_for_request(value, &Request::default())
+}
+
+pub(crate) fn full_for_request(value: &Value, request: &Request) -> Vec<Event> {
+    let mut parser = Parser::for_request(request);
     let mut out = Vec::new();
     let needs_tool_indices = value
         .get("choices")
@@ -812,8 +1030,9 @@ pub fn full_to_events(value: &Value) -> Vec<Event> {
     } else {
         parser.value(value, &mut out);
     }
+    parser.finish_patches(&mut out);
     parser.flush_details(&mut out);
-    if !parser.failed && (parser.terminal.is_none() || parser.tools.values().any(|entry| !entry.3)) {
+    if !parser.failed && (parser.terminal.is_none() || parser.tools.values().any(|entry| !entry.ended)) {
         out.push(Event::Error { status: 502, message: "Incomplete Chat upstream response".into() });
     }
     out

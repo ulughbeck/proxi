@@ -6,6 +6,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
+use crate::auth::oauth::OAuthConfig;
 use crate::auth::{AccountRecord, Credentials, Store};
 use crate::{Error, Provider, Result};
 
@@ -69,9 +70,24 @@ impl Accounts {
         Ok(self.store.list()?.into_iter().map(AccountSummary::from).collect())
     }
 
+    /// The browser sign-in for an account of this name, or `None` when the provider has none. A saved name renews its
+    /// account, so one that cannot be renewed fails here, before the user signs in.
+    pub fn sign_in(&self, provider: &dyn Provider, name: Option<&str>) -> Result<Option<OAuthConfig>> {
+        match name.filter(|name| self.store.contains(name)) {
+            Some(name) => Ok(provider.oauth_again(&self.store.renewable(provider.id(), name)?.credentials)),
+            None => Ok(provider.oauth()),
+        }
+    }
+
+    /// Saves a new login. One signed in to again under its own name replaces the saved credentials.
     pub fn save(&self, provider: &dyn Provider, credentials: Credentials, name: Option<&str>) -> Result<AccountChange> {
-        self.store.refuse_held(provider.id(), &credentials, None)?;
-        let account = self.store.insert(provider.id(), credentials, name)?.into();
+        let saved = name.filter(|name| credentials.refresh_token.is_some() && self.store.contains(name));
+        let account = if let Some(name) = saved {
+            self.store.renew(provider.id(), name, credentials)?.into()
+        } else {
+            self.store.refuse_held(provider.id(), &credentials, None)?;
+            self.store.insert(provider.id(), credentials, name)?.into()
+        };
         Ok(AccountChange { account, config: self.sync() })
     }
 

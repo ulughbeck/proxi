@@ -38,6 +38,15 @@ async fn provider_tls_profiles_emit_distinct_client_hellos() {
     let expected =
         [4865, 4866, 4867, 49195, 49199, 49196, 49200, 52393, 52392, 49161, 49171, 49162, 49172, 156, 157, 47, 53];
     assert_eq!(ciphers(&node), expected);
+    // signature_algorithms, extension length, vector length and all fourteen schemes in wire order.
+    let signatures = [
+        13u16, 30, 28, 0x0905, 0x0906, 0x0904, 0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601, 0x0807,
+        0x0603, 0x0201,
+    ]
+    .into_iter()
+    .flat_map(u16::to_be_bytes)
+    .collect::<Vec<_>>();
+    assert!(node.windows(signatures.len()).any(|window| window == signatures));
     assert!(node.windows(b"http/1.1".len()).any(|window| window == b"http/1.1"));
     assert!(!node.windows(3).any(|window| window == b"\x02h2"));
     assert!(ciphers(&chrome).iter().any(|cipher| cipher & 0x0f0f == 0x0a0a));

@@ -32,6 +32,7 @@ interface Listed {
 	id: string;
 	display_name?: string;
 	owned_by?: string;
+	input_modalities?: string[] | null;
 	context_length?: number | null;
 	max_completion_tokens?: number | null;
 	thinking?: boolean | { levels?: string[]; zero_allowed?: boolean; max?: number } | null;
@@ -84,7 +85,17 @@ function entry(listed: Listed, url: string): Model<any> {
 	const baseUrl = claude ? url : `${url}/v1`;
 	const vendor = claude ? "anthropic" : isGoogle(listed) ? "google" : "openai";
 	const base = known.get(`${vendor}/${listed.id}`);
+	// Pi accepts text and images, even when the upstream also lists audio.
+	const input = listed.input_modalities?.filter((kind) => kind === "text" || kind === "image");
+	const thinking = typeof listed.thinking === "object" ? listed.thinking : undefined;
+	const levels = thinking?.levels ?? [];
+	const thinkingLevelMap = { ...base?.thinkingLevelMap };
+	if (levels.length > 0 && (!base || vendor === "google")) {
+		for (const level of LEVELS) thinkingLevelMap[level] = levels.includes(level) ? level : null;
+	}
+	if (thinking?.zero_allowed === false) thinkingLevelMap.off = null;
 	const common = {
+		input: input?.length ? input : base?.input ?? ["text", "image"],
 		id: listed.id,
 		name: listed.display_name || base?.name || listed.id,
 		api,
@@ -100,24 +111,15 @@ function entry(listed: Listed, url: string): Model<any> {
 		return {
 			...common,
 			reasoning: base.reasoning,
-			input: base.input,
 			compat,
-			thinkingLevelMap: base.thinkingLevelMap,
+			thinkingLevelMap: vendor === "google" && levels.length ? thinkingLevelMap : base.thinkingLevelMap,
 			promptCache: base.promptCache,
 			inputLimits: base.inputLimits,
 		} as Model<any>;
 	}
-	const thinking = typeof listed.thinking === "object" ? listed.thinking : undefined;
-	const levels = thinking?.levels ?? [];
-	const thinkingLevelMap: Record<string, string | null> = {};
-	if (levels.length > 0) {
-		for (const level of LEVELS) thinkingLevelMap[level] = levels.includes(level) ? level : null;
-	}
-	if (thinking?.zero_allowed === false) thinkingLevelMap.off = null;
 	return {
 		...common,
 		reasoning: listed.thinking === true || levels.length > 0 || Boolean(thinking?.max),
-		input: ["text", "image"],
 		...(Object.keys(thinkingLevelMap).length > 0 ? { thinkingLevelMap } : {}),
 	} as Model<any>;
 }

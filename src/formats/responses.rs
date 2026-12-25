@@ -117,41 +117,6 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
 
     for t in v["tools"].as_array().into_iter().flatten() {
         match t["type"].as_str() {
-            // An omitted `strict` defaults to true here, but only a client that asked for it has a schema to match.
-            Some("function") => req.tools.push(Tool {
-                name: t["name"].as_str().unwrap_or_default().to_string(),
-                description: t["description"].as_str().unwrap_or_default().to_string(),
-                parameters: params_or_empty(&t["parameters"]),
-                strict: t["strict"] == true,
-            }),
-            Some("custom") => {
-                let name = t["name"].as_str().unwrap_or_default().to_string();
-                req.custom_tools.push(name.clone());
-                // Codex tells the model not to wrap its patch in JSON, which only holds for a freeform tool; here the
-                // tool takes a JSON object. Reference: CLIProxyAPI applypatch.Description.
-                let original = t["description"].as_str().unwrap_or_default();
-                let original = original.replace("This is a FREEFORM tool, so do not wrap the patch in JSON.", "");
-                let mut description = original.trim().to_string();
-                if !description.is_empty() {
-                    description.push_str("\n\n");
-                }
-                description
-                    .push_str("Call this tool with a JSON object whose `input` field holds the complete raw input.");
-                if let Some(def) = t["format"]["definition"].as_str() {
-                    description.push_str("\n\nThe `input` argument must follow this grammar:\n");
-                    description.push_str(def);
-                }
-                req.tools.push(Tool {
-                    name,
-                    description,
-                    parameters: json!({
-                        "type": "object",
-                        "properties": { "input": { "type": "string", "description": "Raw tool input" } },
-                        "required": ["input"]
-                    }),
-                    strict: false,
-                });
-            }
             Some(kind) if web_search_tool(kind) => {
                 req.web_search = Some(SearchTool {
                     allowed_domains: t["filters"].get("allowed_domains").filter(|v| !v.is_null()).cloned(),
@@ -159,7 +124,11 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
                     ..Default::default()
                 })
             }
-            _ => {}
+            Some("custom") => {
+                req.custom_tools.insert(t["name"].as_str().unwrap_or_default().to_string(), t.clone());
+                req.tools.extend(tool(t));
+            }
+            _ => req.tools.extend(tool(t)),
         }
     }
     req.tool_choice = openai::parse_tool_choice(&v["tool_choice"], |o| {
@@ -178,6 +147,60 @@ pub fn parse_request(v: &Value) -> Result<Request, String> {
     }
     req.messages = openai::merge_turns(req.messages);
     Ok(req)
+}
+
+/// A function or freeform tool as the other formats declare it.
+fn tool(t: &Value) -> Option<Tool> {
+    match t["type"].as_str() {
+        // An omitted `strict` defaults to true here, but only a client that asked for it has a schema to match.
+        Some("function") => Some(Tool {
+            name: t["name"].as_str().unwrap_or_default().to_string(),
+            description: t["description"].as_str().unwrap_or_default().to_string(),
+            parameters: params_or_empty(&t["parameters"]),
+            strict: t["strict"] == true,
+        }),
+        Some("custom") => {
+            // Codex tells the model not to wrap its patch in JSON, which only holds for a freeform tool; here the
+            // tool takes a JSON object. Reference: CLIProxyAPI applypatch.Description.
+            let original = t["description"].as_str().unwrap_or_default();
+            let original = original.replace("This is a FREEFORM tool, so do not wrap the patch in JSON.", "");
+            let mut description = original.trim().to_string();
+            if !description.is_empty() {
+                description.push_str("\n\n");
+            }
+            description.push_str("Call this tool with a JSON object whose `input` field holds the complete raw input.");
+            if let Some(format) = custom_format(t)
+                && let Some(definition) = format["definition"].as_str()
+            {
+                let syntax = format["syntax"].as_str().map(|syntax| format!("{syntax} ")).unwrap_or_default();
+                description
+                    .push_str(&format!("\n\nThe `input` argument must follow this {syntax}grammar:\n{definition}"));
+            }
+            Some(Tool {
+                name: t["name"].as_str().unwrap_or_default().to_string(),
+                description,
+                parameters: json!({
+                    "type": "object",
+                    "properties": { "input": { "type": "string", "description": "Raw tool input" } },
+                    "required": ["input"]
+                }),
+                strict: false,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// A freeform tool's input format. Chat nests a grammar under `grammar`; the Responses shape is flat. Reference:
+/// CLIProxyAPI 2443e883 and 1d54b2d5, `ResponsesCustomToolDescription`.
+fn custom_format(tool: &Value) -> Option<Value> {
+    let format = tool.get("format").filter(|format| format.is_object())?;
+    if format["type"] == "grammar" && format["grammar"].is_object() {
+        let mut flat = format["grammar"].clone();
+        flat["type"] = "grammar".into();
+        return Some(flat);
+    }
+    Some(format.clone())
 }
 
 /// The call a tool item answers or makes: `call_id`, `tool_call_id`, `callId`, then `id` unless it names an output
@@ -482,8 +505,16 @@ fn parse_items(items: &[Value], req: &mut Request) {
                 }
                 req.messages.push(Message { role: Role::Assistant, parts: vec![Part::Text(text)] })
             }
+            // Tools added mid-conversation that the translation kept in place (see `translate::normalize_responses`).
+            "additional_tools" => {
+                let tools: Vec<Part> =
+                    it["tools"].as_array().into_iter().flatten().filter_map(tool).map(Part::ToolAddition).collect();
+                if !tools.is_empty() {
+                    req.messages.push(Message { role: Role::System, parts: tools });
+                }
+            }
             // Codex-only bookkeeping that has no meaning to another model.
-            "additional_tools" | "tool_search_call" | "tool_search_output" => {}
+            "tool_search_call" | "tool_search_output" => {}
             kind => tracing::warn!("dropping a Responses `{kind}` input item, which the target has no counterpart for"),
         }
     }
@@ -498,6 +529,7 @@ fn content_parts(v: &Value) -> Vec<Part> {
             }
             Some("refusal") => c["refusal"].as_str().map(|t| Part::Text(t.to_string())),
             Some("input_file") => crate::document::Document::from_openai(c).map(Part::Document),
+            Some("input_audio") => openai::audio(c),
             Some("input_image") => c["image_url"].as_str().map(|u| Part::Image(Image::from_url(u))),
             _ => None,
         }),
@@ -533,8 +565,16 @@ pub fn build_request(req: &Request, model: &str) -> Value {
         .tools
         .iter()
         .map(|t| {
-            if req.custom_tools.contains(&t.name) {
-                json!({ "type": "custom", "name": t.name, "description": t.description })
+            if let Some(declared) = req.custom_tools.get(&t.name) {
+                // OpenAI runs a freeform tool itself, so it gets the client's own words, not the JSON wrapper's.
+                let mut tool = json!({ "type": "custom", "name": t.name });
+                if let Some(description) = declared["description"].as_str() {
+                    tool["description"] = description.into();
+                }
+                if let Some(format) = custom_format(declared) {
+                    tool["format"] = format;
+                }
+                tool
             } else {
                 json!({ "type": "function", "name": t.name, "description": t.description, "parameters": t.parameters, "strict": t.strict })
             }
@@ -635,7 +675,7 @@ fn input_items(req: &Request, phases: bool) -> Vec<Value> {
             }
         }
     }
-    let custom: HashSet<&str> = req.custom_tools.iter().map(String::as_str).collect();
+    let custom: HashSet<&str> = req.custom_tools.keys().map(String::as_str).collect();
     let mut custom_calls: HashSet<String> = HashSet::new();
     let mut pending = None::<usize>;
     for m in &req.messages {
@@ -669,6 +709,9 @@ fn input_items(req: &Request, phases: bool) -> Vec<Value> {
                     content.push(json!({ "type": ty, "text": search.text() }));
                 }
                 Part::Document(document) => content.push(document.openai()),
+                Part::Audio { data, format } if m.role == Role::User => {
+                    content.push(openai::audio_part(data, format));
+                }
                 Part::Image(i) if m.role == Role::User => {
                     content.push(json!({ "type": "input_image", "image_url": i.to_url() }));
                 }
@@ -889,7 +932,7 @@ fn usage_of(u: &Value) -> Option<Usage> {
 /// anywhere is a 400, so it neither fails over nor cools the account. Reference: CLIProxyAPI
 /// codexTerminalFailureStatus and requestFaultCodes.
 fn status_of_error(error: &Value) -> u16 {
-    [&error["code"], &error["type"]]
+    [&error["code"], &error["type"], &error["error_type"]]
         .into_iter()
         .filter_map(Value::as_str)
         .map(status_of_code)
@@ -929,6 +972,7 @@ fn status_of_code(code: &str) -> u16 {
     match code {
         "rate_limit_exceeded"
         | "rate_limit_error"
+        | "model_cooldown"
         | "usage_limit_reached"
         | "insufficient_quota"
         | "credit_balance_exhausted"
@@ -1238,7 +1282,7 @@ impl StreamParser for Parser {
                 out.push(Event::Finish(finish_of(r)));
             }
             "response.failed" => {
-                let e = &v["response"]["error"];
+                let e = if v["response"]["error"].is_object() { &v["response"]["error"] } else { error_object(v) };
                 out.push(Event::Error {
                     status: status_of_error(e),
                     message: e["message"].as_str().unwrap_or("response failed").to_string(),
@@ -1377,7 +1421,7 @@ impl Renderer {
             next: 0,
             usage: Usage::default(),
             finish: None,
-            custom: req.custom_tools.iter().cloned().collect(),
+            custom: req.custom_tools.keys().cloned().collect(),
             echo: request_echo(req),
             done: false,
         }
@@ -1599,7 +1643,7 @@ fn tool_choice(req: &Request) -> Value {
         ToolChoice::Auto => json!("auto"),
         ToolChoice::None => json!("none"),
         ToolChoice::Required => json!("required"),
-        ToolChoice::Tool(n) if req.custom_tools.contains(n) => json!({ "type": "custom", "name": n }),
+        ToolChoice::Tool(n) if req.custom_tools.contains_key(n) => json!({ "type": "custom", "name": n }),
         // A Claude client forces its web search by the tool's name, which is no function here.
         ToolChoice::Tool(n) if req.web_search.is_some() && !req.tools.iter().any(|tool| tool.name == *n) => {
             json!({ "type": "web_search" })
@@ -1732,8 +1776,13 @@ impl StreamRenderer for Renderer {
                 self.close_all("incomplete", out);
                 self.done = true;
                 let mut r = self.response("failed");
-                let code =
-                    if super::context_overflow(message) { "context_length_exceeded" } else { error_code(*status) };
+                let code = if super::context_overflow(message) {
+                    "context_length_exceeded"
+                } else if *status == 403 && message == "error code: 1010" {
+                    "unauthorized_client"
+                } else {
+                    error_code(*status)
+                };
                 r["error"] = json!({ "code": code, "message": message });
                 self.emit("response.failed", json!({ "response": r }), out);
             }

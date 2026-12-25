@@ -124,19 +124,20 @@ impl Provider for OpenAiSiwc {
     fn upstream_operation(&self, operation: Operation) -> Operation {
         if operation == Operation::Compact { Operation::Generate } else { operation }
     }
-    fn input(&self, source: Format, operation: Operation, mut body: Value) -> Result<Value> {
+    fn input(&self, source: Format, operation: Operation, body: &Value) -> Result<Option<Value>> {
         if source != Format::Responses {
-            return Ok(body);
+            return Ok(None);
         }
+        let mut body = body.clone();
         if operation == Operation::Compact {
-            return crate::compaction::summary(body);
+            return crate::compaction::summary(body).map(Some);
         }
         // A summary this provider made earlier comes back as a capsule the upstream cannot read.
         crate::compaction::expand(&mut body)?;
         // Plan usage refuses Codex subagent tasks with subscription_sharing_unsupported_capability, which fails the
         // parent turn too. Reference: CLIProxyAPI issue #6833.
         crate::formats::agent_messages(&mut body);
-        Ok(body)
+        Ok(Some(body))
     }
     fn output(&self, operation: Operation, value: Value, model: &str, _body: &Value) -> Result<Value> {
         if operation == Operation::Compact { crate::compaction::finish(value, model) } else { Ok(value) }
@@ -303,6 +304,17 @@ impl Provider for OpenAiSiwc {
                 ("nonce".into(), uuid::Uuid::new_v4().simple().to_string()),
             ],
         })
+    }
+
+    /// An account that signs in again keeps the client its first sign-in was issued, rather than registering proxi
+    /// once more. Reference: CLIProxyAPI 518b5cfe, GenerateSIWCReauthURL.
+    fn oauth_again(&self, saved: &Credentials) -> Option<OAuthConfig> {
+        let mut config = self.oauth()?;
+        if let Some(client_id) = &saved.client_id {
+            config.client_id = client_id.clone();
+            config.extra_authorize.retain(|(name, _)| name != "agent_name_hint");
+        }
+        Some(config)
     }
 
     /// Access tokens last an hour. Refresh tokens rotate, so an idle account is not refreshed in the background.

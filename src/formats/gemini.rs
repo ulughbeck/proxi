@@ -292,7 +292,12 @@ fn contents(messages: &[Message]) -> Vec<Value> {
                     }
                     parts.push(json!({"functionResponse":result}));
                 }
-                Part::CacheBreakpoint | Part::Reasoning { .. } | Part::RedactedReasoning(_) | Part::Image(_) => {}
+                Part::CacheBreakpoint
+                | Part::Reasoning { .. }
+                | Part::RedactedReasoning(_)
+                | Part::Image(_)
+                | Part::Audio { .. }
+                | Part::ToolAddition(_) => {}
                 Part::Text(_) | Part::Refusal(_) => {}
             }
         }

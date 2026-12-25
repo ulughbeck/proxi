@@ -1,6 +1,6 @@
 use proxi::accounts::Accounts;
-use proxi::auth::{Credentials, Store};
-use proxi::providers::OpenAiApi;
+use proxi::auth::{Credentials, Secret, Store};
+use proxi::providers::{OpenAiApi, OpenAiOAuth};
 use serde_json::Value;
 
 #[test]
@@ -61,4 +61,37 @@ fn settings_parse_errors_do_not_expose_client_keys_in_ui_results() {
     assert!(!result.contains("private-client-key"));
     assert_eq!(std::fs::read_to_string(path).unwrap(), text);
     assert_eq!(accounts.list().unwrap().len(), 1);
+}
+
+#[test]
+fn signing_in_under_a_saved_name_renews_that_account_and_no_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("auth"));
+    let accounts = Accounts::new(store.clone(), dir.path().join("config.toml"));
+    let provider = OpenAiOAuth::default();
+    let login = |token: &str, account: &str, device: &str| Credentials {
+        access_token: Secret::new(token),
+        refresh_token: Some(Secret::new(format!("refresh-{token}"))),
+        account_id: Some(account.into()),
+        device_id: Some(device.into()),
+        ..Credentials::default()
+    };
+    accounts.save(&provider, login("first", "a", "device"), Some("work")).unwrap();
+    assert!(accounts.sign_in(&provider, Some("work")).unwrap().is_some());
+    accounts.save(&provider, login("second", "a", "new-device"), Some("work")).unwrap();
+    let saved = store.read("work").unwrap().credentials;
+    assert_eq!(saved.access_token.expose(), "second");
+    assert_eq!(saved.device_id.as_deref(), Some("device"));
+
+    let error = accounts.save(&provider, login("third", "b", "device"), Some("work")).unwrap_err().to_string();
+    assert!(error.contains("not the account saved as work"), "{error}");
+    assert_eq!(store.read("work").unwrap().credentials.access_token.expose(), "second");
+
+    // A saved API key is never replaced, by a sign-in or by another key.
+    let key = |key: &str| Credentials::api_key(key).unwrap();
+    accounts.save(&OpenAiApi::default(), key("sk-one"), Some("key")).unwrap();
+    assert!(accounts.sign_in(&provider, Some("key")).is_err());
+    assert!(accounts.save(&provider, login("fourth", "c", "device"), Some("key")).is_err());
+    assert!(accounts.save(&OpenAiApi::default(), key("sk-two"), Some("key")).is_err());
+    assert_eq!(store.read("key").unwrap().credentials.access_token.expose(), "sk-one");
 }

@@ -2,7 +2,7 @@
 name = "proxi"
 version = "0.0.1"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.98"
 description = "A local proxy for all your AI providers"
 license = "MIT"
 
@@ -12,11 +12,12 @@ axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 clap = { version = "4", features = ["derive"] }
+flate2 = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std", "alloc", "sink"] }
 rand = "0.9"
 regex = "1"
-wreq = { version = "=0.15.3", default-features = false, features = ["webpki-roots", "stream", "json", "websocket", "gzip", "brotli", "zstd", "deflate", "socks"] }
-boring2 = "4.15.11"
+wreq = { git = "https://github.com/0x676e67/wreq", rev = "74fc1469b5c54b3fb93037e48f136b569d0fe418", default-features = false, features = ["webpki-roots", "stream", "json", "ws", "form", "query", "tokio-rt", "gzip", "brotli", "zstd", "deflate", "socks"] }
+btls = "0.5.6"
 tiktoken-rs = "0.12"
 tower-http = { version = "0.6", features = ["decompression-full"] }
 serde = { version = "1", features = ["derive"] }
@@ -36,9 +37,9 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 twox-hash = { version = "2", default-features = false, features = ["xxhash64"] }
 toml_edit = { version = "0.25.17", features = ["serde"] }
 if-addrs = "0.15"
+http-body-util = "0.1"
 
 [dev-dependencies]
-http-body-util = "0.1"
 tokio = { version = "1", features = ["test-util", "io-util"] }
 tower = { version = "0.5", features = ["util"] }
 
@@ -52,3 +53,9 @@ unsafe_code = "forbid"
 [lints.clippy]
 dbg_macro = "deny"
 todo = "deny"
+
+# The released 0.5.6 predates BoringSSL's ML-DSA TLS signature schemes.
+[patch.crates-io]
+btls-sys = { git = "https://github.com/0x676e67/btls", rev = "f384cdda1d5234816c02035a7b8ebd2de26617f2" }
+btls = { git = "https://github.com/0x676e67/btls", rev = "f384cdda1d5234816c02035a7b8ebd2de26617f2" }
+tokio-btls = { git = "https://github.com/0x676e67/btls", rev = "f384cdda1d5234816c02035a7b8ebd2de26617f2" }

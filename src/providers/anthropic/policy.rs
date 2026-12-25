@@ -99,6 +99,42 @@ pub fn translated(body: &mut Value, model: &str) {
     }
 }
 
+/// Tools a translated request declares mid-conversation join `tools` where the model or account cannot take them in
+/// place: a later definition replaces the earlier one, and a new tool goes ahead of the deferred ones, which tool
+/// search only ever appends to. System turns left empty go. Reference: CLIProxyAPI 4f105a70, whose translator falls
+/// back to `tools[]` unless pinResponsesInlineAdditionalTools opts in.
+pub fn tool_additions_in_tools(body: &mut Value) {
+    let mut added = Vec::new();
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else { return };
+    for message in messages.iter_mut().filter(|message| message["role"] == "system") {
+        if let Some(content) = message["content"].as_array_mut() {
+            added.extend(content.extract_if(.., |block| {
+                block["type"] == "tool_addition" && block["tool"]["type"] == "tool_definition"
+            }));
+        }
+    }
+    if added.is_empty() {
+        return;
+    }
+    messages
+        .retain(|message| message["role"] != "system" || message["content"].as_array().is_none_or(|c| !c.is_empty()));
+    let tools = body.get_mut("tools").and_then(Value::as_array_mut).map(std::mem::take).unwrap_or_default();
+    let (mut tools, deferred): (Vec<_>, Vec<_>) = tools.into_iter().partition(|tool| tool["defer_loading"] != true);
+    let breakpoint = tools.last_mut().and_then(|tool| tool.as_object_mut()?.shift_remove("cache_control"));
+    for mut block in added {
+        let tool = block["tool"]["definition"].take();
+        match tools.iter_mut().find(|existing| existing["name"] == tool["name"]) {
+            Some(existing) => *existing = tool,
+            None => tools.push(tool),
+        }
+    }
+    if let Some(breakpoint) = breakpoint {
+        tools.last_mut().expect("tools")["cache_control"] = breakpoint;
+    }
+    tools.extend(deferred);
+    body["tools"] = tools.into();
+}
+
 /// Forced tool use (`tool_choice` `any` or `tool`) that Anthropic would refuse, from any client: the newest models
 /// refuse it outright, so the model chooses instead, keeping any limit on parallel calls; the others refuse it with
 /// thinking on, so thinking is turned off. Reference: CLIProxyAPI NormalizeClaudeToolChoice and

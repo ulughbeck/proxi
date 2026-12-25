@@ -2,7 +2,7 @@
 
 use crate::{Error, Result};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use boring2::symm::{Cipher, decrypt_aead, encrypt_aead};
+use btls::symm::{Cipher, decrypt_aead, encrypt_aead};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -94,7 +94,29 @@ fn expand_capsules(body: &mut Value, keep_foreign: bool) -> Result<()> {
 pub fn summary(mut body: Value) -> Result<Value> {
     expand(&mut body)?;
     let mut input = crate::history::input(&body)?;
-    input.retain(|item| item["type"] != "compaction_trigger" && item["type"] != "configuration_update");
+    // Reference: CLIProxyAPI 56eaf797. A summary has no running clock or turn budget.
+    input.retain(|item| {
+        !matches!(
+            item["type"].as_str(),
+            Some(
+                "compaction_trigger"
+                    | "configuration_update"
+                    | "clock_call"
+                    | "clock_call_output"
+                    | "reasoning_deadline"
+            )
+        )
+    });
+    if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
+        tools.retain(|tool| tool["type"] != "clock");
+    }
+    if let Some(reasoning) = body.get_mut("reasoning").and_then(Value::as_object_mut)
+        && let Some(settings) = reasoning.get_mut("experimental").and_then(Value::as_object_mut)
+        && settings.remove("persistent").is_some()
+        && settings.is_empty()
+    {
+        reasoning.remove("experimental");
+    }
     input.push(json!({"type":"message","role":"user","content":[{"type":"input_text","text":PROMPT}]}));
     body["input"] = input.into();
     // A client's `text.format` schema would shape the summary as that JSON instead of prose.

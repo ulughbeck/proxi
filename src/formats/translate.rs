@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{Frame, StreamRenderer};
-use crate::ir::{Event, Format, Request, ToolIdentity, Upstream};
+use crate::ir::{Event, Format, Part, Request, ToolIdentity, Upstream};
 use crate::thinking::Thinking;
 use crate::{Error, Result};
 
@@ -34,13 +34,24 @@ pub fn translate(
     }
     let mut normalized = Cow::Borrowed(body);
     let identities =
-        if source == Format::Responses { normalize_responses(normalized.to_mut())? } else { BTreeMap::new() };
+        if source == Format::Responses { normalize_responses(normalized.to_mut(), target)? } else { BTreeMap::new() };
     validate(source, target, &normalized)?;
     let mut request = super::parse_request(source, &normalized).map_err(Error::InvalidRequest)?;
     if target == Upstream::Gemini {
         super::gemini::validate_request(&request)?;
     }
     request.responses_tools.identities = identities;
+    // A tool excluded by allowed_tools must not reappear in a later system message.
+    if target == Upstream::Claude && source == Format::Responses && body["tool_choice"]["type"] == "allowed_tools" {
+        let offered: std::collections::BTreeSet<_> = request.tools.iter().map(|tool| tool.name.as_str()).collect();
+        request.messages.retain_mut(|message| {
+            let before = message.parts.len();
+            message
+                .parts
+                .retain(|part| !matches!(part, Part::ToolAddition(tool) if !offered.contains(tool.name.as_str())));
+            before == 0 || !message.parts.is_empty()
+        });
+    }
     shorten_tool_names(&mut request);
     crate::ir::pair_tool_calls(&mut request.messages, target == Upstream::Responses);
     // Anthropic's structured output needs a closed schema, so JSON mode becomes an instruction. Reference: CLIProxyAPI
@@ -229,6 +240,16 @@ fn validate(format: Format, target: Upstream, body: &Value) -> Result<()> {
         }
         for content_field in ["content", "output"] {
             for part in item[content_field].as_array().into_iter().flatten() {
+                if matches!((format, target), (Format::Chat, Upstream::Responses) | (Format::Responses, Upstream::Chat))
+                    && item["role"] == "user"
+                    && content_field == "content"
+                    && part["type"] == "input_audio"
+                {
+                    if super::openai::audio_field(part, "data").is_none() {
+                        return Err(unsupported("malformed input_audio"));
+                    }
+                    continue;
+                }
                 validate_part(format, part)?;
             }
         }
@@ -282,7 +303,13 @@ fn validate_part(format: Format, part: &Value) -> Result<()> {
 }
 
 /// Responses Lite moves tools into input[].additional_tools. Namespace names must survive the return trip.
-fn normalize_responses(body: &mut Value) -> Result<BTreeMap<String, ToolIdentity>> {
+///
+/// Every declared tool joins `tools`. For a Claude target, an `additional_tools` item after the conversation has
+/// started also stays in place with the tools it adds, so Claude can declare them where they appeared and leave the
+/// cached tool list and history alone (see `claude::build_request`). A tool the leading declarations already own, or
+/// one declared again unchanged, is not added again; a changed definition is. Reference: CLIProxyAPI 4f105a70,
+/// buildResponsesInlineToolAdditions.
+fn normalize_responses(body: &mut Value, target: Upstream) -> Result<BTreeMap<String, ToolIdentity>> {
     let mut declared = body["tools"].as_array().cloned().unwrap_or_default();
     let mut discovered = Vec::new();
     for item in body["input"].as_array().into_iter().flatten() {
@@ -310,6 +337,7 @@ fn normalize_responses(body: &mut Value) -> Result<BTreeMap<String, ToolIdentity
         flatten(tool, None, &mut more, &mut identities)?;
     }
     more.retain(|name, _| !flat.contains_key(name));
+    let in_place = if target == Upstream::Claude { tool_additions(body, &identities, search)? } else { vec![] };
     body["tools"] = flat.into_values().chain(more.into_values()).chain(hosted).collect::<Vec<_>>().into();
     // A forced choice names the tool the way its declaration did, so it gets the same wire name.
     if let Some(name) = body["tool_choice"]["name"].as_str() {
@@ -326,7 +354,19 @@ fn normalize_responses(body: &mut Value) -> Result<BTreeMap<String, ToolIdentity
         }
     }
     if let Some(items) = body["input"].as_array_mut() {
-        items.retain(|item| item["type"] != "additional_tools");
+        let mut in_place = in_place.into_iter();
+        items.retain_mut(|item| {
+            if item["type"] != "additional_tools" {
+                return true;
+            }
+            match in_place.next().flatten() {
+                Some(tools) => {
+                    item["tools"] = tools.into();
+                    true
+                }
+                None => false,
+            }
+        });
         for item in items {
             if item["type"] == "tool_search_call" {
                 if item["execution"] != "client" {
@@ -360,6 +400,61 @@ fn normalize_responses(body: &mut Value) -> Result<BTreeMap<String, ToolIdentity
         }
     }
     Ok(identities)
+}
+
+/// For each `additional_tools` item in order, the flattened tools it adds in place, or `None` when it adds none.
+fn tool_additions(
+    body: &Value,
+    identities: &BTreeMap<String, ToolIdentity>,
+    search: bool,
+) -> Result<Vec<Option<Vec<Value>>>> {
+    let items = body["input"].as_array().map_or(&[][..], Vec::as_slice);
+    // Leading instructions and declarations come before the conversation, and belong to the cached prefix.
+    let started = items
+        .iter()
+        .position(|item| {
+            item["type"] != "additional_tools" && !matches!(item["role"].as_str(), Some("system" | "developer"))
+        })
+        .unwrap_or(items.len());
+    let leading = items[..started]
+        .iter()
+        .filter(|item| item["type"] == "additional_tools")
+        .flat_map(|item| item["tools"].as_array().into_iter().flatten());
+    let owned: std::collections::BTreeSet<String> = body["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(leading)
+        .flat_map(|tool| tool_wire_names(tool, None, identities))
+        .collect();
+    let mut latest: BTreeMap<String, Value> = BTreeMap::new();
+    let mut additions = Vec::new();
+    for (index, item) in items.iter().enumerate().filter(|(_, item)| item["type"] == "additional_tools") {
+        if index < started {
+            additions.push(None);
+            continue;
+        }
+        // Tool search, hosted tools, and deferred tools keep their places in `tools`.
+        let mut flat = BTreeMap::new();
+        let mut scratch = identities.clone();
+        for tool in item["tools"].as_array().into_iter().flatten() {
+            let hosted =
+                tool["type"].as_str().is_some_and(|kind| super::responses::web_search_tool(kind) || openai_only(kind));
+            if !hosted && tool["type"] != "tool_search" && !(search && tool["defer_loading"] == true) {
+                flatten(tool.clone(), None, &mut flat, &mut scratch)?;
+            }
+        }
+        let mut tools = Vec::new();
+        for (wire, tool) in flat {
+            if owned.contains(&wire) || (search && tool["defer_loading"] == true) || latest.get(&wire) == Some(&tool) {
+                continue;
+            }
+            latest.insert(wire, tool.clone());
+            tools.push(tool);
+        }
+        additions.push((!tools.is_empty()).then_some(tools));
+    }
+    Ok(additions)
 }
 
 fn flatten(
@@ -475,7 +570,7 @@ fn shorten_tool_names(request: &mut Request) {
         }
     }
     for part in request.messages.iter_mut().flat_map(|message| &mut message.parts) {
-        if let crate::ir::Part::ToolCall { name, .. } = part
+        if let Part::ToolCall { name, .. } | Part::ToolAddition(crate::ir::Tool { name, .. }) = part
             && let Some(short) = names.get(name)
         {
             *name = short.clone();

@@ -211,7 +211,12 @@ pub(super) async fn start_login(
         crate::auth::validate_name(name)
             .map_err(|_| bad("Account names must use 1–128 letters, numbers, hyphens, or underscores"))?;
     }
-    config_path(&gateway)?;
+    let accounts = Accounts::new(gateway.store().clone(), config_path(&gateway)?);
+    let (target, name) = (provider.clone(), input.name.clone());
+    let oauth = tokio::task::spawn_blocking(move || accounts.sign_in(target.as_ref(), name.as_deref()))
+        .await
+        .map_err(|_| unavailable())?
+        .map_err(|error| bad(&error.to_string()))?;
     let session = Arc::new(Session {
         id: id.clone(),
         provider: input.provider.clone(),
@@ -230,7 +235,7 @@ pub(super) async fn start_login(
     });
     let (url, user_code) = match method {
         "manual" => {
-            let oauth = provider.oauth().ok_or_else(|| bad("This provider has no browser sign-in"))?;
+            let oauth = oauth.ok_or_else(|| bad("This provider has no browser sign-in"))?;
             let login = Login::new(&oauth).map_err(|_| bad("Could not start sign-in"))?;
             let url = login.url.clone();
             insert_session(&gateway, session.clone())?;
@@ -238,7 +243,7 @@ pub(super) async fn start_login(
             (Some(url), None)
         }
         "browser" => {
-            let oauth = provider.oauth().ok_or_else(|| bad("This provider has no browser sign-in"))?;
+            let oauth = oauth.ok_or_else(|| bad("This provider has no browser sign-in"))?;
             let browser = BrowserLogin::start(&oauth).await.map_err(|_| bad("Could not start browser sign-in"))?;
             insert_session(&gateway, session.clone())?;
             let url = browser.url().to_string();
@@ -249,7 +254,7 @@ pub(super) async fn start_login(
             (Some(url), None)
         }
         "device" => {
-            let oauth = provider.oauth().ok_or_else(|| bad("This provider has no device sign-in"))?;
+            let oauth = oauth.ok_or_else(|| bad("This provider has no device sign-in"))?;
             let device = provider.device().ok_or_else(|| bad("This provider has no device sign-in"))?;
             let client = gateway.clients.get(provider.http_profile()).clone();
             let challenge = oauth::start_device(&client, &oauth, &device)

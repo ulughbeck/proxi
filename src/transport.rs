@@ -2,9 +2,8 @@
 
 use std::time::Duration;
 
-use boring2::ssl::SslCurve;
-use wreq::tls::{AlpnProtos, TlsVersion};
-use wreq::{Client, EmulationProvider, TlsConfig};
+use wreq::Client;
+use wreq::tls::{AlpnProtocol, Tls13Cipher, TlsOptions, TlsVersion};
 
 use crate::{Error, Result};
 
@@ -59,7 +58,7 @@ pub fn unpooled(profile: Profile) -> Result<Client> {
 fn build(profile: Profile, builder: wreq::ClientBuilder) -> Result<Client> {
     let builder = builder
         .redirect(wreq::redirect::Policy::none())
-        .http2_max_retry_count(0)
+        .retry(wreq::retry::Policy::never())
         .connect_timeout(Duration::from_secs(20))
         // A stream silent this long has stalled, as on a dead HTTP/2 connection. Codex uses the same limit.
         .read_timeout(Duration::from_secs(300))
@@ -67,21 +66,22 @@ fn build(profile: Profile, builder: wreq::ClientBuilder) -> Result<Client> {
     let builder = match profile {
         Profile::Standard => builder,
         Profile::Http1 => builder.http1_only(),
-        Profile::Chrome => builder.emulation(EmulationProvider::builder().tls_config(
-            TlsConfig::builder()
+        Profile::Chrome => builder.tls_options(
+            TlsOptions::builder()
                 .min_tls_version(TlsVersion::TLS_1_2)
                 .max_tls_version(TlsVersion::TLS_1_3)
                 .grease_enabled(true)
                 .permute_extensions(true)
                 .enable_ocsp_stapling(true)
                 .enable_signed_cert_timestamps(true)
-                .curves([SslCurve::X25519, SslCurve::SECP256R1, SslCurve::SECP384R1].as_slice())
-                .cipher_list("TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA:AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA")
+                .curves_list("X25519:P-256:P-384")
+                .tls13_cipher_list([Tls13Cipher::AES_128_GCM_SHA256,Tls13Cipher::AES_256_GCM_SHA384,Tls13Cipher::CHACHA20_POLY1305_SHA256].as_slice())
+                .cipher_list("ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA:AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA")
                 .build()
-        ).build()),
-        Profile::Node => builder.http1_only().emulation(EmulationProvider::builder().tls_config(
-            TlsConfig::builder()
-                .alpn_protos(AlpnProtos::HTTP1)
+        ),
+        Profile::Node => builder.http1_only().tls_options(
+            TlsOptions::builder()
+                .alpn_protocols([AlpnProtocol::HTTP1])
                 .min_tls_version(TlsVersion::TLS_1_2)
                 .max_tls_version(TlsVersion::TLS_1_3)
                 .grease_enabled(false)
@@ -90,13 +90,13 @@ fn build(profile: Profile, builder: wreq::ClientBuilder) -> Result<Client> {
                 .enable_signed_cert_timestamps(true)
                 // Current Claude Code builds offer the hybrid post-quantum group first, and BoringSSL then sends key
                 // shares for it and X25519. Reference: CLIProxyAPI 6a44d386.
-                .curves(
-                    [SslCurve::X25519_MLKEM768, SslCurve::X25519, SslCurve::SECP256R1, SslCurve::SECP384R1].as_slice(),
-                )
-                .cipher_list("TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES128-SHA:ECDHE-RSA-AES128-SHA:ECDHE-ECDSA-AES256-SHA:ECDHE-RSA-AES256-SHA:AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA")
-                .sigalgs_list("ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256:ecdsa_secp384r1_sha384:rsa_pss_rsae_sha384:rsa_pkcs1_sha384:rsa_pss_rsae_sha512:rsa_pkcs1_sha512:ed25519:ecdsa_secp521r1_sha512:rsa_pkcs1_sha1")
+                .curves_list("X25519MLKEM768:X25519:P-256:P-384")
+                .tls13_cipher_list([Tls13Cipher::AES_128_GCM_SHA256,Tls13Cipher::AES_256_GCM_SHA384,Tls13Cipher::CHACHA20_POLY1305_SHA256].as_slice())
+                .cipher_list("ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES128-SHA:ECDHE-RSA-AES128-SHA:ECDHE-ECDSA-AES256-SHA:ECDHE-RSA-AES256-SHA:AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA")
+                // Reference: CLIProxyAPI 04727dfc, Claude Code 2.1.351 inference and OAuth ClientHello.
+                .sigalgs_list("mldsa65:mldsa87:mldsa44:ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256:ecdsa_secp384r1_sha384:rsa_pss_rsae_sha384:rsa_pkcs1_sha384:rsa_pss_rsae_sha512:rsa_pkcs1_sha512:ed25519:ecdsa_secp521r1_sha512:rsa_pkcs1_sha1")
                 .build()
-        ).build()),
+        ),
     };
     builder.build().map_err(Error::Transport)
 }

@@ -46,6 +46,9 @@ async fn fixture_catalog(
                     "top_provider":{"max_completion_tokens":32000},
                     "architecture":{"input_modalities":["text","image"],"output_modalities":["text"]},
                     "supported_parameters":["tools","reasoning"]});
+                        if id == "openrouter/auto" {
+                            entry["architecture"]["input_modalities"] = json!(["text"]);
+                        }
                         if id == "anthropic/claude-test" {
                             entry["reasoning"] = json!({"supported_efforts":["high","medium","low"],"mandatory":true,"supports_max_tokens":true});
                         }
@@ -415,4 +418,99 @@ async fn catalog_reasoning_controls_fit_effort_and_preserve_budgets() {
     assert_eq!(requests[1].1["reasoning"]["effort"], "low");
     assert_eq!(requests[2].1["reasoning"], json!({"enabled":true}));
     assert_eq!(requests[3].1["reasoning"], json!({"enabled":true}));
+}
+
+#[tokio::test]
+async fn responses_tool_result_images_reach_openrouter_as_user_content() {
+    let (gateway, _upstream, _home, received) = fixture(&["key"], |_, _| hello()).await;
+    let image = "data:image/png;base64,aW1n";
+    let mut request = json!({"model":"anthropic/claude-test","stream":false,
+    "tools":[{"type":"function","name":"screenshot","parameters":{"type":"object"}}],
+    "input":[
+        {"role":"user","content":"look"},
+        {"type":"function_call","call_id":"call_shot","name":"screenshot","arguments":"{}"},
+        {"type":"function_call_output","call_id":"call_shot","output":[{"type":"input_image","image_url":image}]},
+        {"role":"user","content":"describe it"},
+    ]});
+    let (status, _, text) = call(&gateway, "/v1/responses", request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    request["model"] = "openrouter/auto".into();
+    let (status, _, text) = call(&gateway, "/v1/responses", request).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let received = received.lock().unwrap();
+    let plain = received[1].1["messages"].to_string();
+    assert!(plain.contains("[image omitted: unsupported by upstream]") && !plain.contains(image), "{plain}");
+    let messages = received[0].1["messages"].as_array().unwrap().clone();
+    let tool = messages.iter().find(|message| message["role"] == "tool").unwrap();
+    assert_eq!(tool["content"], "[Tool returned image content; the images follow in the next user message.]");
+    assert_eq!(
+        messages.last().unwrap()["content"],
+        json!([
+            {"type":"text","text":"Images returned by the preceding tool call(s):"},
+            {"type":"image_url","image_url":{"url":image}},
+            {"type":"text","text":"describe it"},
+        ])
+    );
+}
+
+#[tokio::test]
+async fn responses_audio_reaches_chat_as_inline_audio() {
+    let (gateway, _upstream, _home, received) = fixture(&["key"], |_, _| hello()).await;
+    let audio = json!({"type":"input_audio","input_audio":{"data":"UklGRg==","format":"wav"}});
+    let request = json!({"model":"google/gemini-test","input":[{"role":"user","content":[audio]}]});
+    let (status, _, text) = call(&gateway, "/v1/responses", request).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(received.lock().unwrap()[0].1["messages"][0]["content"][0], audio);
+}
+
+#[tokio::test]
+async fn an_early_finish_waits_for_complete_arguments_and_seals_the_call() {
+    let (gateway, _server, _dir, _) = fixture(&["one"], |_,_| events(&[
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call","function":{"name":"read","arguments":"{\"a\":"}}]},"finish_reason":"tool_calls"}]}),
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1}"}}]}}]}),
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"ignored"}}]}}]}),
+    ], true)).await;
+    let (status, _, text) =
+        call(&gateway, "/v1/responses", json!({"model":"anthropic/claude-test","input":"go","stream":true})).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let frames = common::events(&text);
+    let done = frames.iter().find(|f| f["type"] == "response.function_call_arguments.done").unwrap();
+    assert_eq!(done["arguments"], "{\"a\":1}");
+    assert_eq!(frames.last().unwrap()["response"]["output"][0]["arguments"], done["arguments"]);
+    assert!(!text.contains("ignored"));
+}
+
+#[tokio::test]
+async fn only_a_complete_custom_patch_is_recovered() {
+    let (gateway,_server,_dir,_)=fixture(&["one"],|_,_|events(&[
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call","function":{"name":"apply_patch","arguments":"*** Begin Patch\n*** Add File: a\n"}}]}}]}),
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"+line\n*** End Patch"}}]},"finish_reason":"tool_calls"}]}),
+    ],true)).await;
+    for stream in [true, false] {
+        let body = json!({"model":"anthropic/claude-test","input":"go","stream":stream,"tools":[{"type":"custom","name":"apply_patch"}]});
+        let (status, _, text) = call(&gateway, "/v1/responses", body).await;
+        assert_eq!(status, 200, "{text}");
+        let result: Value = if stream {
+            common::events(&text).last().unwrap()["response"].clone()
+        } else {
+            serde_json::from_str(&text).unwrap()
+        };
+        assert_eq!(result["output"][0]["input"], "*** Begin Patch\n*** Add File: a\n+line\n*** End Patch", "{text}");
+    }
+}
+
+#[tokio::test]
+async fn conflicting_or_truncated_patches_are_never_emitted() {
+    for (id, reason, suffix) in
+        [("other", "tool_calls", "*** End Patch"), ("call", "length", "*** End Patch"), ("call", "tool_calls", "")]
+    {
+        let (gateway,_server,_dir,_)=fixture(&["one"],move |_,_|events(&[
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call","function":{"name":"apply_patch","arguments":"*** Begin Patch\n*** Delete File: private\n"}}]}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":id,"function":{"arguments":suffix}}]},"finish_reason":reason}]}),
+        ],true)).await;
+        let body = json!({"model":"anthropic/claude-test","input":"go","stream":true,"tools":[{"type":"custom","name":"apply_patch"}]});
+        let (_, _, text) = call(&gateway, "/v1/responses", body).await;
+        assert!(!text.contains("private") && !text.contains("response.completed"), "{text}");
+        assert!(text.contains("Invalid apply_patch"), "{text}");
+    }
 }

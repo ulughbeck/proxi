@@ -59,7 +59,7 @@ enum Command {
     Login {
         /// Provider ID. Without one, shows a menu.
         provider: Option<String>,
-        /// Account name.
+        /// Account name. A saved one signs in to that account again.
         #[arg(long)]
         name: Option<String>,
         /// Paste the redirect URL, for a browser on another machine.

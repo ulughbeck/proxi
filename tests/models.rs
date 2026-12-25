@@ -277,3 +277,35 @@ async fn account_checks_read_without_generating() {
     );
     assert!(upstream.received().is_empty());
 }
+
+#[tokio::test]
+async fn a_built_codex_entry_never_inherits_audio_from_its_template() {
+    // Reference: CLIProxyAPI 4c9f73cd. A model that names no inputs reads only what any template guesses safely.
+    let models = Router::new()
+        .route(
+            "/models",
+            get(|| async {
+                Json(json!({"models":[{"slug":"gpt-audio-template","visibility":"list","supports_image_detail_original":true,
+                    "input_modalities":["text","image","audio","video"]}]}))
+            }),
+        )
+        .route(
+            "/v1/models",
+            get(|| async {
+                Json(json!({"data":[{"id":"claude-audio-fallback","type":"model","display_name":"Claude Sonnet 4.6"}],
+                    "has_more":false}))
+            }),
+        );
+    let upstream = start_with(vec![], models).await;
+    let (gateway, _dir) = gateway(&upstream, &[("openai-oauth", "ready"), ("anthropic-api", "sk-ant-api-key")], "");
+    assert!(gateway.refresh_models().await.is_empty());
+    let codex = get_json(&gateway, "/v1/models?client_version=0.177.1").await;
+    let entry = |slug: &str| codex["models"].as_array().unwrap().iter().find(|model| model["slug"] == slug).cloned();
+    let public = get_json(&gateway, "/v1/models/gpt-audio-template").await;
+    assert_eq!(public["input_modalities"], json!(["text", "image", "audio", "video"]));
+    // ChatGPT's own entry is served unchanged.
+    assert_eq!(entry("gpt-audio-template").unwrap()["input_modalities"], json!(["text", "image", "audio", "video"]));
+    let claude = entry("claude-audio-fallback").unwrap();
+    assert_eq!(claude["input_modalities"], json!(["text", "image"]));
+    assert_eq!(claude["supports_image_detail_original"], false);
+}

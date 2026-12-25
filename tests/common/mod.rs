@@ -368,11 +368,11 @@ pub fn events(text: &str) -> Vec<Value> {
 }
 
 /// A WebSocket to a gateway's Responses endpoint.
-pub async fn connect(proxy: &Server) -> wreq::WebSocket {
+pub async fn connect(proxy: &Server) -> wreq::ws::WebSocket {
     connect_with(proxy, None).await
 }
 
-pub async fn connect_with(proxy: &Server, key: Option<&str>) -> wreq::WebSocket {
+pub async fn connect_with(proxy: &Server, key: Option<&str>) -> wreq::ws::WebSocket {
     let mut request = proxi::gateway::http_client()
         .unwrap()
         .websocket(format!("{}/v1/responses", proxy.url.replace("http://", "ws://")));
@@ -384,18 +384,18 @@ pub async fn connect_with(proxy: &Server, key: Option<&str>) -> wreq::WebSocket 
     response.into_websocket().await.unwrap()
 }
 
-pub async fn send_event(ws: &mut wreq::WebSocket, event: Value) {
-    ws.send(wreq::Message::text(event.to_string())).await.unwrap();
+pub async fn send_event(ws: &mut wreq::ws::WebSocket, event: Value) {
+    ws.send(wreq::ws::message::Message::text(event.to_string())).await.unwrap();
 }
 
 /// The next event on a WebSocket, waiting up to five seconds.
-pub async fn next_event(ws: &mut wreq::WebSocket) -> Value {
+pub async fn next_event(ws: &mut wreq::ws::WebSocket) -> Value {
     let message = tokio::time::timeout(Duration::from_secs(5), ws.recv()).await.unwrap().unwrap().unwrap();
     serde_json::from_str(message.to_text().unwrap()).unwrap()
 }
 
 /// The events up to the end of a turn: its completion or an error.
-pub async fn until_done(ws: &mut wreq::WebSocket) -> Vec<Value> {
+pub async fn until_done(ws: &mut wreq::ws::WebSocket) -> Vec<Value> {
     let mut events = Vec::new();
     loop {
         let event = next_event(ws).await;

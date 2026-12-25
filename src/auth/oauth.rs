@@ -46,6 +46,7 @@ pub struct OAuthConfig {
 
 pub struct Login {
     pub url: String,
+    client_id: String,
     pub state: String,
     pub verifier: String,
 }
@@ -75,7 +76,7 @@ impl Login {
                 .extend_pairs(config.resource.map(|resource| ("resource", resource)))
                 .extend_pairs(config.extra_authorize.iter().map(|(name, value)| (name.as_str(), value.as_str())));
         }
-        Ok(Self { url: url.into(), state, verifier })
+        Ok(Self { url: url.into(), client_id: config.client_id.clone(), state, verifier })
     }
 
     pub fn authorization_from_redirect(&self, text: &str) -> Result<Authorization> {
@@ -83,7 +84,13 @@ impl Login {
         let client_id = Url::parse(text.trim()).ok().and_then(|url| {
             url.query_pairs().find(|(name, _)| name == "client_id").map(|(_, value)| value.into_owned())
         });
-        Ok(Authorization { code, client_id })
+        Ok(self.authorization(code, client_id))
+    }
+
+    /// A callback may leave the client out when the sign-in already named the one it was issued.
+    fn authorization(&self, code: String, client_id: Option<String>) -> Authorization {
+        let client_id = client_id.or_else(|| Some(self.client_id.clone()).filter(|id| !id.is_empty()));
+        Authorization { code, client_id }
     }
 
     pub fn code_from_redirect(&self, text: &str) -> Result<String> {
@@ -157,6 +164,15 @@ pub fn is_spent(error: &Error) -> bool {
     is_dead_grant(error) || is_unknown_outcome(error)
 }
 
+/// How [`request_token`] words a refusal that carries an OAuth error code, which follows in parentheses.
+const REFUSED: &str = "token endpoint rejected the request (";
+
+/// The OAuth error code of a token request the endpoint refused, such as `invalid_scope`.
+pub(crate) fn refusal_code(error: &Error) -> Option<&str> {
+    let Error::Authentication(message) = error else { return None };
+    message.strip_prefix(REFUSED)?.split_once(')').map(|(code, _)| code)
+}
+
 /// The error for a refresh that was skipped after an unknown outcome.
 pub fn unknown_outcome() -> Error {
     Error::Authentication(format!("an earlier refresh may have spent the refresh token; {OUTCOME_UNKNOWN}"))
@@ -202,7 +218,7 @@ pub(crate) async fn request_token(
     let code =
         body["error"].as_str().or_else(|| body["error"]["code"].as_str()).or_else(|| body["error"]["type"].as_str());
     let mut message = match code {
-        Some(code) => format!("token endpoint rejected the request ({code})"),
+        Some(code) => format!("{REFUSED}{code})"),
         None => format!("token endpoint returned HTTP {status}"),
     };
     if code.is_some_and(|code| DEAD_GRANTS.contains(&code)) {
@@ -314,7 +330,7 @@ pub(crate) async fn read_body(response: wreq::Response, limit: usize) -> Result<
 
 pub struct Authorization {
     pub code: String,
-    /// The client a dynamic registration issued, which the code exchange must name.
+    /// The client the code was issued to, which a dynamic registration names in its callback.
     pub client_id: Option<String>,
 }
 
@@ -411,7 +427,8 @@ impl BrowserLogin {
             Ok(Ok(Ok(authorization))) => Ok(authorization),
         };
         self.stop().await;
-        let authorization = authorization?;
+        let Authorization { code, client_id } = authorization?;
+        let authorization = self.login.authorization(code, client_id);
         provider.exchange(client, &authorization, &self.login.verifier, &self.login.state).await
     }
 

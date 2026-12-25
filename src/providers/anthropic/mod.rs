@@ -16,12 +16,14 @@ mod alias;
 mod betas;
 mod cch;
 mod cloak;
+mod compression;
 mod family;
 mod policy;
 mod usage;
 
-/// The Claude Code version proxi presents as.
-pub const CLAUDE_CODE_VERSION: &str = "2.1.321";
+/// The Claude Code version proxi presents as. Anthropic refuses Opus and Sonnet 5.6 to older ones with
+/// `claude_code_version_too_old`. Reference: CLIProxyAPI afd38521.
+pub const CLAUDE_CODE_VERSION: &str = "2.1.354";
 // Claude Code asks for the Console scope when it signs in, but refresh keeps the scope below. Reference: CLIProxyAPI
 // ea0b4712.
 const AUTHORIZE_SCOPE: &str =
@@ -129,7 +131,7 @@ impl Provider for AnthropicOAuth {
     fn upstream_operation(&self, operation: Operation) -> Operation {
         upstream_operation(operation)
     }
-    fn input(&self, source: Format, operation: Operation, body: Value) -> Result<Value> {
+    fn input(&self, source: Format, operation: Operation, body: &Value) -> Result<Option<Value>> {
         input(source, operation, body)
     }
     fn output(&self, operation: Operation, value: Value, model: &str, _body: &Value) -> Result<Value> {
@@ -140,7 +142,7 @@ impl Provider for AnthropicOAuth {
         let path = path(request.operation)?;
         let mut body = request.body;
         let explicit_cache =
-            messages_body(&mut body, request.model, request.operation, request.stream, !request.native)?;
+            messages_body(&mut body, request.model, request.operation, request.stream, !request.native, true)?;
         let native = request.native
             && header(request.headers, "user-agent").is_some_and(|agent| agent.starts_with("claude-cli/"));
         let session = if native {
@@ -184,6 +186,7 @@ impl Provider for AnthropicOAuth {
                             | "x-claude-code-agent-id"
                             | "x-claude-code-parent-agent-id"
                             | "x-claude-code-request-class"
+                            | "x-claude-1p-request-class"
                             | "x-claude-code-prompt-id"
                             | "x-claude-code-sandy-plover"
                             | "x-claude-code-agent-type"
@@ -227,8 +230,7 @@ impl Provider for AnthropicOAuth {
             insert(&mut headers, "x-claude-code-session-id", &session)?;
         }
         // Claude Code's main-loop requests name their class and carry this list, which subagents and its Haiku helpers
-        // leave out. Reference: CLIProxyAPI 704d76b3. Its `x-claude-code-prompt-id` is left out, since one prompt's
-        // turns share it and proxi does not track prompts; a new ID on every turn would be stranger than none.
+        // leave out. Reference: CLIProxyAPI 704d76b3.
         let helper = betas::probe_or_helper(&body)
             || (native
                 && header(request.headers, "anthropic-beta").is_some_and(|betas| !betas.contains("claude-code-")));
@@ -236,12 +238,31 @@ impl Provider for AnthropicOAuth {
             let subagent = betas::subagent(&body)
                 || header(request.headers, "x-claude-code-agent-id").is_some()
                 || header(request.headers, "x-claude-code-parent-agent-id").is_some();
-            if !subagent && !headers.contains_key("x-claude-code-request-class") {
-                insert(&mut headers, "x-claude-code-request-class", "main")?;
+            if !subagent {
+                for name in ["x-claude-code-request-class", "x-claude-1p-request-class"] {
+                    if !headers.contains_key(name) {
+                        insert(&mut headers, name, "main")?;
+                    }
+                }
             }
             if !headers.contains_key("x-claude-code-sandy-plover") {
                 insert(&mut headers, "x-claude-code-sandy-plover", "[]")?;
             }
+            if !headers.contains_key("x-claude-code-prompt-id")
+                && let Some(prompt) = cloak::prompt_id(&body, &session, credentials)
+            {
+                insert(&mut headers, "x-claude-code-prompt-id", &prompt)?;
+            }
+        }
+        // Reference: CLIProxyAPI 1fb379b7. Native clients keep their own version and entrypoint.
+        let agent = header(&headers, "user-agent").unwrap_or_default().to_owned();
+        let version = agent.strip_prefix("claude-cli/").and_then(|ua| ua.split_whitespace().next());
+        if !version
+            .and_then(|v| v.strip_prefix("2.1."))
+            .and_then(|patch| patch.parse::<u32>().ok())
+            .is_some_and(|patch| patch >= 345)
+        {
+            headers.remove("x-claude-1p-request-class");
         }
         if !headers.contains_key("anthropic-version") {
             insert(&mut headers, "anthropic-version", "2023-06-01")?;
@@ -263,7 +284,13 @@ impl Provider for AnthropicOAuth {
             });
         bind_preserved_thinking(&mut body);
         if !count_tokens {
-            cch::mark(&mut body, CLAUDE_CODE_VERSION);
+            let entrypoint = agent
+                .split_once("(external, ")
+                .and_then(|(_, rest)| rest.split_once(')'))
+                .map(|(name, _)| name)
+                .filter(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+                .unwrap_or("cli");
+            cch::mark(&mut body, version.unwrap_or(CLAUDE_CODE_VERSION), entrypoint);
         }
         let betas = betas::betas(&mut body, request.headers, native, count_tokens);
         insert(&mut headers, "anthropic-beta", &betas)?;
@@ -324,6 +351,12 @@ impl Provider for AnthropicOAuth {
 
     fn finalize(&self, operation: Operation, body: Vec<u8>) -> Result<Vec<u8>> {
         if operation == Operation::Generate { cch::sign(body) } else { Ok(body) }
+    }
+    fn compress(&self, config: &crate::config::Config, body: &[u8]) -> Option<(&'static str, Vec<u8>)> {
+        compress(config, body)
+    }
+    fn refused_encoding(&self, status: u16, error: &Value) -> bool {
+        compression::refused(status, error)
     }
 
     /// Reads the OAuth profile, as Claude Code does after sign-in, then the model list. The account works without the
@@ -493,11 +526,11 @@ fn upstream_operation(operation: Operation) -> Operation {
 }
 
 /// A Responses compaction asks for a summary, which `output` seals into a capsule.
-fn input(source: Format, operation: Operation, body: Value) -> Result<Value> {
+fn input(source: Format, operation: Operation, body: &Value) -> Result<Option<Value>> {
     if source == Format::Responses && operation == Operation::Compact {
-        return crate::compaction::summary(body);
+        return crate::compaction::summary(body.clone()).map(Some);
     }
-    Ok(body)
+    Ok(None)
 }
 
 /// Thinking signatures only verify for the account that produced them. After a failover, the conversation
@@ -713,8 +746,26 @@ fn path(operation: Operation) -> Result<&'static str> {
 /// What both Anthropic providers do to a Messages body first: set the model and streaming, leave out what the
 /// model refuses in a translated request, drop thinking that another provider made or a disabled setting left behind,
 /// and refuse what Anthropic would reject. Returns whether the caller placed cache breakpoints of its own.
-fn messages_body(body: &mut Value, model: &str, operation: Operation, stream: bool, translated: bool) -> Result<bool> {
+/// `inline_tools` says whether the request goes out as Claude Code, whose betas let a tool be declared mid-conversation.
+fn messages_body(
+    body: &mut Value,
+    model: &str,
+    operation: Operation,
+    stream: bool,
+    translated: bool,
+    inline_tools: bool,
+) -> Result<bool> {
     let count_tokens = operation == Operation::CountTokens;
+    // Reference: CLIProxyAPI ffbb016c. Whitespace and already empty turns belong to the caller.
+    if let Some(messages) = body["messages"].as_array_mut() {
+        messages.retain_mut(|message| {
+            let assistant = message["role"] == "assistant";
+            let Some(parts) = message["content"].as_array_mut() else { return true };
+            let was_empty = parts.is_empty();
+            parts.retain(|part| part["type"] != "text" || part["text"] != "");
+            !assistant || was_empty || !parts.is_empty()
+        });
+    }
     let explicit_cache = has_claude_cache_control(body);
     body["model"] = model.into();
     if let Some(object) = body.as_object_mut() {
@@ -727,6 +778,10 @@ fn messages_body(body: &mut Value, model: &str, operation: Operation, stream: bo
     }
     if translated {
         policy::translated(body, model);
+        // Token counting takes no system turns.
+        if !inline_tools || count_tokens || !family::inline_tools(model) {
+            policy::tool_additions_in_tools(body);
+        }
     }
     if !count_tokens {
         policy::forced_tools(body, model);
@@ -735,7 +790,21 @@ fn messages_body(body: &mut Value, model: &str, operation: Operation, stream: bo
     policy::advisor_models(body);
     policy::tool_property_names(body);
     strip_foreign_thinking(body);
-    crate::thinking::normalize_disabled_claude(body, model, family::sonnet_5_5(model));
+    // Reference: CLIProxyAPI 0a50e349. Both 5.6 models accept only adaptive thinking.
+    if family::claude_5_6(model) {
+        match body["thinking"]["type"].as_str() {
+            Some("disabled" | "between_tools") => crate::thinking::disable_claude_thinking(body, &[]),
+            Some("enabled") => {
+                body["thinking"]["type"] = "adaptive".into();
+                if let Some(thinking) = body["thinking"].as_object_mut() {
+                    thinking.remove("budget_tokens");
+                }
+            }
+            _ => {}
+        }
+    } else {
+        crate::thinking::normalize_disabled_claude(body, model, family::sonnet_5_5(model));
+    }
     policy::validate_messages(body, count_tokens)?;
     Ok(explicit_cache)
 }
@@ -749,6 +818,15 @@ fn client_key(headers: &HeaderMap) -> &str {
         .or_else(|| raw("x-api-key"))
         .filter(|key| !key.trim().is_empty())
         .unwrap_or("proxi-claude-mcp-default-caller")
+}
+
+/// Both providers only reach api.anthropic.com, so unlike CLIProxyAPI, which leaves custom base URLs such as Kimi
+/// uncompressed, proxi needs no host check.
+fn compress(config: &crate::config::Config, body: &[u8]) -> Option<(&'static str, Vec<u8>)> {
+    if !config.claude.compress_requests {
+        return None;
+    }
+    compression::gzip(body).map(|body| ("gzip", body))
 }
 
 /// Anthropic API key. Requests go to the Messages API without Claude Code identity or subscription betas.
@@ -787,7 +865,7 @@ impl Provider for AnthropicApi {
     fn upstream_operation(&self, operation: Operation) -> Operation {
         upstream_operation(operation)
     }
-    fn input(&self, source: Format, operation: Operation, body: Value) -> Result<Value> {
+    fn input(&self, source: Format, operation: Operation, body: &Value) -> Result<Option<Value>> {
         input(source, operation, body)
     }
     fn output(&self, operation: Operation, value: Value, model: &str, _body: &Value) -> Result<Value> {
@@ -797,7 +875,7 @@ impl Provider for AnthropicApi {
         let path = path(request.operation)?;
         let mut body = request.body;
         let explicit_cache =
-            messages_body(&mut body, request.model, request.operation, request.stream, !request.native)?;
+            messages_body(&mut body, request.model, request.operation, request.stream, !request.native, false)?;
         if request.operation != Operation::CountTokens && !explicit_cache {
             policy::default_breakpoints(&mut body);
         }
@@ -824,6 +902,12 @@ impl Provider for AnthropicApi {
     }
     fn repair(&self, status: u16, error: &Value, body: &Value) -> Option<Value> {
         without_foreign_thinking(status, error, body)
+    }
+    fn compress(&self, config: &crate::config::Config, body: &[u8]) -> Option<(&'static str, Vec<u8>)> {
+        compress(config, body)
+    }
+    fn refused_encoding(&self, status: u16, error: &Value) -> bool {
+        compression::refused(status, error)
     }
     fn list_models<'a>(
         &'a self,
@@ -935,7 +1019,7 @@ fn bind_preserved_thinking(body: &mut Value) {
         // Haiku 5.5 and Sonnet 5.5 take the binding only with adaptive thinking.
         let accepts = match thinking["type"].as_str().map(str::trim) {
             Some("adaptive") => true,
-            Some("enabled") => !family::haiku_5_5(model) && !family::sonnet_5_5(model),
+            Some("enabled") => !family::haiku_5_5(model) && !family::sonnet_5_5(model) && !family::claude_5_6(model),
             _ => false,
         };
         if !accepts || !thinking["block_binding"]["prefix_mismatch_behavior"].is_null() {

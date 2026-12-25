@@ -1084,3 +1084,50 @@ fn a_main_loop_request_names_its_class_and_a_subagent_does_not() {
     assert!(!prepared.headers.contains_key("x-claude-code-request-class"));
     assert_eq!(prepared.headers["x-claude-code-sandy-plover"], "[]");
 }
+
+/// Reference: CLIProxyAPI de9cd278. One prompt keeps its ID through its tool loop, on one account and session only.
+#[test]
+fn a_prompt_id_covers_one_prompt_of_one_session_on_one_account() {
+    let user = |content: Value| json!({"role":"user","content":content});
+    let call = json!({"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"read","input":{}}]});
+    let result = user(json!([{"type":"tool_result","tool_use_id":"toolu_1","content":"ok"}]));
+    let answer = json!({"role":"assistant","content":[{"type":"text","text":"done"}]});
+    let send = |messages: Vec<Value>, session: &str, account: &str, headers: &HeaderMap| {
+        let body = json!({"model":"claude-sonnet-4-6","max_tokens":1024,"messages":messages,
+            "tools":[{"name":"read","input_schema":{"type":"object"}}]});
+        let request = Request {
+            model: "claude-sonnet-4-6",
+            headers,
+            body,
+            stream: true,
+            operation: Operation::Generate,
+            session_id: session,
+            client_session: true,
+            native: true,
+            listed: &[],
+        };
+        let credentials = Credentials { account_id: Some(account.into()), ..credentials() };
+        let prepared = AnthropicOAuth::default().prepare(request, &credentials).unwrap();
+        // The billing block is ahead of the cached prefix, so a new ID there would cost a cache miss.
+        assert!(!prepared.body["system"].to_string().contains("cc_prompt_id"));
+        prepared.headers.get("x-claude-code-prompt-id").map(|id| id.to_str().unwrap().to_string())
+    };
+    let first = vec![user(json!("go"))];
+    let step = vec![user(json!("go")), call.clone(), result.clone()];
+    // The same words again are still another prompt.
+    let second = vec![user(json!("go")), call, result.clone(), answer, user(json!("go"))];
+    let mut native = claude_code_headers();
+    native.insert("anthropic-beta", "claude-code-20250219".parse().unwrap());
+    for headers in [&HeaderMap::new(), &native] {
+        let id = send(first.clone(), "session", "a", headers).unwrap();
+        assert_eq!(uuid::Uuid::parse_str(&id).unwrap().get_version_num(), 4);
+        assert_eq!(send(step.clone(), "session", "a", headers), Some(id.clone()));
+        assert_ne!(send(second.clone(), "session", "a", headers), Some(id.clone()));
+        assert_ne!(send(first.clone(), "other", "a", headers), Some(id.clone()));
+        assert_ne!(send(first.clone(), "session", "b", headers), Some(id));
+        // Tool results alone, as a Threads continuation sends, do not say which prompt they serve.
+        assert_eq!(send(vec![result.clone()], "session", "a", headers), None);
+    }
+    native.insert("x-claude-code-prompt-id", "the-clients-own".parse().unwrap());
+    assert_eq!(send(first, "session", "a", &native).as_deref(), Some("the-clients-own"));
+}

@@ -306,9 +306,9 @@ async fn sign_in(
         report_config(accounts, &change.config);
         return Ok(Step::Done(()));
     }
-    if provider.oauth().is_none() {
+    let Some(config) = accounts.sign_in(provider.as_ref(), Some(&name))? else {
         bail!("{} does not support account sign-in", provider.id());
-    }
+    };
     let method = if options.device {
         Method::Device
     } else if options.manual {
@@ -336,8 +336,8 @@ async fn sign_in(
     let client = proxi::transport::client(provider.http_profile())?;
     let credentials = match method {
         Method::Device => super::sign_in::device_login(provider.as_ref(), &client).await?,
-        Method::Browser => super::sign_in::login(provider.as_ref(), &client, false).await?,
-        Method::Manual => super::sign_in::login(provider.as_ref(), &client, true).await?,
+        Method::Browser => super::sign_in::login(provider.as_ref(), &config, &client, false).await?,
+        Method::Manual => super::sign_in::login(provider.as_ref(), &config, &client, true).await?,
     };
     let change = accounts.save(provider.as_ref(), credentials, Some(&name))?;
     println!("Signed in: {} ({})", change.account.id, change.account.provider);

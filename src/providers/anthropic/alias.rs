@@ -107,25 +107,47 @@ fn allocate(secret: &str, original: &str, taken: &HashSet<String>) -> Option<Str
 /// name it stands for. MCP names the client already uses pass through. `secret` is the caller's, so a caller keeps
 /// its names across accounts.
 pub fn alias_tools(body: &mut Value, secret: &str) -> BTreeMap<String, String> {
-    let Some(tools) = body.get("tools").and_then(Value::as_array) else { return BTreeMap::new() };
-    let mut taken: HashSet<String> = tools.iter().filter_map(|tool| tool["name"].as_str().map(String::from)).collect();
+    let tools = body["tools"].as_array().map_or(&[][..], Vec::as_slice);
+    // Tools declared mid-conversation (inline-tools-2026-09-15) get aliases after the tool list's, so adding one never
+    // moves an alias the cached prefix already holds. Reference: CLIProxyAPI 4f105a70,
+    // collectClaudeOAuthToolForwardMap.
+    let inline: Vec<&Value> = body["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .filter(|part| part["type"] == "tool_addition" && part["tool"]["type"] == "tool_definition")
+        .map(|part| &part["tool"]["definition"])
+        .filter(|definition| definition.is_object())
+        .collect();
+    let server = |tool: &Value| tool["type"].as_str().is_some_and(server_tool);
+    let named = |tool: &Value| tool["name"].as_str().filter(|name| !name.is_empty()).map(String::from);
+    // Names that pass through unchanged are never given to another tool.
+    let mut taken: HashSet<String> = tools.iter().filter_map(named).collect();
+    for tool in &inline {
+        if let Some(name) = named(tool).filter(|name| server(tool) || mcp_name(name)) {
+            taken.insert(name);
+        }
+    }
+    let protected: HashSet<String> = tools.iter().filter(|tool| server(tool)).filter_map(named).collect();
     let mut forward = BTreeMap::new();
     let mut passthrough = Vec::new();
-    for tool in tools {
-        let Some(name) = tool["name"].as_str().filter(|name| !name.is_empty()) else { continue };
-        if tool["type"].as_str().is_some_and(server_tool) || forward.contains_key(name) {
+    for tool in tools.iter().chain(inline) {
+        let Some(name) = named(tool) else { continue };
+        if server(tool) || protected.contains(&name) || forward.contains_key(&name) {
             continue;
         }
-        if mcp_name(name) {
-            passthrough.push(name.to_string());
+        if mcp_name(&name) {
+            passthrough.push(name);
             continue;
         }
-        let Some(alias) = allocate(secret, name, &taken) else {
+        taken.insert(name.clone());
+        let Some(alias) = allocate(secret, &name, &taken) else {
             tracing::warn!("no free alias left for tool {name}; it keeps its name");
             continue;
         };
         taken.insert(alias.clone());
-        forward.insert(name.to_string(), alias);
+        forward.insert(name, alias);
     }
     if forward.is_empty() {
         return BTreeMap::new();
@@ -135,7 +157,7 @@ pub fn alias_tools(body: &mut Value, secret: &str) -> BTreeMap<String, String> {
             *value = alias.clone().into();
         }
     };
-    for tool in body["tools"].as_array_mut().into_iter().flatten() {
+    for tool in body.get_mut("tools").and_then(Value::as_array_mut).into_iter().flatten() {
         if tool["type"].as_str().is_some_and(server_tool) {
             continue;
         }

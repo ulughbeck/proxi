@@ -9,10 +9,12 @@ use super::{Operation, PreparedRequest, Provider, Request, header, insert};
 use crate::auth::oauth::{self, Encoding, OAuthConfig};
 use crate::auth::{Credentials, Secret, claims, parse_tokens, string, timestamp};
 use crate::config::ImageGeneration;
-use crate::ir::Upstream;
+use crate::ir::{Format, Upstream};
 use crate::thinking::Level;
 use crate::{Error, Result};
 
+mod collaboration;
+mod persistent;
 mod schema;
 mod siwc;
 mod tokens;
@@ -25,6 +27,7 @@ pub use siwc::OpenAiSiwc;
 pub const CODEX_VERSION: &str = "0.177.1";
 
 pub struct OpenAiOAuth {
+    clock: persistent::Clock,
     base_url: String,
     token_url: String,
 }
@@ -38,7 +41,11 @@ impl Default for OpenAiOAuth {
 impl OpenAiOAuth {
     /// Explicit endpoint injection supports local contract tests.
     pub fn with_endpoints(base_url: impl Into<String>, token_url: impl Into<String>) -> Self {
-        Self { base_url: base_url.into().trim_end_matches('/').to_string(), token_url: token_url.into() }
+        Self {
+            clock: persistent::Clock::default(),
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            token_url: token_url.into(),
+        }
     }
 
     fn user_agent(&self) -> String {
@@ -312,8 +319,25 @@ impl Provider for OpenAiOAuth {
     fn compacts_inline(&self) -> bool {
         true
     }
+    fn input(&self, source: Format, _operation: Operation, body: &Value) -> Result<Option<Value>> {
+        // Reference: CLIProxyAPI 19e651fa. Do not send the text alone when the user also supplied video.
+        if source == Format::Chat
+            && body["messages"].as_array().into_iter().flatten().any(|message| {
+                message["role"] == "user"
+                    && message["content"].as_array().into_iter().flatten().any(|part| part["type"] == "video_url")
+            })
+        {
+            return Err(Error::InvalidRequest("Codex does not support video_url content".into()));
+        }
+        Ok(None)
+    }
     fn local_response(&self, operation: Operation, body: &Value, model: &str) -> Result<Option<Value>> {
-        local_count(operation, body, model)
+        if operation != Operation::CountTokens {
+            return Ok(None);
+        }
+        let mut body = body.clone();
+        self.clock.apply(&mut body, model, operation, &HeaderMap::new(), None)?;
+        local_count(operation, &body, model)
     }
     fn prepare(&self, request: Request<'_>, credentials: &Credentials) -> Result<PreparedRequest> {
         let mut body = request.body;
@@ -327,9 +351,30 @@ impl Provider for OpenAiOAuth {
             }
         };
         crate::compaction::expand_own(&mut body)?;
+        let mut restore = None;
         if matches!(request.operation, Operation::Generate | Operation::WebSocket | Operation::Compact) {
             backend_compatible(&mut body);
+            inline_audio(&mut body);
             clamp_efforts(&mut body, request.model);
+            if request.native {
+                let remember = self.clock.apply(
+                    &mut body,
+                    request.model,
+                    request.operation,
+                    request.headers,
+                    request.client_session.then_some(request.session_id),
+                )?;
+                restore = if crate::gateway::codex_client(request.headers) && collaboration::rename(&mut body) {
+                    Some(std::sync::Arc::new(move |event: &mut Value| {
+                        if let Some(remember) = &remember {
+                            remember(event);
+                        }
+                        collaboration::restore(event)
+                    }) as super::Restore)
+                } else {
+                    remember
+                };
+            }
             if let Some(items) = body["input"].as_array_mut() {
                 crate::formats::responses::sanitize_orphan_outputs(items);
             }
@@ -479,7 +524,7 @@ impl Provider for OpenAiOAuth {
             let beta = header(request.headers, "openai-beta").filter(|beta| beta.contains("responses_websockets="));
             insert(&mut headers, "openai-beta", beta.unwrap_or("responses_websockets=2026-02-06"))?;
         }
-        Ok(PreparedRequest { url: format!("{}{path}", self.base_url), headers, body, restore: None })
+        Ok(PreparedRequest { url: format!("{}{path}", self.base_url), headers, body, restore })
     }
 
     fn fit_images(&self, body: &mut Value, sent: &Value, setting: ImageGeneration) {
@@ -793,6 +838,46 @@ fn backend_compatible(body: &mut Value) {
     }
 }
 
+/// The ChatGPT backend reads inline audio only as a data URL beside the part's type, not the public API's nested
+/// `input_audio` object. The rewrite keeps the bytes and the order of the parts, and leaves a part that already has a
+/// URL or has no data. Reference: CLIProxyAPI 3401d71e, NormalizeCodexInputAudioDoc and codexInputAudioMIMEType.
+fn inline_audio(body: &mut Value) {
+    let items = body["input"].as_array_mut().into_iter().flatten();
+    let parts = items.filter_map(|item| item.get_mut("content")?.as_array_mut()).flatten();
+    for part in parts.filter(|part| part["type"] == "input_audio") {
+        if part["audio_url"].as_str().is_some_and(|url| !url.trim().is_empty()) {
+            continue;
+        }
+        let filled = |value: &Value| value.as_str().map(str::trim).filter(|text| !text.is_empty()).map(String::from);
+        let Some(data) = filled(&part["input_audio"]["data"]).or_else(|| filled(&part["data"])) else { continue };
+        let url = if data.get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:")) {
+            data
+        } else {
+            let format = [
+                &part["input_audio"]["format"],
+                &part["input_audio"]["mime_type"],
+                &part["format"],
+                &part["mime_type"],
+            ]
+            .into_iter()
+            .find_map(filled)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+            let mime = match format.as_str() {
+                mime if mime.contains('/') => mime.to_string(),
+                "" | "wav" => "audio/wav".into(),
+                "mp3" | "mpeg" => "audio/mpeg".into(),
+                "m4a" | "mp4" => "audio/mp4".into(),
+                "pcm16" | "pcm" => "audio/pcm".into(),
+                "g711_ulaw" | "g711_alaw" => "audio/basic".into(),
+                other => format!("audio/{other}"),
+            };
+            format!("data:{mime};base64,{data}")
+        };
+        *part = json!({"type": "input_audio", "audio_url": url});
+    }
+}
+
 /// Codex names the model and any requested service tier in a header on every ChatGPT backend request. A copy a
 /// native client sent names the model it asked for, so it is replaced. Reference: Codex build_routing_hint_header
 /// and CLIProxyAPI applyCodexRoutingHint.
@@ -850,7 +935,7 @@ fn codex_entry(model: &Value) -> Option<Value> {
     Some(json!({
         "id": id, "object": "model", "owned_by": "openai", "display_name": model["display_name"],
         "description": model["description"], "context_length": model["context_window"],
-        "thinking": thinking,
+        "thinking": thinking, "input_modalities": model["input_modalities"],
         "client": model,
     }))
 }
@@ -907,7 +992,10 @@ fn accepts_model(model: &str) -> bool {
 /// account, whichever model ran out. Earlier responses name the sharing limit with `_v2`. Reference: CLIProxyAPI
 /// 4b6f627d, isCodexAccountQuotaError and isCodexRetryAfterQuotaObject.
 fn plan_spent(error: &Value) -> bool {
-    error["type"] == "usage_limit_reached"
+    // Reference: CLIProxyAPI d13d5ee1. Duplex failures can put the same limit in any of these fields.
+    ["type", "code", "error_type"]
+        .iter()
+        .any(|field| error[*field].as_str().is_some_and(|v| v.trim().eq_ignore_ascii_case("usage_limit_reached")))
         || error["code"].as_str().map(str::trim).is_some_and(|code| {
             code.eq_ignore_ascii_case("subscription_sharing_usage_limit_exceeded")
                 || code.eq_ignore_ascii_case("subscription_sharing_v2_usage_limit_exceeded")
@@ -944,7 +1032,10 @@ fn classify(status: u16, headers: &HeaderMap, body: &Value) -> super::Failure {
     // Transient capacity cools only the model, for the time the upstream names. It is not an exhausted quota.
     // Reference: CLIProxyAPI 9a35fa12, isCodexTransientCapacityError. The message alone counts only when no code
     // names another cause, so a plain `rate_limit_exceeded` is never read as capacity.
-    if matches!(code, "turn_rate_limit_exceeded" | "model_at_capacity" | "model_is_at_capacity")
+    if [kind, code, error["error_type"].as_str().unwrap_or_default()]
+        .iter()
+        .any(|v| v.eq_ignore_ascii_case("model_cooldown"))
+        || matches!(code, "turn_rate_limit_exceeded" | "model_at_capacity" | "model_is_at_capacity")
         || message.contains("model is at capacity")
         || code.is_empty() && at_capacity(error, &message)
     {

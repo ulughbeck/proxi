@@ -41,7 +41,7 @@ pub struct Request<'a> {
     /// Whether `session_id` names the client's session, rather than being made up for this request alone.
     pub client_session: bool,
     pub native: bool,
-    /// The account's own model list, as its upstream last reported it. Empty when it has none.
+    /// The variants this account lists for the requested model. Empty for a concrete model.
     pub listed: &'a [String],
 }
 
@@ -96,6 +96,11 @@ pub struct Failure {
     /// Headers the provider built to describe a spent plan limit, answered to clients while the cooldown lasts.
     /// Only values the provider parsed and rebuilt belong here, never upstream headers as received.
     pub plan_limit: Vec<(String, String)>,
+}
+
+// Reference: CLIProxyAPI 6cbfa06e. Only the exact plain-text challenge describes the client.
+pub(crate) fn signature_block(status: u16, bytes: &[u8]) -> bool {
+    status == 403 && bytes.trim_ascii().eq_ignore_ascii_case(b"error code: 1010")
 }
 
 impl Failure {
@@ -215,8 +220,9 @@ pub trait Provider: Send + Sync {
     fn upstream_operation(&self, operation: Operation) -> Operation {
         operation
     }
-    fn input(&self, _source: Format, _operation: Operation, body: Value) -> Result<Value> {
-        Ok(body)
+    /// Returns a replacement only when the request needs rewriting before translation.
+    fn input(&self, _source: Format, _operation: Operation, _body: &Value) -> Result<Option<Value>> {
+        Ok(None)
     }
     fn output(&self, _operation: Operation, value: Value, _model: &str, _body: &Value) -> Result<Value> {
         Ok(value)
@@ -231,6 +237,16 @@ pub trait Provider: Send + Sync {
     /// Last change to the serialized body before it is sent, such as a signature over its exact bytes.
     fn finalize(&self, _operation: Operation, body: Vec<u8>) -> Result<Vec<u8>> {
         Ok(body)
+    }
+    /// The finalized body compressed for the wire, with its `Content-Encoding`, or `None` to send it as it is. The
+    /// request log keeps the uncompressed body.
+    fn compress(&self, _config: &crate::config::Config, _body: &[u8]) -> Option<(&'static str, Vec<u8>)> {
+        None
+    }
+    /// Whether an error answer to a compressed request refuses its encoding. The gateway then sends the request once
+    /// more, uncompressed, on the same account. Non-JSON errors arrive as strings.
+    fn refused_encoding(&self, _status: u16, _error: &Value) -> bool {
+        false
     }
     /// The request again without what the upstream refused in it, such as encrypted reasoning made on another
     /// account or a setting the model rejects. The gateway retries it once on the same account.
@@ -299,6 +315,10 @@ pub trait Provider: Send + Sync {
     fn import_credentials(&self, value: Value) -> Result<Credentials>;
     fn oauth(&self) -> Option<OAuthConfig> {
         None
+    }
+    /// The sign-in that renews a saved account. It differs only where the grant belongs to a client issued to proxi.
+    fn oauth_again(&self, _saved: &Credentials) -> Option<OAuthConfig> {
+        self.oauth()
     }
     fn device(&self) -> Option<crate::auth::oauth::DeviceConfig> {
         None

@@ -359,8 +359,30 @@ pub fn build_request(req: &Request, model: &str) -> Value {
         o.insert("system".into(), system.into());
     }
 
+    // A tool added mid-conversation is declared where it appeared, in a system turn (inline-tools-2026-09-15), so the
+    // tool list and the history before it stay the cached prefix. Anthropic takes a system turn only after a user turn
+    // and before the next assistant turn or the end, so an addition waits for the next user turn to close. One the
+    // model calls before then, or one no user turn closes, joins `tools` instead, and its earlier declarations in place
+    // go. The provider moves them all into `tools` for a model or account without inline tools. Reference: CLIProxyAPI
+    // 4f105a70, convertOpenAIResponsesRequestToClaude.
+    let added: std::collections::BTreeSet<&str> = req
+        .messages
+        .iter()
+        .flat_map(|m| &m.parts)
+        .filter_map(|p| match p {
+            Part::ToolAddition(tool) => Some(tool.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut pending: Vec<&Tool> = Vec::new();
+    // Additions that join `tools`, each with the number of messages its earlier declarations in place sit within.
+    let mut late: Vec<(&Tool, usize)> = Vec::new();
     let mut messages: Vec<Value> = Vec::new();
     for m in &req.messages {
+        pending.extend(m.parts.iter().filter_map(|p| match p {
+            Part::ToolAddition(tool) => Some(tool),
+            _ => None,
+        }));
         let mut blocks = Vec::new();
         let mut results = Vec::new();
         for p in &m.parts {
@@ -413,6 +435,19 @@ pub fn build_request(req: &Request, model: &str) -> Value {
             continue;
         }
         let role = if m.role == Role::Assistant { "assistant" } else { "user" };
+        if role == "assistant" && !pending.is_empty() {
+            if messages.last().is_some_and(|last| last["role"] != "assistant") {
+                messages.push(tool_additions(&mut pending));
+            } else {
+                for p in &m.parts {
+                    if let Part::ToolCall { name, .. } = p
+                        && let Some(at) = pending.iter().position(|tool| tool.name == *name)
+                    {
+                        late.push((pending.remove(at), messages.len()));
+                    }
+                }
+            }
+        }
         match messages.last_mut() {
             // Consecutive turns with the same role merge; for user turns, tool_result blocks must lead.
             Some(last) if last["role"] == role => {
@@ -431,20 +466,34 @@ pub fn build_request(req: &Request, model: &str) -> Value {
             }
         }
     }
+    if !pending.is_empty() {
+        if messages.last().is_some_and(|last| last["role"] != "assistant") {
+            messages.push(tool_additions(&mut pending));
+        } else {
+            late.extend(pending.drain(..).map(|tool| (tool, messages.len())));
+        }
+    }
+    if !late.is_empty() {
+        for (index, message) in messages.iter_mut().enumerate().filter(|(_, m)| m["role"] == "system") {
+            let content = message["content"].as_array_mut().expect("content array");
+            content.retain(|block| {
+                !late.iter().any(|(tool, before)| index < *before && block["tool"]["definition"]["name"] == tool.name)
+            });
+        }
+        messages.retain(|m| m["role"] != "system" || m["content"].as_array().is_some_and(|c| !c.is_empty()));
+    }
+    let inline = messages.iter().any(|m| m["role"] == "system");
     o.insert("messages".into(), messages.into());
 
-    let mut tools: Vec<Value> = req
-        .tools
-        .iter()
-        .map(|t| {
-            let schema = input_schema(&t.parameters);
-            let mut tool = json!({ "name": t.name, "description": t.description, "input_schema": schema });
-            if t.strict {
-                tool["strict"] = true.into();
-            }
-            tool
-        })
-        .collect();
+    let mut tools: Vec<Value> = req.tools.iter().filter(|t| !added.contains(t.name.as_str())).map(tool_json).collect();
+    // A later definition of a tool that joins `tools` replaces the earlier one.
+    for (tool, _) in late {
+        let tool = tool_json(tool);
+        match tools.iter_mut().find(|existing| existing["name"] == tool["name"]) {
+            Some(existing) => *existing = tool,
+            None => tools.push(tool),
+        }
+    }
     if let Some(search) = &req.web_search {
         let mut tool = json!({ "type": "web_search_20250305", "name": "web_search" });
         for (field, value) in [
@@ -462,8 +511,11 @@ pub fn build_request(req: &Request, model: &str) -> Value {
         // First, so the tool-list cache breakpoint stays on a client tool.
         tools.insert(0, tool);
     }
+    let offered = !tools.is_empty() || inline;
     if !tools.is_empty() {
         o.insert("tools".into(), tools.into());
+    }
+    if offered {
         // Tools stay declared when calls are off, so tool_use and tool_result history remains valid.
         let mut tc = match &req.tool_choice {
             ToolChoice::None => json!({ "type": "none" }),
@@ -501,6 +553,23 @@ pub fn build_request(req: &Request, model: &str) -> Value {
         tool_search(&mut out, &req.responses_tools);
     }
     out
+}
+
+fn tool_json(t: &Tool) -> Value {
+    let mut tool = json!({ "name": t.name, "description": t.description, "input_schema": input_schema(&t.parameters) });
+    if t.strict {
+        tool["strict"] = true.into();
+    }
+    tool
+}
+
+/// A system turn that declares the waiting tools.
+fn tool_additions(pending: &mut Vec<&Tool>) -> Value {
+    let content: Vec<Value> = pending
+        .drain(..)
+        .map(|tool| json!({"type":"tool_addition","tool":{"type":"tool_definition","definition":tool_json(tool)}}))
+        .collect();
+    json!({ "role": "system", "content": content })
 }
 
 /// Fits another format's output schema to what Claude's structured output accepts: objects are closed, `oneOf`
@@ -641,7 +710,15 @@ fn tool_search(body: &mut Value, tools: &ResponsesTools) {
     if let Some(tool) = declared.last_mut() {
         tool["cache_control"] = json!({"type": "ephemeral"});
     }
-    if !declared.iter().chain(&deferred).any(|tool| tool["name"] == "tool_search_deferred_anchor") {
+    // A client tool of that name, in `tools` or added mid-conversation, keeps it and the request goes without the
+    // anchor.
+    let inline = body["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|m| m["content"].as_array().into_iter().flatten())
+        .any(|block| block["tool"]["definition"]["name"] == "tool_search_deferred_anchor");
+    if !inline && !declared.iter().chain(&deferred).any(|tool| tool["name"] == "tool_search_deferred_anchor") {
         declared.push(json!({"name":"tool_search_deferred_anchor","description":"Placeholder that is never loaded; tool search returns the real tools.","input_schema":{"type":"object","properties":{}},"defer_loading":true}));
     }
     declared.extend(deferred);

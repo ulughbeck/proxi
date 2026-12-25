@@ -18,18 +18,71 @@ mod schema;
 const CLIENT_ID: &str = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
 // Reference: CLIProxyAPI internal/auth/antigravity/constants.go. This is an embedded installed-client credential.
 const CLIENT_SECRET: &str = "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";
-// Reference: CLIProxyAPI 7c627ffb, which adds the aicode scope the current Antigravity sign-in asks for.
-const SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/aicode https://www.googleapis.com/auth/cclog https://www.googleapis.com/auth/experimentsandconfigs";
+// Reference: CLIProxyAPI 8a6dcb9b. New logins use Unified OAuth. A refresh must use the client that issued the grant.
+const UNIFIED_ID: &str = "884354919052-36trc1jjb3tguiac32ov6cod268c5blh.apps.googleusercontent.com";
+const UNIFIED_SECRET: &str = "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";
+const TRACK: &str = "x-aicode-account-track";
+
+const BUSINESS: &str = "business";
+/// The scopes a Unified refresh names. `aicode` is last, since a business account goes without it.
+const UNIFIED_SCOPES: [&str; 6] = [
+    "https://www.googleapis.com/auth/cloud-platform",
+    "https://www.googleapis.com/auth/userinfo.email",
+    "https://www.googleapis.com/auth/userinfo.profile",
+    "https://www.googleapis.com/auth/cclog",
+    "https://www.googleapis.com/auth/experimentsandconfigs",
+    "https://www.googleapis.com/auth/aicode",
+];
+/// OAuth errors by which an organization's policy refuses a scope. Reference: CLIProxyAPI 2ce2c934c,
+/// IsUnifiedOAuthScopeRefusal.
+const SCOPE_REFUSALS: [&str; 8] = [
+    "org_internal",
+    "access_denied",
+    "invalid_scope",
+    "policy_enforced",
+    "restricted_client",
+    "access_not_configured",
+    "admin_policy_enforced",
+    "insufficient_scope_authorize",
+];
+
+fn unified(credentials: &Credentials) -> bool {
+    credentials.client_id.as_deref() == Some(UNIFIED_ID)
+}
+
+/// The account track a Unified grant's requests name. Reference: CLIProxyAPI 2ce2c934c, AccountTrackForMetadata.
+fn track(credentials: &Credentials) -> Option<&'static str> {
+    unified(credentials).then_some(match credentials.account_track.as_deref() {
+        Some(BUSINESS) => BUSINESS,
+        _ => "consumer",
+    })
+}
+
+fn tracked(request: wreq::RequestBuilder, credentials: &Credentials) -> wreq::RequestBuilder {
+    match track(credentials) {
+        Some(track) => request.header(TRACK, track),
+        None => request,
+    }
+}
+
+fn imported_unified(value: &Value) -> bool {
+    match string(value, "oauth_client").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+        "unified" | "enterprise" | "gcp" => true,
+        "legacy" | "consumer" => false,
+        _ => value["unified"] == true || string(value, "client_id").as_deref() == Some(UNIFIED_ID),
+    }
+}
+
 // The Antigravity release proxi presents as, and that release's changelist. Each release has its own changelist, so
-// they change together. Reference: CLIProxyAPI antigravityFallbackVersion and its changelist map, commit b7a6ad14.
+// they change together. Reference: CLIProxyAPI antigravityFallbackVersion and its changelist map, commit 78cea79d.
 macro_rules! release {
     () => {
-        "2.39.0"
+        "2.40.0"
     };
 }
 macro_rules! changelist {
     () => {
-        "1038497264"
+        "1042482837"
     };
 }
 pub const ANTIGRAVITY_VERSION: &str = release!();
@@ -238,14 +291,14 @@ impl GeminiOAuth {
     }
 
     fn oauth_config(&self) -> OAuthConfig {
-        // Reference: CLIProxyAPI AntigravityAuth.BuildAuthURL, commit 9717e325. PKCE adds protection to the local callback.
+        // Reference: CLIProxyAPI BuildUnifiedAuthURLWithPKCE, commit 8a6dcb9b.
         OAuthConfig {
             authorize_url: "https://accounts.google.com/o/oauth2/v2/auth",
             token_url: self.token_url.clone(),
-            client_id: CLIENT_ID.into(),
+            client_id: UNIFIED_ID.into(),
             redirect_uri: "http://localhost:51121/oauth-callback",
             redirect_parameter: "redirect_uri",
-            scope: SCOPE,
+            scope: "https://www.googleapis.com/auth/flexible-api",
             refresh_scope: None,
             resource: None,
             encoding: Encoding::Form,
@@ -265,8 +318,7 @@ impl GeminiOAuth {
         path: &str,
         credentials: &Credentials,
     ) -> wreq::RequestBuilder {
-        client
-            .post(format!("{host}/v1internal:{path}"))
+        tracked(client.post(format!("{host}/v1internal:{path}")), credentials)
             .bearer_auth(credentials.access_token.expose())
             .header("user-agent", USER_AGENT)
             .header("content-type", "application/json")
@@ -322,8 +374,7 @@ impl GeminiOAuth {
                 })?;
             tokio::time::sleep(Duration::from_secs(1)).await;
             operation = code_assist(
-                client
-                    .get(url)
+                tracked(client.get(url), credentials)
                     .bearer_auth(credentials.access_token.expose())
                     .header("user-agent", USER_AGENT)
                     .timeout(Duration::from_secs(30))
@@ -355,9 +406,8 @@ impl GeminiOAuth {
         }
     }
 
-    /// Google wants the client secret with every token request, and does not rotate the refresh token, so a failed
-    /// refresh is simply tried again later.
-    async fn token(&self, client: &wreq::Client, params: &[(&'static str, &str)]) -> Result<Value> {
+    /// Each Google grant stays with the installed client that exchanged the authorization code.
+    async fn token(&self, client: &wreq::Client, unified: bool, params: &[(&'static str, &str)]) -> Result<Value> {
         let client = match self.token_client.get() {
             Some(client) => client,
             None => match crate::transport::client(crate::transport::Profile::Standard) {
@@ -365,12 +415,38 @@ impl GeminiOAuth {
                 Err(_) => client,
             },
         };
-        let mut form = std::collections::BTreeMap::from([
-            ("client_id", CLIENT_ID.to_string()),
-            ("client_secret", CLIENT_SECRET.to_string()),
-        ]);
+        let (id, secret) = if unified { (UNIFIED_ID, UNIFIED_SECRET) } else { (CLIENT_ID, CLIENT_SECRET) };
+        let mut form =
+            std::collections::BTreeMap::from([("client_id", id.to_string()), ("client_secret", secret.to_string())]);
         form.extend(params.iter().map(|(name, value)| (*name, value.to_string())));
         oauth::request_token(client, &self.oauth_config(), &form).await
+    }
+
+    /// Renews a grant. A Unified refresh names its scopes, and one that an organization's policy refuses is asked
+    /// again without `aicode`, as a business account's always is. Google does not spend the refresh token on a
+    /// refusal. Reference: CLIProxyAPI 2ce2c934c, ExchangeAntigravityGrantForMetadata. Its `aicode_scope_granted`
+    /// flag only skips the first of the two requests, so proxi does not keep it.
+    async fn renew(&self, client: &wreq::Client, credentials: &Credentials, refresh: &Secret) -> Result<Value> {
+        let grant = [("grant_type", "refresh_token"), ("refresh_token", refresh.expose())];
+        let Some(track) = track(credentials) else { return self.token(client, false, &grant).await };
+        let ask = async |scopes: &[&str]| {
+            let scope = scopes.join(" ");
+            self.token(client, true, &[grant[0], grant[1], ("scope", &scope)]).await
+        };
+        let narrow = &UNIFIED_SCOPES[..UNIFIED_SCOPES.len() - 1];
+        if track == BUSINESS {
+            return ask(narrow).await;
+        }
+        match ask(&UNIFIED_SCOPES).await {
+            Err(error)
+                if oauth::refusal_code(&error)
+                    .is_some_and(|code| SCOPE_REFUSALS.contains(&code.trim().to_ascii_lowercase().as_str())) =>
+            {
+                tracing::warn!("Google refused the aicode scope; refreshing without it");
+                ask(narrow).await
+            }
+            result => result,
+        }
     }
 }
 
@@ -419,6 +495,9 @@ impl Provider for GeminiOAuth {
         insert(&mut headers, "authorization", &format!("Bearer {}", credentials.access_token.expose()))?;
         insert(&mut headers, "content-type", "application/json")?;
         insert(&mut headers, "user-agent", USER_AGENT)?;
+        if let Some(track) = track(credentials) {
+            insert(&mut headers, TRACK, track)?;
+        }
         insert(&mut headers, "accept", if request.stream { "text/event-stream" } else { "application/json" })?;
         // Reference: CLIProxyAPI geminiToAntigravity and AntigravityExecutor.CountTokens, commit 9717e325.
         let mut inner = request.body;
@@ -617,7 +696,55 @@ impl Provider for GeminiOAuth {
                         || levels.iter().any(|level| ids.contains(format!("{group}-{}", level.as_str()).as_str()))
                 });
                 listed.push(json!({"id":group,"display_name":entry["displayName"],"thinking":thinking,
+                    "variants":levels.iter().map(|level| format!("{group}-{}", level.as_str())).collect::<Vec<_>>(),
                     "web_search":web_search}));
+            }
+            // Gemini clients that strip effort suffixes send the bare family, such as `gemini-4-neon` for
+            // `gemini-4-neon-high`, or `gemini-3.8-flash` for `gemini-3.8-flash-tiered`, so a family the catalog
+            // only lists as suffixed variants is listed too. It takes its fields from its preferred variant and its
+            // levels from its level variants, and `prepare` picks the variant. A declared thinking group already
+            // decides which of its members serve it. Reference: CLIProxyAPI
+            // synthesizeAntigravityBareGeminiFamilyModels, commit 99df9c6d.
+            let mut families = std::collections::BTreeMap::<&str, (usize, &str, Vec<Level>)>::new();
+            for id in models.keys().filter(|id| gemini_model(id) && enabled(id)) {
+                let Some((family, suffix, priority)) = bare_family(id) else { continue };
+                if models.contains_key(family) || groups.is_some_and(|groups| groups.contains_key(family)) {
+                    continue;
+                }
+                let candidate = families.entry(family).or_insert((priority, id, Vec::new()));
+                if priority < candidate.0 {
+                    (candidate.0, candidate.1) = (priority, id);
+                }
+                candidate.2.extend(Level::parse(suffix));
+            }
+            for (family, (_, base, mut levels)) in families {
+                let Some(mut entry) = listed.iter().find(|entry| entry["id"] == base).cloned() else { continue };
+                levels.sort();
+                if !levels.is_empty() && entry["thinking"].is_object() {
+                    entry["thinking"]["levels"] = levels.iter().map(|level| level.as_str()).collect::<Vec<_>>().into();
+                }
+                let display = entry["display_name"].as_str().map(|name| {
+                    let name = name.trim();
+                    let stripped = VARIANT_LABELS.iter().find_map(|label| {
+                        let start = name.len().checked_sub(label.len())?;
+                        (name.is_char_boundary(start) && name[start..].eq_ignore_ascii_case(label))
+                            .then(|| name[..start].trim_end())
+                    });
+                    match stripped.unwrap_or(name) {
+                        "" => family.to_string(),
+                        _ if name.eq_ignore_ascii_case(base) => family.to_string(),
+                        stripped => stripped.to_string(),
+                    }
+                });
+                entry["variants"] = VARIANT_PRIORITY
+                    .iter()
+                    .map(|suffix| format!("{family}-{suffix}"))
+                    .filter(|id| enabled(id))
+                    .collect::<Vec<_>>()
+                    .into();
+                entry["id"] = family.into();
+                entry["display_name"] = display.map_or(Value::Null, Value::from);
+                listed.push(entry);
             }
             Ok(Some(listed))
         })
@@ -678,6 +805,10 @@ impl Provider for GeminiOAuth {
             expires_at: timestamp(&value["expired"]).or_else(|| timestamp(&value["expires_at"])),
             email: string(&value, "email"),
             account_id: string(&value, "email").map(|email| email.to_ascii_lowercase()),
+            client_id: imported_unified(&value).then(|| UNIFIED_ID.into()),
+            account_track: string(&value, "account_track")
+                .map(|track| track.trim().to_ascii_lowercase())
+                .filter(|track| track == BUSINESS),
             project_id: string(&value, "project_id").and_then(|project| project_id(&project)),
             ..Credentials::default()
         };
@@ -704,8 +835,7 @@ impl Provider for GeminiOAuth {
                     .refresh_token
                     .as_ref()
                     .ok_or_else(|| Error::Authentication("Google account has no refresh token".into()))?;
-                let tokens =
-                    self.token(client, &[("grant_type", "refresh_token"), ("refresh_token", refresh.expose())]).await?;
+                let tokens = self.renew(client, credentials, refresh).await?;
                 parse_tokens(&tokens, Some(credentials))?
             } else {
                 credentials.clone()
@@ -735,6 +865,7 @@ impl Provider for GeminiOAuth {
             let tokens = self
                 .token(
                     client,
+                    true,
                     &[
                         ("grant_type", "authorization_code"),
                         ("code", &authorization.code),
@@ -744,6 +875,15 @@ impl Provider for GeminiOAuth {
                 )
                 .await?;
             let mut credentials = parse_tokens(&tokens, None)?;
+            credentials.client_id = Some(UNIFIED_ID.into());
+            // The initial grant can contain only flexible-api. Exchange it once before discovery.
+            let scopes = tokens["scope"].as_str().unwrap_or_default();
+            if let Some(refresh) = &credentials.refresh_token
+                && !UNIFIED_SCOPES[..2].iter().all(|required| scopes.split_whitespace().any(|scope| scope == *required))
+            {
+                let broad = self.renew(client, &credentials, refresh).await?;
+                credentials = parse_tokens(&broad, Some(&credentials))?;
+            }
             self.identity(client, &mut credentials).await;
             if credentials.email.is_none() {
                 return Err(Error::Authentication("Google sign-in returned no account email".into()));
@@ -927,21 +1067,12 @@ fn quota_windows(summary: &Value, now: chrono::DateTime<chrono::Utc>) -> Option<
     (!windows.is_empty()).then_some(windows)
 }
 
-/// The member of a thinking group that serves this request, when the account lists the group's members: `gemini-3.8-flash`
-/// at `high` goes to `gemini-3.8-flash-high`. A level with no member gets the nearest one, and a request without a
-/// level gets `high`, Gemini's own default. The request's thinking settings become the member's level. Reference:
-/// CLIProxyAPI SelectAntigravityModel, which keeps the group's name when no member matches; proxi fits the level
-/// instead, as it does for any model's listed levels.
+/// Resolve only catalog families. A concrete model keeps its ID even if a sibling has a level suffix.
+/// Reference: CLIProxyAPI selectBareGeminiFamilyVariant, commit 99df9c6d.
 fn thinking_variant(model: &str, body: &mut Value, listed: &[String]) -> Option<String> {
-    let mut levels = listed
-        .iter()
-        .filter_map(|id| id.strip_prefix(model)?.strip_prefix('-'))
-        .filter_map(Level::parse)
-        .collect::<Vec<_>>();
-    if levels.is_empty() {
+    if listed.is_empty() {
         return None;
     }
-    levels.sort();
     let generation = body.get("generationConfig").or_else(|| body.get("generation_config"));
     let config = generation.and_then(|g| g.get("thinkingConfig").or_else(|| g.get("thinking_config")));
     let level = config.map(|c| if c["thinkingLevel"].is_null() { &c["thinking_level"] } else { &c["thinkingLevel"] });
@@ -956,7 +1087,13 @@ fn thinking_variant(model: &str, body: &mut Value, listed: &[String]) -> Option<
                 .map(|budget| Level::from_budget(budget.min(u32::MAX.into()) as u32))
         })
         .unwrap_or(Level::High);
-    let level = crate::thinking::Support { levels, ..Default::default() }.nearest(requested);
+    let suffix = std::iter::once(requested.as_str()).chain(VARIANT_PRIORITY).find(|suffix| {
+        listed.iter().any(|id| id.strip_prefix(model).and_then(|s| s.strip_prefix('-')) == Some(*suffix))
+    })?;
+    if suffix == "tiered" {
+        return Some(format!("{model}-tiered"));
+    }
+    let level = Level::parse(suffix)?;
     if let Some(request) = body.as_object_mut() {
         let gen_key = if request.contains_key("generation_config") && !request.contains_key("generationConfig") {
             "generation_config"
@@ -976,6 +1113,23 @@ fn thinking_variant(model: &str, body: &mut Value, listed: &[String]) -> Option<
         thinking.insert("thinkingLevel".into(), level.as_str().into());
     }
     Some(format!("{model}-{}", level.as_str()))
+}
+
+/// The variant suffixes a bare Gemini family prefers, most preferred first, when a request names no level it has.
+/// Reference: CLIProxyAPI defaultBareGeminiVariantSuffixes, commit 99df9c6d.
+const VARIANT_PRIORITY: [&str; 7] = ["high", "medium", "xhigh", "low", "max", "minimal", "tiered"];
+
+/// The display-name endings of a family's variants. Reference: CLIProxyAPI antigravityVariantDisplaySuffixes.
+const VARIANT_LABELS: [&str; 8] =
+    [" (Minimal)", " (Low)", " (Medium)", " (High)", " (XHigh)", " (Extra High)", " (Max)", " (Tiered)"];
+
+/// The bare family, variant suffix, and the suffix's rank in `VARIANT_PRIORITY` of a suffixed Gemini ID:
+/// `gemini-4-neon-high` is `gemini-4-neon` at `high`. Reference: CLIProxyAPI BareGeminiFamilyID, commit 99df9c6d.
+fn bare_family(id: &str) -> Option<(&str, &str, usize)> {
+    let (family, suffix) = id.rsplit_once('-')?;
+    let priority = VARIANT_PRIORITY.iter().position(|candidate| *candidate == suffix)?;
+    (family.len() > "gemini-".len() && family.starts_with("gemini-") && !family.ends_with("-tiered"))
+        .then_some((family, suffix, priority))
 }
 
 /// The level a numeric ProtoJSON `thinkingLevel` stands for. Reference: CLIProxyAPI 34be002e

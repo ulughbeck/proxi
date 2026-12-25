@@ -56,6 +56,7 @@ fn credentials(token: &str, valid: chrono::Duration) -> Credentials {
         email: None,
         device_id: None,
         client_id: None,
+        account_track: None,
         issued: None,
     }
 }

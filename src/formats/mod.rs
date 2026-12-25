@@ -226,7 +226,13 @@ pub fn error_body(format: Format, status: u16, message: &str) -> Value {
             json!({ "type": "error", "error": { "type": claude_error_type(status), "message": message } })
         }
         Format::Chat | Format::Responses => {
-            let code = if overflow { json!("context_length_exceeded") } else { json!(status) };
+            let code = if overflow {
+                json!("context_length_exceeded")
+            } else if status == 403 && message == "error code: 1010" {
+                json!("unauthorized_client")
+            } else {
+                json!(status)
+            };
             json!({ "error": { "message": message, "type": openai_error_type(status), "code": code } })
         }
         Format::Gemini => json!({ "error": { "code": status, "message": message, "status": google_status(status) } }),

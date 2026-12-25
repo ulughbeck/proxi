@@ -130,7 +130,7 @@ where
 }
 
 /// Sends a turn and returns the events up to its end.
-async fn turn(ws: &mut wreq::WebSocket, input: &str) -> Vec<Value> {
+async fn turn(ws: &mut wreq::ws::WebSocket, input: &str) -> Vec<Value> {
     send_event(ws, json!({"type":"response.create","model":"gpt-5.4","input":input})).await;
     until_done(ws).await
 }

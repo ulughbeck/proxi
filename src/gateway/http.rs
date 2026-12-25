@@ -104,16 +104,19 @@ async fn observe_request(State(gateway): State<Arc<Gateway>>, mut request: Reque
     Response::from_parts(parts, Body::new(crate::observability::LoggedBody { body, trace, span, ended }))
 }
 
-/// The configured client whose key the request carries.
-pub(crate) fn client_name(config: &crate::config::Config, headers: &HeaderMap) -> Option<String> {
-    let provided = headers
+pub(super) fn client_key(headers: &HeaderMap) -> Option<&str> {
+    headers
         .get("authorization")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
         .or_else(|| headers.get("x-api-key").and_then(|value| value.to_str().ok()))
         // Gemini SDKs send their key in this header.
-        .or_else(|| headers.get("x-goog-api-key").and_then(|value| value.to_str().ok()));
-    let provided: [u8; 32] = Sha256::digest(provided?.as_bytes()).into();
+        .or_else(|| headers.get("x-goog-api-key").and_then(|value| value.to_str().ok()))
+}
+
+/// The configured client whose key the request carries.
+pub(crate) fn client_name(config: &crate::config::Config, headers: &HeaderMap) -> Option<String> {
+    let provided: [u8; 32] = Sha256::digest(client_key(headers)?.as_bytes()).into();
     let mut client = None;
     for (name, key) in &config.keys {
         let expected: [u8; 32] = Sha256::digest(key.expose().as_bytes()).into();

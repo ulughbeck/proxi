@@ -89,7 +89,7 @@ Any other client: use `http://127.0.0.1:7769/v1` as the OpenAI base URL, `http:/
 
 ## Accounts
 
-`proxi login` opens a menu, and `proxi login <provider>` signs in directly. On a machine without a browser, add `--manual` to paste the redirect URL, or `--device` for `openai-oauth`. API keys can be piped: `printf %s "$KEY" | proxi login openai-api`.
+`proxi login` opens a menu, and `proxi login <provider>` signs in directly. On a machine without a browser, add `--manual` to paste the redirect URL, or `--device` for `openai-oauth`. To renew a login that stopped working, sign in under its name: `proxi login <provider> --name <account>`. API keys can be piped: `printf %s "$KEY" | proxi login openai-api`.
 
 `proxi login --import` adds an existing login: it lists the Codex and Claude Code logins on this machine, or takes a file, such as `proxi login --import ~/.codex/auth.json`, and works out its provider. A Codex or Claude Code login stays shared with that client: proxi picks up tokens the client refreshed and writes its own refreshes back, so both keep working. `proxi logout` signs out of an account and deletes only proxi's copy, so Codex and Claude Code stay signed in. A running server picks up account changes within two seconds.
 
@@ -135,6 +135,7 @@ The first command writes `~/.proxi/config.toml` with every setting, its default,
 | `[server]` | Listen address and log level. |
 | `[routing]` | Strategy (`use-expiring`, `balanced`, `fill-first`, `round-robin`), how full an account may get before new sessions avoid it, weekly pacing, extra usage, API-key fallback, and how many accounts one request tries. |
 | `[banked-resets]` | Whether and when to automatically spend a saved one-time rate-limit reset (by default 30m before it expires). |
+| `[claude]` | Set `compress-requests = true` to gzip requests of 4 KiB or more to Anthropic. Off by default. |
 | `[keys]` | The keys clients send to reach proxi, by client name. |
 | `[observability]` | Request log retention, content capture, and trusted proxies. |
 | `[accounts.<name>]` | Weight, fill order, an off switch, and Codex image generation for each account. Added and removed with the account. |
@@ -144,7 +145,7 @@ The first command writes `~/.proxi/config.toml` with every setting, its default,
 - The model picks the vendor: `gpt-*`, `codex-*`, `o1`, `o3`, `o3-*`, and `o4-mini` go to OpenAI, `claude-*` to Anthropic, and `gemini-*` to Google. A prefix picks a provider, as in `openai-api/gpt-5.4`, and a suffix sets reasoning, as in `gpt-5.4(high)` or `claude-sonnet-4-6(16000)`.
 - Subscriptions are tried first, ranked by the strategy. API keys serve only when no subscription can.
 - A request moves to the next account when the upstream refuses it or drops before any output. Output that has started is never replayed.
-- A limited account rests until its upstream reset time. When every account is resting, clients get 429 with `Retry-After`.
+- A limited account rests until its upstream reset time. When every account is rate limited, clients get 429 with `Retry-After`. When different problems block the pool, a 503 lists how many accounts each problem affects and gives the earliest retry time when known.
 - Model lists come from each account's upstream and refresh hourly.
 - OpenRouter keeps its full model IDs, such as `anthropic/claude-opus-5.5`. Use `openrouter/anthropic/claude-opus-5.5` to select OpenRouter explicitly.
 

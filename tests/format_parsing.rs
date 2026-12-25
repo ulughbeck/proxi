@@ -111,12 +111,19 @@ fn nested_custom_chat_tool_round_trips_as_a_custom_tool() {
     let (body, sent) = formats::translate(Format::Chat, Upstream::Responses, &request, "gpt-test", None).unwrap();
     assert_eq!(body["tools"][0]["type"], "custom");
     assert_eq!(body["tools"][0]["name"], "apply_patch");
+    // The model writes raw input, so it reads the client's own description and the grammar, in the Responses shape.
+    assert_eq!(body["tools"][0]["description"], "Patch files");
+    assert_eq!(body["tools"][0]["format"], json!({"type":"grammar","syntax":"lark","definition":"start: x"}));
     assert_eq!(body["tool_choice"]["name"], "apply_patch");
+    // Claude has no freeform tools, so its function describes the grammar.
+    let (claude, _) = formats::translate(Format::Chat, Upstream::Claude, &request, "claude-test", None).unwrap();
+    let description = claude["tools"][0]["description"].as_str().unwrap();
+    assert!(description.contains("must follow this lark grammar:\nstart: x"), "{description}");
     let call = body["input"].as_array().unwrap().iter().find(|item| item["type"] == "custom_tool_call").unwrap();
     assert_eq!(call["name"], "apply_patch");
     assert!(call["input"].as_str().unwrap().contains("*** Begin"));
     let parsed = formats::parse_request(Format::Chat, &request).unwrap();
-    assert_eq!(parsed.custom_tools, ["apply_patch"]);
+    assert!(parsed.custom_tools.keys().eq(["apply_patch"]));
     assert!(parsed.messages.iter().flat_map(|message| &message.parts).any(
         |part| matches!(part, Part::ToolCall { name, args, .. } if name == "apply_patch" && args.contains("*** Begin"))
     ));

@@ -16,11 +16,19 @@ pub struct Config {
     pub server: Server,
     pub routing: Routing,
     pub banked_resets: BankedResets,
+    pub claude: Claude,
     /// The keys clients may send, by client name. Requests are logged under the name of the key they used.
     pub keys: std::collections::BTreeMap<String, crate::auth::Secret>,
     pub observability: Observability,
     /// Settings for one saved account, by account name.
     pub accounts: HashMap<String, AccountConfig>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Claude {
+    /// Gzip request bodies of 4 KiB or more, as Claude Code does. Anthropic accepts no other request encoding.
+    pub compress_requests: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -266,6 +274,9 @@ when-usage-exhausted = true            # spend when a subscription hits 100% use
 redeem-if-reset-farther-than = "24h"
 when-reset-expiring = true             # spend a banked reset in the last minutes before it expires
 before-expiry-above = 0.0              # minimum usage (0-1) to spend an expiring reset; 0 spends whenever any usage exists
+
+[claude]
+compress-requests = false  # gzip request bodies of 4 KiB or more, as Claude Code does
 
 # Keys clients send as `Authorization: Bearer` or `x-api-key`, by client name. Without any, only this machine is served.
 # [keys]

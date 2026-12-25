@@ -13,12 +13,12 @@ const MARKER: &str = "cch=proxi;";
 
 /// Puts the signature marker in the billing block, adding the block when the request has a system prompt but
 /// no billing block. A request without a system prompt is sent unsigned, as Claude Code's own helpers are.
-pub fn mark(body: &mut Value, version: &str) {
+pub fn mark(body: &mut Value, version: &str, entrypoint: &str) {
     let billing = body["system"][0]["text"].as_str().filter(|text| text.starts_with(BILLING)).map(String::from);
     let text = match billing {
         Some(text) => text,
         None if body.get("system").is_some_and(|system| !system.is_null()) => {
-            let fallback = super::cloak::billing_header(super::cloak::first_user_text(body).1, version);
+            let fallback = super::cloak::billing_header(super::cloak::first_user_text(body).1, version, entrypoint);
             let block = json!({"type":"text","text":fallback});
             body["system"] = match body["system"].take() {
                 Value::String(text) => json!([block, {"type":"text","text":text}]),
@@ -328,7 +328,7 @@ mod tests {
     fn requests_are_signed_over_their_final_bytes() {
         let billing = "x-anthropic-billing-header: cc_version=2.1.321.abc; cc_entrypoint=cli;";
         let mut body = json!({"model":"claude-opus-5-5","system":[{"type":"text","text":billing}],"messages":[]});
-        mark(&mut body, super::super::CLAUDE_CODE_VERSION);
+        mark(&mut body, super::super::CLAUDE_CODE_VERSION, "cli");
         assert_eq!(body["system"][0]["text"], format!("{billing} cch=proxi;"));
         let signed = String::from_utf8(sign(serde_json::to_vec(&body).unwrap()).unwrap()).unwrap();
         let digits = signed[signed.find("cch=").unwrap() + 4..][..5].to_string();
@@ -340,14 +340,14 @@ mod tests {
 
         // An existing signature is replaced, and a system prompt without a billing block gets one.
         let mut body = json!({"system":[{"type":"text","text":format!("{billing} cch=0a1b2;")}]});
-        mark(&mut body, super::super::CLAUDE_CODE_VERSION);
+        mark(&mut body, super::super::CLAUDE_CODE_VERSION, "cli");
         assert_eq!(body["system"][0]["text"], format!("{billing} cch=proxi;"));
         let mut body = json!({"system":"be brief","messages":[{"role":"user","content":"hi"}]});
-        mark(&mut body, super::super::CLAUDE_CODE_VERSION);
+        mark(&mut body, super::super::CLAUDE_CODE_VERSION, "cli");
         assert!(body["system"][0]["text"].as_str().unwrap().ends_with("cc_entrypoint=cli; cch=proxi;"));
         assert_eq!(body["system"][1]["text"], "be brief");
         let mut body = json!({"messages":[]});
-        mark(&mut body, super::super::CLAUDE_CODE_VERSION);
+        mark(&mut body, super::super::CLAUDE_CODE_VERSION, "cli");
         assert!(body.get("system").is_none());
     }
 
@@ -360,7 +360,7 @@ mod tests {
             "messages":[{"role":"user","content":[{"type":"text","text":format!("const MARKER = \"{MARKER}\"")}]}],
             "system":[{"type":"text","text":billing}],
         });
-        mark(&mut body, super::super::CLAUDE_CODE_VERSION);
+        mark(&mut body, super::super::CLAUDE_CODE_VERSION, "cli");
         let signed: Value = serde_json::from_slice(&sign(serde_json::to_vec(&body).unwrap()).unwrap()).unwrap();
         assert_eq!(signed["messages"], body["messages"]);
         let text = signed["system"][0]["text"].as_str().unwrap();

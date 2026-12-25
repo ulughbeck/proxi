@@ -4,11 +4,14 @@ use proxi::auth::oauth::{self, DeviceChallenge};
 use proxi::providers::Provider;
 use proxi::{Error, Result};
 
-pub async fn login(provider: &dyn Provider, client: &wreq::Client, manual: bool) -> Result<proxi::auth::Credentials> {
-    let config =
-        provider.oauth().ok_or_else(|| Error::InvalidRequest("this provider does not support OAuth login".into()))?;
+pub async fn login(
+    provider: &dyn Provider,
+    config: &oauth::OAuthConfig,
+    client: &wreq::Client,
+    manual: bool,
+) -> Result<proxi::auth::Credentials> {
     if manual {
-        let login = oauth::Login::new(&config)?;
+        let login = oauth::Login::new(config)?;
         eprintln!("Open this URL:\n{}\n\nPaste the full redirect URL or code#state:", login.url);
         let input = tokio::task::spawn_blocking(|| {
             let mut input = String::new();
@@ -19,7 +22,7 @@ pub async fn login(provider: &dyn Provider, client: &wreq::Client, manual: bool)
         let authorization = login.authorization_from_redirect(&input)?;
         provider.exchange(client, &authorization, &login.verifier, &login.state).await
     } else {
-        let browser = oauth::BrowserLogin::start(&config).await?;
+        let browser = oauth::BrowserLogin::start(config).await?;
         eprintln!("Open this URL:\n{}\n\nWaiting for the browser callback...", browser.url());
         browser.finish(provider, client).await
     }

@@ -64,7 +64,9 @@ pub(crate) fn event_error_value(value: &Value) -> Value {
         [&value["response"]["error"], &value["body"]["error"]].into_iter().find(|e| e.is_object())
     {
         json!({"error": error})
-    } else if value["type"] == "error" && value["code"].is_string() {
+    } else if matches!(value["type"].as_str(), Some("error" | "response.failed"))
+        && (value["code"].is_string() || value["error_type"].is_string())
+    {
         // Codex can name the error, and when it resets, in the event itself. Reference: CLIProxyAPI 4b6f627d,
         // codexTerminalTopLevelErrorBody.
         let mut error = value.clone();
@@ -72,6 +74,18 @@ pub(crate) fn event_error_value(value: &Value) -> Value {
         json!({"error": error})
     } else {
         Value::Null
+    }
+}
+
+pub(super) fn append_blocking_summary(body: &mut Value, summary: &str) {
+    if summary.is_empty() {
+        return;
+    }
+    for path in ["/error/message", "/body/error/message", "/response/error/message", "/message"] {
+        if let Some(Value::String(message)) = body.pointer_mut(path) {
+            message.push_str(summary);
+            break;
+        }
     }
 }
 
@@ -241,6 +255,13 @@ impl Reader {
         }
     }
 
+    fn for_request(mut self, request: &crate::ir::Request) -> Self {
+        if self.target == Upstream::Chat {
+            self.parser = Box::new(formats::chat::Parser::for_request(request));
+        }
+        self
+    }
+
     /// Decodes a chunk of the upstream body, or its end when `chunk` is `None`.
     fn receive(&mut self, chunk: Option<std::result::Result<Bytes, wreq::Error>>) -> Vec<Step> {
         let mut steps = Vec::new();
@@ -297,7 +318,6 @@ impl Reader {
             };
             // Both the relayed event and what is decoded from it name tools as the client does.
             if let Some(restore) = &self.restore
-                && (changed || raw.data.contains("tool_"))
                 && restore(value)
             {
                 changed = true;
@@ -444,8 +464,7 @@ pub(super) struct Health {
     pub(super) account: Arc<Account>,
     pub(super) model: String,
     pub(super) alone: bool,
-    /// The account's login when the request began.
-    pub(super) login: u64,
+    pub(super) dispatch: super::routing::Dispatch,
 }
 
 /// An upstream stream relayed to a streaming client, rendered in the client's format unless it is native.
@@ -485,7 +504,8 @@ impl StreamState {
                 true,
                 attempt,
                 None,
-            ),
+            )
+            .for_request(&plan.request),
             renderer: (!plan.native).then(|| formats::renderer(source, &plan.model, &plan.request)),
             source,
             pending: VecDeque::new(),
@@ -541,7 +561,7 @@ impl StreamState {
         if let Some(refusal) = error
             && let Some(health) = self.health.take()
         {
-            health.gateway.failed_late(&health.account, health.login, &health.model, refusal, health.alone);
+            health.gateway.failed_late(&health.account, health.dispatch, &health.model, refusal, health.alone);
         }
         if let Some(renderer) = &mut self.renderer {
             let mut frames = Vec::new();
@@ -671,7 +691,7 @@ pub(super) async fn collect(
     attempt: AttemptTrace,
     restore: Option<crate::providers::Restore>,
 ) -> Result<Collected> {
-    let mut reader = Reader::new(response, plan.target, true, false, Some(attempt), restore);
+    let mut reader = Reader::new(response, plan.target, true, false, Some(attempt), restore).for_request(&plan.request);
     let mut aggregate = Aggregate::default();
     let mut total = 0usize;
     loop {

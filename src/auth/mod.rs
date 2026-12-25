@@ -56,9 +56,12 @@ pub struct Credentials {
     pub email: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_id: Option<String>,
-    /// The OAuth client a sign-in with dynamic registration was issued. Its refreshes must name it.
+    /// The OAuth client that issued this grant, when the provider has more than one. Refreshes must name it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_id: Option<String>,
+    /// Google's account track when it is not the consumer one. Only an imported credential file can name it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_track: Option<String>,
     /// What the token endpoint said beyond the tokens, kept only in memory. A linked account writes it to its
     /// client's file.
     #[serde(default, skip_serializing_if = "Issued::is_unsaved")]
@@ -187,6 +190,40 @@ impl Store {
         let account = AccountRecord { version: 1, id, provider: provider.into(), credentials, link: None };
         self.write(&account, false)?;
         Ok(account)
+    }
+
+    /// The saved account a sign-in under this name would renew. An API key has no sign-in to renew, and a login shared
+    /// with a native client is renewed there.
+    pub fn renewable(&self, provider: &str, id: &str) -> Result<AccountRecord> {
+        let record = self.read(id)?;
+        if record.provider != provider || record.credentials.refresh_token.is_none() {
+            return Err(Error::InvalidRequest(format!("{id} is already the name of another account")));
+        }
+        if let Some(link) = &record.link {
+            return Err(Error::InvalidRequest(format!(
+                "{id} shares its login with {}; sign in again there",
+                link.client()
+            )));
+        }
+        Ok(record)
+    }
+
+    /// Replaces a saved account's credentials after the user signed in to the same account again.
+    pub fn renew(&self, provider: &str, id: &str, mut credentials: Credentials) -> Result<AccountRecord> {
+        credentials.validate()?;
+        // A refresh in flight would otherwise write its older tokens over these.
+        let _lock = self.lock_file(id)?;
+        let mut record = self.renewable(provider, id)?;
+        if find_holding(std::slice::from_ref(&record), provider, &credentials, None).is_none() {
+            return Err(Error::InvalidRequest(format!(
+                "that sign-in is not the account saved as {id}; save it under another name"
+            )));
+        }
+        // The account keeps presenting the device it always has.
+        credentials.device_id = record.credentials.device_id.take().or(credentials.device_id);
+        record.credentials = credentials;
+        self.write(&record, true)?;
+        Ok(record)
     }
 
     pub fn contains(&self, id: &str) -> bool {
@@ -854,6 +891,7 @@ pub(crate) fn parse_tokens(value: &Value, previous: Option<&Credentials>) -> Res
             .or_else(|| previous.and_then(|credentials| credentials.email.clone())),
         device_id: previous.and_then(|credentials| credentials.device_id.clone()),
         client_id: previous.and_then(|credentials| credentials.client_id.clone()),
+        account_track: previous.and_then(|credentials| credentials.account_track.clone()),
         issued: Some(Issued {
             id_token: string(value, "id_token").map(Secret::new),
             scopes: string(value, "scope").map(|scope| scope.split_whitespace().map(String::from).collect()),

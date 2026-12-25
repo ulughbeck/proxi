@@ -127,3 +127,72 @@ fn translated_media_tools_and_budget_keep_their_content() {
         );
     }
 }
+
+#[test]
+fn tool_result_media_follows_tool_messages_as_user_content() {
+    let image = "data:image/png;base64,aW1n";
+    let call = |id: &str| json!({"type":"function_call","call_id":id,"name":"inspect","arguments":"{}"});
+    let output = |id: &str, parts: Value| json!({"type":"function_call_output","call_id":id,"output":parts});
+    let translate = |input: Value| {
+        formats::translate(Format::Responses, Upstream::Chat, &json!({"input":input}), "test", None).unwrap().0
+    };
+
+    // One call: the tool keeps its text and the image joins the following text-only user turn.
+    let request = translate(json!([
+        {"role":"user","content":"look"},
+        call("call_1"),
+        output("call_1", json!([{"type":"input_text","text":"screenshot"},{"type":"input_image","image_url":image}])),
+        {"role":"user","content":"continue"},
+    ]));
+    let messages = request["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 4, "{request}");
+    assert_eq!(messages[2], json!({"role":"tool","tool_call_id":"call_1","content":"screenshot"}));
+    assert_eq!(
+        messages[3]["content"],
+        json!([
+            {"type":"text","text":"Images returned by the preceding tool call(s):"},
+            {"type":"image_url","image_url":{"url":image}},
+            {"type":"text","text":"continue"},
+        ])
+    );
+
+    // Several calls: labels name each call, an image-only output gets a stand-in, and a user turn with its own
+    // image stays separate from the relay.
+    let request = translate(json!([
+        {"role":"user","content":"look"},
+        call("call_1"),
+        call("call_2"),
+        output("call_1", json!([{"type":"input_image","image_url":image}])),
+        output("call_2", json!("plain text")),
+        {"role":"user","content":[{"type":"input_text","text":"compare"},{"type":"input_image","image_url":image}]},
+    ]));
+    let messages = request["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 6, "{request}");
+    assert_eq!(messages[2]["content"], "[Tool returned image content; the images follow in the next user message.]");
+    assert_eq!(messages[3]["content"], "plain text");
+    assert_eq!(
+        messages[4],
+        json!({"role":"user","content":[
+            {"type":"text","text":"Images returned by the preceding tool call(s):"},
+            {"type":"text","text":"Tool call call_1:"},
+            {"type":"image_url","image_url":{"url":image}},
+        ]})
+    );
+    assert_eq!(messages[5]["content"][0]["text"], "compare");
+
+    // A trailing document output gets its own user turn with the document notice.
+    let request = translate(json!([
+        {"role":"user","content":"read"},
+        call("call_1"),
+        output("call_1", json!([{"type":"input_file","filename":"r.pdf","file_data":"data:application/pdf;base64,cGRm"}])),
+    ]));
+    let messages = request["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 4, "{request}");
+    assert_eq!(
+        messages[2]["content"],
+        "[Tool returned document content; the documents follow in the next user message.]"
+    );
+    assert_eq!(messages[3]["content"][0]["text"], "Documents returned by the preceding tool call(s):");
+    assert_eq!(messages[3]["content"][1]["type"], "file");
+    assert!(messages.iter().all(|message| message["role"] != "tool" || message["content"].is_string()));
+}

@@ -172,20 +172,21 @@ async fn a_thinking_group_level_reaches_the_member_that_serves_it() {
 async fn dedicated_search_goes_only_to_models_the_catalog_names_for_it() {
     // Reference: CLIProxyAPI a5f818fb, where thinking variants inherit their group's search support and a variant's
     // own lack of it stands.
+    // What a catalog says of a model is shared by the whole process, so these families are this test's own.
     type Sent = Arc<Mutex<Vec<(String, Value)>>>;
     let seen: Sent = Default::default();
     let catalog = json!({
         "models": {
             "gemini-3.5-flash-lite": {},
             "gemini-search-yes": {},
-            "gemini-3.8-flash-low": {}, "gemini-3.8-flash-high": {},
+            "gemini-3.7-flash-low": {}, "gemini-3.7-flash-high": {},
             "gemini-3.9-pro-low": {}, "gemini-3.9-pro-high": {}
         },
         "groupedModels": {
-            "gemini-3.8-flash": {"supportedThinkingLevels":[{"thinkingSuffix":"low"},{"thinkingSuffix":"high"}]},
+            "gemini-3.7-flash": {"supportedThinkingLevels":[{"thinkingSuffix":"low"},{"thinkingSuffix":"high"}]},
             "gemini-3.9-pro": {"supportedThinkingLevels":[{"thinkingSuffix":"low"},{"thinkingSuffix":"high"}]}
         },
-        "webSearchModelIds": ["gemini-search-yes", "gemini-3.8-flash", "gemini-3.9-pro-high"]
+        "webSearchModelIds": ["gemini-search-yes", "gemini-3.7-flash", "gemini-3.9-pro-high"]
     });
     let upstream = serve(
         Router::new()
@@ -223,7 +224,7 @@ async fn dedicated_search_goes_only_to_models_the_catalog_names_for_it() {
     for (model, level, member, dedicated) in [
         ("gemini-search-yes", None, "gemini-search-yes", true),
         ("gemini-3.5-flash-lite", None, "gemini-3.5-flash-lite", false),
-        ("gemini-3.8-flash", Some("LOW"), "gemini-3.8-flash-low", true),
+        ("gemini-3.7-flash", Some("LOW"), "gemini-3.7-flash-low", true),
         ("gemini-3.9-pro", Some("HIGH"), "gemini-3.9-pro-high", true),
         ("gemini-3.9-pro", Some("LOW"), "gemini-3.9-pro-low", false),
     ] {
@@ -245,4 +246,113 @@ async fn dedicated_search_goes_only_to_models_the_catalog_names_for_it() {
             assert!(request["request"].get("tools").is_none(), "{label}");
         }
     }
+}
+
+#[tokio::test]
+async fn a_bare_gemini_family_reaches_the_variant_for_its_level() {
+    // Reference: CLIProxyAPI 99df9c6d, which lists a family the catalog only names by its suffixed variants and
+    // resolves it by the requested level or its default variant order.
+    type Sent = Arc<Mutex<Vec<(String, Value)>>>;
+    let seen: Sent = Default::default();
+    let catalog = json!({
+        "models": {
+            "gemini-4-direct": {}, "gemini-4-direct-high": {},
+            "gemini-4-neon-low": {"displayName":"Gemini 4 Neon (Low)"},
+            "gemini-4-neon-medium": {"displayName":"Gemini 4 Neon (Medium)"},
+            "gemini-4-neon-high": {"displayName":"Gemini 4 Neon (High)"},
+            "gemini-4-neon-xhigh": {"displayName":"Gemini 4 Neon (XHigh)"},
+            "gemini-3.9-flash-tiered": {"displayName":"Gemini 3.9 Flash (Tiered)"},
+            "gemini-4-ultra-high": {"displayName":"Gemini 4 Ultra (High)","disabled":true},
+            "gemini-3.7-pro": {"displayName":"Gemini 3.7 Pro","disabled":true},
+            "gemini-3.7-pro-high": {},
+            "gemini-3.8-grouped-high": {}, "gemini-3.8-grouped-tiered": {}, "gemini-3.8-grouped-low": {}
+        },
+        "groupedModels": {
+            "gemini-3.8-grouped": {"supportedThinkingLevels":[{"thinkingSuffix":"high"}]}
+        },
+        "webSearchModelIds": ["gemini-4-neon-high"]
+    });
+    let upstream = serve(
+        Router::new()
+            .route("/v1internal:fetchAvailableModels", post(move || async move { Json(catalog.clone()) }))
+            .route(
+                "/v1internal:streamGenerateContent",
+                post(|State(seen): State<Sent>, Json(body): Json<Value>| async move {
+                    seen.lock().unwrap().push((body["model"].as_str().unwrap().into(), body.clone()));
+                    sse(json!({"response":answer()}))
+                }),
+            )
+            .with_state(seen.clone()),
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("auth"));
+    let subscription = Credentials {
+        access_token: proxi::auth::Secret::new("google-token"),
+        project_id: Some("project".into()),
+        email: Some("family@example.invalid".into()),
+        ..Credentials::default()
+    };
+    store.insert("gemini-oauth", subscription, Some("subscription")).unwrap();
+    let mut registry = Registry::default();
+    registry
+        .register(Arc::new(GeminiOAuth::with_endpoints(
+            &upstream.url,
+            format!("{}/unused-token", upstream.url),
+            format!("{}/unused-userinfo", upstream.url),
+        )))
+        .unwrap();
+    let gateway = Gateway::load(registry, store, Settings::default()).unwrap();
+    assert!(gateway.refresh_models().await.is_empty());
+
+    let list = common::get_json(&gateway, "/v1/models").await;
+    let entry = |id: &str| list["data"].as_array().unwrap().iter().find(|model| model["id"] == id).cloned();
+    let neon = entry("gemini-4-neon").expect("the level family is listed");
+    assert_eq!(neon["thinking"]["levels"], json!(["low", "medium", "high", "xhigh"]));
+    assert_eq!(neon["display_name"], "Gemini 4 Neon");
+    assert_eq!(neon["web_search"], true);
+    assert_eq!(entry("gemini-3.9-flash").expect("the tiered family is listed")["display_name"], "Gemini 3.9 Flash");
+    // A family whose only variant the plan withholds, one the catalog withholds by name, and a declared group's
+    // undeclared member add nothing.
+    assert!(entry("gemini-4-ultra").is_none());
+    assert!(entry("gemini-3.7-pro").is_none());
+    assert_eq!(entry("gemini-3.8-grouped").unwrap()["thinking"]["levels"], json!(["high"]));
+
+    let send = |model: &'static str, level: Option<&'static str>, search: bool| {
+        let gateway = gateway.clone();
+        let seen = seen.clone();
+        async move {
+            let mut body = json!({"contents":[{"role":"user","parts":[{"text":"news today"}]}]});
+            if search {
+                body["tools"] = json!([{"googleSearch":{}}]);
+            }
+            if let Some(level) = level {
+                body["generationConfig"] = json!({"thinkingConfig":{"thinkingLevel":level}});
+            }
+            let (status, _, text) =
+                call(&gateway, &format!("/v1beta/models/{model}:streamGenerateContent"), body).await;
+            assert!(status.is_success(), "{model}: {text}");
+            seen.lock().unwrap().last().cloned().unwrap()
+        }
+    };
+    for (level, member, sent) in [
+        (None, "gemini-4-neon-high", "HIGH"),
+        (Some("low"), "gemini-4-neon-low", "LOW"),
+        (Some("XHIGH"), "gemini-4-neon-xhigh", "XHIGH"),
+        (Some("MAX"), "gemini-4-neon-high", "HIGH"),
+    ] {
+        let (model, request) = send("gemini-4-neon", level, false).await;
+        assert_eq!(model, member, "{level:?}");
+        assert_eq!(request["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"], sent, "{level:?}");
+    }
+    assert_eq!(send("gemini-4-direct", Some("HIGH"), false).await.0, "gemini-4-direct");
+    assert_eq!(send("gemini-3.8-grouped", Some("LOW"), false).await.0, "gemini-3.8-grouped-high");
+    let (model, request) = send("gemini-3.9-flash", Some("medium"), false).await;
+    assert_eq!(model, "gemini-3.9-flash-tiered");
+    assert_eq!(request["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"], "MEDIUM");
+    // Dedicated search follows the variant a level resolves to.
+    let (model, request) = send("gemini-4-neon", None, true).await;
+    assert_eq!((model.as_str(), &request["requestType"]), ("gemini-4-neon-high", &json!("web_search")));
+    let (model, request) = send("gemini-4-neon", Some("LOW"), true).await;
+    assert_eq!((model.as_str(), &request["requestType"]), ("gemini-4-neon-low", &json!("agent")));
 }

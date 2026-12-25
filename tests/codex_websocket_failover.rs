@@ -109,7 +109,7 @@ async fn proxy(
     (server, proxy, dir)
 }
 
-async fn turn(ws: &mut wreq::WebSocket, event: Value) -> Vec<Value> {
+async fn turn(ws: &mut wreq::ws::WebSocket, event: Value) -> Vec<Value> {
     send_event(ws, event).await;
     until_done(ws).await
 }
@@ -429,10 +429,10 @@ async fn billing_quota_errors_fail_over_during_bootstrap_buffering() {
 }
 
 /// The code of the close frame that ends a socket, after any text frames still on it.
-async fn close_code(ws: &mut wreq::WebSocket) -> u16 {
+async fn close_code(ws: &mut wreq::ws::WebSocket) -> u16 {
     let message = tokio::time::timeout(std::time::Duration::from_secs(5), ws.recv()).await.unwrap();
     match message {
-        Some(Ok(wreq::Message::Close(Some(frame)))) => frame.code.0,
+        Some(Ok(wreq::ws::message::Message::Close(Some(frame)))) => frame.code.into(),
         other => panic!("expected a close frame, got {other:?}"),
     }
 }
@@ -487,6 +487,22 @@ async fn an_overload_with_a_ready_account_left_asks_for_no_wait_and_closes_for_b
     assert_eq!(waits(&events[0]), [Value::Null, Value::Null, Value::Null], "{}", events[0]);
     assert_eq!(close_code(&mut ws).await, 1013);
     assert_eq!(upstream.accounts(), ["Bearer a"]);
+}
+
+#[tokio::test]
+async fn a_mixed_pool_explains_the_last_overload_frame() {
+    let upstream = Upstream::default();
+    upstream.script("a", vec![limit()]);
+    upstream.script("b", vec![overloaded(30)]);
+    let (_server, proxy, _dir) = proxy(&upstream, &["a", "b"], FILL_FIRST).await;
+    let mut ws = connect(&proxy).await;
+    let events = turn(&mut ws, create("first")).await;
+    assert_eq!(kinds(&events), ["error"]);
+    assert_eq!(
+        events[0]["error"]["message"],
+        "Our servers are currently overloaded. (blocked: temporary overload (1), quota cooldown (1))"
+    );
+    assert_eq!(close_code(&mut ws).await, 1013);
 }
 
 #[tokio::test]
@@ -553,4 +569,43 @@ async fn a_continuation_overload_with_no_account_left_shows_the_error_then_close
     assert_eq!(events[2]["error"]["code"], "server_is_overloaded");
     assert_eq!(close_code(&mut ws).await, 1013);
     assert_eq!(upstream.accounts(), ["Bearer a", "Bearer a"]);
+}
+
+#[tokio::test]
+async fn websocket_audio_reaches_codex_as_a_data_url() {
+    let upstream = Upstream::default();
+    let (_server, proxy, _dir) = proxy(&upstream, &["a"], FILL_FIRST).await;
+    let mut ws = connect(&proxy).await;
+    let mut event = create("");
+    event["input"] = json!([{"role":"user","content":[
+        {"type":"input_audio","input_audio":{"data":"UklGRg==","format":"wav"}}
+    ]}]);
+    let events = turn(&mut ws, event).await;
+    assert_eq!(events.last().unwrap()["type"], "response.completed");
+    let turns = upstream.turns.lock().unwrap();
+    assert_eq!(
+        turns[0].1["input"][0]["content"][0],
+        json!({"type":"input_audio","audio_url":"data:audio/wav;base64,UklGRg=="})
+    );
+}
+
+#[tokio::test]
+async fn duplex_quota_variants_cool_the_route_before_reconnect() {
+    for failure in [
+        json!({"type":"response.failed","response":{"error":{"code":"usage_limit_reached","resets_in_seconds":300}}}),
+        json!({"type":"error","error_type":"usage_limit_reached","resets_in_seconds":300}),
+        json!({"type":"response.failed","code":"model_cooldown"}),
+        json!({"type":"response.failed","response":{"error":{"type":"model_cooldown"}}}),
+    ] {
+        let upstream = Upstream::default();
+        upstream.script("a", vec![hello("a"), vec![failure.clone()]]);
+        upstream.script("b", vec![hello("b")]);
+        let (_server, proxy, _dir) = proxy(&upstream, &["a", "b"], FILL_FIRST).await;
+        let mut ws = connect(&proxy).await;
+        turn(&mut ws, create("first")).await;
+        send_event(&mut ws, continuation()).await;
+        assert_eq!(close_code(&mut ws).await, 1012, "{failure}");
+        turn(&mut connect(&proxy).await, create("again")).await;
+        assert_eq!(upstream.accounts(), ["Bearer a", "Bearer a", "Bearer b"], "{failure}");
+    }
 }

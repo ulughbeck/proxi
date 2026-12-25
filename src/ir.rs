@@ -61,8 +61,9 @@ pub struct Request {
     pub parallel_tool_calls: Option<bool>,
     /// Chat clients that asked for usage in the final stream chunk.
     pub include_usage: bool,
-    /// Responses API freeform tools (their single argument is `input`).
-    pub custom_tools: Vec<String>,
+    /// Freeform tools by name, each as the client declared it. Other upstreams see a function whose single argument is
+    /// `input`.
+    pub custom_tools: BTreeMap<String, Value>,
     /// The client offered the vendor's hosted web search, which both upstream APIs run themselves.
     pub web_search: Option<SearchTool>,
     /// Names given to tools whose own names the upstream refuses, mapped to the client's names.
@@ -169,6 +170,11 @@ pub enum Part {
     /// The model declined to answer. Only upstream output carries one; request history keeps refusals as text.
     Refusal(String),
     Image(Image),
+    /// Inline audio shared by Chat and Responses.
+    Audio {
+        data: String,
+        format: String,
+    },
     Document(crate::document::Document),
     /// OpenAI explicit cache boundary immediately after the preceding content part.
     CacheBreakpoint,
@@ -188,6 +194,9 @@ pub enum Part {
         is_error: bool,
     },
     WebSearch(WebSearch),
+    /// A tool the client declared at this point in the conversation, in a system message. `Request::tools` lists it
+    /// too, so formats that declare tools only up front still offer it.
+    ToolAddition(Tool),
 }
 
 #[derive(Debug, Clone)]
@@ -504,7 +513,12 @@ pub fn pair_tool_calls(messages: &mut Vec<Message>, late: bool) {
         match message.role {
             Role::Assistant => {
                 // Consecutive assistant messages are one turn, so its calls are answered after the last of them.
-                let continues = out.last().is_some_and(|last: &Message| last.role == Role::Assistant);
+                // A tool added between them does not end the turn.
+                let continues = out
+                    .iter()
+                    .rev()
+                    .find(|last: &&Message| !last.parts.iter().all(|part| matches!(part, Part::ToolAddition(_))))
+                    .is_some_and(|last| last.role == Role::Assistant);
                 if !continues {
                     carry(&mut open, &mut carried);
                 }

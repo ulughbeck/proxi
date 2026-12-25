@@ -529,7 +529,7 @@ pub fn normalize_disabled_claude(body: &mut Value, model: &str, between_tools: b
 
 /// The lowest thinking a Claude model accepts: adaptive at its lowest effort. The client asked for no thinking, so
 /// none is shown.
-fn disable_claude_thinking(body: &mut Value, levels: &[Level]) {
+pub(crate) fn disable_claude_thinking(body: &mut Value, levels: &[Level]) {
     body["thinking"] = json!({ "type": "adaptive", "display": "omitted" });
     let lowest = levels.iter().copied().find(|level| *level > Level::Minimal).unwrap_or(Level::Low);
     if !body["output_config"].is_object() {

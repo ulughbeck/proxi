@@ -1104,3 +1104,35 @@ async fn a_quiet_upstream_sends_the_client_only_events() {
     assert!(text.contains("hello"), "{text}");
     assert!(text.lines().all(|line| !line.starts_with(':')), "{text}");
 }
+
+#[tokio::test]
+async fn claude_main_requests_keep_the_entrypoint_and_drop_only_empty_text_blocks() {
+    let upstream = start(vec![("ready", claude())]).await;
+    let (gateway, _dir) = gateway(&upstream, &[("anthropic-oauth", "ready")], "");
+    let body = json!({"model":"claude-sonnet-4-6","stream":true,"max_tokens":1024,"system":"be helpful",
+        "metadata":{"user_id":json!({"session_id":"s","cc_entrypoint":"sdk-cli","extra":"drop"}).to_string()},
+        "messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"text","text":""}]},
+            {"role":"user","content":[{"type":"text","text":""},{"type":"text","text":" "},{"type":"text","text":"go"}]}]});
+    for patch in [344, 345, 351] {
+        let request = common::request("/v1/messages")
+            .header("user-agent", format!("claude-cli/2.1.{patch} (external, sdk-cli)"))
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let (status, _, text) = common::send(&gateway, request).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let sent = upstream.received().pop().unwrap();
+        assert_eq!(sent.headers.contains_key("x-claude-1p-request-class"), patch >= 345);
+        assert_eq!(sent.body["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            sent.body["messages"][1]["content"],
+            json!([{"type":"text","text":" "},{"type":"text","text":"go"}])
+        );
+        assert!(sent.body["system"][0]["text"].as_str().unwrap().contains("cc_entrypoint=sdk-cli;"));
+        let metadata: Value = serde_json::from_str(sent.body["metadata"]["user_id"].as_str().unwrap()).unwrap();
+        assert_eq!(metadata.as_object().unwrap().len(), 3);
+    }
+    let _ = call(&gateway, "/v1/messages", body).await;
+    let sent = upstream.received().pop().unwrap();
+    assert_eq!(sent.headers["user-agent"], "claude-cli/2.1.354 (external, cli)");
+    assert_eq!(sent.headers["x-claude-1p-request-class"], "main");
+}

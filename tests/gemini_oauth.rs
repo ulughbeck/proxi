@@ -26,19 +26,24 @@ async fn mock(assigned_project: bool, free_tier: bool) -> (GeminiOAuth, Arc<Call
         .route(
             "/token",
             post(|State(calls): State<Arc<Calls>>, Form(form): Form<HashMap<String, String>>| async move {
-                assert_eq!(
-                    form["client_id"],
-                    "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"
-                );
-                assert_eq!(form["client_secret"], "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");
+                let unified = form["grant_type"] == "authorization_code" || form["refresh_token"] == "new-refresh";
+                let expected = if unified {
+                    GeminiOAuth::default().oauth().unwrap().client_id
+                } else {
+                    "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com".into()
+                };
+                assert_eq!(form["client_id"], expected);
+                assert!(!form["client_secret"].is_empty());
                 calls.token.fetch_add(1, Ordering::SeqCst);
                 if form["grant_type"] == "authorization_code" {
                     assert_eq!(form["code"], "code");
                     assert_eq!(form["code_verifier"], "verifier");
                     Json(json!({"access_token":"new-access","refresh_token":"new-refresh","expires_in":3600}))
                 } else {
-                    assert_eq!(form["refresh_token"], "old-refresh");
-                    Json(json!({"access_token":"refreshed-access","expires_in":3600}))
+                    assert_eq!(form["refresh_token"], if unified { "new-refresh" } else { "old-refresh" });
+                    // Only a Unified refresh names its scopes.
+                    assert_eq!(form.contains_key("scope"), unified);
+                    Json(json!({"access_token":if unified {"unified-access"} else {"refreshed-access"},"expires_in":3600}))
                 }
             }),
         )
@@ -53,6 +58,11 @@ async fn mock(assigned_project: bool, free_tier: bool) -> (GeminiOAuth, Arc<Call
             "/v1internal:loadCodeAssist",
             post(move |State(calls): State<Arc<Calls>>, headers: HeaderMap, Json(body): Json<Value>| async move {
                 assert!(headers["authorization"].to_str().unwrap().starts_with("Bearer "));
+                if headers["authorization"] == "Bearer unified-access" {
+                    assert_eq!(headers["x-aicode-account-track"], "consumer");
+                } else {
+                    assert!(!headers.contains_key("x-aicode-account-track"));
+                }
                 assert_eq!(body["metadata"]["ideType"], "ANTIGRAVITY");
                 assert_eq!(body["mode"], "FULL_ELIGIBILITY_CHECK");
                 calls.load.fetch_add(1, Ordering::SeqCst);
@@ -80,6 +90,7 @@ async fn mock(assigned_project: bool, free_tier: bool) -> (GeminiOAuth, Arc<Call
             "/v1internal/operations/onboard-1",
             get(|State(calls): State<Arc<Calls>>, headers: HeaderMap| async move {
                 assert!(headers["authorization"].to_str().unwrap().starts_with("Bearer "));
+                assert_eq!(headers.contains_key("x-aicode-account-track"),headers["authorization"]=="Bearer unified-access");
                 // The project comes as a resource name, and the placeholder before it names no project.
                 let polls = calls.polls.fetch_add(1, Ordering::SeqCst);
                 if polls == 0 {
@@ -103,7 +114,7 @@ async fn mock(assigned_project: bool, free_tier: bool) -> (GeminiOAuth, Arc<Call
             "/v1internal:retrieveUserQuotaSummary",
             post(|headers: HeaderMap, Json(body): Json<Value>| async move {
                 assert_eq!(body["project"], "project");
-                assert!(headers["user-agent"].to_str().unwrap().starts_with("antigravity/hub/2.39.0 "));
+                assert!(headers["user-agent"].to_str().unwrap().starts_with("antigravity/hub/2.40.0 "));
                 Json(json!({"groups":[
                     {"displayName":"Claude and GPT Models","buckets":[
                         {"bucketId":"claude-weekly","window":"weekly","remainingFraction":0.0,
@@ -130,9 +141,13 @@ async fn exchange_discovers_project_and_wraps_generation() {
     let url = url::Url::parse(&login.url).unwrap();
     let query = url.query_pairs().collect::<HashMap<_, _>>();
     assert_eq!(query["access_type"], "offline");
+    let imported = provider
+        .import_credentials(json!({"type":"antigravity","access_token":"fake","oauth_client":"unified"}))
+        .unwrap();
+    assert_eq!(imported.client_id.as_deref(), Some(query["client_id"].as_ref()));
     assert_eq!(query["prompt"], "consent");
     assert_eq!(query["code_challenge_method"], "S256");
-    assert!(query["scope"].split(' ').any(|scope| scope == "https://www.googleapis.com/auth/aicode"));
+    assert_eq!(query["scope"], "https://www.googleapis.com/auth/flexible-api");
     let client = wreq::Client::new();
     let credentials = provider
         .exchange(&client, &Authorization { code: "code".into(), client_id: None }, "verifier", "state")
@@ -167,7 +182,12 @@ async fn exchange_discovers_project_and_wraps_generation() {
     assert!(prepared.body["request"].get("safetySettings").is_none());
     let session = prepared.body["request"]["sessionId"].as_str().unwrap();
     session.parse::<i64>().unwrap();
-    assert_eq!(prepared.headers["authorization"], "Bearer new-access");
+    assert_eq!(prepared.headers["authorization"], "Bearer unified-access");
+    assert_eq!(prepared.headers["x-aicode-account-track"], "consumer");
+    assert_eq!(calls.token.load(Ordering::SeqCst), 2);
+    assert_eq!(credentials.client_id.as_deref(), Some(query["client_id"].as_ref()));
+    let renewed = provider.refresh(&client, &credentials, true).await.unwrap();
+    assert_eq!(renewed.client_id, credentials.client_id);
     assert!(prepared.headers["authorization"].is_sensitive());
     let unwrapped = provider
         .output(Operation::Generate, json!({"response":{"candidates":[]}}), "gemini-3-flash", &json!({}))
@@ -180,6 +200,82 @@ async fn exchange_discovers_project_and_wraps_generation() {
     assert_eq!(models.len(), 1);
     assert_eq!(models[0]["id"], "gemini-3-flash");
     server.abort();
+}
+
+#[tokio::test]
+async fn unified_sign_in_tracks_the_free_onboarding_operation() {
+    let (provider, calls, server) = mock(false, true).await;
+    let credentials = provider
+        .exchange(&wreq::Client::new(), &Authorization { code: "code".into(), client_id: None }, "verifier", "state")
+        .await
+        .unwrap();
+    assert_eq!(credentials.project_id.as_deref(), Some("free-project"));
+    assert_eq!(calls.polls.load(Ordering::SeqCst), 2);
+    server.abort();
+}
+
+/// Reference: CLIProxyAPI 2ce2c934c. An organization may refuse the `aicode` scope, and a business account never asks.
+#[tokio::test]
+async fn a_unified_refresh_drops_the_aicode_scope_when_policy_refuses_it() {
+    const AICODE: &str = "https://www.googleapis.com/auth/aicode";
+    let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen = asked.clone();
+    let app = Router::new().route(
+        "/token",
+        post(move |Form(form): Form<HashMap<String, String>>| async move {
+            let scope = form["scope"].clone();
+            let refused = match form["refresh_token"].as_str() {
+                "dead" => Some("invalid_grant"),
+                _ => scope.contains(AICODE).then_some("admin_policy_enforced"),
+            };
+            seen.lock().unwrap().push(scope);
+            match refused {
+                Some(code) => (axum::http::StatusCode::BAD_REQUEST, Json(json!({"error":code}))),
+                None => (axum::http::StatusCode::OK, Json(json!({"access_token":"narrow","expires_in":3600}))),
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let provider = GeminiOAuth::with_endpoints(&base, format!("{base}/token"), format!("{base}/userinfo"));
+    let account = |refresh: &str, track: &str| {
+        provider
+            .import_credentials(json!({"type":"antigravity","access_token":"old","refresh_token":refresh,
+            "oauth_client":"unified","account_track":track,"project_id":"project","email":"user@example.test"}))
+            .unwrap()
+    };
+    let client = wreq::Client::new();
+    let refreshed = provider.refresh(&client, &account("live", "consumer"), true).await.unwrap();
+    assert_eq!(refreshed.access_token.expose(), "narrow");
+    assert!(refreshed.account_track.is_none());
+    let business = provider.refresh(&client, &account("live", "Business"), true).await.unwrap();
+    assert_eq!(business.account_track.as_deref(), Some("business"));
+    // A refresh token that no longer works is not a refused scope, so it is sent once.
+    assert!(provider.refresh(&client, &account("dead", "consumer"), true).await.is_err());
+    server.abort();
+    let scopes = asked.lock().unwrap().clone();
+    assert_eq!(scopes.iter().map(|scope| scope.contains(AICODE)).collect::<Vec<_>>(), [true, false, false, true]);
+    assert!(scopes.iter().all(|scope| scope.contains("auth/cloud-platform ")));
+
+    let body = json!({"contents":[{"role":"user","parts":[{"text":"Hello"}]}]});
+    let prepared = provider
+        .prepare(
+            Request {
+                model: "gemini-3-flash",
+                headers: &HeaderMap::new(),
+                body,
+                stream: false,
+                operation: Operation::Generate,
+                session_id: "session",
+                client_session: true,
+                native: false,
+                listed: &[],
+            },
+            &business,
+        )
+        .unwrap();
+    assert_eq!(prepared.headers["x-aicode-account-track"], "business");
 }
 
 #[tokio::test]
@@ -518,10 +614,10 @@ fn the_antigravity_user_agent_names_the_release_and_its_changelist() {
         .unwrap();
     assert_eq!(
         prepared.headers["user-agent"],
-        "antigravity/hub/2.39.0 (aidev_client; os_type=darwin; arch=arm64; cl=1038497264)"
+        "antigravity/hub/2.40.0 (aidev_client; os_type=darwin; arch=arm64; cl=1042482837)"
     );
-    assert_eq!(proxi::providers::ANTIGRAVITY_VERSION, "2.39.0");
-    assert_eq!(provider.client_version().as_deref(), Some("2.39.0+1038497264"));
+    assert_eq!(proxi::providers::ANTIGRAVITY_VERSION, "2.40.0");
+    assert_eq!(provider.client_version().as_deref(), Some("2.40.0+1042482837"));
 }
 
 #[test]

@@ -9,9 +9,16 @@ pub fn sonnet_5_5(model: &str) -> bool {
     model == "claude-sonnet-5-5" || model.starts_with("claude-sonnet-5-5-")
 }
 
-/// Sonnet 5, but not Sonnet 5.5.
+// Reference: CLIProxyAPI 0a50e349 and bdf1abd3. A route can include a provider prefix and a context suffix.
+pub fn claude_5_6(model: &str) -> bool {
+    let model = model.rsplit('/').next().unwrap_or(model);
+    ["claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5.6", "claude-sonnet-5.6"]
+        .iter()
+        .any(|base| model.strip_prefix(base).is_some_and(|rest| rest.is_empty() || rest.starts_with(['-', '[', '('])))
+}
+
 pub fn sonnet_5(model: &str) -> bool {
-    (model == "claude-sonnet-5" || model.starts_with("claude-sonnet-5-")) && !sonnet_5_5(model)
+    (model == "claude-sonnet-5" || model.starts_with("claude-sonnet-5-")) && !sonnet_5_5(model) && !claude_5_6(model)
 }
 
 pub fn haiku_5_5(model: &str) -> bool {
@@ -31,7 +38,12 @@ pub fn fable_5_2(model: &str) -> bool {
 /// Models with effort per turn, for which Claude Code always sends `per-turn-control`.
 /// Reference: CLIProxyAPI 6db7d4b8 claudeModelHasPerTurnEffort.
 pub fn per_turn_effort(model: &str) -> bool {
-    opus_5_5(model) || fable_5_1(model) || fable_5_2(model) || sonnet_5_5(model) || haiku_5_5(model)
+    claude_5_6(model)
+        || opus_5_5(model)
+        || fable_5_1(model)
+        || fable_5_2(model)
+        || sonnet_5_5(model)
+        || haiku_5_5(model)
 }
 
 pub fn per_turn_timing(model: &str) -> bool {
@@ -44,7 +56,8 @@ pub fn per_turn_timing(model: &str) -> bool {
 
 /// Models Claude Code shows thinking progress for.
 pub fn progress_display(model: &str) -> bool {
-    opus_5_5(model)
+    claude_5_6(model)
+        || opus_5_5(model)
         || fable_5_1(model)
         || fable_5_2(model)
         || model.starts_with("claude-mythos-5-1")
@@ -55,7 +68,18 @@ pub fn progress_display(model: &str) -> bool {
 
 /// Models that bind signed thinking to the request prefix that produced it.
 pub fn preserved_thinking(model: &str) -> bool {
-    opus_5_5(model) || sonnet_5_5(model) || haiku_5_5(model) || fable_5_1(model) || fable_5_2(model)
+    claude_5_6(model)
+        || opus_5_5(model)
+        || sonnet_5_5(model)
+        || haiku_5_5(model)
+        || fable_5_1(model)
+        || fable_5_2(model)
+}
+
+/// Models that take a tool declared mid-conversation, for which Claude Code sends `mid-conversation-tool-changes` and
+/// `inline-tools`. Reference: CLIProxyAPI 4f105a70, pinResponsesInlineAdditionalTools.
+pub fn inline_tools(model: &str) -> bool {
+    !legacy(model) && !sonnet_5(model)
 }
 
 /// Models without mid-conversation system messages.
@@ -94,7 +118,7 @@ pub fn rejects_sampling(model: &str) -> bool {
 /// Models that reject forced tool use (`tool_choice` `any` or `tool`) even with thinking off.
 pub fn rejects_forced_tool_use(model: &str) -> bool {
     let m = model.to_ascii_lowercase();
-    ["opus-5-5", "sonnet-5-5", "fable-5-1", "mythos-5-1"].iter().any(|k| m.contains(k))
+    claude_5_6(&m) || ["opus-5-5", "sonnet-5-5", "fable-5-1", "mythos-5-1"].iter().any(|k| m.contains(k))
 }
 
 /// Models that reject a final assistant turn, which would continue it as a prefill: Fable, and Opus, Sonnet, or

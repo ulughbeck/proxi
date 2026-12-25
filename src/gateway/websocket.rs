@@ -17,11 +17,12 @@ use axum::extract::{
 use axum::http::HeaderMap;
 use axum::response::Response;
 use futures_util::{SinkExt, StreamExt};
+use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
-use wreq::Message as UpstreamMessage;
+use wreq::ws::message::Message as UpstreamMessage;
 
 pub(crate) async fn upgrade(
     State(gateway): State<Arc<Gateway>>,
@@ -299,7 +300,7 @@ impl<'a> Relay<'a> {
     }
 
     fn prepare(&self, body: Value, model: &str, credentials: &Credentials) -> Result<PreparedRequest> {
-        let listed = self.gateway.listed_ids(&self.account);
+        let listed = self.gateway.listed_variants(&self.account, model);
         let images = self.gateway.config().account(&self.account.id).image_generation;
         let sent = (images != crate::config::ImageGeneration::Auto).then(|| body.clone());
         let mut prepared = self.account.provider.prepare(
@@ -344,7 +345,7 @@ impl<'a> Relay<'a> {
                 .headers(prepared.headers)
                 .max_message_size(limit)
                 .max_frame_size(limit);
-            let dispatch = self.gateway.dispatch();
+            let dispatch = self.gateway.dispatch(self.login);
             let mut response = match request.send().await {
                 Ok(response) => response,
                 Err(error) if error.is_connect() => {
@@ -364,7 +365,14 @@ impl<'a> Relay<'a> {
             match status {
                 101 => {
                     let upstream = response.into_websocket().await.map_err(Error::Transport)?;
-                    return Ok(Some(Connected { upstream, first: prepared.body, credentials, dispatch, attempt }));
+                    return Ok(Some(Connected {
+                        upstream,
+                        first: prepared.body,
+                        credentials,
+                        dispatch,
+                        attempt,
+                        restore: prepared.restore,
+                    }));
                 }
                 401 if !refreshed && credentials.refresh_token.is_some() => {
                     attempt.error("upstream rejected the access token (401); refreshing it");
@@ -382,9 +390,19 @@ impl<'a> Relay<'a> {
                     let headers = response.headers().clone();
                     let mut body = Vec::new();
                     while body.len() < 64 * 1024
-                        && let Ok(Some(chunk)) = response.chunk().await
+                        && let Some(Ok(frame)) = response.frame().await
+                        && let Ok(chunk) = frame.into_data()
                     {
                         body.extend_from_slice(&chunk);
+                    }
+                    if crate::providers::signature_block(status, &body) {
+                        attempt.error("error code: 1010");
+                        attempt.finish(Outcome::Rejected);
+                        return Err(Attempt::Stop(Error::Upstream {
+                            status,
+                            message: "error code: 1010".into(),
+                            retry_after: None,
+                        }));
                     }
                     let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
                     attempt.value(Upstream::Responses, &body);
@@ -394,7 +412,7 @@ impl<'a> Relay<'a> {
                     attempt.finish(Outcome::Rejected);
                     let failure = self.account.provider.classify(status, &headers, &body);
                     let error = Error::Upstream { status: failure.status, message, retry_after: failure.retry_after };
-                    return Err(self.gateway.failed(&self.account, self.login, model, &failure, error, self.alone));
+                    return Err(self.gateway.failed(&self.account, dispatch, model, &failure, error, self.alone));
                 }
             }
         }
@@ -410,8 +428,8 @@ impl<'a> Relay<'a> {
         model: &str,
         trace: Trace,
     ) -> Result<()> {
-        let Connected { mut upstream, mut credentials, attempt, dispatch, .. } = connected;
-        let turn = Turn { trace, attempt, dispatch, _busy: self.gateway.busy(&self.account) };
+        let Connected { mut upstream, mut credentials, attempt, dispatch, restore, .. } = connected;
+        let turn = Turn { trace, attempt, dispatch, restore, _busy: self.gateway.busy(&self.account) };
         let mut turn = Some(turn);
         let codex_client = crate::gateway::codex_client(self.headers);
         let mut route = route.to_string();
@@ -467,14 +485,14 @@ impl<'a> Relay<'a> {
                             return Err(Error::InvalidRequest("Responses accepts text events".into()));
                         }
                     };
-                    let event = self.client_event(&text, &mut model, &credentials)?;
+                    let mut event = self.client_event(&text, &mut model, &credentials)?;
                     if event.is_some() {
                         // The client moves on, so the frames it is owed come first.
                         hold_until = None;
                         if !release(socket, &mut held).await { return Ok(()); }
                     }
-                    if let Some(event) = &event {
-                        let mut body: Value = serde_json::from_str(event)?;
+                    if let Some(event) = &mut event {
+                        let body = &mut event.body;
                         if body["type"] == "response.create" || !active {
                             if let Some(previous) = turn.take() { previous.finish(Outcome::Superseded); }
                             let trace = self.connection.child();
@@ -499,11 +517,11 @@ impl<'a> Relay<'a> {
                             trace.request(&input, Operation::WebSocket, crate::gateway::session_identity(self.headers, &input));
                             trace.edit(|record| record.stream = true);
                             body["model"] = model.as_str().into();
-                            self.gateway.compacted_with(&self.account, &body).await;
-                            let attempt = trace.attempt(&self.account, &model, &body);
+                            self.gateway.compacted_with(&self.account, body).await;
+                            let attempt = trace.attempt(&self.account, &model, body);
                             attempt.headers(200, &HeaderMap::new());
-                            let dispatch = self.gateway.dispatch();
-                            turn = Some(Turn { trace, attempt, dispatch, _busy: self.gateway.busy(&self.account) });
+                            let dispatch = self.gateway.dispatch(self.login);
+                            turn = Some(Turn { trace, attempt, dispatch, restore: event.restore.take(), _busy: self.gateway.busy(&self.account) });
                             // A turn that continues an earlier response depends on this connection.
                             continues = body["type"] == "response.create" && !input["previous_response_id"].is_null();
                             request = Some(input.clone());
@@ -526,7 +544,7 @@ impl<'a> Relay<'a> {
                         }
                     }
                     active |= event.is_some();
-                    let message = event.map_or_else(|| UpstreamMessage::text(text.as_str()), UpstreamMessage::text);
+                    let message = event.map_or_else(|| UpstreamMessage::text(text.as_str()), |event| UpstreamMessage::text(event.body.to_string()));
                     if let Err(error) = upstream.send(message).await {
                         if let Some(turn) = &turn { turn.fail(&error); }
                         return Err(Error::Transport(error));
@@ -543,7 +561,10 @@ impl<'a> Relay<'a> {
                         idle.as_mut().reset(tokio::time::Instant::now() + IDLE_LIMIT);
                         let mut event = crate::sse::SseEvent { event: None, data: text.to_string() };
                         parser.normalize(&mut event)?;
-                        let value = serde_json::from_str::<Value>(&event.data).unwrap_or_default();
+                        let mut value = serde_json::from_str::<Value>(&event.data).unwrap_or_default();
+                        if let Some(restore) = turn.as_ref().and_then(|t| t.restore.as_ref()) && restore(&mut value) {
+                            event.data = value.to_string();
+                        }
                         // An old connection refuses a new turn before it starts, so a new connection can take it.
                         if connection_limit(&value)
                             && !reconnected
@@ -556,6 +577,7 @@ impl<'a> Relay<'a> {
                             current.attempt.finish(Outcome::Refused);
                             current.attempt = connected.attempt;
                             current.dispatch = connected.dispatch;
+                            current.restore = connected.restore;
                             (upstream, credentials) = (connected.upstream, connected.credentials);
                             let mut first = connected.first;
                             first["type"] = "response.create".into();
@@ -590,7 +612,7 @@ impl<'a> Relay<'a> {
                             && let Some(request) = &resend
                             && let Some(current) = &mut turn
                         {
-                            match self.relocate(failure.take(), request, &route, &model, (&mut refused, &mut tries), &current.trace).await {
+                            match self.relocate(failure.take(), request, &route, &model, (&mut refused, &mut tries), current).await {
                                 Relocation::Moved(started) => {
                                     let Started { relay, connected, backlog: moved } = *started;
                                     tracing::info!(from = %self.account.id, to = %relay.account.id, "turn refused before any output; moved to another account");
@@ -602,6 +624,7 @@ impl<'a> Relay<'a> {
                                     current.attempt.finish(Outcome::Refused);
                                     current.attempt = connected.attempt;
                                     current.dispatch = connected.dispatch;
+                            current.restore = connected.restore;
                                     current._busy = relay.gateway.busy(&relay.account);
                                     self = relay;
                                     (upstream, credentials, backlog) = (connected.upstream, connected.credentials, moved);
@@ -625,7 +648,7 @@ impl<'a> Relay<'a> {
                                 refused.retryable && (matches!(refused.status, 401 | 429) || overload)
                             })
                         {
-                            let exhausted = self.turn_failed(failure.take(), &model);
+                            let exhausted = turn.as_ref().is_some_and(|t| self.turn_failed(failure.take(), &model, t.dispatch));
                             let writer = match &request {
                                 Some(request) => self.gateway.compacted_on(self.binding.as_deref(), request).await,
                                 None => None,
@@ -658,7 +681,7 @@ impl<'a> Relay<'a> {
                         }
                         let exhausted = match already_handled {
                             Some(exhausted) => exhausted,
-                            None => failed && self.turn_failed(failure, &model),
+                            None => failed && turn.as_ref().is_some_and(|t| self.turn_failed(failure, &model, t.dispatch)),
                         };
                         let reason = failed.then(|| {
                             crate::gateway::upstream_message(&crate::gateway::stream::event_error_value(&value))
@@ -762,7 +785,9 @@ impl<'a> Relay<'a> {
             Bootstrap::Refused { error, frames }
         };
         let mut held = Backlog::new();
-        if let Err(error) = connected.upstream.send(UpstreamMessage::text(connected.first.to_string())).await {
+        if let Err(error) =
+            connected.upstream.send(UpstreamMessage::text(std::mem::take(&mut connected.first).to_string())).await
+        {
             connected.attempt.error(&error);
             connected.attempt.finish(Outcome::TransportError);
             return Bootstrap::Refused { error: Error::Transport(error), frames: Vec::new() };
@@ -791,7 +816,7 @@ impl<'a> Relay<'a> {
                     retry_after: failure.retry_after,
                 };
                 let (Attempt::Next(error) | Attempt::Stop(error)) =
-                    self.gateway.failed(&self.account, self.login, model, &failure, error, self.alone);
+                    self.gateway.failed(&self.account, connected.dispatch, model, &failure, error, self.alone);
                 return refuse(connected, error, &held);
             };
             match next {
@@ -807,7 +832,7 @@ impl<'a> Relay<'a> {
                     let value: Value = serde_json::from_str(&text).unwrap_or_default();
                     let end = parser.end_value(None, &value);
                     let failed = end == Some(End::Failed) || parser.failed_value(None, &value);
-                    if failed && let Some(error) = self.refusal(&value, model) {
+                    if failed && let Some(error) = self.refusal(&value, model, connected.dispatch) {
                         held.push_back(Some(Ok(UpstreamMessage::Text(text))));
                         return refuse(connected, error, &held);
                     }
@@ -832,7 +857,7 @@ impl<'a> Relay<'a> {
                         retry_after: failure.retry_after,
                     };
                     let (Attempt::Next(error) | Attempt::Stop(error)) =
-                        self.gateway.failed(&self.account, self.login, model, &failure, error, self.alone);
+                        self.gateway.failed(&self.account, connected.dispatch, model, &failure, error, self.alone);
                     return refuse(connected, error, &Backlog::new());
                 }
                 // A frame the relay rejects (e.g. binary) is for the relay to report after the others.
@@ -888,12 +913,12 @@ impl<'a> Relay<'a> {
 
     /// Cools the account for a first turn it refused before any output, and returns the error when another account
     /// should take the turn. A rejected token or a request every account would refuse is left to the relay.
-    fn refusal(&self, value: &Value, model: &str) -> Option<Error> {
+    fn refusal(&self, value: &Value, model: &str, dispatch: super::routing::Dispatch) -> Option<Error> {
         let (status, failure, error) = self.failure(value)?;
         if status == 401 || !failure.retryable {
             return None;
         }
-        match self.gateway.failed(&self.account, self.login, model, &failure, error, self.alone) {
+        match self.gateway.failed(&self.account, dispatch, model, &failure, error, self.alone) {
             Attempt::Next(error) => Some(error),
             Attempt::Stop(_) => None,
         }
@@ -913,8 +938,10 @@ impl<'a> Relay<'a> {
         route: &str,
         model: &str,
         (refused, tries): (&mut Vec<String>, &mut Tries),
-        trace: &Trace,
+        current: &Turn,
     ) -> Relocation<'a> {
+        let trace = &current.trace;
+        let dispatch = current.dispatch;
         let Some((status, failure, error)) = failure else {
             return Relocation::Stayed { exhausted: false };
         };
@@ -924,7 +951,7 @@ impl<'a> Relay<'a> {
         let exhausted = if self.gateway.token_rejected(&self.account, status) {
             true
         } else {
-            let _ = self.gateway.failed(&self.account, self.login, model, &failure, error, self.alone);
+            let _ = self.gateway.failed(&self.account, dispatch, model, &failure, error, self.alone);
             failure.scope == crate::providers::Scope::Account
         };
         refused.push(self.account.id.clone());
@@ -949,18 +976,28 @@ impl<'a> Relay<'a> {
     }
 
     /// Cools the account for a failed turn, as for an HTTP error. Returns whether the whole account is unusable.
-    fn turn_failed(&self, failure: Option<(u16, crate::providers::Failure, Error)>, model: &str) -> bool {
+    fn turn_failed(
+        &self,
+        failure: Option<(u16, crate::providers::Failure, Error)>,
+        model: &str,
+        dispatch: super::routing::Dispatch,
+    ) -> bool {
         let Some((status, failure, error)) = failure else { return false };
         // The session ends, and the client's next connection refreshes the token.
         if self.gateway.token_rejected(&self.account, status) {
             return true;
         }
-        let _ = self.gateway.failed(&self.account, self.login, model, &failure, error, self.alone);
+        let _ = self.gateway.failed(&self.account, dispatch, model, &failure, error, self.alone);
         failure.retryable && failure.scope == crate::providers::Scope::Account
     }
 
     /// A client turn becomes a prepared upstream event. Other events pass through unchanged, as `None`.
-    fn client_event(&self, text: &str, model: &mut String, credentials: &Credentials) -> Result<Option<String>> {
+    fn client_event(
+        &self,
+        text: &str,
+        model: &mut String,
+        credentials: &Credentials,
+    ) -> Result<Option<PreparedRequest>> {
         let mut value: Value = serde_json::from_str(text)?;
         let kind = value["type"].clone();
         match kind.as_str() {
@@ -987,7 +1024,7 @@ impl<'a> Relay<'a> {
         value["model"] = model.as_str().into();
         let mut prepared = self.prepare(value, model, credentials)?;
         prepared.body["type"] = kind;
-        Ok(Some(prepared.body.to_string()))
+        Ok(Some(prepared))
     }
 }
 
@@ -1020,7 +1057,10 @@ fn overloaded(value: &Value) -> bool {
 fn fit_pool_wait(state: PoolState, frame: &mut Value) {
     match state {
         PoolState::Open => drop(crate::gateway::stream::fit_waits(frame, None)),
-        PoolState::Recovers(wait, _) => drop(crate::gateway::stream::fit_waits(frame, Some(wait))),
+        PoolState::Recovers(wait, _, summary) => {
+            crate::gateway::stream::fit_waits(frame, Some(wait));
+            crate::gateway::stream::append_blocking_summary(frame, &summary);
+        }
         PoolState::Retried | PoolState::Stuck => {}
     }
 }
@@ -1035,7 +1075,7 @@ async fn release(socket: &mut WebSocket, held: &mut Vec<String>) -> bool {
     true
 }
 
-type UpstreamSocket = wreq::WebSocket;
+type UpstreamSocket = wreq::ws::WebSocket;
 
 /// Upstream frames read before the relay started, and how the stream ended if it did. The relay handles them first.
 type Backlog = VecDeque<Option<std::result::Result<UpstreamMessage, wreq::Error>>>;
@@ -1065,15 +1105,17 @@ struct Connected {
     upstream: UpstreamSocket,
     first: Value,
     credentials: Credentials,
-    dispatch: u64,
+    dispatch: super::routing::Dispatch,
+    restore: Option<crate::providers::Restore>,
     attempt: AttemptTrace,
 }
 
 struct Turn {
+    restore: Option<crate::providers::Restore>,
     trace: Trace,
     attempt: AttemptTrace,
     /// The turn's number from `dispatch()`, for the account's backoff when the turn succeeds.
-    dispatch: u64,
+    dispatch: super::routing::Dispatch,
     /// Counts the turn on the account while it runs. An idle connection is not a request in flight.
     _busy: crate::gateway::Busy,
 }

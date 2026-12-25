@@ -115,6 +115,7 @@ impl Fixture {
                         email: None,
                         device_id: None,
                         client_id: None,
+                        account_track: None,
                         issued: None,
                     },
                     Some(&format!("account-{i}")),
@@ -392,7 +393,7 @@ async fn websocket_turns_keep_client_ip_and_separate_usage_over_one_connection()
             .unwrap();
         let mut ws = response.into_websocket().await.unwrap();
         for _ in 0..2 {
-            ws.send(wreq::Message::text(
+            ws.send(wreq::ws::message::Message::text(
                 json!({"type":"response.create","model":"gpt-5.4","input":"question"}).to_string(),
             ))
             .await
@@ -400,7 +401,7 @@ async fn websocket_turns_keep_client_ip_and_separate_usage_over_one_connection()
             loop {
                 let message =
                     tokio::time::timeout(std::time::Duration::from_secs(5), ws.next()).await.unwrap().unwrap().unwrap();
-                if let wreq::Message::Text(text) = message {
+                if let wreq::ws::message::Message::Text(text) = message {
                     let value: Value = serde_json::from_str(&text).unwrap();
                     if value["type"] == "response.completed" {
                         break;

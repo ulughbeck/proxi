@@ -57,10 +57,19 @@ fn pin(bindings: &mut HashMap<String, Binding>, key: &str, account: &str) {
     bindings.insert(key.into(), Binding { account: account.into(), used: Instant::now() });
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Dispatch {
+    login: u64,
+    sequence: u64,
+    started: Instant,
+}
+
 #[derive(Default)]
 struct Cooldown {
+    recovered: Option<Instant>,
     until: Option<Instant>,
     strikes: u32,
+    status: u16,
     /// The last dispatch sent before this cooldown began. A success from it or an earlier one does not prove the
     /// account recovered.
     after: u64,
@@ -78,15 +87,26 @@ impl Cooldown {
 
     /// Clears the cooldown after a success, unless the request was sent before the cooldown began.
     /// Reference: CLIProxyAPI 35af74f9.
-    fn recover(&mut self, dispatch: u64, now: Instant) {
-        if self.active(now).is_none() || dispatch > self.after {
-            *self = Self::default();
+    fn recover(&mut self, dispatch: Dispatch, now: Instant) {
+        if let Some(until) = self.until
+            && dispatch.sequence > self.after
+            && !self.stale(dispatch, now)
+        {
+            // Two attempts begun after expiry can disagree. The failure still counts in that case.
+            *self = Self { recovered: Some(until.min(dispatch.started)), ..Self::default() };
         }
+    }
+
+    // Reference: CLIProxyAPI 811425bc. An older failure cannot reinstate a limit after recovery or expiry.
+    fn stale(&self, dispatch: Dispatch, now: Instant) -> bool {
+        self.recovered.is_some_and(|at| dispatch.started < at)
+            || self.until.is_some_and(|until| dispatch.started < until && until <= now)
     }
 }
 
 #[derive(Default)]
 pub(super) struct AccountCooldowns {
+    reset: Option<Instant>,
     account: Cooldown,
     models: HashMap<String, Cooldown>,
     /// When the account last failed or was checked for an early end of a long cooldown.
@@ -152,7 +172,7 @@ impl Routing {
         }
         let Some(cooldowns) = self.cooldowns.get_mut(&account.id) else { return };
         if cooldowns.account.credentials.is_some_and(|generation| generation != account.generation()) {
-            cooldowns.account = Cooldown::default();
+            cooldowns.account = Cooldown { recovered: Some(Instant::now()), ..Default::default() };
             self.renewals.remove(&account.id);
             tracing::info!(account = %account.id, "account has new credentials and is back in rotation");
         }
@@ -176,12 +196,12 @@ impl Routing {
         use crate::usage::ResetKind;
         match kind {
             ResetKind::Full => {
-                self.cooldowns.remove(id);
+                self.cooldowns
+                    .insert(id.into(), AccountCooldowns { reset: Some(Instant::now()), ..Default::default() });
             }
             ResetKind::Any | ResetKind::Weekly | ResetKind::Session if !exhausted => {
-                if let Some(cooldowns) = self.cooldowns.get_mut(id) {
-                    cooldowns.account = Cooldown::default();
-                }
+                self.cooldowns.entry(id.into()).or_default().account =
+                    Cooldown { recovered: Some(Instant::now()), ..Default::default() };
             }
             ResetKind::Any | ResetKind::Weekly | ResetKind::Session | ResetKind::ModelWeekly => {}
         }
@@ -210,9 +230,44 @@ pub(super) enum PoolState {
     /// Only accounts the request already went to can take it now.
     Retried,
     /// No account can take it until this wait ends; the headers describe an account-wide plan limit behind it.
-    Recovers(Duration, Vec<(String, String)>),
+    Recovers(Duration, Vec<(String, String)>, String),
     /// No wait ends with an account available, as when only suspended accounts are left.
     Stuck,
+}
+
+/// Explain mixed failures without exposing account names or upstream error bodies. Count each account once,
+/// by the hold that ends last. Reference: CLIProxyAPI 47db84b AuthUnavailableBlockingSummary.
+fn blocking_summary(
+    routing: &Routing,
+    model: &str,
+    cooling: &Cooling,
+    unauthorized: usize,
+    suspended: usize,
+) -> String {
+    let (mut overload, mut quota, mut other) = (0, 0, 0);
+    for (account, until) in cooling {
+        let hold = routing.cooldowns.get(&account.id).and_then(|holds| {
+            std::iter::once(&holds.account).chain(holds.models.get(model)).find(|hold| hold.until == Some(*until))
+        });
+        match hold.map(|hold| hold.status) {
+            None | Some(429) => quota += 1,
+            Some(502 | 503 | 529) => overload += 1,
+            Some(_) => other += 1,
+        }
+    }
+    let counts = [
+        ("temporary overload", overload),
+        ("quota cooldown", quota),
+        ("need login", unauthorized),
+        ("suspended", suspended),
+        ("other", other),
+    ];
+    let present = counts.into_iter().filter(|(_, count)| *count > 0);
+    if present.clone().count() < 2 {
+        return String::new();
+    }
+    let reasons = present.map(|(reason, count)| format!("{reason} ({count})")).collect::<Vec<_>>();
+    format!(" (blocked: {})", reasons.join(", "))
 }
 
 /// When the soonest cooling account recovers, and the plan-limit headers when an account-wide cooldown that ends
@@ -335,10 +390,10 @@ impl Gateway {
         }
     }
 
-    /// The account's own model list, empty when its upstream has not reported one.
-    pub(super) fn listed_ids(&self, account: &Account) -> Vec<String> {
+    /// Only the members this account's catalog lists for the requested family.
+    pub(super) fn listed_variants(&self, account: &Account, model: &str) -> Vec<String> {
         let listed = self.listed.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-        listed.get(&account.id).map(|listed| listed.ids.clone()).unwrap_or_default()
+        listed.get(&account.id).and_then(|list| list.variants.get(model)).cloned().unwrap_or_default()
     }
 
     /// The account that wrote the latest ChatGPT compaction a request carries. Only that account can read it, and
@@ -516,7 +571,7 @@ impl Gateway {
         operation: Operation,
     ) -> Option<(Duration, Vec<(String, String)>)> {
         match self.pool_state(model, writer, operation, &[]) {
-            PoolState::Recovers(wait, headers) => Some((wait, headers)),
+            PoolState::Recovers(wait, headers, _) => Some((wait, headers)),
             PoolState::Open | PoolState::Retried | PoolState::Stuck => None,
         }
     }
@@ -567,7 +622,11 @@ impl Gateway {
             return state;
         }
         let Some((until, plan_limit)) = recovery(&routing, &cooling, now) else { return PoolState::Stuck };
-        PoolState::Recovers(until - now, if writer.is_some() { Vec::new() } else { plan_limit })
+        if writer.is_some() {
+            return PoolState::Recovers(until - now, Vec::new(), String::new());
+        }
+        let summary = blocking_summary(&routing, model, &cooling, unauthorized.len(), suspended.len());
+        PoolState::Recovers(until - now, plan_limit, summary)
     }
 
     /// The accounts to try, best first. `writer` is the only account that can read a compaction the request carries,
@@ -648,6 +707,14 @@ impl Gateway {
         });
         if candidates.is_empty() {
             trace.event("routing", serde_json::json!({"strategy":format!("{:?}",config.routing.strategy), "candidates":[], "ranking":[], "skipped":skipped}));
+            let summary = blocking_summary(&routing, model, &cooling, unauthorized.len(), suspended.len());
+            if !summary.is_empty() {
+                return Err(Error::Upstream {
+                    status: if soonest.is_some() { 503 } else { 401 },
+                    message: format!("no account available for {model}{summary}"),
+                    retry_after: soonest.map(|until| Duration::from_secs((until - now).as_secs() + 1)),
+                });
+            }
             // Cooling accounts recover by themselves, so clients get a rate limit they can wait out.
             return Err(match soonest {
                 Some(until) if !plan_limit.is_empty() && writer.is_none() => Error::PlanLimit {
@@ -853,12 +920,15 @@ impl Gateway {
     }
 
     /// The number of the request about to be sent upstream.
-    pub(crate) fn dispatch(&self) -> u64 {
-        self.dispatches.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+    pub(super) fn dispatch(&self, login: u64) -> Dispatch {
+        Dispatch {
+            login,
+            started: Instant::now(),
+            sequence: self.dispatches.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1,
+        }
     }
 
-    /// `login` is the account's [`Account::login`] when the failed attempt began.
-    pub(super) fn cool_down(&self, account: &Account, login: u64, model: &str, failure: &Failure) {
+    pub(super) fn cool_down(&self, account: &Account, dispatch: Dispatch, model: &str, failure: &Failure) {
         if failure.scope == Scope::Request {
             return;
         }
@@ -868,20 +938,24 @@ impl Gateway {
         }
         if failure.scope == Scope::Credentials {
             // A refusal to a login the user has since replaced says nothing about the new one.
-            if login != account.login() {
+            if dispatch.login != account.login() {
                 tracing::info!(account = %account.id, "ignoring a suspension for a login that has been replaced");
                 return;
             }
             // Not a cooldown: it has no end time and no early check, and only a new login lifts it.
-            self.routing().suspended.insert(account.id.clone(), login);
+            self.routing().suspended.insert(account.id.clone(), dispatch.login);
             tracing::warn!(account = %account.id, "account suspended; it stays out of rotation until its login changes");
             return;
         }
         let after = self.dispatches.load(std::sync::atomic::Ordering::SeqCst);
         let mut routing = self.routing();
         let cooldowns = routing.cooldowns.entry(account.id.clone()).or_default();
-        // The first check for an early end comes one interval after the latest failure.
-        cooldowns.probed = Some(Instant::now());
+        let now = Instant::now();
+        if dispatch.login != account.login()
+            || (failure.status != 401 && cooldowns.reset.is_some_and(|at| dispatch.started < at))
+        {
+            return;
+        }
         let account_wide = failure.scope == Scope::Account;
         let cooldown = if account_wide {
             &mut cooldowns.account
@@ -899,10 +973,15 @@ impl Gateway {
             }
             cooldowns.models.entry(model.into()).or_default()
         };
+        if failure.status != 401 && cooldown.stale(dispatch, now) {
+            return;
+        }
+        cooldowns.probed = Some(now);
         // Failures that arrive while a cooldown is running come from requests already in flight, as when parallel
         // subagents all hit the same rate limit, so they share one strike. Reference: CLIProxyAPI
         // quotaCooldownAfterFailure.
-        if cooldown.active(Instant::now()).is_none() {
+        if cooldown.active(now).is_none() {
+            cooldown.recovered = cooldown.recovered.max(cooldown.until);
             cooldown.strikes = cooldown.strikes.saturating_add(1);
         }
         cooldown.after = after;
@@ -918,6 +997,7 @@ impl Gateway {
         let until = Instant::now() + delay;
         if cooldown.until.is_none_or(|current| until >= current) {
             cooldown.until = Some(until);
+            cooldown.status = failure.status;
             // Model cooldowns never speak for the account, so a model-scoped failure carries nothing here.
             cooldown.plan_limit = if failure.scope == Scope::Account { failure.plan_limit.clone() } else { Vec::new() };
         }
@@ -927,21 +1007,24 @@ impl Gateway {
 
     /// Clears the backoff for this account and model, and keeps the client session on the account. `dispatch` is
     /// the successful request's number from `dispatch()`.
-    pub(crate) fn succeeded(&self, account: &Account, model: &str, binding: Option<&str>, dispatch: u64) {
+    pub(super) fn succeeded(&self, account: &Account, model: &str, binding: Option<&str>, dispatch: Dispatch) {
         let _usage = self.usage.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !self.loaded(account) {
+        if !self.loaded(account) || account.login() != dispatch.login {
             return;
         }
         tracing::info!(account = %account.id, model, "account accepted request");
         let now = Instant::now();
         let mut routing = self.routing();
         if let Some(cooldowns) = routing.cooldowns.get_mut(&account.id) {
+            if cooldowns.reset.is_some_and(|at| dispatch.started < at)
+                || cooldowns.account.stale(dispatch, now)
+                || cooldowns.models.get(model).is_some_and(|state| state.stale(dispatch, now))
+            {
+                return;
+            }
             cooldowns.account.recover(dispatch, now);
             if let Some(cooldown) = cooldowns.models.get_mut(model) {
                 cooldown.recover(dispatch, now);
-                if cooldown.until.is_none() {
-                    cooldowns.models.remove(model);
-                }
             }
         }
         // A late success from the old account must not undo a newer selection or failover.
@@ -974,10 +1057,10 @@ impl Gateway {
     /// request, a short server error does not cool it, since that says little about the account and would turn away
     /// every request for a while. Reference: LiteLLM, which never cools down a model's only deployment.
     /// `login` is the account's login when the attempt began, which a suspension is recorded against.
-    pub(crate) fn failed(
+    pub(super) fn failed(
         &self,
         account: &Account,
-        login: u64,
+        dispatch: Dispatch,
         model: &str,
         failure: &Failure,
         error: Error,
@@ -991,7 +1074,7 @@ impl Gateway {
             tracing::warn!(account = %account.id, model, status = failure.status, "{error}; the account stays in use");
         } else {
             tracing::warn!(account = %account.id, model, status = failure.status, "{error}; trying another account");
-            self.cool_down(account, login, model, failure);
+            self.cool_down(account, dispatch, model, failure);
         }
         Attempt::Next(error)
     }
@@ -1036,6 +1119,7 @@ impl Gateway {
         let credential_only = cooldown.active(now).is_none() || cooldown.credentials.is_some();
         if cooldown.until.is_none_or(|current| until >= current) {
             cooldown.until = Some(until);
+            cooldown.status = failure.status;
             if credential_only {
                 cooldown.plan_limit = Vec::new();
                 cooldown.credentials = Some(account.generation());
@@ -1060,7 +1144,7 @@ impl Gateway {
     pub(super) fn failed_late(
         &self,
         account: &Account,
-        login: u64,
+        dispatch: Dispatch,
         model: &str,
         refusal: Refusal,
         alone: bool,
@@ -1073,7 +1157,7 @@ impl Gateway {
         }
         if failure.retryable && !(alone && transient(failure.status)) {
             tracing::warn!(account = %account.id, model, status = failure.status, "{error} after output began");
-            self.cool_down(account, login, model, &failure);
+            self.cool_down(account, dispatch, model, &failure);
         }
         error
     }
@@ -1086,6 +1170,21 @@ fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expiry_preserves_concurrent_failures_but_rejects_earlier_ones() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let sent = |sequence| Dispatch { login: 1, sequence, started: at(sequence) };
+        let mut hold = Cooldown { until: Some(at(5)), after: 2, ..Default::default() };
+        hold.recover(sent(7), at(8));
+        assert!(hold.stale(sent(1), at(9)));
+        assert!(!hold.stale(sent(6), at(9)));
+        hold.until = Some(at(20));
+        hold.recover(sent(10), at(11));
+        assert!(hold.stale(sent(9), at(12)));
+        assert!(!hold.stale(sent(11), at(12)));
+    }
 
     #[test]
     fn the_wait_rounds_up_once_and_never_shows_a_wrong_hour() {

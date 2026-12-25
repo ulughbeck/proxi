@@ -116,6 +116,22 @@ fn codex_model(model: &Value, template: Option<&Value>) -> Value {
         object.insert("context_window".into(), context.into());
         object.insert("max_context_window".into(), context.into());
     }
+    // A model's own list decides what it reads, among the inputs Codex knows. Without one, the template's inputs are
+    // a guess, so audio is left out of it. Reference: CLIProxyAPI 4c9f73cd, filterCodexInputModalities and
+    // filterCodexTemplateInputModalities.
+    let (inputs, known) = match &model["input_modalities"] {
+        Value::Array(declared) => (Some(declared.clone()), ["text", "image", "audio"].as_slice()),
+        _ => (object.get("input_modalities").and_then(Value::as_array).cloned(), ["text", "image"].as_slice()),
+    };
+    if let Some(inputs) = inputs {
+        let mut modalities = Vec::<String>::new();
+        for modality in inputs.iter().filter_map(Value::as_str).map(|modality| modality.trim().to_ascii_lowercase()) {
+            if known.contains(&modality.as_str()) && !modalities.contains(&modality) {
+                modalities.push(modality);
+            }
+        }
+        object.insert("input_modalities".into(), modalities.into());
+    }
     entry
 }
 
@@ -227,4 +243,22 @@ fn fit_reasoning_levels(entry: &mut Value, version: Option<&str>) {
 
 fn user_agent_starts_with(headers: &HeaderMap, prefix: &str) -> bool {
     headers.get("user-agent").and_then(|agent| agent.to_str().ok()).is_some_and(|agent| agent.starts_with(prefix))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn declared_inputs_decide_a_built_codex_entry() {
+        // Reference: CLIProxyAPI 4c9f73cd. A declared list may grant audio, and Codex sees only inputs it knows.
+        let template = json!({"input_modalities": ["text", "image", "audio"]});
+        let listen = json!({"id": "vendor/listen", "input_modalities": ["Text", "audio", "video", "audio"]});
+        assert_eq!(codex_model(&listen, Some(&template))["input_modalities"], json!(["text", "audio"]));
+        let plain = json!({"id": "vendor/plain", "input_modalities": ["text"]});
+        assert_eq!(codex_model(&plain, Some(&template))["input_modalities"], json!(["text"]));
+        let silent = json!({"id": "vendor/silent"});
+        assert_eq!(codex_model(&silent, Some(&template))["input_modalities"], json!(["text", "image"]));
+        assert_eq!(codex_model(&silent, None)["input_modalities"], json!(["text", "image"]));
+    }
 }

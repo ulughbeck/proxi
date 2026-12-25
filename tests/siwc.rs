@@ -114,6 +114,37 @@ async fn sign_in_registers_proxi_and_exchanges_the_code_with_the_issued_client()
     assert!(error.to_string().contains("plan usage"), "{error}");
 }
 
+/// Reference: CLIProxyAPI 518b5cfe. The account keeps its registration, and the callback may leave the client out.
+#[tokio::test]
+async fn signing_in_again_reuses_the_issued_client() {
+    let (server, seen) = token_endpoint().await;
+    let provider = provider(&server.url);
+    let dir = tempfile::tempdir().unwrap();
+    let store = proxi::auth::Store::new(dir.path().join("accounts"));
+    let accounts = proxi::accounts::Accounts::new(store.clone(), dir.path().join("config.toml"));
+    let email = Some("test@example.invalid".into());
+    let saved = Credentials { client_id: Some("app_issued".into()), email, ..credentials("old") };
+    store.insert("openai-siwc", saved, Some("plan")).unwrap();
+
+    let login = Login::new(&accounts.sign_in(&provider, Some("plan")).unwrap().unwrap()).unwrap();
+    let query: BTreeMap<String, String> = url::Url::parse(&login.url).unwrap().query_pairs().into_owned().collect();
+    assert_eq!(query["client_id"], "app_issued");
+    assert!(!query.contains_key("agent_name_hint"));
+    let redirect = format!("http://127.0.0.1:1455/auth/callback?code=granted&state={}", login.state);
+    let authorization = login.authorization_from_redirect(&redirect).unwrap();
+    let client = proxi::gateway::http_client().unwrap();
+    let renewed = provider.exchange(&client, &authorization, &login.verifier, &login.state).await.unwrap();
+    assert_eq!(seen.lock().unwrap()[0]["client_id"], "app_issued");
+    accounts.save(&provider, renewed, Some("plan")).unwrap();
+    let record = store.read("plan").unwrap();
+    assert_eq!(record.credentials.access_token.expose(), "plan");
+    assert_eq!(record.credentials.client_id.as_deref(), Some("app_issued"));
+
+    // A new name registers proxi as before.
+    let config = accounts.sign_in(&provider, Some("other")).unwrap().unwrap();
+    assert_eq!(config.client_id, "dynamic_agent_client");
+}
+
 #[tokio::test]
 async fn refreshes_name_the_issued_client_and_keep_it() {
     let (server, seen) = token_endpoint().await;

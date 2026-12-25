@@ -5,6 +5,26 @@ use serde_json::{Map, Value, json};
 
 use crate::ir::{CacheTextBlock, Format, Message, Part, Request, Role, ToolChoice, Upstream, merge_adjacent};
 
+/// Reference: CLIProxyAPI responsesInputAudioToChatPart and 3401d71e.
+pub(super) fn audio_field<'a>(part: &'a Value, key: &str) -> Option<&'a str> {
+    [&part["input_audio"][key], &part[key]].into_iter().filter_map(Value::as_str).find(|s| !s.trim().is_empty())
+}
+
+pub(super) fn audio(part: &Value) -> Option<Part> {
+    Some(Part::Audio {
+        data: audio_field(part, "data")?.into(),
+        format: audio_field(part, "format").unwrap_or_default().into(),
+    })
+}
+
+pub(super) fn audio_part(data: &str, format: &str) -> Value {
+    let mut part = json!({"type":"input_audio","input_audio":{"data":data}});
+    if !format.is_empty() {
+        part["input_audio"]["format"] = format.into();
+    }
+    part
+}
+
 /// Keep compatible OpenAI cache controls, including explicit caller extensions, when translating into Responses.
 /// Provider-specific cache controls (such as Anthropic's TTLs) are not interchangeable.
 ///

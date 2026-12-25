@@ -39,7 +39,7 @@ pub(super) struct Plan {
     operation: Operation,
     pub(super) model: String,
     pub(super) native: bool,
-    body: Value,
+    body: Arc<Value>,
     pub(super) request: ir::Request,
     stream: bool,
 }
@@ -52,7 +52,8 @@ impl Plan {
         let requested = if separate_compaction { Operation::Compact } else { call.operation };
         let upstream_operation = provider.upstream_operation(requested);
         let model = call.model.to_string();
-        let input = provider.input(source, requested, call.body.clone())?;
+        // Share the original until a rewrite is needed. Reference: CLIProxyAPI bdfbde68 and b50ad772.
+        let input = provider.input(source, requested, call.body)?.map(Arc::new).unwrap_or_else(|| call.body.clone());
         let native = target.format() == source;
         let (mut body, request) =
             if native || !matches!(upstream_operation, Operation::Generate | Operation::CountTokens) {
@@ -61,17 +62,18 @@ impl Plan {
                 // A Gemini client names the model and streaming in its URL. The route carries them in the body for
                 // the gateway, and Gemini refuses them there as unknown fields.
                 if source == Format::Gemini
-                    && let Some(fields) = body.as_object_mut()
+                    && let Some(fields) = Arc::make_mut(&mut body).as_object_mut()
                 {
                     fields.remove("model");
                     fields.remove("stream");
                 }
                 if let Some(thinking) = thinking {
-                    crate::thinking::apply(target, &mut body, thinking, &model);
+                    crate::thinking::apply(target, Arc::make_mut(&mut body), thinking, &model);
                 }
                 (body, ir::Request::default())
             } else {
-                formats::translate(source, target, &input, &model, thinking)?
+                let (body, request) = formats::translate(source, target, &input, &model, thinking)?;
+                (Arc::new(body), request)
             };
         if !native
             && target == Upstream::Responses
@@ -79,7 +81,7 @@ impl Plan {
             && body["prompt_cache_key"].is_null()
             && let Some(key) = prompt_cache_key(source, call.headers, call.body, &model)
         {
-            body["prompt_cache_key"] = key.into();
+            Arc::make_mut(&mut body)["prompt_cache_key"] = key.into();
         }
         let relay = call.stream && !separate_compaction;
         let stream =
@@ -103,17 +105,29 @@ impl Plan {
 /// Code's subagents share one session, so each agent gets its own key. Reference: CLIProxyAPI
 /// ClaudeCodePromptCache.
 fn prompt_cache_key(source: Format, headers: &HeaderMap, body: &Value, model: &str) -> Option<String> {
-    let scope = if source == Format::Claude {
-        let session = crate::providers::header(headers, "x-claude-code-session-id")
-            .map(String::from)
-            .or_else(|| metadata_session(body))
-            .or_else(|| session_identity(headers, body))?;
+    // Reference: CLIProxyAPI f0c45db8. Claude Code identifies an agent before the generic key and session rules.
+    let claude = (source == Format::Claude)
+        .then(|| {
+            crate::providers::header(headers, "x-claude-code-session-id")
+                .map(String::from)
+                .or_else(|| metadata_session(body))
+        })
+        .flatten();
+    let caller = super::http::client_key(headers).filter(|key| !key.is_empty());
+    let scope = if let Some(session) = claude {
         let agent = crate::providers::header(headers, "x-claude-code-agent-id").unwrap_or("main");
         format!("claude:{session}:agent:{agent}")
+    } else if let Some(key) = body["prompt_cache_key"].as_str().map(str::trim).filter(|v| !v.is_empty()) {
+        return Some(key.into());
+    } else if let Some(session) = session_identity(headers, body) {
+        session
+    } else if source == Format::Chat && caller.is_some() {
+        "chat".into()
     } else {
-        session_identity(headers, body)?
+        return None;
     };
-    let name = format!("proxi:prompt-cache\0{model}\0{scope}");
+    let caller = Sha256::digest(caller.unwrap_or_default().as_bytes());
+    let name = format!("proxi:prompt-cache\0{caller:x}\0{model}\0{scope}");
     Some(uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()).to_string())
 }
 
@@ -205,7 +219,7 @@ struct Call<'a> {
     operation: Operation,
     headers: &'a HeaderMap,
     /// The client body, after continuation history is resolved.
-    body: &'a Value,
+    body: &'a Arc<Value>,
     /// The model without its provider prefix.
     model: &'a str,
     stream: bool,
@@ -283,7 +297,8 @@ impl Gateway {
         Attempt::Next(error)
     }
 
-    /// Sends the plan with this account's token, refreshing it once if the upstream rejects it.
+    /// Sends the plan with this account's token, refreshing it once if the upstream rejects it. `compress` lets the
+    /// provider compress the body. The result says whether it did.
     async fn send(
         &self,
         account: &Account,
@@ -291,9 +306,11 @@ impl Gateway {
         plan: &Plan,
         body: &Value,
         call: &Call<'_>,
-    ) -> std::result::Result<(wreq::Response, u64, AttemptTrace, Option<Restore>), Attempt> {
+        compress: bool,
+    ) -> std::result::Result<(wreq::Response, super::routing::Dispatch, AttemptTrace, Option<Restore>, bool), Attempt>
+    {
         let mut credentials = self.credentials(account, client, None).await?;
-        let listed = self.listed_ids(account);
+        let listed = self.listed_variants(account, &plan.model);
         let mut refreshed = false;
         loop {
             let mut prepared = account
@@ -313,17 +330,27 @@ impl Gateway {
                     &credentials,
                 )
                 .map_err(|error| self.unprepared(account, error))?;
-            let images = self.config().account(&account.id).image_generation;
-            account.provider.fit_images(&mut prepared.body, body, images);
-            let body =
+            let config = self.config();
+            account.provider.fit_images(&mut prepared.body, body, config.account(&account.id).image_generation);
+            let mut body =
                 account.provider.finalize(plan.operation, serde_json::to_vec(&prepared.body).map_err(Error::from)?)?;
             let restore = prepared.restore;
             let mut headers = prepared.headers;
             if !headers.contains_key("content-type") {
                 headers.insert("content-type", HeaderValue::from_static("application/json"));
             }
-            let dispatch = self.dispatch();
+            // The request log records `prepared.body`, so it keeps the plain text.
+            let encoded = (compress && !headers.contains_key("content-encoding"))
+                .then(|| account.provider.compress(&config, &body))
+                .flatten();
+            let compressed = encoded.is_some();
+            if let Some((encoding, encoded)) = encoded {
+                headers.insert("content-encoding", HeaderValue::from_static(encoding));
+                body = encoded;
+            }
+            let dispatch = self.dispatch(account.login());
             let attempt = call.trace.attempt(account, &plan.model, &prepared.body);
+            drop(prepared.body);
             let response = match client.post(prepared.url).headers(headers).body(body).send().await {
                 Ok(response) => response,
                 // No connection means nothing was sent, so another account can take the request.
@@ -345,12 +372,12 @@ impl Gateway {
             // account itself, such as a suspension, is read first: no new token fixes it, so none is asked for.
             // Reference: CLIProxyAPI 1d5b7389, ParseAntigravityPolicyErrorForStatus.
             if response.status() == StatusCode::UNAUTHORIZED && !refreshed && credentials.refresh_token.is_some() {
-                let rejection = rejection(response).await;
+                let (rejection, _) = rejection(response, None, &attempt).await?;
                 if account.provider.classify(rejection.0, &rejection.1, &rejection.2).scope == Scope::Credentials {
                     attempt.value(plan.target, &rejection.2);
                     attempt.error(rejected_message(account.provider.id(), &rejection));
                     attempt.finish(Outcome::Rejected);
-                    return Err(self.rejected(account, account.login(), call, plan, rejection));
+                    return Err(self.rejected(account, dispatch, call, plan, rejection));
                 }
                 attempt.error("upstream rejected the access token (401); refreshing it");
                 attempt.finish(Outcome::TokenRefresh);
@@ -360,7 +387,7 @@ impl Gateway {
                 credentials = self.credentials(account, client, Some(&rejected)).await?;
                 continue;
             }
-            return Ok((response, dispatch, attempt, restore));
+            return Ok((response, dispatch, attempt, restore, compressed));
         }
     }
 
@@ -368,7 +395,7 @@ impl Gateway {
     fn rejected(
         &self,
         account: &Account,
-        login: u64,
+        dispatch: super::routing::Dispatch,
         call: &Call<'_>,
         plan: &Plan,
         (status, headers, body): (u16, HeaderMap, Value),
@@ -385,11 +412,18 @@ impl Gateway {
         } else {
             Error::Upstream { status: failure.status, message, retry_after }
         };
-        self.failed(account, login, call.model, &failure, error, keeps(call, plan))
+        self.failed(account, dispatch, call.model, &failure, error, keeps(call, plan))
     }
 
     /// An error event arrived before any output, so the client has received nothing yet.
-    fn refused(&self, account: &Account, login: u64, call: &Call<'_>, plan: &Plan, refusal: Refusal) -> Attempt {
+    fn refused(
+        &self,
+        account: &Account,
+        dispatch: super::routing::Dispatch,
+        call: &Call<'_>,
+        plan: &Plan,
+        refusal: Refusal,
+    ) -> Attempt {
         // An in-stream error has headers only when the event carries them. The response's headers came with its HTTP 200.
         let failure = account.provider.classify(refusal.status, &refusal.headers, &refusal.body);
         let error = denial(account.provider.as_ref(), &failure, refusal.status, &refusal.body, call.source).unwrap_or(
@@ -401,7 +435,7 @@ impl Gateway {
         if refusal.status == 401 && failure.scope != Scope::Credentials && self.token_rejected(account, 401) {
             return Attempt::Next(error);
         }
-        self.failed(account, login, call.model, &failure, error, keeps(call, plan))
+        self.failed(account, dispatch, call.model, &failure, error, keeps(call, plan))
     }
 
     /// Serves one client request. `session_key` is the request's [`session_identity`], which the caller has already
@@ -456,6 +490,7 @@ impl Gateway {
             .inspect_err(|error| tracing::warn!(model = %routed_model, "{error}"))?;
         let candidates =
             self.for_images(candidates, source == Format::Responses && formats::responses::requests_images(&body));
+        let body = Arc::new(body);
         let call = Call {
             source,
             operation,
@@ -601,21 +636,24 @@ impl Gateway {
         operation: Operation,
         tried: &[String],
     ) -> Error {
-        if error.retry_after().is_none() {
-            return error;
-        }
-        let wait = match self.pool_state(model, writer, operation, tried) {
-            PoolState::Open => None,
-            PoolState::Recovers(wait, _) => Some(wait),
+        let (wait, summary) = match self.pool_state(model, writer, operation, tried) {
+            PoolState::Open => (None, String::new()),
+            PoolState::Recovers(wait, _, summary) => (Some(wait), summary),
             PoolState::Retried | PoolState::Stuck => return error,
         };
+        if error.retry_after().is_none() && summary.is_empty() {
+            return error;
+        }
         let retry_after = wait.map(|wait| Duration::from_secs(wait.as_secs() + 1));
         match error {
-            Error::Upstream { status, message, .. } => Error::Upstream { status, message, retry_after },
+            Error::Upstream { status, message, .. } => {
+                Error::Upstream { status, message: format!("{message}{summary}"), retry_after }
+            }
             // The relayed body can name the same stale wait. Reference: CLIProxyAPI 187dc5e6.
             Error::Relayed { status, message, mut body, headers, .. } => {
                 super::stream::fit_waits(&mut body, wait);
-                Error::Relayed { status, message, body, retry_after, headers }
+                super::stream::append_blocking_summary(&mut body, &summary);
+                Error::Relayed { status, message: format!("{message}{summary}"), body, retry_after, headers }
             }
             error => error,
         }
@@ -633,19 +671,28 @@ impl Gateway {
             return Ok(Json(value).into_response());
         }
         let busy = self.busy(account);
-        // A refusal says something about the login that sent the request, not about one the user signs in with later.
-        let login = account.login();
         let client = self.clients.get(provider.http_profile());
         let mut repaired = None;
+        let mut compress = true;
         let (response, dispatch, attempt, restore) = loop {
-            let body = repaired.as_ref().unwrap_or(&plan.body);
-            let (response, dispatch, attempt, restore) = self.send(account, client, plan, body, call).await?;
+            let body = repaired.as_ref().unwrap_or(plan.body.as_ref());
+            let (response, dispatch, attempt, restore, compressed) =
+                self.send(account, client, plan, body, call, compress).await?;
             self.observe(account, provider.usage_from_headers(response.headers()));
             if response.status().is_success() {
                 break (response, dispatch, attempt, restore);
             }
-            let rejection = rejection(response).await;
+            let (rejection, refused_encoding) = rejection(response, compressed.then_some(provider), &attempt).await?;
             attempt.value(plan.target, &rejection.2);
+            // Reference: CLIProxyAPI 57bf1812, doClaudeUpstreamRequest, which resends a refused encoding once as is.
+            if refused_encoding {
+                tracing::info!(account = %account.id, "upstream refused the compressed request; retrying uncompressed");
+                compress = false;
+                attempt.error(rejected_message(provider.id(), &rejection));
+                attempt.finish(Outcome::Repair);
+                call.trace.event("retry", json!({"reason":"uncompressed", "account":account.id}));
+                continue;
+            }
             if repaired.is_none()
                 && let Some(body) = provider.repair(rejection.0, &rejection.2, &plan.body)
             {
@@ -658,7 +705,7 @@ impl Gateway {
             }
             attempt.error(rejected_message(provider.id(), &rejection));
             attempt.finish(Outcome::Rejected);
-            return Err(self.rejected(account, login, call, plan, rejection));
+            return Err(self.rejected(account, dispatch, call, plan, rejection));
         };
         if !streams(plan.operation) {
             let mut value = json_body(response).await?;
@@ -672,7 +719,7 @@ impl Gateway {
                     attempt.error(&error);
                     attempt.finish(Outcome::UpstreamError);
                     let failure = Failure::from_status(error.status(), &HeaderMap::new());
-                    return Err(self.failed(account, login, call.model, &failure, error, keeps(call, plan)));
+                    return Err(self.failed(account, dispatch, call.model, &failure, error, keeps(call, plan)));
                 }
                 Err(error) => {
                     attempt.error(&error);
@@ -696,14 +743,14 @@ impl Gateway {
                 account: account.clone(),
                 model: call.model.into(),
                 alone: call.alone,
-                login,
+                dispatch,
             };
             let attempt = call.trace.enabled().then_some(attempt);
             let mut state = StreamState::new(response, plan, call.source, call.capture.cloned(), attempt, health, busy)
                 .restoring(restore)
                 .filtering(codex_client(call.headers));
             if let Some(refusal) = state.bootstrap().await {
-                return Err(self.refused(account, login, call, plan, refusal));
+                return Err(self.refused(account, dispatch, call, plan, refusal));
             }
             self.succeeded(account, call.model, call.binding, dispatch);
             return Ok(state.into_response());
@@ -711,9 +758,9 @@ impl Gateway {
         let (value, attempt, outcome) = if is_sse {
             match collect(response, plan, call.source, attempt, restore).await? {
                 Collected::Done { value, attempt, outcome } => (value, attempt, outcome),
-                Collected::Refused(refusal) => return Err(self.refused(account, login, call, plan, refusal)),
+                Collected::Refused(refusal) => return Err(self.refused(account, dispatch, call, plan, refusal)),
                 Collected::Failed(refusal) => {
-                    return Err(Attempt::Stop(self.failed_late(account, login, call.model, refusal, call.alone)));
+                    return Err(Attempt::Stop(self.failed_late(account, dispatch, call.model, refusal, call.alone)));
                 }
             }
         } else {
@@ -723,7 +770,11 @@ impl Gateway {
             }
             formats::mark_failure(plan.target, &mut value);
             attempt.value(plan.target, &value);
-            let events = formats::full_to_events(plan.target, &value);
+            let events = if plan.target == Upstream::Chat {
+                formats::chat::full_for_request(&value, &plan.request)
+            } else {
+                formats::full_to_events(plan.target, &value)
+            };
             attempt.events(&events);
             if let Some((status, message)) = events.iter().find_map(|event| match event {
                 Event::Error { status, message } => Some((*status, message.clone())),
@@ -741,9 +792,9 @@ impl Gateway {
                 // A failed response with output stops here, as a stream would after its first output: the upstream
                 // already did that work, and a server-side tool it ran would run again on another account.
                 return Err(if produced(&value) || events.iter().any(is_output) {
-                    Attempt::Stop(self.failed_late(account, login, call.model, refusal, call.alone))
+                    Attempt::Stop(self.failed_late(account, dispatch, call.model, refusal, call.alone))
                 } else {
-                    self.refused(account, login, call, plan, refusal)
+                    self.refused(account, dispatch, call, plan, refusal)
                 });
             }
             let value = if plan.native {
@@ -772,7 +823,7 @@ impl Gateway {
                     attempt.finish(Outcome::UpstreamError);
                 }
                 let failure = Failure::from_status(error.status(), &HeaderMap::new());
-                return Err(self.failed(account, login, call.model, &failure, error, call.alone));
+                return Err(self.failed(account, dispatch, call.model, &failure, error, call.alone));
             }
         };
         if let Some(attempt) = &attempt {
@@ -829,18 +880,29 @@ fn rejected_message(provider: &str, (status, _, body): &(u16, HeaderMap, Value))
     upstream_message(body).unwrap_or_else(|| format!("{provider} returned HTTP {status}"))
 }
 
-/// An error response's status, headers, and JSON body, or null when the body is not JSON.
-async fn rejection(response: wreq::Response) -> (u16, HeaderMap, Value) {
+/// A non-JSON refusal may explain why compression failed. Only the provider sees that raw text.
+async fn rejection(
+    response: wreq::Response,
+    encoded: Option<&dyn Provider>,
+    attempt: &AttemptTrace,
+) -> Result<((u16, HeaderMap, Value), bool)> {
     let status = response.status().as_u16();
     let headers = response.headers().clone();
-    let mut body = read_body(response, MAX_ERROR_BODY)
-        .await
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .unwrap_or(Value::Null);
+    let bytes = read_body(response, MAX_ERROR_BODY).await.unwrap_or_default();
+    if crate::providers::signature_block(status, &bytes) {
+        attempt.error("error code: 1010");
+        attempt.finish(Outcome::Rejected);
+        return Err(Error::Upstream { status, message: "error code: 1010".into(), retry_after: None });
+    }
+    let parsed = serde_json::from_slice::<Value>(&bytes);
+    let refused_encoding = encoded.is_some_and(|provider| match &parsed {
+        Ok(body) => provider.refused_encoding(status, body),
+        Err(_) => provider.refused_encoding(status, &Value::String(String::from_utf8_lossy(&bytes).into_owned())),
+    });
+    let mut body = parsed.unwrap_or(Value::Null);
     // An error can quote a token, as Google's appeal link does, and the body reaches clients and the request log.
     crate::error::redact_value(&mut body);
-    (status, headers, body)
+    Ok(((status, headers, body), refused_encoding))
 }
 
 /// A successful response's JSON body. A body that does not decode is the upstream's fault, so it is a bad gateway,
@@ -888,6 +950,7 @@ mod tests {
         let trace = Trace::new(None, Caller::default(), "/v1/responses".into(), None);
         let headers = HeaderMap::new();
         let body = json!({"model":"gpt-5.4","input":"hello","stream":true});
+        let body = Arc::new(body);
         let call = Call {
             source: Format::Responses,
             operation: Operation::Generate,
@@ -921,7 +984,7 @@ mod tests {
 
         // The pool's recovery carries no headers, so the error keeps its own and gains the wait.
         let mut failure = Failure::account(429, Some(Duration::from_secs(600)));
-        gateway.cool_down(&account, account.login(), "", &failure);
+        gateway.cool_down(&account, gateway.dispatch(account.login()), "", &failure);
         let Error::PlanLimit { message, retry_after, headers } = ask() else { panic!("not a plan limit") };
         assert!(message.starts_with("limit (resets in "), "{message}");
         assert!((600..=602).contains(&retry_after.as_secs()), "{retry_after:?}");
@@ -929,7 +992,7 @@ mod tests {
 
         // When the cooldown that ends first has plan-limit headers, they speak for the wait.
         failure.plan_limit = vec![("x-pool".to_string(), "2".to_string())];
-        gateway.cool_down(&account, account.login(), "", &failure);
+        gateway.cool_down(&account, gateway.dispatch(account.login()), "", &failure);
         let Error::PlanLimit { headers, .. } = ask() else { panic!("not a plan limit") };
         assert_eq!(headers, [("x-pool".to_string(), "2".to_string())]);
     }
@@ -939,8 +1002,8 @@ mod tests {
         let (gateway, account, plan, trace, _dir) = fixture();
         let attempt = trace.attempt(&account, &plan.model, &plan.body);
         let busy = gateway.busy(&account);
-        let login = account.login();
-        let health = Health { gateway, account, model: plan.model.clone(), alone: true, login };
+        let dispatch = gateway.dispatch(account.login());
+        let health = Health { gateway, account, model: plan.model.clone(), alone: true, dispatch };
         let mut state = StreamState::new(silent(), &plan, Format::Responses, None, Some(attempt), health, busy);
         let start = tokio::time::Instant::now();
         let refusal = tokio::time::timeout(Duration::from_secs(121), state.bootstrap()).await.unwrap().unwrap();

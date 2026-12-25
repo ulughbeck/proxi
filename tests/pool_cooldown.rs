@@ -132,3 +132,88 @@ async fn a_relayed_overload_body_drops_the_wait_when_an_untried_account_is_ready
     assert_eq!(body["error"]["code"], "server_is_overloaded", "{text}");
     assert!(body.get("headers").is_none() && body["error"].get("headers").is_none(), "{text}");
 }
+
+#[tokio::test]
+async fn mixed_holds_report_counts_and_the_first_recovery_without_account_names() {
+    let upstream = start(vec![
+        ("a-private", reply(|_, _| rate_limited(600))),
+        ("b-private", reply(|_, _| overloaded(json!({"retry-after":"120"})))),
+    ])
+    .await;
+    let accounts = [("openai-oauth", "a-private"), ("openai-oauth", "b-private")];
+    let (gateway, _dir) = gateway(&upstream, &accounts, "[routing]\nstrategy = \"fill-first\"\n");
+    for _ in 0..2 {
+        let (code, headers, text) =
+            call(&gateway, "/v1/responses", json!({"model":"gpt-5.4","input":"question"})).await;
+        assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "{text}");
+        assert!(text.contains("temporary overload (1), quota cooldown (1)"), "{text}");
+        assert!(!text.contains("private"), "{text}");
+        assert!((118..=121).contains(&retry_after(&headers)), "{headers:?}");
+    }
+    assert_eq!(upstream.calls(), ["a-private", "b-private"]);
+}
+
+#[tokio::test]
+async fn a_cloudflare_signature_block_neither_rotates_nor_cools_the_account() {
+    use axum::response::IntoResponse;
+    let upstream = start(vec![
+        (
+            "a",
+            reply(|n, body| {
+                if n == 0 {
+                    (StatusCode::FORBIDDEN, " Error Code: 1010\n").into_response()
+                } else {
+                    common::responses_hello(&body)
+                }
+            }),
+        ),
+        ("b", common::chatgpt()),
+    ])
+    .await;
+    let (gateway, _dir) =
+        gateway(&upstream, &[("openai-oauth", "a"), ("openai-oauth", "b")], "[routing]\nstrategy = \"fill-first\"");
+    let body = json!({"model":"gpt-5.4","input":"hello"});
+    let (code, _, text) = call(&gateway, "/v1/responses", body.clone()).await;
+    assert_eq!(code, StatusCode::FORBIDDEN, "{text}");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&text).unwrap()["error"]["code"], "unauthorized_client");
+    assert_eq!(call(&gateway, "/v1/responses", body).await.0, StatusCode::OK);
+    assert_eq!(upstream.calls(), ["a", "a"]);
+}
+
+#[tokio::test]
+async fn a_late_limit_cannot_put_a_recovered_model_back_on_cooldown() {
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let handler = common::handle({
+        let (started, release) = (started.clone(), release.clone());
+        move |n, body| {
+            let (started, release) = (started.clone(), release.clone());
+            async move {
+                if n == 0 {
+                    started.notify_one();
+                    release.notified().await;
+                }
+                if n < 2 {
+                    status(429, json!({"error":{"message":"slow down"}}))
+                } else {
+                    common::responses_hello(&body)
+                }
+            }
+        }
+    });
+    let upstream = start(vec![("a", handler)]).await;
+    let (gateway, _dir) = gateway(&upstream, &[("openai-oauth", "a")], "");
+    let ask = || call(&gateway, "/v1/responses", json!({"model":"gpt-5.4","input":"question"}));
+    let (old, ()) = tokio::join!(ask(), async {
+        started.notified().await;
+        assert_eq!(ask().await.0, StatusCode::TOO_MANY_REQUESTS);
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        assert_eq!(ask().await.0, StatusCode::OK);
+        release.notify_one();
+    });
+    assert_eq!(old.0, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(ask().await.0, StatusCode::OK);
+    assert_eq!(upstream.calls().len(), 4);
+}
