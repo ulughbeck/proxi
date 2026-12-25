@@ -185,7 +185,7 @@ async fn a_websocket_turn_spends_a_reset_as_an_http_request_does() {
 async fn an_expiring_reset_is_not_spent_on_a_disabled_account() {
     let upstream = Upstream::default();
     let server = server(upstream.clone()).await;
-    *upstream.expires_in.lock().unwrap() = Some(Duration::minutes(5));
+    *upstream.expires_in.lock().unwrap() = Some(Duration::minutes(3));
     upstream.answer(Some(week(80, 1)));
     let settings = |disabled: bool| format!("[accounts.chatgpt]\ndisabled = {disabled}\n");
     let (gateway, dir) = gateway(&server, &settings(true));
@@ -193,7 +193,7 @@ async fn an_expiring_reset_is_not_spent_on_a_disabled_account() {
     gateway.tend_resets().await;
     assert_eq!(upstream.spent.load(Ordering::SeqCst), 0);
 
-    // Once the account is back in use, a reset expiring within ten minutes is spent.
+    // Once the account is back in use, a reset expiring within five minutes is spent.
     std::fs::write(dir.path().join("config.toml"), settings(false)).unwrap();
     gateway.reload_config();
     gateway.tend_resets().await;
@@ -204,7 +204,7 @@ async fn an_expiring_reset_is_not_spent_on_a_disabled_account() {
 async fn a_reset_is_never_spent_while_spending_is_off() {
     let upstream = Upstream::default();
     let server = server(upstream.clone()).await;
-    *upstream.expires_in.lock().unwrap() = Some(Duration::minutes(5));
+    *upstream.expires_in.lock().unwrap() = Some(Duration::minutes(3));
     upstream.answer(Some(week(100, 1)));
     let (gateway, _dir) =
         gateway(&server, "[banked-resets]\nwhen-usage-exhausted = false\nwhen-reset-expiring = false\n");
@@ -227,23 +227,23 @@ async fn expiry_and_exhaustion_switches_work_independently() {
     assert_eq!(ask(&gateway).await, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(upstream.spent.load(Ordering::SeqCst), 0);
 
-    // Outside the last ten minutes: keep it.
+    // Outside the last five minutes: keep it.
     let (gateway, _dir) = self::gateway(&server, SPEND);
-    *upstream.expires_in.lock().unwrap() = Some(Duration::minutes(20));
+    *upstream.expires_in.lock().unwrap() = Some(Duration::minutes(7));
     upstream.answer(Some(week(40, 1)));
     gateway.read_usage(std::time::Duration::ZERO).await;
     gateway.tend_resets().await;
     assert_eq!(upstream.spent.load(Ordering::SeqCst), 0);
 
-    // Inside the last ten minutes but 0% used: nothing to refresh, keep it.
+    // Inside the last five minutes but 0% used: nothing to refresh, keep it.
     let (gateway, _dir) = self::gateway(&server, SPEND);
-    *upstream.expires_in.lock().unwrap() = Some(Duration::minutes(5));
+    *upstream.expires_in.lock().unwrap() = Some(Duration::minutes(3));
     upstream.answer(Some(week(0, 1)));
     gateway.read_usage(std::time::Duration::ZERO).await;
     gateway.tend_resets().await;
     assert_eq!(upstream.spent.load(Ordering::SeqCst), 0);
 
-    // Inside the last ten minutes with non-zero usage (40%): spend it, though ChatGPT counts no reset applicable
+    // Inside the last five minutes with non-zero usage (40%): spend it, though ChatGPT counts no reset applicable
     // until a limit is reached.
     upstream.answer(Some(week(40, 1)));
     gateway.read_usage(std::time::Duration::ZERO).await;
@@ -252,7 +252,7 @@ async fn expiry_and_exhaustion_switches_work_independently() {
 
     // With expiry spending off and exhaustion spending on: expiring reset is kept, 100% usage spends it.
     let (gateway, _dir) = self::gateway(&server, "[banked-resets]\nwhen-reset-expiring = false\n");
-    *upstream.expires_in.lock().unwrap() = Some(Duration::minutes(5));
+    *upstream.expires_in.lock().unwrap() = Some(Duration::minutes(3));
     upstream.answer(Some(week(40, 1)));
     gateway.read_usage(std::time::Duration::ZERO).await;
     gateway.tend_resets().await;
@@ -278,7 +278,7 @@ async fn the_reset_list_is_read_again_only_when_its_count_changes_or_a_reset_is_
     // Nothing is listed while no reset is about to expire, and a spend lists them fresh first.
     gateway.tend_resets().await;
     assert_eq!(upstream.lists.load(Ordering::SeqCst), 2);
-    *upstream.expires_in.lock().unwrap() = Some(Duration::minutes(5));
+    *upstream.expires_in.lock().unwrap() = Some(Duration::minutes(3));
     upstream.answer(Some(week(40, 1)));
     gateway.read_usage(std::time::Duration::ZERO).await;
     gateway.tend_resets().await;

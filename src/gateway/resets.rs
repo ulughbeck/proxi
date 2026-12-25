@@ -27,7 +27,7 @@ const RESET_LIST_STALE: Duration = Duration::from_secs(6 * 3600);
 /// How long before a banked reset expires proxi starts trying to spend it. Expiry is checked against the wall clock
 /// every minute, so each minute of this lead is another try if a reading or the redeem fails, and a Mac that wakes
 /// inside it still spends the reset.
-pub(crate) const EXPIRY_LEAD: Duration = Duration::from_secs(10 * 60);
+pub(crate) const EXPIRY_LEAD: Duration = Duration::from_secs(5 * 60);
 
 /// Why proxi would spend a banked reset.
 #[derive(Clone, Copy)]

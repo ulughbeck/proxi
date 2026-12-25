@@ -134,7 +134,7 @@ The first command writes `~/.proxi/config.toml` with every setting, its default,
 | --- | --- |
 | `[server]` | Listen address and log level. |
 | `[routing]` | Strategy (`use-expiring`, `balanced`, `fill-first`, `round-robin`), how full an account may get before new sessions avoid it, weekly pacing, extra usage, API-key fallback, and how many accounts one request tries. |
-| `[banked-resets]` | Whether and when to automatically spend a saved one-time rate-limit reset (by default 30m before it expires). |
+| `[banked-resets]` | Whether and when to automatically spend a saved one-time rate-limit reset (by default, within 5 minutes of expiration). |
 | `[claude]` | Set `compress-requests = true` to gzip requests of 4 KiB or more to Anthropic. Off by default. |
 | `[keys]` | The keys clients send to reach proxi, by client name. |
 | `[observability]` | Request log retention, content capture, and trusted proxies. |

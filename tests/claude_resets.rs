@@ -116,7 +116,7 @@ async fn setup_with(
 #[tokio::test]
 async fn an_expiring_grant_is_the_one_spent_before_it_is_lost() {
     // `first` is the upstream's recommendation and never expires, but `soon` is the one about to be lost.
-    let soon = (Utc::now() + Duration::minutes(5)).to_rfc3339();
+    let soon = (Utc::now() + Duration::minutes(3)).to_rfc3339();
     let (state, _upstream, gateway, _dir) =
         setup(vec![grant("first", json!({})), grant("soon", json!({"ends_at":soon}))], 80.0).await;
     gateway.tend_resets().await;
@@ -150,7 +150,7 @@ async fn no_grant_is_spent_when_none_can_clear_the_used_up_week() {
     assert!(state.claimed.lock().unwrap().is_empty());
 }
 
-/// An end date this many minutes away, inside the ten minutes before expiry in which proxi spends a grant.
+/// An end date this many minutes away, inside the five minutes before expiry in which proxi spends a grant.
 fn ends_in(minutes: i64) -> Value {
     json!({"ends_at":(Utc::now() + Duration::minutes(minutes)).to_rfc3339()})
 }
@@ -173,15 +173,15 @@ async fn an_expiring_grant_must_refresh_a_limit_that_is_full_enough_and_the_one_
 
     // The grant about to lapse goes first, even when it is the broader one.
     let grants = vec![
-        grant("week", json!({"type":"weekly","ends_at":ends_in(8)["ends_at"]})),
-        grant("full", json!({"type":"full","ends_at":ends_in(4)["ends_at"]})),
+        grant("week", json!({"type":"weekly","ends_at":ends_in(4)["ends_at"]})),
+        grant("full", json!({"type":"full","ends_at":ends_in(2)["ends_at"]})),
     ];
     let (state, _upstream, gateway, _dir) = setup(grants, 80.0).await;
     gateway.tend_resets().await;
     assert_eq!(*state.claimed.lock().unwrap(), ["full"]);
 
     // With the same expiry, the narrower grant goes first.
-    let at = ends_in(6)["ends_at"].clone();
+    let at = ends_in(3)["ends_at"].clone();
     let grants =
         vec![grant("full", json!({"type":"full","ends_at":at})), grant("week", json!({"type":"weekly","ends_at":at}))];
     let (state, _upstream, gateway, _dir) = setup(grants, 80.0).await;
@@ -201,7 +201,7 @@ async fn a_used_up_week_spends_the_narrowest_grant_that_clears_it() {
 async fn a_weekly_grant_leaves_a_used_up_session_in_place_even_when_the_next_reading_fails() {
     // The session is used up and the week is 80% used, so a weekly grant about to expire is spent. It refreshes the
     // week only. The reading taken after it fails, so proxi must not assume the session is clear as well.
-    let grants = vec![grant("week", json!({"type":"weekly","ends_at":ends_in(8)["ends_at"]}))];
+    let grants = vec![grant("week", json!({"type":"weekly","ends_at":ends_in(4)["ends_at"]}))];
     let (state, _upstream, gateway, _dir) = setup_with(grants, 80.0, 100.0).await;
     state.fail_after_spend.store(true, Ordering::SeqCst);
     gateway.tend_resets().await;
@@ -216,7 +216,7 @@ async fn a_weekly_grant_leaves_a_used_up_session_in_place_even_when_the_next_rea
 
 #[tokio::test]
 async fn a_full_grant_clears_every_window_when_the_next_reading_fails() {
-    let grants = vec![grant("full", json!({"type":"full","ends_at":ends_in(8)["ends_at"]}))];
+    let grants = vec![grant("full", json!({"type":"full","ends_at":ends_in(4)["ends_at"]}))];
     let (state, _upstream, gateway, _dir) = setup_with(grants, 80.0, 100.0).await;
     state.fail_after_spend.store(true, Ordering::SeqCst);
     gateway.tend_resets().await;
@@ -229,7 +229,7 @@ async fn a_full_grant_clears_every_window_when_the_next_reading_fails() {
 async fn a_grant_without_a_type_lifts_nothing_when_the_next_reading_fails() {
     // The vendor gave the week back and left the session used up, but the reading that would show it fails. Taking the
     // grant for a full reset would let requests through to extra usage.
-    let grants = vec![grant("untyped", json!({"gives":"weekly","ends_at":ends_in(8)["ends_at"]}))];
+    let grants = vec![grant("untyped", json!({"gives":"weekly","ends_at":ends_in(4)["ends_at"]}))];
     let (state, _upstream, gateway, _dir) = setup_with(grants, 80.0, 100.0).await;
     state.fail_after_spend.store(true, Ordering::SeqCst);
     gateway.tend_resets().await;
