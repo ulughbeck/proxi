@@ -141,6 +141,37 @@ async fn request_pages_use_keyset_cursors_and_literal_immutable_search() {
 }
 
 #[tokio::test]
+async fn requests_can_be_limited_to_failures() {
+    let fixture = Fixture::new(true);
+    let token = fixture.token().await;
+    fixture.add_request("cli", "/v1/completed", "finish-me").await;
+    fixture.add_request("cli", "/v1/running", "still going").await;
+    let mut failed = Vec::new();
+    for outcome in ["upstream_error", "refused", "client_disconnected"] {
+        let id = fixture.add_request("cli", "/v1/ended", outcome).await;
+        rusqlite::Connection::open(fixture.logs.as_ref().unwrap().path())
+            .unwrap()
+            .execute("UPDATE requests SET outcome=?1 WHERE id=?2", [outcome, &id])
+            .unwrap();
+        // Someone who hangs up did not see a failure.
+        if outcome != "client_disconnected" {
+            failed.push(id);
+        }
+    }
+    let (status, page) = fixture.request(Method::GET, "/admin/requests?status=failed", Some(&token), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let mut ids = page["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|request| request["id"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    ids.sort();
+    failed.sort();
+    assert_eq!(ids, failed);
+}
+
+#[tokio::test]
 async fn completed_mock_upstream_request_maps_the_compact_summary_fields() {
     let response_events = vec![
         json!({"type":"response.created","response":{"id":"response-summary","model":"gpt-5.4"}}),
@@ -327,6 +358,7 @@ async fn requests_reject_invalid_params_require_admin_and_report_unavailable_log
     for path in [
         "/admin/requests?limit=0",
         "/admin/requests?limit=101",
+        "/admin/requests?status=other",
         "/admin/requests?before=0:not-a-uuid",
         "/admin/requests?before=1:550e8400-e29b-41d4-a716-446655440000&after=1:550e8400-e29b-41d4-a716-446655440000",
         &format!("/admin/requests?search={}", "x".repeat(257)),

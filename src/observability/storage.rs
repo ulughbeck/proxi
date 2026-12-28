@@ -385,8 +385,8 @@ fn save_record(db: &Connection, record: &Record) -> rusqlite::Result<()> {
     ])?;
     if !record.attempts.is_empty() {
         let mut attempt_stmt = db.prepare_cached(
-            "INSERT OR REPLACE INTO attempts(request_id,number,account,billing,input_tokens,output_tokens,cache_read_tokens,estimated_usd,detail)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            "INSERT OR REPLACE INTO attempts(request_id,number,account,billing,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,estimated_usd,detail)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
         )?;
         for attempt in &record.attempts {
             attempt_stmt.execute(params![
@@ -397,6 +397,7 @@ fn save_record(db: &Connection, record: &Record) -> rusqlite::Result<()> {
                 ms(attempt.tokens.input),
                 ms(attempt.tokens.output),
                 ms(attempt.tokens.cache_read),
+                ms(attempt.tokens.cache_write),
                 attempt.estimated_usd,
                 serde_json::to_string(attempt).unwrap_or_default(),
             ])?;
@@ -494,9 +495,13 @@ CREATE INDEX IF NOT EXISTS requests_time_id ON requests(started_at, id);
 CREATE INDEX IF NOT EXISTS requests_parent ON requests(parent_id);
 CREATE TABLE IF NOT EXISTS attempts (
  request_id TEXT NOT NULL, number INTEGER NOT NULL, account TEXT NOT NULL, billing TEXT NOT NULL,
- input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, estimated_usd REAL, detail TEXT NOT NULL,
+ input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER,
+ estimated_usd REAL, detail TEXT NOT NULL,
  PRIMARY KEY(request_id, number)
 ) WITHOUT ROWID;
+-- Every total the reports sum, so they never read the large details, which lie scattered across the file.
+CREATE INDEX IF NOT EXISTS attempts_totals ON attempts(request_id, account, input_tokens, output_tokens,
+ cache_read_tokens, cache_write_tokens, estimated_usd);
 CREATE TABLE IF NOT EXISTS logs(id INTEGER PRIMARY KEY, at INTEGER NOT NULL, level TEXT NOT NULL, target TEXT NOT NULL, request_id TEXT, fields TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS logs_request ON logs(request_id);
 CREATE INDEX IF NOT EXISTS logs_time ON logs(at);

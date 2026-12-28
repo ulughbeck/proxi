@@ -103,7 +103,10 @@ async fn quota_history_requires_admin_and_only_counts_enabled_subscriptions() {
     assert_eq!(history["hours"], 6);
     assert_eq!(history["groups"].as_array().unwrap().len(), 1);
     assert_eq!(history["groups"][0]["provider"], "openai-oauth");
-    assert_eq!(history["groups"][0]["accounts"], 1);
+    assert_eq!(
+        history["groups"][0]["accounts"],
+        json!([{"id":"test-account","name":"test@example.invalid","remaining":null,"resets_at":null}])
+    );
     assert_eq!(history["groups"][0]["capacity"], 250.0);
     assert_eq!(history["groups"][0]["missing_accounts"], 1);
     assert!(history["groups"][0]["remaining"].is_null());
@@ -111,7 +114,7 @@ async fn quota_history_requires_admin_and_only_counts_enabled_subscriptions() {
     assert!(history["earliest"].is_null());
     assert_eq!(history["ended"], json!([]));
     let from = history["generated_at"].as_i64().unwrap() - 30 * 86_400_000;
-    let response = admin(client.get(format!("{url}?from={from}")), &token).send().await.unwrap();
+    let response = admin(client.get(format!("{url}?hours=24&from={from}")), &token).send().await.unwrap();
     assert_eq!(response.json::<Value>().await.unwrap()["from"], from);
     for query in ["window=other", "hours=2", "hours=bad", "from=bad"] {
         let response = admin(client.get(format!("{url}?{query}")), &token).send().await.unwrap();
@@ -194,25 +197,24 @@ async fn config_writes_preserve_client_keys_reject_stale_and_invalid_updates() {
 }
 
 #[tokio::test]
-async fn quota_writes_update_live_settings_and_refuse_unknown_accounts() {
+async fn routing_writes_update_live_settings_and_refuse_unknown_accounts() {
     let home = tempfile::tempdir().unwrap();
     let (address, gateway, stop, task) = server(home.path(), true, "").await;
     let client = proxi::gateway::http_client().unwrap();
     let token = token(&client, address).await;
-    let loaded = admin(client.get(format!("http://{address}/admin/quota")), &token).send().await.unwrap();
+    let loaded = admin(client.get(format!("http://{address}/admin/config")), &token).send().await.unwrap();
     assert_eq!(loaded.status(), 200);
-    let mut quota = loaded.json::<Value>().await.unwrap();
-    assert_eq!(quota["accounts"].as_array().unwrap().len(), 1);
-    assert_eq!(quota["accounts"][0]["id"], "test-account");
-    assert!(quota["accounts"][0]["usage"].is_null());
-    assert_eq!(quota["banked_resets"]["when_usage_exhausted"], true);
-    assert_eq!(quota["banked_resets"]["when_reset_expiring"], true);
-    quota["routing"]["strategy"] = json!("balanced");
-    quota["banked_resets"]["when_usage_exhausted"] = json!(false);
-    quota["banked_resets"]["when_reset_expiring"] = json!(true);
-    quota["accounts"][0]["weight"] = json!(3.0);
-    quota["accounts"][0]["order"] = json!(1);
-    let saved = admin(client.put(format!("http://{address}/admin/quota")), &token).json(&quota).send().await.unwrap();
+    let mut config = loaded.json::<Value>().await.unwrap();
+    assert_eq!(config["accounts"].as_array().unwrap().len(), 1);
+    assert_eq!(config["accounts"][0]["id"], "test-account");
+    assert_eq!(config["banked_resets"]["when_usage_exhausted"], true);
+    assert_eq!(config["banked_resets"]["when_reset_expiring"], true);
+    config["routing"]["strategy"] = json!("balanced");
+    config["banked_resets"]["when_usage_exhausted"] = json!(false);
+    config["banked_resets"]["when_reset_expiring"] = json!(true);
+    config["accounts"][0]["weight"] = json!(3.0);
+    config["accounts"][0]["order"] = json!(1);
+    let saved = admin(client.put(format!("http://{address}/admin/config")), &token).json(&config).send().await.unwrap();
     assert_eq!(saved.status(), 200);
     let saved: Value = saved.json().await.unwrap();
     assert_eq!(saved["routing"]["strategy"], "balanced");
@@ -228,7 +230,7 @@ async fn quota_writes_update_live_settings_and_refuse_unknown_accounts() {
     unknown["accounts"][0]["id"] = json!("not-saved");
     let before = std::fs::read(home.path().join("config.toml")).unwrap();
     let response =
-        admin(client.put(format!("http://{address}/admin/quota")), &token).json(&unknown).send().await.unwrap();
+        admin(client.put(format!("http://{address}/admin/config")), &token).json(&unknown).send().await.unwrap();
     assert_eq!(response.status(), 400);
     assert_eq!(std::fs::read(home.path().join("config.toml")).unwrap(), before);
 
@@ -245,7 +247,7 @@ async fn provider_switches_update_both_kinds_without_overwriting_other_settings(
     let client = proxi::gateway::http_client().unwrap();
     let token = token(&client, address).await;
     let get = |path: &str| admin(client.get(format!("http://{address}/admin/{path}")), &token);
-    let initial = get("quota").send().await.unwrap().json::<Value>().await.unwrap();
+    let initial = get("config").send().await.unwrap().json::<Value>().await.unwrap();
     let mut revision = initial["revision"].clone();
     let credentials = std::fs::read(home.path().join("accounts/api-account.json")).unwrap();
     for id in ["test-account", "api-account"] {
@@ -264,12 +266,17 @@ async fn provider_switches_update_both_kinds_without_overwriting_other_settings(
     let providers = get("providers").send().await.unwrap().json::<Value>().await.unwrap();
     assert_eq!(providers["accounts"].as_array().unwrap().len(), 2);
     assert!(providers["accounts"].as_array().unwrap().iter().all(|account| account["disabled"] == true));
-    let mut quota = get("quota").send().await.unwrap().json::<Value>().await.unwrap();
-    assert_eq!(quota["accounts"].as_array().unwrap().len(), 1);
-    quota["accounts"][0]["weight"] = json!(3.0);
-    // Quota edits change weight and order, and leave enabled states alone.
-    quota["accounts"][0]["disabled"] = json!(false);
-    let saved = admin(client.put(format!("http://{address}/admin/quota")), &token).json(&quota).send().await.unwrap();
+    let quota = get("quota").send().await.unwrap().json::<Value>().await.unwrap();
+    assert_eq!(
+        quota,
+        json!({"accounts":[{"id":"test-account","provider":"openai-oauth","email":"test@example.invalid","disabled":true,"usage":null}]})
+    );
+    let mut config = get("config").send().await.unwrap().json::<Value>().await.unwrap();
+    assert_eq!(config["accounts"].as_array().unwrap().len(), 1);
+    config["accounts"][0]["weight"] = json!(3.0);
+    // Settings edits change weight and order, and leave enabled states alone.
+    config["accounts"][0]["disabled"] = json!(false);
+    let saved = admin(client.put(format!("http://{address}/admin/config")), &token).json(&config).send().await.unwrap();
     assert_eq!(saved.status(), 200);
     assert!(gateway.config().account("test-account").disabled);
     assert!(gateway.config().account("api-account").disabled);

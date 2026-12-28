@@ -26,6 +26,10 @@ struct ClientKeyName {
 #[derive(Serialize)]
 pub(super) struct ConfigView {
     revision: String,
+    routing: RoutingView,
+    banked_resets: BankedResetsView,
+    /// Subscription accounts. API keys take no part in the routing strategy.
+    accounts: Vec<AccountConfigView>,
     server: ServerView,
     keys: Vec<ClientKeyName>,
     observability: ObservabilityView,
@@ -55,6 +59,9 @@ struct ObservabilityView {
 #[serde(deny_unknown_fields)]
 pub(super) struct ConfigWrite {
     revision: String,
+    routing: RoutingInput,
+    banked_resets: BankedResetsInput,
+    accounts: Vec<AccountConfigInput>,
     server: ServerInput,
     keys: Vec<ClientKeyInput>,
     observability: ObservabilityInput,
@@ -80,9 +87,6 @@ struct ObservabilityInput {
 
 #[derive(Serialize)]
 pub(super) struct QuotaView {
-    revision: String,
-    routing: RoutingView,
-    banked_resets: BankedResetsView,
     accounts: Vec<QuotaAccountView>,
 }
 #[derive(Serialize)]
@@ -102,12 +106,18 @@ struct BankedResetsView {
     before_expiry_above: f64,
 }
 #[derive(Serialize)]
-struct QuotaAccountView {
+struct AccountConfigView {
     id: String,
     provider: String,
     email: Option<String>,
     weight: f64,
     order: Option<i64>,
+}
+#[derive(Serialize)]
+struct QuotaAccountView {
+    id: String,
+    provider: String,
+    email: Option<String>,
     disabled: bool,
     usage: Option<UsageView>,
 }
@@ -128,13 +138,6 @@ struct WindowView {
     resets_at: DateTime<Utc>,
 }
 
-#[derive(Deserialize)]
-pub(super) struct QuotaWrite {
-    revision: String,
-    routing: RoutingInput,
-    banked_resets: BankedResetsInput,
-    accounts: Vec<AccountConfigInput>,
-}
 #[derive(Deserialize)]
 struct RoutingInput {
     strategy: String,
@@ -199,8 +202,12 @@ pub(super) async fn save_account(
 
 pub(super) async fn config(State(gateway): State<Arc<Gateway>>) -> ApiResult<Json<ConfigView>> {
     let path = config_path(&gateway)?;
-    let (revision, config) = tokio::task::spawn_blocking(move || read_config(&path)).await??;
-    Ok(Json(config_view(revision, &config)))
+    let view = tokio::task::spawn_blocking(move || {
+        let (revision, config) = read_config(&path)?;
+        Ok::<_, ApiError>(config_view(revision, &config, subscriptions(&gateway)?))
+    })
+    .await??;
+    Ok(Json(view))
 }
 
 pub(super) async fn save_config(
@@ -208,19 +215,19 @@ pub(super) async fn save_config(
     JsonBody(input): JsonBody<ConfigWrite>,
 ) -> ApiResult<Json<SavedConfigView>> {
     let path = config_path(&gateway)?;
-    let writer = Arc::clone(&gateway);
-    let result = tokio::task::spawn_blocking(move || {
-        let _guard = writer.admin.config_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let saved = tokio::task::spawn_blocking(move || {
+        let _guard = gateway.admin.config_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let (revision, current) = read_config(&path)?;
         check_revision(&input.revision, &revision)?;
-        let document = read_document(&path)?;
-        let mut document = document;
+        let accounts = subscriptions(&gateway)?;
+        let ids = accounts.iter().map(|record| record.id.as_str()).collect();
+        let mut document = read_document(&path)?;
         update_config(&mut document, &input, &current)?;
+        update_routing(&mut document, &input, &ids)?;
         let text = document.to_string();
         let parsed = Config::parse(&text).map_err(|_| invalid("configuration values are invalid"))?;
         atomic_write(&path, text.as_bytes())?;
-        writer.apply_config(parsed.clone(), crate::gateway::file_stamp(&path));
-        let revision = revision_for(text.as_bytes());
+        gateway.apply_config(parsed.clone(), crate::gateway::file_stamp(&path));
         let mut restart_required = Vec::new();
         if current.server != parsed.server {
             restart_required.push("server");
@@ -233,46 +240,31 @@ pub(super) async fn save_config(
         if startup_observability(&current) != startup_observability(&parsed) {
             restart_required.push("observability");
         }
-        Ok::<_, ApiError>((revision, parsed, restart_required))
+        let view = config_view(revision_for(text.as_bytes()), &parsed, accounts);
+        Ok::<_, ApiError>(SavedConfigView { view, restart_required })
     })
     .await??;
-    Ok(Json(SavedConfigView { view: config_view(result.0, &result.1), restart_required: result.2 }))
+    Ok(Json(saved))
 }
 
 pub(super) async fn quota(State(gateway): State<Arc<Gateway>>) -> ApiResult<Json<QuotaView>> {
     let path = config_path(&gateway)?;
-    let reader = Arc::clone(&gateway);
-    let (revision, config, records) = tokio::task::spawn_blocking(move || {
-        let (revision, config) = read_config(&path)?;
-        let records = reader.store().list().map_err(|_| unavailable("could not read saved accounts"))?;
-        Ok::<_, ApiError>((revision, config, records))
+    let view = tokio::task::spawn_blocking(move || {
+        let (_, config) = read_config(&path)?;
+        let accounts = subscriptions(&gateway)?
+            .into_iter()
+            .map(|record| QuotaAccountView {
+                disabled: config.account(&record.id).disabled,
+                usage: gateway.usage(&record.id).map(usage_view),
+                id: record.id,
+                provider: record.provider,
+                email: record.credentials.email,
+            })
+            .collect();
+        Ok::<_, ApiError>(QuotaView { accounts })
     })
     .await??;
-    Ok(Json(quota_view(&gateway, revision, config, records)))
-}
-
-pub(super) async fn save_quota(
-    State(gateway): State<Arc<Gateway>>,
-    JsonBody(input): JsonBody<QuotaWrite>,
-) -> ApiResult<Json<QuotaView>> {
-    let path = config_path(&gateway)?;
-    let writer = Arc::clone(&gateway);
-    let (revision, config, records) = tokio::task::spawn_blocking(move || {
-        let _guard = writer.admin.config_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (revision, _) = read_config(&path)?;
-        check_revision(&input.revision, &revision)?;
-        let mut document = read_document(&path)?;
-        update_quota(&mut document, &input, &writer)?;
-        let text = document.to_string();
-        let parsed = Config::parse(&text).map_err(|_| invalid("quota settings are invalid"))?;
-        let records = writer.store().list().map_err(|_| unavailable("could not read saved accounts"))?;
-        atomic_write(&path, text.as_bytes())?;
-        writer.apply_config(parsed.clone(), crate::gateway::file_stamp(&path));
-        Ok::<_, ApiError>((revision_for(text.as_bytes()), parsed, records))
-    })
-    .await
-    .map_err(ApiError::from)??;
-    Ok(Json(quota_view(&gateway, revision, config, records)))
+    Ok(Json(view))
 }
 
 pub(super) async fn refresh_quota(State(gateway): State<Arc<Gateway>>) -> ApiResult<Json<QuotaView>> {
@@ -325,42 +317,10 @@ fn check_revision(expected: &str, actual: &str) -> ApiResult<()> {
     Ok(())
 }
 
-fn config_view(revision: String, config: &Config) -> ConfigView {
+fn config_view(revision: String, config: &Config, accounts: Vec<AccountRecord>) -> ConfigView {
+    let routing = &config.routing;
+    let banked = &config.banked_resets;
     ConfigView {
-        revision,
-        server: ServerView { listen: config.server.listen.to_string(), log: config.server.log.clone() },
-        keys: config.keys.keys().map(|name| ClientKeyName { name: name.clone() }).collect(),
-        observability: ObservabilityView {
-            capture_content: config.observability.capture_content,
-            retention_days: config.observability.retention_days,
-            max_requests: config.observability.max_requests,
-            trusted_proxies: config.observability.trusted_proxies.iter().map(ToString::to_string).collect(),
-        },
-    }
-}
-
-fn quota_view(gateway: &Gateway, revision: String, config: Config, records: Vec<AccountRecord>) -> QuotaView {
-    let mut accounts = Vec::new();
-    for record in records {
-        if !is_subscription(gateway, &record.provider) {
-            continue;
-        }
-        let settings = config.account(&record.id);
-        let usage = gateway.usage(&record.id).map(usage_view);
-        accounts.push(QuotaAccountView {
-            id: record.id,
-            provider: record.provider,
-            email: record.credentials.email,
-            weight: settings.weight,
-            order: settings.order,
-            disabled: settings.disabled,
-            usage,
-        });
-    }
-    accounts.sort_by(|a, b| a.id.cmp(&b.id));
-    let routing = config.routing;
-    let banked = config.banked_resets;
-    QuotaView {
         revision,
         routing: RoutingView {
             strategy: strategy_name(routing.strategy).into(),
@@ -384,8 +344,38 @@ fn quota_view(gateway: &Gateway, revision: String, config: Config, records: Vec<
             when_reset_expiring: banked.when_reset_expiring,
             before_expiry_above: banked.before_expiry_above,
         },
-        accounts,
+        accounts: accounts
+            .into_iter()
+            .map(|record| {
+                let settings = config.account(&record.id);
+                AccountConfigView {
+                    id: record.id,
+                    provider: record.provider,
+                    email: record.credentials.email,
+                    weight: settings.weight,
+                    order: settings.order,
+                }
+            })
+            .collect(),
+        server: ServerView { listen: config.server.listen.to_string(), log: config.server.log.clone() },
+        keys: config.keys.keys().map(|name| ClientKeyName { name: name.clone() }).collect(),
+        observability: ObservabilityView {
+            capture_content: config.observability.capture_content,
+            retention_days: config.observability.retention_days,
+            max_requests: config.observability.max_requests,
+            trusted_proxies: config.observability.trusted_proxies.iter().map(ToString::to_string).collect(),
+        },
     }
+}
+
+/// The saved subscription accounts by name.
+fn subscriptions(gateway: &Gateway) -> ApiResult<Vec<AccountRecord>> {
+    let mut records = gateway.store().list().map_err(|_| unavailable("could not read saved accounts"))?;
+    records.retain(|record| {
+        gateway.registry().get(&record.provider).is_some_and(|provider| provider.kind() == Kind::Subscription)
+    });
+    records.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(records)
 }
 
 fn usage_view(usage: Usage) -> UsageView {
@@ -454,23 +444,7 @@ fn update_config(document: &mut DocumentMut, input: &ConfigWrite, current: &Conf
     Ok(())
 }
 
-fn update_quota(document: &mut DocumentMut, input: &QuotaWrite, gateway: &Gateway) -> ApiResult<()> {
-    let ids = gateway
-        .store()
-        .list()
-        .map_err(|_| unavailable("could not read saved accounts"))?
-        .into_iter()
-        .filter(|record| is_subscription(gateway, &record.provider))
-        .map(|record| record.id)
-        .collect::<HashSet<_>>();
-    apply_quota(document, input, &ids)
-}
-
-fn is_subscription(gateway: &Gateway, provider: &str) -> bool {
-    gateway.registry().get(provider).is_some_and(|provider| provider.kind() == Kind::Subscription)
-}
-
-fn apply_quota(document: &mut DocumentMut, input: &QuotaWrite, ids: &HashSet<String>) -> ApiResult<()> {
+fn update_routing(document: &mut DocumentMut, input: &ConfigWrite, ids: &HashSet<&str>) -> ApiResult<()> {
     let routing = table(document, "routing")?;
     let strategy = match input.routing.strategy.as_str() {
         "use-expiring" | "balanced" | "fill-first" | "round-robin" => input.routing.strategy.as_str(),
@@ -493,7 +467,7 @@ fn apply_quota(document: &mut DocumentMut, input: &QuotaWrite, ids: &HashSet<Str
     set(banked, "before-expiry-above", input.banked_resets.before_expiry_above);
     let mut changed = HashSet::new();
     for account in &input.accounts {
-        if !ids.contains(&account.id) {
+        if !ids.contains(account.id.as_str()) {
             return Err(invalid("account list includes an account that is not saved"));
         }
         if !changed.insert(&account.id) {
@@ -591,7 +565,26 @@ fn unavailable(message: &str) -> ApiError {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{Value, json};
+
     use super::*;
+
+    /// A complete settings write with the given sections replaced.
+    fn write(sections: Value) -> ConfigWrite {
+        let mut input = json!({
+            "revision": "",
+            "routing": {"strategy":"balanced", "avoid_above":0.9, "weekly_pacing":true, "extra_usage":"never", "api_keys":"fallback", "max_attempts":3},
+            "banked_resets": {"when_usage_exhausted":true, "redeem_if_reset_farther_than":"24h", "when_reset_expiring":true, "before_expiry_above":0.0},
+            "accounts": [],
+            "server": {"listen":"127.0.0.1:7769", "log":"info"},
+            "keys": [],
+            "observability": {"capture_content":false, "retention_days":30, "max_requests":100, "trusted_proxies":[]}
+        });
+        for (name, section) in sections.as_object().unwrap() {
+            input[name] = section.clone();
+        }
+        serde_json::from_value(input).unwrap()
+    }
 
     #[test]
     fn revisions_compare_file_bytes_and_reject_stale_writes() {
@@ -607,39 +600,26 @@ mod tests {
         let source = "[keys]\nlaptop = 'secret-value'\n# kept note\n";
         let current = Config::parse(source).unwrap();
         let mut document = source.parse::<DocumentMut>().unwrap();
-        let input = ConfigWrite {
-            revision: revision_for(source.as_bytes()),
-            server: ServerInput { listen: "127.0.0.1:7769".into(), log: "info".into() },
-            keys: vec![ClientKeyInput { name: "laptop".into(), key: Some("  ".into()) }],
-            observability: ObservabilityInput {
-                capture_content: false,
-                retention_days: 30,
-                max_requests: 100,
-                trusted_proxies: vec![],
-            },
-        };
+        let input = write(json!({"keys": [{"name":"laptop", "key":"  "}]}));
         update_config(&mut document, &input, &current).unwrap();
         let saved = document.to_string();
         assert!(saved.contains("laptop = \"secret-value\""));
         assert!(saved.contains("# kept note"));
-        let view = serde_json::to_string(&config_view(revision_for(saved.as_bytes()), &Config::parse(&saved).unwrap()))
-            .unwrap();
+        let view = config_view(revision_for(saved.as_bytes()), &Config::parse(&saved).unwrap(), Vec::new());
+        let view = serde_json::to_string(&view).unwrap();
         assert!(view.contains("laptop"));
         assert!(!view.contains("secret-value"));
     }
 
     #[test]
-    fn quota_edit_preserves_other_sections_and_validates_selected_values() {
+    fn routing_edit_preserves_other_sections_and_validates_selected_values() {
         let source = "# keep this note\n[keys]\nwork = 'hidden'\n\n[routing]\nstrategy = 'balanced' # how accounts rank\n\n[accounts.one]\nweight = 2\ndisabled = false\n";
         let mut document = source.parse::<DocumentMut>().unwrap();
-        let mut input: QuotaWrite = serde_json::from_value(serde_json::json!({
-            "revision": revision_for(source.as_bytes()),
+        let input = write(json!({
             "routing": {"strategy":"fill-first", "avoid_above":0.8, "weekly_pacing":true, "extra_usage":"fallback", "api_keys":"off", "max_attempts":2},
-            "banked_resets": {"when_usage_exhausted":true, "redeem_if_reset_farther_than":"24h", "when_reset_expiring":true, "before_expiry_above":0.0},
             "accounts": [{"id":"one", "weight":4.0, "order":1}]
-        })).unwrap();
-        input.routing.strategy = "fill-first".into();
-        apply_quota(&mut document, &input, &HashSet::from(["one".to_owned()])).unwrap();
+        }));
+        update_routing(&mut document, &input, &HashSet::from(["one"])).unwrap();
         let saved = document.to_string();
         assert!(saved.contains("# keep this note"));
         assert!(saved.contains("strategy = \"fill-first\" # how accounts rank"), "{saved}");

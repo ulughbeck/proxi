@@ -6,7 +6,11 @@
     <meta name="color-scheme" content="light" />
     <meta name="theme-color" content="#f4f5f7" />
     <title>proxi</title>
-    <link rel="icon" href="data:," />
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23242628'/%3E%3Cpath fill='none' stroke='%23fff' stroke-width='4' stroke-linecap='round' stroke-linejoin='round' d='M11.5 24V8.5h5.75a5 5 0 0 1 0 10H11.5'/%3E%3C/svg%3E"
+    />
     <script src="/index.js"></script>
     <link rel="stylesheet" href="/style.css" />
   </head>
@@ -73,9 +77,8 @@
       <nav class="tabs" aria-label="Management sections">
         <a href="#dashboard" data-tab="dashboard">Dashboard</a>
         <a href="#providers" data-tab="providers">Providers</a>
-        <a href="#management" data-tab="management">Management</a>
         <a href="#logs" data-tab="logs">Logs</a>
-        <a href="#config" data-tab="config">Config</a>
+        <a href="#settings" data-tab="settings">Settings</a>
       </nav>
     </header>
     <main id="dashboard-workspace" class="workspace" hidden>
@@ -84,25 +87,19 @@
         <div id="overview-content"></div>
       </section>
       <section id="providers" class="page" aria-label="Providers" hidden>
-        <div class="page-heading">
-          <button id="provider-add" class="button" type="button">
-            Add provider
-          </button>
-        </div>
-        <div id="providers-content"></div>
-      </section>
-      <section id="management" class="page" aria-label="Management" hidden>
         <section
           id="quota-timeline"
           class="section quota-timeline"
-          aria-label="Quota timeline"
+          aria-label="Quota"
+          hidden
         >
           <div class="timeline-toolbar">
             <div
               class="timeline-controls"
               role="group"
-              aria-label="Timeline range"
+              aria-label="Quota view"
             >
+              <h2>Quota</h2>
               <div class="segmented" role="group" aria-label="Accounts view">
                 <button
                   type="button"
@@ -174,14 +171,18 @@
             role="region"
             aria-label="Quota windows by account"
           ></div>
+          <div id="quota-table" hidden></div>
         </section>
-        <form id="quota-form">
-          <div id="quota-content"></div>
-          <div class="form-footer">
-            <span id="quota-feedback" class="feedback" role="status"></span
-            ><button type="submit" class="button">Save quota settings</button>
+        <section class="section" aria-label="Accounts">
+          <div class="section-head">
+            <h2>Accounts</h2>
+            <span id="accounts-meta" class="section-meta"></span>
+            <button id="provider-add" class="button" type="button">
+              Add provider
+            </button>
           </div>
-        </form>
+          <div id="providers-content"></div>
+        </section>
       </section>
       <section id="logs" class="page" aria-label="Logs" hidden>
         <div class="page-heading">
@@ -202,7 +203,13 @@
         <div id="requests-view">
           <div class="viewer">
             <div class="viewer-toolbar">
-              <label class="search-field"
+              <label
+                ><span class="sr-only">Status</span
+                ><select id="requests-status">
+                  <option value="">All requests</option>
+                  <option value="failed">Failed</option>
+                </select></label
+              ><label class="search-field"
                 ><span class="sr-only">Search requests</span
                 ><input
                   id="requests-search"
@@ -299,13 +306,13 @@
           </div>
         </div>
       </section>
-      <section id="config" class="page" aria-label="Config" hidden>
+      <section id="settings" class="page" aria-label="Settings" hidden>
         <div id="config-checks"></div>
         <form id="config-form">
           <div id="config-content"></div>
           <div class="form-footer">
             <span id="config-feedback" class="feedback" role="status"></span
-            ><button type="submit" class="button">Save configuration</button>
+            ><button type="submit" class="button">Save settings</button>
           </div>
         </form>
       </section>

@@ -554,6 +554,12 @@ impl Account {
         self.spent(&current).is_some()
     }
 
+    /// Whether requests will fail until someone signs in again: the token stopped working and nothing can renew it.
+    pub(crate) fn needs_sign_in(&self) -> bool {
+        let current = self.current.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        !current.works() && (current.refresh_token.is_none() || self.spent(&current).is_some())
+    }
+
     /// Whether the current token is due for proactive renewal and its refresh token is not latched as spent.
     pub(crate) fn needs_renewal(&self, lead: std::time::Duration) -> bool {
         let current = self.current.read().unwrap_or_else(std::sync::PoisonError::into_inner);

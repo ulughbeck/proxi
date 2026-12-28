@@ -140,7 +140,7 @@ pub(crate) fn router(gateway: &Arc<Gateway>) -> Router<Arc<Gateway>> {
         .route("/admin/logins/{id}", get(accounts::login_status).delete(accounts::cancel_login))
         .route("/admin/logins/{id}/complete", post(accounts::complete_login))
         .route("/admin/config", get(settings::config).put(settings::save_config))
-        .route("/admin/quota", get(settings::quota).put(settings::save_quota))
+        .route("/admin/quota", get(settings::quota))
         .route("/admin/quota/refresh", post(settings::refresh_quota))
         .route("/admin/quota/history", get(quota::history))
         .route("/admin/logs", get(logs))
@@ -363,13 +363,18 @@ async fn overview(
     let accounts = gateway.accounts();
     let config = gateway.config();
     let enabled = accounts.iter().filter(|account| !config.account(&account.id).disabled).count();
+    let signed_out = accounts
+        .iter()
+        .filter(|account| !config.account(&account.id).disabled && account.needs_sign_in())
+        .map(|account| account.identity().0.unwrap_or_else(|| account.id.clone()))
+        .collect::<Vec<_>>();
     // Behind a reverse proxy the Host names the proxy, so the address the server listens on is shown when known.
     let listen = match gateway.admin.listen.get() {
         Some(listen) => listen.to_string(),
         None => headers.get("host").and_then(|value| value.to_str().ok()).unwrap_or_default().to_string(),
     };
     Ok(Json(
-        json!({"uptime_seconds":gateway.admin.started.elapsed().as_secs(),"listen":listen,"account_count":accounts.len(),"enabled_count":enabled,"stats":stats}),
+        json!({"uptime_seconds":gateway.admin.started.elapsed().as_secs(),"listen":listen,"account_count":accounts.len(),"enabled_count":enabled,"signed_out":signed_out,"stats":stats}),
     ))
 }
 

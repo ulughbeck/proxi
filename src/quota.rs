@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 
 const HOUR: i64 = 3_600_000;
 pub(crate) const HISTORY: i64 = 7 * 24 * HOUR;
+/// The longest span a burn rate averages over.
+pub(crate) const LONGEST_BURN: i64 = 24 * HOUR;
 const MAX_AGE: i64 = 20 * 60_000;
 /// Some vendors report the time left rather than the reset time, so readings of one window differ by this much
 /// at most.
@@ -80,6 +82,8 @@ impl Period {
 
 pub(crate) struct Account {
     pub id: String,
+    /// What a person knows the account by, such as its email.
+    pub name: String,
     pub provider: String,
     pub label: String,
     pub weight: f64,
@@ -92,11 +96,20 @@ pub(crate) struct Point {
     remaining: Option<f64>,
 }
 
+/// One account's share of a pool, as a percentage of its own quota whatever its weight.
+#[derive(Serialize)]
+pub(crate) struct Member {
+    id: String,
+    name: String,
+    remaining: Option<f64>,
+    resets_at: Option<i64>,
+}
+
 #[derive(Serialize)]
 pub(crate) struct Group {
     provider: String,
     label: String,
-    accounts: usize,
+    accounts: Vec<Member>,
     missing_accounts: usize,
     capacity: f64,
     remaining: Option<f64>,
@@ -168,11 +181,11 @@ pub(crate) fn history(
                 .iter()
                 .zip(&current)
                 .map(|(account, window)| {
-                    let window = window.as_ref()?;
+                    (*window)?;
                     let account_samples = by_account
                         .get(&(account.id.as_str(), account.provider.as_str()))
                         .map_or(&[][..], Vec::as_slice);
-                    burn(account, account_samples, period, window, hours, now)
+                    burn(account, account_samples, period, hours, now)
                 })
                 .collect::<Vec<_>>();
             let burn_per_hour = rates.iter().copied().sum::<Option<f64>>();
@@ -186,7 +199,16 @@ pub(crate) fn history(
             Group {
                 provider: provider.into(),
                 label: accounts[0].label.clone(),
-                accounts: accounts.len(),
+                accounts: accounts
+                    .iter()
+                    .zip(&current)
+                    .map(|(account, window)| Member {
+                        id: account.id.clone(),
+                        name: account.name.clone(),
+                        remaining: window.map(|window| left(window.used, 1.0)),
+                        resets_at: window.map(|window| window.resets_at),
+                    })
+                    .collect(),
                 missing_accounts,
                 capacity,
                 remaining,
@@ -252,34 +274,38 @@ fn left(used: f64, weight: f64) -> f64 {
     (1.0 - used).clamp(0.0, 1.0) * 100.0 * weight
 }
 
-fn burn(account: &Account, samples: &[&Sample], period: Period, window: &Window, hours: u32, now: i64) -> Option<f64> {
+/// The average use per hour. Windows that reset meanwhile count too: measuring only the current window would turn the
+/// first busy minutes after a reset into the rate of the whole week.
+fn burn(account: &Account, samples: &[&Sample], period: Period, hours: u32, now: i64) -> Option<f64> {
     let current = account.current.as_ref()?;
     let mut readings = samples
         .iter()
         .copied()
         .chain(std::iter::once(current))
         .filter(|sample| sample.at >= now - i64::from(hours) * HOUR && sample.at <= current.at)
-        .filter_map(|sample| {
-            period
-                .window(sample)
-                .filter(|past| (past.resets_at - window.resets_at).abs() <= RESET_DRIFT)
-                .map(|window| (sample.at, window.used))
-        })
+        .filter_map(|sample| period.window(sample).map(|window| (sample.at, window)))
         .collect::<Vec<_>>();
     readings.sort_by_key(|(at, _)| *at);
     readings.dedup_by_key(|(at, _)| *at);
-    let mut baseline = *readings.first()?;
-    let mut previous = baseline;
-    for reading in readings.into_iter().skip(1) {
-        // Refunds or a manually spent reset do not count as negative consumption.
-        if reading.1 + 0.000_001 < previous.1 {
-            baseline = reading;
+    let mut start = readings.first()?.0;
+    let mut used = 0.0;
+    for pair in readings.windows(2) {
+        let [(_, before), (at, after)] = pair else { continue };
+        if (after.resets_at - before.resets_at).abs() > RESET_DRIFT
+            && (before.resets_at <= *at || after.used < before.used)
+        {
+            // A new window: everything it has used came after its start.
+            used += after.used;
+        } else if after.used + 0.000_001 < before.used {
+            // A refund within one window hides what was used before it, so the measurement starts again here.
+            start = *at;
+            used = 0.0;
+        } else {
+            used += (after.used - before.used).max(0.0);
         }
-        previous = reading;
     }
-    let elapsed = current.at - baseline.0;
-    (elapsed >= 60_000)
-        .then(|| ((window.used - baseline.1).max(0.0) * 100.0 * account.weight) / (elapsed as f64 / HOUR as f64))
+    let elapsed = current.at - start;
+    (elapsed >= 60_000).then(|| used * 100.0 * account.weight / (elapsed as f64 / HOUR as f64))
 }
 
 fn recorded(
@@ -429,6 +455,7 @@ mod tests {
     fn account(id: &str, weight: f64, used: f64, reset: i64) -> Account {
         Account {
             id: id.into(),
+            name: id.into(),
             provider: "claude".into(),
             label: "Claude".into(),
             weight,
@@ -480,10 +507,24 @@ mod tests {
         let drifting = [sample("one", NOW - HOUR, 0.2, NOW + 3 * HOUR + 900)];
         let report = history(&accounts, &drifting, Period::Week, 3, NOW - HISTORY, NOW);
         assert!((report.groups[0].burn_per_hour.unwrap() - 10.0).abs() < 0.000_001);
-        let other_period = [sample("one", NOW - HOUR, 0.9, NOW + 2 * HOUR)];
-        let report = history(&accounts, &other_period, Period::Week, 3, NOW - HISTORY, NOW);
-        assert!(report.groups[0].burn_per_hour.is_none());
-        assert!(report.groups[0].projected.is_empty());
+    }
+
+    #[test]
+    fn burn_rates_average_over_resets_instead_of_starting_again_after_them() {
+        let accounts = [account("one", 1.0, 0.02, NOW + 7 * 24 * HOUR)];
+        // Ten hours used 40%, then a new window opened and used 2% in its first minutes.
+        let samples = [
+            sample("one", NOW - 10 * HOUR, 0.5, NOW - HOUR / 2),
+            sample("one", NOW - HOUR, 0.88, NOW - HOUR / 2),
+            sample("one", NOW - HOUR / 12, 0.01, NOW + 7 * 24 * HOUR),
+        ];
+        let report = history(&accounts, &samples, Period::Week, 24, NOW - HISTORY, NOW);
+        assert!((report.groups[0].burn_per_hour.unwrap() - 4.0).abs() < 0.000_001);
+        // The last hour alone saw the 2% of the new window.
+        let report = history(&accounts, &samples, Period::Week, 1, NOW - HISTORY, NOW);
+        assert!((report.groups[0].burn_per_hour.unwrap() - 2.0).abs() < 0.000_001);
+        let member = &report.groups[0].accounts[0];
+        assert_eq!((member.remaining, member.resets_at), (Some(98.0), Some(NOW + 7 * 24 * HOUR)));
     }
 
     #[test]

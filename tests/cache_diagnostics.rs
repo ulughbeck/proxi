@@ -27,8 +27,8 @@ async fn request_reports_cache_writes_session_and_prefix_continuity_without_addi
     let id = trace.id();
     let connection = rusqlite::Connection::open(&path).unwrap();
     connection.execute(
-        "INSERT INTO attempts(request_id,number,account,billing,input_tokens,output_tokens,cache_read_tokens,estimated_usd,detail)
-         VALUES(?1,1,'acct','subscription',100,4,20,NULL,?2)",
+        "INSERT INTO attempts(request_id,number,account,billing,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,estimated_usd,detail)
+         VALUES(?1,1,'acct','subscription',100,4,20,7,NULL,?2)",
         rusqlite::params![id, json!({"provider":"test","model":"test-model","outcome":"completed","status":200,
             "duration_ms":12,"tokens":{"cache_write":7,"cache_write_1h":3},
             "prefix":{"segments":5,"previous":4,"reused":3,"changed":"tools"}}).to_string()],

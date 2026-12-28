@@ -47,7 +47,7 @@ const REQUEST_SUMMARY_SELECT: &str = "SELECT r.id,r.started_at,r.client,r.client
     json_extract(r.detail,'$.caller.tailscale_user'),r.model,r.path,r.transport,r.operation,
     json_extract(r.detail,'$.stream'),r.status,r.outcome,r.duration_ms,r.first_output_ms,
     (SELECT json_array(SUM(input_tokens),SUM(output_tokens),SUM(cache_read_tokens),
-        SUM(json_extract(detail,'$.tokens.cache_write')),SUM(estimated_usd))
+        SUM(cache_write_tokens),SUM(estimated_usd))
         FROM attempts WHERE request_id=r.id),
     r.session_id,
     (SELECT json_extract(event.value,'$.data') FROM json_each(r.detail,'$.events') event
@@ -61,7 +61,7 @@ const REQUEST_SUMMARY_SELECT: &str = "SELECT r.id,r.started_at,r.client,r.client
             'first_output_ms',json_extract(a.detail,'$.first_output_ms'),
             'upstream_request_id',json_extract(a.detail,'$.upstream_request_id'),
             'duration_ms',json_extract(a.detail,'$.duration_ms'),
-            'cache_write_tokens',json_extract(a.detail,'$.tokens.cache_write'),
+            'cache_write_tokens',a.cache_write_tokens,
             'prefix_reused',json_extract(a.detail,'$.prefix.reused'),
             'prefix_changed',json_extract(a.detail,'$.prefix.changed')) AS attempt_json
         FROM attempts a WHERE a.request_id=r.id ORDER BY a.number)),'[]')
@@ -157,6 +157,8 @@ pub struct RequestFilter {
     pub before: Option<RequestCursor>,
     pub after: Option<RequestCursor>,
     pub search: Option<String>,
+    /// Only requests that ended in an error, as the failures in [`Database::stats`] do.
+    pub failed: bool,
     pub limit: usize,
 }
 
@@ -291,6 +293,8 @@ impl Database {
                 OR instr(lower(COALESCE(r.user_agent,'')),lower(?1))>0
                 OR instr(lower(COALESCE(r.model,'')),lower(?1))>0 OR instr(lower(r.path),lower(?1))>0)
                 AND (?2 IS NULL OR (r.started_at {comparison} ?2 OR (r.started_at=?2 AND r.id {comparison} ?3)))
+                AND (NOT ?5 OR r.outcome IN
+                    ('error','upstream_error','transport_error','connect_error','refused','rejected'))
              ORDER BY r.started_at {} ,r.id {}
              LIMIT ?4",
             if forward { "ASC" } else { "DESC" },
@@ -298,8 +302,10 @@ impl Database {
         );
         let fetch_limit = i64::try_from(filter.limit.saturating_add(1)).unwrap_or(i64::MAX);
         let mut statement = self.0.prepare(&sql)?;
-        let rows =
-            statement.query_map(params![filter.search, cursor_time, cursor_id, fetch_limit], decode_request_summary)?;
+        let rows = statement.query_map(
+            params![filter.search, cursor_time, cursor_id, fetch_limit, filter.failed],
+            decode_request_summary,
+        )?;
         let mut requests = rows.collect::<rusqlite::Result<Vec<_>>>()?;
         let has_extra = requests.len() > filter.limit;
         if has_extra {
@@ -426,15 +432,16 @@ impl Database {
                 "a.account IS (SELECT account FROM attempts WHERE request_id=r.id ORDER BY number DESC LIMIT 1)",
             ),
         };
+        // Grouping by time first keeps SQLite on the time index instead of walking every stored request by ID.
         let sql = format!(
             "SELECT {key},r.outcome,r.duration_ms,r.first_output_ms,SUM(a.input_tokens),SUM(a.output_tokens),
-                SUM(a.cache_read_tokens),SUM(json_extract(a.detail,'$.tokens.cache_write')),
+                SUM(a.cache_read_tokens),SUM(a.cache_write_tokens),
                 SUM(a.estimated_usd),COUNT(a.request_id)-COUNT(a.estimated_usd),
                 SUM(CASE WHEN a.input_tokens IS NOT NULL AND a.cache_read_tokens IS NOT NULL THEN a.input_tokens END),
                 SUM(CASE WHEN a.input_tokens IS NOT NULL AND a.cache_read_tokens IS NOT NULL THEN a.cache_read_tokens END),
                 {served}
              FROM requests r LEFT JOIN attempts a ON a.request_id=r.id
-             WHERE {FILTER} AND r.operation IN ('Generate','WebSocket') GROUP BY r.id{by_account}"
+             WHERE {FILTER} AND r.operation IN ('Generate','WebSocket') GROUP BY r.started_at,r.id{by_account}"
         );
         let mut query = self.0.prepare(&sql)?;
         let mut rows = query.query(params![filter.since, filter.client, filter.ip, filter.model])?;

@@ -19,6 +19,7 @@ pub(super) struct RequestsQuery {
     before: Option<String>,
     after: Option<String>,
     search: Option<String>,
+    status: Option<String>,
 }
 
 impl RequestsQuery {
@@ -34,7 +35,12 @@ impl RequestsQuery {
         if search.as_ref().is_some_and(|search| search.len() > 256) {
             return Err(invalid());
         }
-        Ok(RequestFilter { before, after, search, limit })
+        let failed = match self.status.as_deref() {
+            None => false,
+            Some("failed") => true,
+            Some(_) => return Err(invalid()),
+        };
+        Ok(RequestFilter { before, after, search, failed, limit })
     }
 }
 

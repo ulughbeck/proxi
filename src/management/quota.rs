@@ -29,8 +29,8 @@ pub(super) async fn history(
         "session" => Period::Session,
         _ => return Err(invalid()),
     };
-    let hours = query.hours.unwrap_or(3);
-    if !matches!(hours, 1 | 3 | 6) {
+    let hours = query.hours.unwrap_or(24);
+    if !matches!(hours, 1 | 3 | 6 | 24) {
         return Err(invalid());
     }
     let config = gateway.config();
@@ -44,6 +44,7 @@ pub(super) async fn history(
                 current: gateway.usage(&account.id).and_then(|usage| Sample::from_usage(&account.id, provider, &usage)),
                 weight: config.account(&account.id).weight,
                 id: account.id.clone(),
+                name: account.identity().0.unwrap_or_else(|| account.id.clone()),
                 provider: provider.into(),
                 label: account.provider.label().into(),
             }
@@ -57,8 +58,8 @@ pub(super) async fn history(
         let (samples, earliest) = match path {
             Some(path) => {
                 let database = Database::open(&path)?;
-                // Burn rates read the last few hours even when the requested range starts later.
-                let since = from.min(now - 6 * 3_600_000) - 20 * 60_000;
+                // Burn rates read the last day even when the requested range starts later.
+                let since = from.min(now - crate::quota::LONGEST_BURN) - 20 * 60_000;
                 (database.quota_samples(since)?, database.earliest_quota_sample()?)
             }
             None => (Vec::new(), None),

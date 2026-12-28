@@ -31,9 +31,9 @@ proxi up                  # listens on 127.0.0.1:7769
 proxi doctor              # checks the server and every account without generating anything
 ```
 
-With the proxy running, visit `http://127.0.0.1:7769/` or run `proxi web` to open the dashboard. It shows checks, request statistics, accounts, quota settings, live logs, and configuration. On the default loopback address, only the same computer can manage proxi through the dashboard.
+With the proxy running, visit `http://127.0.0.1:7769/` or run `proxi web` to open the dashboard. It shows checks, request statistics, accounts, quota settings, live logs, and server settings. On the default loopback address, only the same computer can manage proxi through the dashboard.
 
-Set `password = "your-password"` under `[dashboard]` in `~/.proxi/config.toml` to enable dashboard sign-in. The browser keeps the session for seven days, until you sign out or restart proxi. An empty password keeps the dashboard locked. The icon in the top-left corner switches between System, Light, and Dark themes.
+Set `password = "your-password"` under `[dashboard]` in `~/.proxi/config.toml` to enable dashboard sign-in. The browser keeps the session for seven days, until you sign out or restart proxi. An empty password keeps the dashboard locked. The icon beside the sign-out button switches between System, Light, and Dark themes.
 
 `proxi up -d` keeps serving after the terminal closes, until stopped or the machine restarts. `proxi up --keep-alive` installs it as a launchd agent on macOS or a systemd user service on Linux, so it starts at login or boot and restarts whenever it exits. `proxi logs` shows what the server logs and follows it live, and `proxi down` stops the server and removes its service.
 

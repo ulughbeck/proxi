@@ -62,11 +62,16 @@
       overviewLoading: false,
       quotaHistory: null,
       quotaHistoryWindow: "week",
-      quotaHistoryHours: 3,
+      quotaHistoryHours: 24,
       quotaHistoryWeeks: 0,
       quotaHistoryGen: 0,
       quotaHistoryCtrl: null,
+      overview: null,
+      // Providers whose chart was closed by hand, and the chart point under the pointer.
+      closedPools: new Set(),
+      poolHover: null,
       checks: null,
+      checksAt: null,
       checksLoading: false,
       server: null,
       doctorRunning: false,
@@ -76,11 +81,7 @@
       authGen: 0,
       logView: "requests",
     };
-    const tabs = ["dashboard", "providers", "management", "logs", "config"];
-    function invalidateSettings() {
-      if ($("#quota-form").dataset.dirty !== "true") state.quota = null;
-      if ($("#config-form").dataset.dirty !== "true") state.config = null;
-    }
+    const tabs = ["dashboard", "providers", "logs", "settings"];
     const el = (tag, attrs = {}, children = []) => {
       const node = document.createElement(tag);
       for (const [key, value] of Object.entries(attrs)) {
@@ -169,12 +170,37 @@
       node.append(head, content);
       return node;
     }
-    // A settings group: the title in a narrow left column, fields on the right.
+    // A card of related settings.
     function settings(title, ...children) {
-      return el("section", { class: "settings-section" }, [
+      return el("section", { class: "settings-card" }, [
         el("h2", { text: title }),
-        el("div", { class: "settings-body" }, children),
+        ...children,
       ]);
+    }
+    // One setting: what it is and does on the left, its control on the right.
+    function setting(label, hint, control, unit = "") {
+      const id = control.id || `f-${Math.random().toString(36).slice(2)}`;
+      control.id = id;
+      control.setAttribute("aria-describedby", `${id}-hint`);
+      return el("div", { class: "setting" }, [
+        el("div", { class: "setting-text" }, [
+          el("label", { for: id, text: label }),
+          el("p", { class: "hint", id: `${id}-hint`, text: hint }),
+        ]),
+        el("div", { class: "setting-control" }, [
+          control,
+          ...(unit ? [text("span", unit, { class: "muted" })] : []),
+        ]),
+      ]);
+    }
+    function toggle(name, checked, id) {
+      const control = input(name, "", "checkbox", {
+        class: "account-switch",
+        role: "switch",
+        id,
+      });
+      control.checked = !!checked;
+      return control;
     }
     function field(label, control, hint = "") {
       const wrap = el("div", { class: "field" });
@@ -183,15 +209,6 @@
       wrap.append(el("label", { for: id, text: label }), control);
       if (hint) wrap.append(el("p", { class: "hint", text: hint }));
       return wrap;
-    }
-    function checkField(name, label, checked, id) {
-      const control = input(name, "", "checkbox");
-      control.id = id;
-      control.checked = !!checked;
-      return el("div", { class: "field inline-check" }, [
-        control,
-        el("label", { for: id, text: label }),
-      ]);
     }
     function input(name, value = "", type = "text", attrs = {}) {
       const node = el("input", { name, type, ...attrs });
@@ -255,10 +272,13 @@
     // A status word with a tone marker: ok, warn, or bad.
     const statusText = (label, tone) =>
       el("span", { class: `status ${tone}`, text: label });
-    function metric(label, value, title = "") {
+    function metric(label, value, { note = "", title = "" } = {}) {
       return el("div", { class: "metric", title: title || null }, [
         text("dt", label),
-        text("dd", value),
+        el("dd", {}, [
+          value,
+          ...(note ? [text("span", note, { class: "metric-note" })] : []),
+        ]),
       ]);
     }
     // Timestamps arrive as RFC 3339 strings, epoch seconds, or epoch milliseconds.
@@ -277,23 +297,33 @@
       const time = `${pad(d.getHours())}:${pad(d.getMinutes())}${seconds ? `:${pad(d.getSeconds())}` : ""}`;
       return `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()} ${time}`;
     };
+    const fmtSpan = (ms) => {
+      const minutes = Math.round(Math.abs(ms) / 60000);
+      return minutes < 1
+        ? "now"
+        : minutes < 60
+          ? `${minutes} min`
+          : minutes < 2880
+            ? `${Math.floor(minutes / 60)} h${minutes % 60 && minutes < 600 ? ` ${minutes % 60} min` : ""}`
+            : `${Math.floor(minutes / 1440)} d${Math.floor((minutes % 1440) / 60) ? ` ${Math.floor((minutes % 1440) / 60)} h` : ""}`;
+    };
     const fmtRelative = (value) => {
       const ms = toMs(value);
       if (Number.isNaN(ms)) return "";
       const diff = ms - Date.now();
-      const minutes = Math.round(Math.abs(diff) / 60000);
-      const span =
-        minutes < 1
-          ? "now"
-          : minutes < 60
-            ? `${minutes} min`
-            : minutes < 2880
-              ? `${Math.floor(minutes / 60)} h${minutes % 60 && minutes < 600 ? ` ${minutes % 60} min` : ""}`
-              : `${Math.floor(minutes / 1440)} d${Math.floor((minutes % 1440) / 60) ? ` ${Math.floor((minutes % 1440) / 60)} h` : ""}`;
+      const span = fmtSpan(diff);
       if (span === "now") return "now";
       return diff > 0 ? `in ${span}` : `${span} ago`;
     };
     const fmtMoney = (value) =>
+      value == null || !Number.isFinite(Number(value))
+        ? "—"
+        : Number(value).toLocaleString("en-US", {
+            style: "currency",
+            currency: "USD",
+          });
+    // One request often costs less than a cent.
+    const fmtRequestCost = (value) =>
       value == null || !Number.isFinite(Number(value))
         ? "—"
         : `$${Number(value).toFixed(4)}`;
@@ -407,12 +437,13 @@
         }, 30000);
       }
       if (tab === "providers") loadProviders();
-      if (tab === "management") loadQuota();
       if (tab === "logs") startLogView();
-      if (tab === "config") {
-        if (!state.config) loadConfig();
+      if (tab === "settings") {
+        loadConfig();
         renderConfigChecks();
         loadChecks();
+        // Signing in runs the checks. A page reload keeps the session, so the first visit runs them instead.
+        if (!state.checks) runChecks();
       }
     }
     let overviewRequest = null;
@@ -433,6 +464,7 @@
       try {
         const data = await fetchOverview();
         state.server = serverFacts(data);
+        state.overview = data;
         renderOverview(data);
       } catch (e) {
         if (!silent) showError(e);
@@ -449,16 +481,7 @@
         state.server = serverFacts(data);
         renderConfigChecks();
       } catch (error) {
-        if (error.name !== "AbortError") {
-          const root = $("#config-checks");
-          root.replaceChildren(
-            section(
-              "System checks",
-              text("p", error.message, { class: "muted" }),
-              { action: checkButton() },
-            ),
-          );
-        }
+        if (error.name !== "AbortError") showError(error);
       } finally {
         state.checksLoading = false;
       }
@@ -580,6 +603,15 @@
       }
       return ticks;
     }
+    // Cuts out the stretches at zero, and keeps the fall to it and the rise from it.
+    function quotaAboveZero(run) {
+      const parts = [[]];
+      run.forEach((point, index) => {
+        if (point.value <= 0 && run[index - 1]?.value <= 0) parts.push([]);
+        parts[parts.length - 1].push(point);
+      });
+      return parts.filter((part) => part.some((point) => point.value > 0));
+    }
     // Resets show as upward jumps. A jump of a single millisecond is the
     // projection's reset step.
     function quotaJumps(runs, min, exact) {
@@ -599,13 +631,14 @@
     // A date range with previous, today, and next buttons. Charts disable a
     // direction that has nothing to show.
     function rangeNav(kind, label, { older, newer, today }) {
-      const button = (nav, label, disabled, aria) =>
+      const button = (nav, label, disabled, aria, hidden = false) =>
         el("button", {
           type: "button",
           class: "button secondary",
           [`data-${kind}-nav`]: nav,
           "aria-label": aria,
           disabled: disabled ? "" : null,
+          hidden: hidden ? "" : null,
           text: label,
         });
       return el(
@@ -614,7 +647,7 @@
         [
           el("span", { class: "range-label", text: label }),
           button("previous", "←", !older, "Previous period"),
-          button("today", "Today", today, null),
+          button("today", "Today", false, null, today),
           button("next", "→", !newer, "Next period"),
         ],
       );
@@ -628,26 +661,30 @@
       const known = recorded.length > 0;
       const readings = recorded.reduce((n, run) => n + run.length, 0);
       const mobile = window.matchMedia("(max-width: 760px)").matches;
-      const width = Math.max(
-        300,
-        ($("#overview-content").clientWidth || 1000) - 34,
-      );
-      const height = readings > 1 ? (mobile ? 210 : 270) : mobile ? 160 : 190;
+      const tile = dashboardWide()
+        ? (dashboardWidth() - DASHBOARD_GAP) / 2
+        : dashboardWidth();
+      const width = Math.max(260, tile - (mobile ? 32 : 48));
+      const height = mobile ? 170 : 210;
       const axis = Math.max(2, quotaPercent(capacity).length) * 6.6 + 14;
       const left = Math.round(axis);
       const right = width - 10;
       const top = 26;
       const bottom = height - 26;
-      const start = toMs(history.from);
-      const end = start + POOL_RANGE_MS;
-      const inRange = now >= start && now <= end;
+      const from = toMs(history.from);
+      const end = from + POOL_RANGE_MS;
+      const inRange = now >= from && now <= end;
+      // Days before the first reading would be blank, so the current week starts there.
+      const start =
+        inRange && known
+          ? Math.max(from, Math.min(recorded[0][0].at, now - DAY_MS))
+          : from;
       const x = (at) => left + ((at - start) / (end - start)) * (right - left);
       const y = (value) =>
         bottom -
         Math.max(0, Math.min(1, capacity > 0 ? value / capacity : 0)) *
           (bottom - top);
-      const id = `pool-fill-${quotaChartSeq++}`;
-      const clip = `${id}-clip`;
+      const clip = `pool-clip-${quotaChartSeq++}`;
       const svg = svgElement("svg", {
         class: "pool-chart",
         viewBox: `0 0 ${width} ${height}`,
@@ -660,10 +697,25 @@
         ]);
       svg.append(
         svgElement("defs", {}, [
-          svgElement("linearGradient", { id, x1: 0, y1: 0, x2: 0, y2: 1 }, [
-            svgElement("stop", { offset: "0", class: "pool-stop-top" }),
-            svgElement("stop", { offset: "1", class: "pool-stop-bottom" }),
-          ]),
+          svgElement(
+            "pattern",
+            {
+              id: `${clip}-dry`,
+              width: 7,
+              height: 7,
+              patternUnits: "userSpaceOnUse",
+              patternTransform: "rotate(45)",
+            },
+            [
+              svgElement("line", {
+                x1: 0,
+                y1: 0,
+                x2: 0,
+                y2: 7,
+                class: "pool-dry-line",
+              }),
+            ],
+          ),
           svgElement("clipPath", { id: clip }, [
             svgElement("rect", {
               x: left,
@@ -695,20 +747,11 @@
       let labelled = -Infinity;
       for (const tick of ticks) {
         const xx = x(tick.at);
-        svg.append(
-          svgElement("line", {
-            x1: xx,
-            y1: top,
-            x2: xx,
-            y2: bottom,
-            class: tick.midnight ? "pool-grid day" : "pool-grid hour",
-          }),
-        );
         const date = new Date(tick.at);
         const text = tick.midnight
           ? fmtDay(tick.at)
           : `${pad(date.getHours())}:00`;
-        if (xx - labelled < (tick.midnight ? 64 : 52) || xx > right - 22)
+        if (xx - labelled < (tick.midnight ? 84 : 60) || xx > right - 22)
           continue;
         labelled = xx;
         svg.append(
@@ -742,18 +785,52 @@
               );
             continue;
           }
+          // Only measured quota is filled, so a forecast never looks like a reading.
+          if (cls === "recorded")
+            plot.append(
+              svgElement("path", {
+                d: `${path(run)} L${x(run[run.length - 1].at).toFixed(1)},${bottom} L${x(run[0].at).toFixed(1)},${bottom}Z`,
+                class: "pool-area",
+              }),
+            );
           plot.append(
-            svgElement("path", {
-              d: `${path(run)} L${x(run[run.length - 1].at).toFixed(1)},${bottom} L${x(run[0].at).toFixed(1)},${bottom}Z`,
-              class: "pool-area",
-              fill: `url(#${id})`,
-            }),
             svgElement("path", { d: path(run), class: `pool-line ${cls}` }),
           );
         }
       };
       draw(recorded, "recorded");
-      draw(projected, "projected");
+      const empty = toMs(group.empty_at);
+      const reset = toMs(group.next_reset);
+      // The time without quota is hatched, so the forecast line stops where it runs out.
+      const dryTo = Math.min(end, reset > empty ? reset : end);
+      const dry = empty >= start && empty < end;
+      if (dry) {
+        const wide = x(dryTo) - x(empty);
+        plot.append(
+          svgElement("rect", {
+            x: x(empty),
+            y: top,
+            width: wide,
+            height: bottom - top,
+            fill: `url(#${clip}-dry)`,
+          }),
+        );
+        if (wide > 120)
+          svg.append(
+            label(
+              "pool-dry-label",
+              reset > empty && reset <= end
+                ? `No quota for ${fmtSpan(reset - empty)}`
+                : "No quota",
+              {
+                x: (x(empty) + x(dryTo)) / 2,
+                y: (top + bottom) / 2 + 4,
+                "text-anchor": "middle",
+              },
+            ),
+          );
+      }
+      draw(projected.flatMap(quotaAboveZero), "projected");
       // Annotated jumps: the projection's reported resets, and recorded rises.
       const marks = [
         ...quotaJumps(recorded, capacity * 0.1, false),
@@ -761,7 +838,6 @@
       ]
         .filter((jump) => jump.at >= start && jump.at <= end)
         .sort((a, b) => a.at - b.at);
-      const reset = toMs(group.next_reset);
       if (
         Number.isFinite(reset) &&
         reset >= start &&
@@ -781,7 +857,7 @@
         if (!marks.some((jump) => Math.abs(x(jump.at) - xx) < 110))
           svg.append(
             label("pool-note", `Reset ${fmtDayTime(reset).slice(4)}`, {
-              x: xx - 5,
+              x: xx > right - 100 ? xx - 6 : xx + 6,
               y: top + 12,
               "text-anchor": xx > right - 100 ? "end" : "start",
             }),
@@ -801,15 +877,9 @@
           }),
         );
       }
-      const empty = toMs(group.empty_at);
-      if (Number.isFinite(empty) && empty >= start && empty <= end) {
+      if (dry) {
         const xx = x(empty);
         svg.append(
-          label("pool-empty-label", `Empty ${fmtDayTime(empty)}`, {
-            x: Math.min(Math.max(xx, left + 70), right - 70),
-            y: bottom - 12,
-            "text-anchor": "middle",
-          }),
           svgElement("circle", {
             cx: xx,
             cy: bottom,
@@ -854,7 +924,7 @@
           ? "No readings in this range"
           : !known
             ? group.missing_accounts
-              ? `${fmtCount(group.missing_accounts)} of ${fmtCount(group.accounts)} accounts have no recent reading`
+              ? `${fmtCount(group.missing_accounts)} of ${fmtCount(group.accounts.length)} accounts have no recent reading`
               : "No readings yet"
             : "Forecast needs more readings";
         const placed = known && inRange;
@@ -867,82 +937,285 @@
           }),
         );
       }
-      return svg;
+      return poolReadout(svg, group, {
+        recorded,
+        projected,
+        start,
+        end,
+        width,
+        x,
+        y,
+        top,
+        bottom,
+      });
     }
-    function renderPoolGroup(group, history) {
-      const capacity = Number(group.capacity);
-      const projected = quotaRuns(group.projected).flat();
-      const jump = quotaJumps(quotaRuns(group.projected), 0.5, true).find(
-        (candidate) => candidate.at === toMs(group.next_reset),
+    // The value at a time, between the two points around it. Null inside a gap.
+    function quotaAt(runs, at) {
+      for (const run of runs) {
+        if (at < run[0].at || at > run[run.length - 1].at) continue;
+        const next = run.findIndex((point) => point.at >= at);
+        const to = run[next];
+        const from = run[Math.max(0, next - 1)];
+        const share = to.at > from.at ? (at - from.at) / (to.at - from.at) : 1;
+        return from.value + (to.value - from.value) * share;
+      }
+      return null;
+    }
+    const READOUT_HOURS = 3;
+    // Use per hour over the hours before a time. Rises are resets, not use.
+    function quotaBurnAt(runs, at) {
+      const run = runs.find(
+        (run) => at >= run[0].at && at <= run[run.length - 1].at,
       );
-      const rise = jump && jump.to - jump.from;
-      const stat = (name, ...value) =>
-        el("div", { class: "pool-stat" }, [
+      if (!run) return null;
+      const since = Math.max(run[0].at, at - READOUT_HOURS * HOUR_MS);
+      if (at - since < HOUR_MS / 2) return null;
+      let used = 0;
+      let last = quotaAt([run], since);
+      for (const point of run) {
+        if (point.at <= since || point.at > at) continue;
+        used += Math.max(0, last - point.value);
+        last = point.value;
+      }
+      used += Math.max(0, last - quotaAt([run], at));
+      return used / ((at - since) / HOUR_MS);
+    }
+    function hideReadout(wrap) {
+      $(".pool-marker", wrap).setAttribute("visibility", "hidden");
+      $(".pool-tip", wrap).hidden = true;
+    }
+    // A chart redrawn under a still pointer gets no pointerleave, so leaving it
+    // is also noticed here.
+    document.addEventListener("pointermove", (event) => {
+      if (!state.poolHover || event.target.closest?.(".pool-chart")) return;
+      state.poolHover = null;
+      $$(".pool-plot").forEach(hideReadout);
+    });
+    // Shows the reading under the pointer. The point is kept in state, so the
+    // readout survives the redraw that follows each poll.
+    function poolReadout(svg, group, chart) {
+      const { recorded, projected, start, end, width, x, y, top, bottom } =
+        chart;
+      const line = svgElement("line", {
+        y1: top,
+        y2: bottom,
+        class: "pool-cursor",
+      });
+      const dot = svgElement("circle", { r: 4, class: "pool-now-point" });
+      const marker = svgElement(
+        "g",
+        { class: "pool-marker", visibility: "hidden" },
+        [line, dot],
+      );
+      svg.append(marker);
+      const tip = el("div", { class: "pool-tip", hidden: "" });
+      const wrap = el("div", { class: "pool-plot" }, [svg, tip]);
+      const hide = () => hideReadout(wrap);
+      const show = (at) => {
+        const measured = quotaAt(recorded, at);
+        const value = measured ?? quotaAt(projected, at);
+        if (value == null) return hide();
+        const xx = x(at);
+        line.setAttribute("x1", xx);
+        line.setAttribute("x2", xx);
+        dot.setAttribute("cx", xx);
+        dot.setAttribute("cy", y(value));
+        marker.setAttribute("visibility", "visible");
+        const burn = measured == null ? null : quotaBurnAt(recorded, at);
+        tip.replaceChildren(
+          text("span", fmtDayTime(at)),
+          text("strong", `${quotaPercent(value)} left`),
+          ...(measured == null
+            ? [text("span", "Forecast")]
+            : burn == null
+              ? []
+              : [
+                  text(
+                    "span",
+                    `${quotaValue(burn)}%/h over ${READOUT_HOURS} h`,
+                  ),
+                ]),
+        );
+        tip.hidden = false;
+        // The readout sits beside the cursor, on the side with more room.
+        tip.classList.toggle("before", xx > width / 2);
+        tip.style.left = `${(xx / width) * 100}%`;
+      };
+      const move = (event) => {
+        const box = svg.getBoundingClientRect();
+        const from = x(start);
+        const at =
+          start +
+          ((((event.clientX - box.left) / box.width) * width - from) /
+            (x(end) - from)) *
+            (end - start);
+        if (at < start || at > end) {
+          state.poolHover = null;
+          return hide();
+        }
+        state.poolHover = { provider: group.provider, at };
+        show(at);
+      };
+      svg.addEventListener("pointermove", move);
+      svg.addEventListener("pointerdown", move);
+      svg.addEventListener("pointerleave", () => {
+        state.poolHover = null;
+        hide();
+      });
+      if (state.poolHover?.provider === group.provider)
+        show(state.poolHover.at);
+      return wrap;
+    }
+    // Each account's own quota, so a full pool does not hide an empty account.
+    function poolMembers(group) {
+      return el(
+        "ul",
+        { class: "pool-members", "aria-label": "Accounts" },
+        // The account closest to running out comes first.
+        [...group.accounts]
+          .sort((a, b) => (a.remaining ?? 101) - (b.remaining ?? 101))
+          .map((account) => {
+            const left = account.remaining;
+            const fill = el("span", { class: "meter-fill" });
+            fill.style.width = `${left ?? 0}%`;
+            return el("li", { title: account.id }, [
+              text("span", account.name, { class: "pool-member-name" }),
+              el(
+                "span",
+                {
+                  class: `meter ${left == null || left >= 30 ? "" : left >= 15 ? "warn" : "bad"}`,
+                  "aria-hidden": "true",
+                },
+                [fill],
+              ),
+              text("strong", left == null ? "—" : quotaPercent(left)),
+              text(
+                "span",
+                account.resets_at == null
+                  ? "No recent reading"
+                  : `resets ${fmtRelative(account.resets_at)}`,
+                {
+                  class: "pool-member-reset",
+                  title:
+                    account.resets_at == null
+                      ? null
+                      : fmtDayTime(toMs(account.resets_at)),
+                },
+              ),
+            ]);
+          }),
+      );
+    }
+    const poolOpen = (group) => !state.closedPools.has(group.provider);
+    const DASHBOARD_GAP = 16;
+    const dashboardWidth = () => $("#overview-content").clientWidth || 1000;
+    // Two charts fit side by side from here on.
+    const dashboardWide = () => dashboardWidth() >= 1140;
+    function renderPoolGroup(group, history) {
+      const count = group.accounts.length;
+      const open = poolOpen(group);
+      const stat = (name, value, title = "", bad = false) =>
+        el("div", { class: "pool-stat", title: title || null }, [
           text("dt", name),
-          el("dd", {}, value),
+          text("dd", value, { class: bad ? "problem" : null }),
         ]);
-      const lastAt = projected.length && projected[projected.length - 1].at;
-      const stats = el("dl", { class: "pool-stats" }, [
-        stat(
-          "Pool empty",
-          group.empty_at != null
-            ? fmtDayTime(toMs(group.empty_at))
-            : projected.length
-              ? `Not by ${fmtDayMonth(lastAt)}`
-              : "—",
+      const empty = toMs(group.empty_at);
+      // Only running out before quota comes back is a problem.
+      const early = toMs(group.next_reset) > empty;
+      const last = quotaRuns(group.projected).flat().pop();
+      const cumulative = el("p", { class: "pool-total" }, [
+        text(
+          "strong",
+          group.remaining == null ? "—" : quotaPercent(group.remaining),
         ),
+        text("span", `of ${quotaPercent(Number(group.capacity))}`),
+      ]);
+      const stats = el("dl", { class: "pool-stats" }, [
+        ...(open || early
+          ? [
+              stat(
+                "Pool empty",
+                Number.isFinite(empty)
+                  ? group.remaining > 0
+                    ? fmtRelative(empty)
+                    : "now"
+                  : last
+                    ? `Not by ${fmtDayMonth(last.at)}`
+                    : "—",
+                Number.isFinite(empty) ? fmtDayTime(empty) : "",
+                early,
+              ),
+            ]
+          : []),
+        ...(open
+          ? [
+              stat(
+                `Burn over ${history.hours} h`,
+                group.burn_per_hour == null
+                  ? "—"
+                  : `${quotaValue(group.burn_per_hour)}%/h`,
+              ),
+            ]
+          : []),
         stat(
           "Next reset",
-          ...(group.next_reset == null
-            ? ["—"]
-            : [
-                ...(rise ? [text("strong", `+${quotaValue(rise)}%`)] : []),
-                document.createTextNode(fmtDayTime(toMs(group.next_reset))),
-              ]),
-        ),
-        stat(
-          `Burn, last ${history.hours} h`,
-          group.burn_per_hour == null
-            ? "—"
-            : `${quotaValue(group.burn_per_hour)}%/h`,
+          group.next_reset == null ? "—" : fmtRelative(group.next_reset),
+          group.next_reset == null ? "" : fmtDayTime(toMs(group.next_reset)),
         ),
       ]);
-      const accounts = `${fmtCount(group.accounts)} ${group.accounts === 1 ? "account" : "accounts"}`;
-      const head = el("div", { class: "pool-title" }, [
+      const name = el("div", { class: "pool-title" }, [
         el("h3", { text: group.label }),
-        text("span", accounts, { class: "pool-accounts" }),
+        text(
+          "span",
+          `${fmtCount(count)} ${count === 1 ? "account" : "accounts"}`,
+          { class: "pool-accounts" },
+        ),
       ]);
       if (group.missing_accounts)
-        head.append(
+        name.append(
           text("span", `${fmtCount(group.missing_accounts)} without readings`, {
             class: "pool-missing",
           }),
         );
-      const total = el("div", { class: "pool-total" }, [
-        text(
-          "strong",
-          group.remaining == null ? "—" : quotaPercent(group.remaining),
-          { class: group.remaining == null ? "unknown" : null },
-        ),
-        text("span", `of ${quotaPercent(capacity)}`),
-      ]);
-      const legend = el("div", { class: "pool-legend" }, [
-        text("span", "Pool"),
-        el("span", { class: "pool-key recorded" }, [
-          el("i"),
-          document.createTextNode("Recorded"),
+      const head = el("div", { class: "pool-head" }, [
+        el("div", { class: "pool-lead" }, [
+          name,
+          ...(open ? [cumulative] : []),
         ]),
-        el("span", { class: "pool-key projected" }, [
-          el("i"),
-          document.createTextNode("Projected"),
+        ...(open ? [] : [cumulative]),
+        stats,
+      ]);
+      const toggle = el("button", {
+        type: "button",
+        class: "icon-button pool-toggle",
+        "aria-expanded": String(open),
+        "aria-label": `${open ? "Hide" : "Show"} ${group.label} chart`,
+      });
+      toggle.append(
+        svgElement("svg", { viewBox: "0 0 16 16", "aria-hidden": "true" }, [
+          svgElement("path", { d: "m4 6 4 4 4-4" }),
         ]),
-      ]);
-      return el("article", { class: `pool pool-${poolTone(group.provider)}` }, [
-        head,
-        el("div", { class: "pool-summary" }, [total, stats]),
-        quotaChart(group, history),
-        legend,
-      ]);
+      );
+      toggle.addEventListener("click", () => {
+        if (open) state.closedPools.add(group.provider);
+        else state.closedPools.delete(group.provider);
+        // Opening or closing a chart can move every tile, so all of them are drawn again.
+        $("#quota-pools").replaceChildren(renderQuotaPools(history));
+        $(`[data-pool="${CSS.escape(group.provider)}"] .pool-toggle`).focus();
+      });
+      head.append(toggle);
+      return el(
+        "article",
+        {
+          "data-pool": group.provider,
+          class: `pool pool-${poolTone(group.provider)}${open ? "" : " closed"}`,
+        },
+        [
+          head,
+          ...(open ? [quotaChart(group, history)] : []),
+          ...(open ? [poolMembers(group)] : []),
+        ],
+      );
     }
     function renderQuotaPools(history) {
       const choice = (name, key, attr, options) =>
@@ -964,11 +1237,12 @@
           ["week", "Weekly"],
           ["session", "Session"],
         ]),
-        text("span", "Burn rate", { class: "pool-control-label" }),
+        text("span", "Burn over", { class: "pool-control-label" }),
         choice("Burn rate window", "quotaHistoryHours", "data-quota-hours", [
           [1, "1 h"],
           [3, "3 h"],
           [6, "6 h"],
+          [24, "24 h"],
         ]),
         rangeNav(
           "quota",
@@ -995,13 +1269,16 @@
         content.append(
           text("p", "No enabled subscription quota pools.", { class: "muted" }),
         );
-      else
-        for (const group of history.groups)
-          content.append(renderPoolGroup(group, history));
-      const wrapper = section("Quota pools", content, {
-        meta: history?.generated_at
-          ? `Updated ${fmtDate(history.generated_at, false)}`
-          : "",
+      const pools = history?.groups || [];
+      for (const group of pools)
+        content.append(renderPoolGroup(group, history));
+      // With an odd number of charts, the cost tile takes the place beside the last one.
+      const closed = $$(".pool.closed", content);
+      if (closed.length % 2) closed.at(-1).classList.add("last-odd");
+      const root = $("#overview-content");
+      root.classList.toggle("wide", dashboardWide());
+      root.classList.toggle("paired", pools.filter(poolOpen).length % 2 === 1);
+      const wrapper = section("Quota", content, {
         action: controls,
       });
       wrapper.addEventListener("click", (event) => {
@@ -1042,6 +1319,60 @@
           root.replaceChildren(renderQuotaPools(state.quotaHistory));
       });
     });
+    // What needs someone now, above everything else. Each pool already says when it
+    // runs out.
+    function renderAlerts() {
+      const root = $("#dashboard-alerts");
+      if (!root) return;
+      const alerts = (state.overview?.signed_out || []).map((name) =>
+        el("p", { class: "warning" }, [
+          `${name} is signed out and serves no requests. `,
+          el("a", { href: "#providers", text: "Sign in again" }),
+        ]),
+      );
+      root.replaceChildren(...alerts);
+    }
+    function showFailedRequests() {
+      $("#requests-status").value = "failed";
+      $("#requests-search").value = "";
+      state.logView = "requests";
+      location.hash = "#logs";
+    }
+    // Where the money went: the models that cost the most, as bars against the first.
+    function spendByModel(groups) {
+      const paid = groups
+        .filter((group) => group.cost_usd > 0)
+        .sort((a, b) => b.cost_usd - a.cost_usd);
+      const rows = paid
+        .slice(0, paid.length > 8 ? 7 : 8)
+        .map((group) => [group.group ?? "Unknown model", group.cost_usd]);
+      const rest = paid.slice(rows.length);
+      if (rest.length)
+        rows.push([`${rest.length} other models`, total(rest, "cost_usd")]);
+      const most = Math.max(...rows.map(([, cost]) => cost));
+      const list = el(
+        "ul",
+        { class: "spend-models" },
+        rows.map(([name, cost]) => {
+          const fill = el("span");
+          fill.style.width = `${(cost / most) * 100}%`;
+          return el("li", {}, [
+            text("span", name, { class: "spend-name", title: name }),
+            el("span", { class: "spend-bar", "aria-hidden": "true" }, [fill]),
+            text("strong", fmtMoney(cost)),
+          ]);
+        }),
+      );
+      return el("section", { class: "spend" }, [
+        el("div", { class: "pool-title" }, [
+          el("h2", { text: "Cost by model" }),
+          text("span", "Last 24 hours", { class: "pool-accounts" }),
+        ]),
+        rows.length
+          ? list
+          : text("p", "Nothing spent yet.", { class: "muted" }),
+      ]);
+    }
     function renderOverview(data) {
       const root = $("#overview-content");
       const groups = data.stats?.groups || [];
@@ -1049,47 +1380,70 @@
       const failed = total(groups, "failed");
       const input = total(groups, "input_tokens");
       const output = total(groups, "output_tokens");
+      const failedLink = el("a", {
+        href: "#logs",
+        "aria-label": `${fmtCount(failed)} failed, show them in Logs`,
+        text: fmtCount(failed),
+      });
+      failedLink.addEventListener("click", (event) => {
+        if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)
+          return;
+        event.preventDefault();
+        showFailedRequests();
+      });
       const metrics = el("dl", { class: "metrics" }, [
-        metric(
-          "Enabled accounts",
-          `${fmtCount(data.enabled_count)} of ${fmtCount(data.account_count)}`,
-        ),
-        metric("Requests · 24 h", fmtCount(requests ?? 0)),
-        metric("Failed · 24 h", fmtCount(failed ?? 0)),
-        metric(
-          "Tokens in / out · 24 h",
-          `${fmtCompact(input)} / ${fmtCompact(output)}`,
-          `${fmtCount(input)} input, ${fmtCount(output)} output`,
-        ),
-        metric("Est. cost · 24 h", fmtMoney(total(groups, "cost_usd"))),
+        metric("Est. cost", fmtMoney(total(groups, "cost_usd"))),
+        metric("Requests", fmtCount(requests ?? 0)),
+        metric("Failed", failed ? failedLink : "0", {
+          note: failed ? `${((failed / requests) * 100).toFixed(1)}%` : "",
+        }),
+        metric("Input tokens", fmtCompact(input), {
+          title: input == null ? "" : fmtCount(input),
+        }),
+        metric("Output tokens", fmtCompact(output), {
+          title: output == null ? "" : fmtCount(output),
+        }),
       ]);
+      const tokens = (count) =>
+        text("td", fmtCompact(count), {
+          class: "num",
+          title: count == null ? null : fmtCount(count),
+        });
       const usage = groups.map((g) =>
         tr([
           g.group == null ? cell("Unknown model") : cell(g.group),
           text("td", fmtCount(g.requests), { class: "num" }),
           el("td", { class: "num" }, [
-            g.failed
+            // A few failures are normal, so only a real share of them is marked.
+            g.failed > g.requests * 0.02
               ? el("span", { class: "problem", text: fmtCount(g.failed) })
               : text("span", fmtCount(g.failed)),
           ]),
-          text("td", fmtCount(g.input_tokens), { class: "num" }),
-          text("td", fmtCount(g.output_tokens), { class: "num" }),
-          text("td", fmtCount(g.cache_read_tokens), { class: "num" }),
-          text("td", fmtCount(g.cache_write_tokens), { class: "num" }),
+          tokens(g.input_tokens),
+          tokens(g.output_tokens),
+          tokens(g.cache_read_tokens),
+          tokens(g.cache_write_tokens),
           text("td", fmtPercent(g.cache_hit_rate), { class: "num" }),
           text("td", fmtMs(g.p50_duration_ms), { class: "num" }),
           text("td", fmtMoney(g.cost_usd), { class: "num" }),
         ]),
       );
       root.replaceChildren(
-        metrics,
+        el("div", { id: "dashboard-alerts" }),
+        section("Last 24 hours", metrics, {
+          meta:
+            data.enabled_count < data.account_count
+              ? `${fmtCount(data.enabled_count)} of ${fmtCount(data.account_count)} accounts enabled`
+              : "",
+        }),
         // loadQuotaHistory refreshes the charts itself. Keep them between polls.
         $("#quota-pools") ??
           el("div", { id: "quota-pools" }, [
             renderQuotaPools(state.quotaHistory),
           ]),
+        spendByModel(groups),
         section(
-          "Model usage",
+          "Models",
           table(
             [
               "Model",
@@ -1110,18 +1464,15 @@
             usage,
             "No requests in the last 24 hours.",
           ),
-          { meta: "Last 24 hours" },
         ),
       );
+      renderAlerts();
     }
     // What the running server reports about itself, as opposed to the saved config.
     function serverFacts(data) {
       return { uptime: data.uptime_seconds, listen: data.listen };
     }
     function renderConfigChecks() {
-      const empty = state.doctorRunning
-        ? "Checking…"
-        : "Select Check now to run the system checks.";
       const nodes = [];
       if (state.server)
         nodes.push(
@@ -1130,62 +1481,75 @@
             metric("Listening on", state.server.listen || "Unavailable"),
           ]),
         );
-      nodes.push(checksSection(state.checks || [], empty, checkButton()));
+      nodes.push(checksCard());
       $("#config-checks").replaceChildren(...nodes);
     }
-    function checksSection(checks, empty, action = null) {
+    function checksCard() {
+      const checks = state.checks || [];
       const problems = checks.filter((c) => c.problem).length;
-      const rows = checks.map((c) => {
-        const result = el("td", { class: "wrap" }, [
-          statusText(
-            c.problem ? "Needs attention" : "OK",
-            c.problem ? "bad" : "ok",
-          ),
-        ]);
-        if (c.problem)
-          result.append(text("span", c.problem, { class: "sub problem-text" }));
-        if (c.lines?.length)
-          result.append(text("span", c.lines.join(" · "), { class: "sub" }));
-        return tr([cell(c.name, c.label), result]);
-      });
-      return section("System checks", table(["Check", "Result"], rows, empty), {
-        meta: checks.length
-          ? problems
-            ? `${problems} of ${checks.length} need attention`
-            : `${checks.length} passed`
-          : "",
-        action,
-      });
+      const summary = state.doctorRunning
+        ? "Checking the server and every account…"
+        : checks.length
+          ? `${problems ? `${problems} of ${checks.length} need attention` : `All ${checks.length} OK`} · checked ${fmtDate(state.checksAt, false)}`
+          : "The checks could not run.";
+      return el("section", { class: "settings-card checks" }, [
+        el("div", { class: "checks-head" }, [
+          el("div", {}, [
+            el("h2", { text: "System checks" }),
+            text("p", summary, { class: "hint", role: "status" }),
+          ]),
+          checkButton(),
+        ]),
+        ...checks.map((c) =>
+          el("div", { class: "setting" }, [
+            el("div", { class: "setting-text" }, [
+              el("div", { class: "check-name" }, [
+                text("strong", c.name),
+                ...(c.label ? [text("span", c.label)] : []),
+              ]),
+              c.problem
+                ? text("p", c.problem, { class: "problem-text" })
+                : text("p", (c.lines || []).join(" · "), { class: "hint" }),
+            ]),
+            statusText(
+              c.problem ? "Needs attention" : "OK",
+              c.problem ? "bad" : "ok",
+            ),
+          ]),
+        ),
+      ]);
     }
-    // One action for "is everything fine right now": system checks and fresh
-    // account usage, which Management shows.
-    async function checkNow() {
+    async function runChecks() {
       if (state.doctorRunning) return;
+      const session = state.authGen;
       state.doctorRunning = true;
       renderConfigChecks();
       try {
-        const [checks, usage] = await Promise.allSettled([
-          api("/doctor", { method: "POST" }),
-          api("/quota/refresh", { method: "POST" }),
-        ]);
-        if (checks.status === "fulfilled")
-          state.checks = checks.value.checks || [];
-        else showError(checks.reason);
-        if (usage.status === "rejected") showError(usage.reason);
-        else if (state.quota) {
-          applyQuota(usage.value);
-          setFeedback(
-            $("#quota-feedback"),
-            quotaForm.dataset.dirty === "true"
-              ? "Usage checked. Unsaved settings kept. See update times for the latest readings."
-              : "Usage checked. See update times for the latest readings.",
-            "success",
-          );
-        }
+        const report = await api("/doctor", { method: "POST" });
+        state.checks = report.checks || [];
+        state.checksAt = Date.now();
+      } catch (error) {
+        if (state.tab === "settings" && error.name !== "AbortError")
+          showError(error);
       } finally {
-        state.doctorRunning = false;
-        renderConfigChecks();
+        // A session that ended meanwhile has already cleared its checks.
+        if (session === state.authGen) {
+          state.doctorRunning = false;
+          renderConfigChecks();
+        }
       }
+    }
+    // One action for "is everything fine right now": system checks and fresh
+    // account usage, which Providers shows.
+    async function checkNow() {
+      const refreshUsage = async () => {
+        try {
+          renderQuota(await api("/quota/refresh", { method: "POST" }));
+        } catch (error) {
+          if (error.name !== "AbortError") showError(error);
+        }
+      };
+      await Promise.all([runChecks(), refreshUsage()]);
     }
     function checkButton() {
       const button = el("button", {
@@ -1203,12 +1567,14 @@
         $("#providers-content").append(
           text("p", "Loading accounts and providers…", { class: "muted" }),
         );
-      try {
-        const data = await api("/providers");
-        renderProviders(data);
-      } catch (e) {
-        showError(e);
-      }
+      const accounts = async () => {
+        try {
+          renderProviders(await api("/providers"));
+        } catch (e) {
+          showError(e);
+        }
+      };
+      await Promise.all([accounts(), loadQuota()]);
     }
     function renderProviders(data) {
       const root = $("#providers-content");
@@ -1219,7 +1585,11 @@
           String(a.email || a.id).localeCompare(String(b.email || b.id)),
       );
       const kindNames = { subscription: "Subscription", "api-key": "API key" };
-      let accountsMeta = null;
+      const updateMeta = () => {
+        $("#accounts-meta").textContent = accounts.length
+          ? `${accounts.length} total · ${accounts.filter((a) => !a.disabled).length} enabled`
+          : "";
+      };
       const rows = accounts.map((account) => {
         const who = account.email || account.id;
         const remove = el("button", {
@@ -1266,19 +1636,14 @@
               (item) => item.id === account.id,
             );
             if (quotaAccount) quotaAccount.disabled = result.disabled;
-            if (
-              quotaForm.dataset.dirty === "true" &&
-              state.quota?.revision === result.previous_revision
-            )
-              state.quota.revision = result.revision;
+            renderTimeline();
+            // Unsaved settings stay valid, since this switch is not one of them.
             if (
               configForm.dataset.dirty === "true" &&
               state.config?.revision === result.previous_revision
             )
               state.config.revision = result.revision;
-            invalidateSettings();
-            if (accountsMeta)
-              accountsMeta.textContent = `${accounts.length} total · ${accounts.filter((item) => !item.disabled).length} enabled`;
+            updateMeta();
           } catch (error) {
             enabled.checked = wasEnabled;
             showError(error);
@@ -1298,9 +1663,7 @@
           el("td", { class: "actions" }, [remove]),
         ]);
       });
-      const enabled = accounts.filter((a) => !a.disabled).length;
-      const accountsSection = section(
-        "Accounts",
+      root.replaceChildren(
         table(
           [
             "Account",
@@ -1313,24 +1676,13 @@
           rows,
           "No accounts. Add a provider to get started.",
         ),
-        {
-          meta: accounts.length
-            ? `${accounts.length} total · ${enabled} enabled`
-            : "",
-        },
       );
-      accountsMeta = accountsSection.querySelector(".section-meta");
-      root.replaceChildren(accountsSection);
+      updateMeta();
     }
     const removingAccounts = new Set();
     async function removeAccount(account) {
       if (removingAccounts.has(account.id)) return;
-      if (
-        !confirm(
-          `Remove ${account.email || account.id} from proxi?`,
-        )
-      )
-        return;
+      if (!confirm(`Remove ${account.email || account.id} from proxi?`)) return;
       removingAccounts.add(account.id);
       try {
         const result = await api(
@@ -1339,7 +1691,6 @@
             method: "DELETE",
           },
         );
-        invalidateSettings();
         await loadProviders();
         if (result.config?.error)
           showError(new Error(`Account removed. ${result.config.error}`));
@@ -1841,7 +2192,6 @@
     function settleLogin(w) {
       if (w.settled) return;
       w.settled = true;
-      invalidateSettings();
       loadProviders();
       w.result = {
         account: w.login.account || {},
@@ -1956,7 +2306,6 @@
       wizardFeedbackSet("Saving…");
       try {
         const result = await api(path, { method: "POST", body });
-        invalidateSettings();
         loadProviders();
         if (state.wizard !== w) return;
         w.result = { account: result.account, config: result.config, verb };
@@ -2045,17 +2394,12 @@
         button.disabled = false;
       }
     });
-    const quotaForm = $("#quota-form");
     async function loadQuota() {
-      if (!$("#quota-content").childElementCount)
-        $("#quota-content").append(
-          text("p", "Loading quota settings…", { class: "muted" }),
-        );
       try {
         // Windows may have ended since the last visit.
         timelineState.historyKey = "";
         const [data] = await Promise.all([api("/quota"), loadProviderNames()]);
-        applyQuota(data);
+        renderQuota(data);
       } catch (e) {
         showError(e);
       }
@@ -2114,6 +2458,8 @@
     function renderTimeline(data = state.quota) {
       const root = $("#quota-timeline");
       if (!data) return;
+      // Before the first subscription there is nothing to show, only accounts to add.
+      root.hidden = !data.accounts.length;
       root.querySelectorAll("[data-account-view]").forEach((button) => {
         const selected = button.dataset.accountView === timelineState.view;
         button.classList.toggle("selected", selected);
@@ -2123,10 +2469,7 @@
       root.querySelectorAll("[data-timeline-only]").forEach((node) => {
         node.hidden = timelineState.view !== "timeline";
       });
-      $("#quota-account-table-section")?.toggleAttribute(
-        "hidden",
-        timelineState.view !== "table",
-      );
+      $("#quota-table").hidden = timelineState.view !== "table";
       if (timelineState.view !== "timeline") return;
       const hours = timelineState.scale === "hours";
       const now = new Date();
@@ -2254,14 +2597,6 @@
         const provider = providerName(account.provider);
         if (!groups.has(provider)) groups.set(provider, []);
         groups.get(provider).push(account);
-      }
-      if (!accounts.length) {
-        output.append(
-          el("p", {
-            class: "timeline-empty",
-            text: "No subscription accounts.",
-          }),
-        );
       }
       for (const [provider, members] of groups) {
         output.append(
@@ -2525,222 +2860,328 @@
       if (value)
         cell.append(text("span", fmtRelative(value), { class: "sub" }));
     }
-    function applyQuota(data) {
-      if (quotaForm.dataset.dirty !== "true") {
-        state.quota = data;
-        renderQuota(data);
-        return;
-      }
-      // Usage can change while settings are edited. Keep the original revision and form values.
-      const accounts = new Map(
-        (data.accounts || []).map((account) => [account.id, account]),
-      );
-      for (const account of state.quota?.accounts || [])
-        account.usage = accounts.get(account.id)?.usage ?? null;
-      for (const cell of $$("[data-quota-usage]", quotaForm)) {
-        const account = accounts.get(cell.dataset.quotaUsage);
-        renderUsageCell(cell, account?.usage, account?.provider);
-      }
-      for (const cell of $$("[data-quota-banked]", quotaForm))
-        cell.textContent =
-          accounts.get(cell.dataset.quotaBanked)?.usage?.banked_resets ?? "—";
-      for (const cell of $$("[data-quota-reset]", quotaForm))
-        renderResetCell(
-          cell,
-          accounts.get(cell.dataset.quotaReset)?.usage?.reset_expires_at,
-        );
-      renderTimeline(state.quota);
-    }
     function renderQuota(data) {
-      if (quotaForm.dataset.dirty === "true") return;
-      const root = $("#quota-content");
+      state.quota = data;
+      const rows = data.accounts.map((account) => {
+        const usage = account.usage;
+        const usageCell = el("td", { class: "usage-cell" });
+        renderUsageCell(usageCell, usage, account.provider);
+        const resetCell = el("td", { class: "quota-reset" });
+        renderResetCell(resetCell, usage?.reset_expires_at);
+        return tr([
+          cell(account.email || account.id, providerName(account.provider), {
+            class: "quota-account",
+          }),
+          usageCell,
+          text("td", usage?.banked_resets ?? "—", { class: "num" }),
+          resetCell,
+        ]);
+      });
+      $("#quota-table").replaceChildren(
+        table(
+          [
+            "Account",
+            "Usage windows",
+            ["Banked resets", "num"],
+            "Reset expires",
+          ],
+          rows,
+        ),
+      );
+      renderTimeline();
+    }
+    const configForm = $("#config-form");
+    async function loadConfig() {
+      if (!$("#config-content").childElementCount)
+        $("#config-content").append(
+          text("p", "Loading settings…", { class: "muted" }),
+        );
+      try {
+        const config = await api("/config");
+        // Edits keep the revision they started from, so saving over a newer file is refused.
+        if (configForm.dataset.dirty === "true") return;
+        state.config = config;
+        renderConfig(config);
+      } catch (e) {
+        showError(e);
+      }
+    }
+    function renderConfig(data) {
+      const root = $("#config-content");
       const routing = data.routing || {};
       const banked = data.banked_resets || {};
       const accounts = data.accounts || [];
-      const rows = accounts.map((account) => {
-        const usage = account.usage;
-        const who = account.email || account.id;
-        const usageCell = el("td", {
-          class: "usage-cell",
-          "data-quota-usage": account.id,
-        });
-        renderUsageCell(usageCell, usage, account.provider);
-        const resetCell = el("td", {
-          class: "quota-reset",
-          "data-quota-reset": account.id,
-        });
-        renderResetCell(resetCell, usage?.reset_expires_at);
-        const weight = input(
-          `account.${account.id}.weight`,
-          account.weight,
-          "number",
-          {
-            min: "0.1",
-            step: "0.1",
-            required: "",
-            class: "table-input",
-            "aria-label": `Weight for ${who}`,
-          },
-        );
-        const order = input(
-          `account.${account.id}.order`,
-          account.order ?? "",
-          "number",
-          {
-            step: "1",
-            class: "table-input",
-            placeholder: "Auto",
-            "aria-label": `Order for ${who}`,
-          },
-        );
-        return tr([
-          cell(who, providerName(account.provider), { class: "quota-account" }),
-          usageCell,
-          text("td", usage?.banked_resets ?? "—", {
-            class: "num",
-            "data-quota-banked": account.id,
-          }),
-          resetCell,
-          el("td", { class: "num" }, [weight]),
-          el("td", { class: "num" }, [order]),
-        ]);
-      });
       // Shown unrounded so saving does not rewrite a setting such as 87.5.
       const percent = (value) => Number(((value ?? 0) * 100).toFixed(4));
-      const accountsTable = table(
-        [
-          "Account",
-          "Usage windows",
-          ["Banked resets", "num"],
-          "Reset expires",
-          ["Weight", "num"],
-          ["Order", "num"],
-        ],
-        rows,
-        "No subscription accounts.",
-      );
-      accountsTable.classList.add("quota-accounts");
-      const accountsSection = section("Accounts and quota", accountsTable, {
-        meta: accounts.length ? `${accounts.length} accounts` : "",
+      const server = data.server || {};
+      const obs = data.observability || {};
+      const keys = el("div", { class: "config-key-list" });
+      (data.keys || []).forEach((k) => keys.append(keyRow(k.name, true)));
+      const addKey = el("button", {
+        type: "button",
+        class: "button secondary small",
+        text: "Add key",
       });
-      accountsSection.id = "quota-account-table-section";
-      accountsSection.hidden = timelineState.view !== "table";
+      addKey.addEventListener("click", () => {
+        const row = keyRow("", false);
+        keys.append(row);
+        $("input", row).focus();
+      });
+      const levels = ["off", "error", "warn", "info", "debug", "trace"];
+      // The file also accepts a full filter, which is kept as its own choice.
+      if (server.log && !levels.includes(server.log)) levels.push(server.log);
       root.replaceChildren(
-        accountsSection,
-        settings(
-          "Routing",
-          el("div", { class: "form-grid" }, [
-            field(
-              "Routing strategy",
+        el("div", { class: "settings-grid" }, [
+          settings(
+            "Routing",
+            setting(
+              "Strategy",
+              "How a new session picks an account. Expiring first uses quota that would soon be lost at a reset.",
               select("routing.strategy", routing.strategy, [
-                ["use-expiring", "Use expiring first"],
-                ["balanced", "Balanced"],
-                ["fill-first", "Fill first"],
-                ["round-robin", "Round robin"],
+                ["use-expiring", "Expiring first"],
+                ["balanced", "Most room left"],
+                ["fill-first", "One at a time, in order"],
+                ["round-robin", "Take turns"],
               ]),
             ),
-            field(
-              "Avoid account above usage (%)",
+            setting(
+              "Avoid busy accounts",
+              "New sessions skip an account used past this, while another has room.",
               input(
                 "routing.avoid_above",
                 percent(routing.avoid_above),
                 "number",
-                {
-                  min: "0",
-                  max: "100",
-                  step: "any",
-                  required: "",
-                },
+                { min: "0", max: "100", step: "any", required: "" },
+              ),
+              "%",
+            ),
+            setting(
+              "Weekly pacing",
+              "Prefer accounts that are not using their week faster than it passes.",
+              toggle(
+                "routing.weekly_pacing",
+                routing.weekly_pacing,
+                "routing-weekly-pacing",
               ),
             ),
-            field(
-              "Maximum attempts",
+            setting(
+              "Attempts",
+              "How many subscriptions one request tries, and then how many API keys.",
               input("routing.max_attempts", routing.max_attempts, "number", {
                 min: "1",
                 step: "1",
                 required: "",
               }),
             ),
-            field(
-              "Extra usage",
+            setting(
+              "Paid extra usage",
+              "Claude extra usage or ChatGPT credits, once a plan limit is used up.",
               select("routing.extra_usage", routing.extra_usage, [
                 ["never", "Never"],
-                ["fallback", "Allow as fallback"],
+                ["fallback", "When no plan has room"],
               ]),
             ),
-            field(
+            setting(
               "API keys",
+              "Whether API keys serve requests when subscriptions cannot.",
               select("routing.api_keys", routing.api_keys, [
-                ["fallback", "Use as fallback"],
-                ["off", "Do not route to API keys"],
+                ["fallback", "As a fallback"],
+                ["off", "Never"],
               ]),
             ),
-            checkField(
-              "routing.weekly_pacing",
-              "Use weekly pacing",
-              routing.weekly_pacing,
-              "routing-weekly-pacing",
+          ),
+          settings(
+            "Banked resets",
+            setting(
+              "Spend when quota runs out",
+              "When an account reaches 100% and no other subscription has room.",
+              toggle(
+                "banked_resets.when_usage_exhausted",
+                banked.when_usage_exhausted,
+                "banked-when-exhausted",
+              ),
             ),
-          ]),
-        ),
-        settings(
-          "Banked resets",
-          el("div", { class: "form-grid" }, [
-            checkField(
-              "banked_resets.when_usage_exhausted",
-              "Spend when usage is exhausted (100%)",
-              banked.when_usage_exhausted,
-              "banked-when-exhausted",
-            ),
-            field(
-              "Spend on exhaustion only when reset is farther than",
+            setting(
+              "Only if the reset is farther than",
+              "Otherwise proxi waits for the normal reset. For example 24h or 1d.",
               input(
                 "banked_resets.redeem_if_reset_farther_than",
                 banked.redeem_if_reset_farther_than,
                 "text",
-                { placeholder: "e.g. 24h" },
+                { placeholder: "24h" },
               ),
             ),
-            checkField(
-              "banked_resets.when_reset_expiring",
-              "Spend before banked reset expires",
-              banked.when_reset_expiring,
-              "banked-when-expiring",
+            setting(
+              "Spend before it expires",
+              "In the last minutes before a banked reset would be lost.",
+              toggle(
+                "banked_resets.when_reset_expiring",
+                banked.when_reset_expiring,
+                "banked-when-expiring",
+              ),
             ),
-            field(
-              "Minimum usage before expiry (%)",
+            setting(
+              "Only if usage is at least",
+              "0 spends it as soon as any quota has been used.",
               input(
                 "banked_resets.before_expiry_above",
                 percent(banked.before_expiry_above),
                 "number",
                 { min: "0", max: "100", step: "any", required: "" },
               ),
+              "%",
             ),
-          ]),
-          el("p", {
-            class: "warning",
-            text: "Spending a banked reset is irreversible. Enable automatic spending when quota reaches 100% and/or before a banked reset expires.",
-          }),
-        ),
+            text("p", "A banked reset cannot be taken back once it is spent.", {
+              class: "warning",
+            }),
+          ),
+          settings(
+            "Server",
+            setting(
+              "Listen address",
+              "Where clients connect. A change needs a restart.",
+              input("server.listen", server.listen),
+            ),
+            setting(
+              "Log level",
+              "How much the server log records.",
+              select(
+                "server.log",
+                server.log,
+                levels.map((level) => [level, level]),
+              ),
+            ),
+            setting(
+              "Trusted proxies",
+              "Reverse proxies allowed to report the client address, as IPs or CIDRs separated by commas.",
+              input(
+                "observability.trusted_proxies",
+                (obs.trusted_proxies || []).join(", "),
+                "text",
+                { placeholder: "None" },
+              ),
+            ),
+          ),
+          settings(
+            "Request history",
+            setting(
+              "Keep for",
+              "Older requests are deleted.",
+              input(
+                "observability.retention_days",
+                obs.retention_days,
+                "number",
+                { min: "1", step: "1", required: "" },
+              ),
+              "days",
+            ),
+            setting(
+              "Keep at most",
+              "The oldest go first when there are more.",
+              input("observability.max_requests", obs.max_requests, "number", {
+                min: "1",
+                step: "1",
+                required: "",
+              }),
+              "requests",
+            ),
+            setting(
+              "Capture content",
+              "Also store what each request sent and received.",
+              toggle(
+                "observability.capture_content",
+                obs.capture_content,
+                "capture-content",
+              ),
+            ),
+          ),
+          ...(accounts.length
+            ? [
+                settings(
+                  "Account priority",
+                  el("p", {
+                    class: "hint",
+                    text: "Weight is the relative plan size, such as 4 for Max 20x next to 1 for Max 5x. Order is the position when accounts are used one at a time.",
+                  }),
+                  ...accounts.map(accountRow),
+                ),
+              ]
+            : []),
+          settings(
+            "Client keys",
+            el("p", {
+              class: "hint",
+              text: "What clients use to sign in to proxi. Saved keys stay hidden, and typing a new value replaces one.",
+            }),
+            keys,
+            addKey,
+          ),
+        ]),
       );
-      $("#quota-feedback").textContent = "";
-      $("#quota-feedback").className = "feedback";
-      quotaForm.dataset.dirty = "false";
-      renderTimeline(data);
+      $("#config-feedback").textContent = "";
+      $("#config-feedback").className = "feedback";
+      configForm.dataset.dirty = "false";
     }
-    quotaForm.addEventListener("input", () => {
-      quotaForm.dataset.dirty = "true";
+    function accountRow(account) {
+      const who = account.email || account.id;
+      const number = (key, label, attrs) =>
+        el("label", {}, [
+          text("span", label, { class: "muted" }),
+          input(`account.${account.id}.${key}`, account[key], "number", {
+            ...attrs,
+            "aria-label": `${label} for ${who}`,
+          }),
+        ]);
+      return el("div", { class: "setting" }, [
+        el("div", { class: "setting-text" }, [
+          text("p", who, { class: "setting-account" }),
+          text("p", providerName(account.provider), { class: "hint" }),
+        ]),
+        el("div", { class: "setting-control" }, [
+          number("weight", "Weight", { min: "0.1", step: "any", required: "" }),
+          number("order", "Order", { step: "1", placeholder: "Auto" }),
+        ]),
+      ]);
+    }
+    function keyRow(name, existing) {
+      const row = el("div", { class: "key-row" });
+      const nameField = input("client-key-name", name, "text", {
+        placeholder: "Key name",
+        autocomplete: "off",
+        "aria-label": "Key name",
+      });
+      const keyField = input("client-key-value", "", "password", {
+        placeholder: existing ? "••••••••••••••••" : "Key value",
+        autocomplete: "new-password",
+        "aria-label": existing ? `New value for ${name}` : "Key value",
+      });
+      const remove = el("button", {
+        type: "button",
+        class: "icon-button",
+        text: "×",
+        title: "Remove",
+        "aria-label": name ? `Remove key ${name}` : "Remove key row",
+      });
+      remove.addEventListener("click", () => {
+        row.remove();
+        configForm.dataset.dirty = "true";
+      });
+      row.append(nameField, keyField, remove);
+      return row;
+    }
+    configForm.addEventListener("input", () => {
+      configForm.dataset.dirty = "true";
+      setFeedback($("#config-feedback"), "");
     });
-    quotaForm.addEventListener("change", () => {
-      quotaForm.dataset.dirty = "true";
+    configForm.addEventListener("change", () => {
+      configForm.dataset.dirty = "true";
     });
-    let savingQuota = false;
-    quotaForm.addEventListener("submit", async (event) => {
+    let savingConfig = false;
+    configForm.addEventListener("submit", async (event) => {
       event.preventDefault();
-      if (savingQuota) return;
-      const f = new FormData(quotaForm);
-      const current = state.quota;
-      if (!current) return;
+      if (savingConfig || !state.config) return;
+      const f = new FormData(configForm);
+      const current = state.config;
       const enablingExhausted =
         f.has("banked_resets.when_usage_exhausted") &&
         !current.banked_resets?.when_usage_exhausted;
@@ -2792,179 +3233,6 @@
             ? null
             : Number(f.get(`account.${a.id}.order`)),
       }));
-      savingQuota = true;
-      const submit = $('button[type="submit"]', quotaForm);
-      if (submit) submit.disabled = true;
-      try {
-        state.quota = await api("/quota", {
-          method: "PUT",
-          body: {
-            revision: current.revision,
-            routing,
-            banked_resets,
-            accounts,
-          },
-        });
-        quotaForm.dataset.dirty = "false";
-        renderQuota(state.quota);
-        if (configForm.dataset.dirty !== "true") state.config = null;
-        setFeedback($("#quota-feedback"), "Quota settings saved.", "success");
-      } catch (e) {
-        if (e.status === 409)
-          setFeedback(
-            $("#quota-feedback"),
-            "Settings changed elsewhere. Reload this page to load the latest revision.",
-            "error",
-          );
-        else setFeedback($("#quota-feedback"), e.message, "error");
-      } finally {
-        savingQuota = false;
-        const btn = $('button[type="submit"]', quotaForm);
-        if (btn) btn.disabled = false;
-      }
-    });
-    const configForm = $("#config-form");
-    async function loadConfig() {
-      if (!$("#config-content").childElementCount)
-        $("#config-content").append(
-          text("p", "Loading configuration…", { class: "muted" }),
-        );
-      try {
-        state.config = await api("/config");
-        renderConfig(state.config);
-      } catch (e) {
-        showError(e);
-      }
-    }
-    function renderConfig(data) {
-      if (configForm.dataset.dirty === "true") return;
-      const root = $("#config-content");
-      const server = data.server || {};
-      const obs = data.observability || {};
-      const keys = el("div", { class: "config-key-list" }, [
-        el("div", { class: "key-head", "aria-hidden": "true" }, [
-          el("span", { text: "Key name" }),
-          el("span", { text: "Key value" }),
-        ]),
-      ]);
-      (data.keys || []).forEach((k) => keys.append(keyRow(k.name, true)));
-      keys.append(keyRow("", false));
-      const addKey = el("button", {
-        type: "button",
-        class: "button secondary small",
-        text: "Add client key",
-      });
-      addKey.addEventListener("click", () => {
-        keys.append(keyRow("", false));
-        configForm.dataset.dirty = "true";
-      });
-      root.replaceChildren(
-        settings(
-          "Server",
-          el("div", { class: "form-grid" }, [
-            field(
-              "Listen address",
-              input("server.listen", server.listen),
-              "Changes may require a restart.",
-            ),
-            field("Log level", input("server.log", server.log, "text")),
-          ]),
-        ),
-        settings(
-          "Client keys",
-          el("div", { class: "field-group" }, [
-            keys,
-            el("p", {
-              class: "hint",
-              text: "Saved values stay hidden. Leave a value blank to keep it. Remove a row to delete that key.",
-            }),
-            addKey,
-          ]),
-        ),
-        settings(
-          "Observability",
-          el("div", { class: "form-grid" }, [
-            field(
-              "Retention days",
-              input(
-                "observability.retention_days",
-                obs.retention_days,
-                "number",
-                {
-                  min: "1",
-                  step: "1",
-                  required: "",
-                },
-              ),
-            ),
-            field(
-              "Maximum requests",
-              input("observability.max_requests", obs.max_requests, "number", {
-                min: "1",
-                step: "1",
-                required: "",
-              }),
-            ),
-            field(
-              "Trusted proxies",
-              input(
-                "observability.trusted_proxies",
-                (obs.trusted_proxies || []).join(", "),
-                "text",
-                { placeholder: "Comma separated IPs or CIDRs" },
-              ),
-            ),
-            checkField(
-              "observability.capture_content",
-              "Capture request content in logs",
-              obs.capture_content,
-              "capture-content",
-            ),
-          ]),
-        ),
-      );
-      $("#config-feedback").textContent = "";
-      $("#config-feedback").className = "feedback";
-      configForm.dataset.dirty = "false";
-    }
-    function keyRow(name, existing) {
-      const row = el("div", { class: "key-row" });
-      const nameField = input("client-key-name", name, "text", {
-        placeholder: "Key name",
-        autocomplete: "off",
-        "aria-label": "Key name",
-      });
-      const keyField = input("client-key-value", "", "password", {
-        placeholder: existing
-          ? "Hidden · blank keeps the current key"
-          : "New key value",
-        autocomplete: "new-password",
-        "aria-label": existing ? `New value for ${name}` : "Key value",
-      });
-      const remove = el("button", {
-        type: "button",
-        class: "button danger secondary small",
-        text: "Remove",
-        "aria-label": name ? `Remove key ${name}` : "Remove key row",
-      });
-      remove.addEventListener("click", () => {
-        row.remove();
-        configForm.dataset.dirty = "true";
-      });
-      row.append(nameField, keyField, remove);
-      return row;
-    }
-    configForm.addEventListener("input", () => {
-      configForm.dataset.dirty = "true";
-    });
-    configForm.addEventListener("change", () => {
-      configForm.dataset.dirty = "true";
-    });
-    let savingConfig = false;
-    configForm.addEventListener("submit", async (event) => {
-      event.preventDefault();
-      if (savingConfig || !state.config) return;
-      const f = new FormData(configForm);
       const keyRows = $$(".key-row", configForm);
       const keys = [];
       for (const row of keyRows) {
@@ -2983,7 +3251,10 @@
           .filter(Boolean),
       };
       const body = {
-        revision: state.config.revision,
+        revision: current.revision,
+        routing,
+        banked_resets,
+        accounts,
         server: { listen: f.get("server.listen"), log: f.get("server.log") },
         keys,
         observability,
@@ -2995,13 +3266,12 @@
         state.config = await api("/config", { method: "PUT", body });
         configForm.dataset.dirty = "false";
         renderConfig(state.config);
-        if (quotaForm.dataset.dirty !== "true") state.quota = null;
         const restart = state.config.restart_required || [];
         setFeedback(
           $("#config-feedback"),
           restart.length
-            ? `Configuration saved. Restart required: ${restart.join(", ")}.`
-            : "Configuration saved.",
+            ? `Settings saved. Restart required: ${restart.join(", ")}.`
+            : "Settings saved.",
           "success",
         );
       } catch (e) {
@@ -3030,6 +3300,7 @@
       older: false,
       head: true,
       search: "",
+      failed: false,
       burst: 0,
       timer: 0,
       detailTimer: 0,
@@ -3108,7 +3379,7 @@
         plain(fmtMs(data.duration_ms), { class: "num" }),
         plain(fmtMs(data.first_output_ms), { class: "num" }),
         plain(tokens, { class: "num" }),
-        plain(fmtMoney(data.estimated_usd), { class: "num" }),
+        plain(fmtRequestCost(data.estimated_usd), { class: "num" }),
         id,
       ];
     }
@@ -3221,7 +3492,7 @@
         ["Output tokens", fmtCount(data.output_tokens)],
         ["Cache read tokens", fmtCount(data.cache_read_tokens)],
         ["Cache write tokens", fmtCount(data.cache_write_tokens)],
-        ["Estimated cost", fmtMoney(data.estimated_usd)],
+        ["Estimated cost", fmtRequestCost(data.estimated_usd)],
       ];
       const list = el("dl", { class: "detail-list" });
       for (const [label, value, kind] of fields)
@@ -3553,7 +3824,8 @@
         requests.head &&
         (top || requests.rows.length + REQUEST_PAGE <= REQUEST_MAX)
       )
-        return "after";
+        // A request fails after it starts, so a new failure can belong below the newest row.
+        return requests.failed ? "refresh" : "after";
       return null;
     }
     function pumpRequests(live) {
@@ -3576,6 +3848,7 @@
       if (!rows.length) kind = "initial";
       const params = new URLSearchParams({ limit: String(REQUEST_PAGE) });
       if (requests.search) params.set("search", requests.search);
+      if (requests.failed) params.set("status", "failed");
       if (kind === "before") params.set("before", rows[rows.length - 1].cursor);
       if (kind === "after") params.set("after", rows[0].cursor);
       requests.busy = true;
@@ -3621,8 +3894,23 @@
           requests.head = false;
         }
       } else {
-        requestBody.prepend(fragment);
-        rows.unshift(...fresh);
+        if (kind === "refresh") {
+          // A full page of new rows does not reach the loaded ones, so they would leave a gap.
+          if (page.has_older && fresh.length === page.requests.length) {
+            for (const row of rows.splice(0)) row.node.remove();
+            requests.older = true;
+          }
+          rows.push(...fresh);
+          rows.sort(
+            (a, b) =>
+              toMs(b.data.started_at) - toMs(a.data.started_at) ||
+              (a.id < b.id ? 1 : -1),
+          );
+          if (fresh.length) requestBody.append(...rows.map((row) => row.node));
+        } else {
+          requestBody.prepend(fragment);
+          rows.unshift(...fresh);
+        }
         requests.head = !page.has_more;
         if (kind === "initial") requests.older = !!page.has_older;
         if (rows.length > REQUEST_MAX) {
@@ -3696,6 +3984,7 @@
       requests.error = "";
       requests.burst = 0;
       requests.search = $("#requests-search").value.trim();
+      requests.failed = $("#requests-status").value === "failed";
       requestBody.replaceChildren();
       requestOutput.scrollTop = 0;
       requestState();
@@ -3747,6 +4036,10 @@
         resetRequests();
         pumpRequests(true);
       }, 300);
+    });
+    $("#requests-status").addEventListener("change", () => {
+      resetRequests();
+      pumpRequests(true);
     });
     // Log viewer. `rows` is a window of at most LOG_MAX consecutive log lines.
     // Scrolling near the top loads older pages and near the bottom loads newer
@@ -4061,6 +4354,7 @@
       state.quotaHistoryCtrl = null;
       state.quotaHistory = null;
       state.checks = null;
+      state.checksAt = null;
       state.checksLoading = false;
       state.server = null;
       state.doctorRunning = false;
@@ -4079,13 +4373,13 @@
       for (const id of [
         "overview-content",
         "providers-content",
-        "quota-content",
+        "accounts-meta",
+        "quota-table",
         "quota-timeline-output",
         "config-checks",
         "config-content",
       ])
         document.getElementById(id).replaceChildren();
-      quotaForm.dataset.dirty = "false";
       configForm.dataset.dirty = "false";
       clearError();
       timelineState.historyCtrl?.abort();
@@ -4140,6 +4434,7 @@
           throw new Error(await errorText(response));
         }
         enterDashboard(await response.json());
+        runChecks();
       } catch (error) {
         setFeedback($("#signin-feedback"), error.message, "error");
       } finally {
