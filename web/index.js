@@ -397,20 +397,35 @@
         });
       return providerLoad;
     }
-    $(".masthead .brand").addEventListener("click", (event) => {
-      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)
+    // The dashboard is at the root and every other tab at its own name. The server answers each with this page.
+    const tabPath = (tab) => (tab === "dashboard" ? "/" : `/${tab}`);
+    function openTab(tab) {
+      if (state.tab === tab) return window.scrollTo(0, 0);
+      history.pushState(null, "", tabPath(tab));
+      navigate();
+    }
+    // Links between tabs switch in place. Opening one in a new tab or window stays with the browser.
+    document.addEventListener("click", (event) => {
+      if (
+        event.defaultPrevented ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.shiftKey ||
+        event.altKey
+      )
         return;
+      const href = event.target.closest("a")?.getAttribute("href");
+      const tab = tabs.find((name) => tabPath(name) === href);
+      if (!tab) return;
       event.preventDefault();
-      if (state.tab === "dashboard") window.scrollTo(0, 0);
-      else location.hash = "#dashboard";
+      openTab(tab);
     });
     function navigate() {
       if (!state.booted) return;
-      let tab = location.hash.slice(1);
-      if (!tabs.includes(tab)) tab = "dashboard";
+      const tab =
+        tabs.find((name) => tabPath(name) === location.pathname) || "dashboard";
       if (state.tab === tab) return;
       state.tab = tab;
-      // The hash names a section, so the browser jumps to it. Keep the shell in view.
       window.scrollTo(0, 0);
       clearError();
       for (const name of tabs) {
@@ -1327,7 +1342,7 @@
       const alerts = (state.overview?.signed_out || []).map((name) =>
         el("p", { class: "warning" }, [
           `${name} is signed out and serves no requests. `,
-          el("a", { href: "#providers", text: "Sign in again" }),
+          el("a", { href: "/providers", text: "Sign in again" }),
         ]),
       );
       root.replaceChildren(...alerts);
@@ -1336,7 +1351,7 @@
       $("#requests-status").value = "failed";
       $("#requests-search").value = "";
       state.logView = "requests";
-      location.hash = "#logs";
+      openTab("logs");
     }
     // Where the money went: the models that cost the most, as bars against the first.
     function spendByModel(groups) {
@@ -1381,7 +1396,7 @@
       const input = total(groups, "input_tokens");
       const output = total(groups, "output_tokens");
       const failedLink = el("a", {
-        href: "#logs",
+        href: "/logs",
         "aria-label": `${fmtCount(failed)} failed, show them in Logs`,
         text: fmtCount(failed),
       });
@@ -4483,7 +4498,7 @@
         );
       }
     }
-    window.addEventListener("hashchange", navigate);
+    window.addEventListener("popstate", navigate);
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden && state.booted && state.tab === "dashboard")
         loadOverview(true);

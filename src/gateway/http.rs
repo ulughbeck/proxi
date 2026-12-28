@@ -51,6 +51,10 @@ impl Gateway {
             .merge(crate::management::hub::router(self))
             .route("/", get(index))
             .route("/index.html", get(index))
+            // The dashboard's tabs, which `web/index.js` tells apart by path.
+            .route("/providers", get(index))
+            .route("/logs", get(index))
+            .route("/settings", get(index))
             .route("/style.css", get(style))
             .route("/index.js", get(script))
             .route("/healthz", get(|| async { Json(json!({"status":"ok"})) }))

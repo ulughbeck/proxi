@@ -27,7 +27,7 @@ async fn the_page_and_proxy_share_a_port_without_changing_api_authentication() {
     let dir = tempfile::tempdir().unwrap();
     let (address, stop, task) = server(dir.path(), Settings::default()).await;
     let client = proxi::gateway::http_client().unwrap();
-    for path in ["/", "/index.html"] {
+    for path in ["/", "/index.html", "/providers", "/logs", "/settings"] {
         let page =
             client.get(format!("http://{address}{path}")).header("sec-fetch-mode", "navigate").send().await.unwrap();
         assert_eq!(page.status(), 200);
