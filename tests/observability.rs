@@ -116,6 +116,7 @@ impl Fixture {
                         device_id: None,
                         client_id: None,
                         account_track: None,
+                        refreshed_at: None,
                         issued: None,
                     },
                     Some(&format!("account-{i}")),

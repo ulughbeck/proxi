@@ -2,6 +2,7 @@
 
 use crate::auth::{Account, Credentials};
 use crate::formats::End;
+use crate::formats::responses::{Sequence, private_event};
 use crate::gateway::routing::PoolState;
 use crate::gateway::stream::{BOOTSTRAP_BYTES, BOOTSTRAP_EVENTS, BOOTSTRAP_WAIT, Refusal, STALL_WAIT};
 use crate::gateway::{Attempt, Tries};
@@ -122,6 +123,7 @@ async fn serve(gateway: &Arc<Gateway>, headers: &HeaderMap, socket: &mut WebSock
                         gateway.pool_recovery(&routed, writer.as_deref(), Operation::WebSocket)
                 {
                     crate::gateway::stream::fit_waits(&mut value, Some(wait));
+                    crate::gateway::stream::fit_resets(&mut value, wait);
                     if !value["headers"].is_object() {
                         value["headers"] = json!({});
                     }
@@ -140,7 +142,17 @@ async fn serve(gateway: &Arc<Gateway>, headers: &HeaderMap, socket: &mut WebSock
             }
             trace.edit(|record| record.status = Some(error.status()));
             trace.finish(Outcome::Error);
-            for frame in frames {
+            let codex_client = crate::gateway::codex_client(headers);
+            let mut sequence = Sequence::default();
+            for mut frame in frames {
+                let mut value: Value = serde_json::from_str(&frame).unwrap_or_default();
+                if value["type"].as_str().is_some_and(|kind| private_event(kind, codex_client)) {
+                    sequence.withhold(&value);
+                    continue;
+                }
+                if sequence.renumber(&mut value) {
+                    frame = value.to_string();
+                }
                 if socket.send(Message::Text(frame.into())).await.is_err() {
                     return Ok(());
                 }
@@ -436,6 +448,7 @@ impl<'a> Relay<'a> {
         let mut model = model.to_string();
         let mut active = true;
         let mut parser = crate::formats::parser(Upstream::Responses);
+        let mut sequence = Sequence::default();
         // The running turn's request, while a new connection could still take it. The first turn never needs one.
         let mut resend: Option<Value> = None;
         // The running turn's request, and whether it continues an earlier response on this connection.
@@ -592,8 +605,12 @@ impl<'a> Relay<'a> {
                         let kind = value["type"].as_str().map(String::from);
                         self.gateway.observe(&self.account, self.account.provider.usage_from_event(&value));
                         // Private Codex events were read for usage above. Only a client that uses them gets them.
-                        if kind.as_deref().is_some_and(|kind| crate::formats::responses::private_event(kind, codex_client)) {
+                        if kind.as_deref().is_some_and(|kind| private_event(kind, codex_client)) {
+                            sequence.withhold(&value);
                             continue;
+                        }
+                        if sequence.renumber(&mut value) {
+                            event.data = value.to_string();
                         }
                         let end = parser.end_value(None, &value);
                         let failed = end == Some(End::Failed) || parser.failed_value(None, &value);
@@ -607,6 +624,7 @@ impl<'a> Relay<'a> {
                         let mut failure = failed.then(|| self.failure(&value)).flatten();
                         let overload = failure.as_ref().is_some_and(|(_, refused, _)| matches!(refused.status, 502 | 503))
                             && overloaded(&value);
+                        let limited = failure.as_ref().is_some_and(|(_, refused, _)| refused.status == 429);
                         let mut already_handled = None;
                         if failed
                             && let Some(request) = &resend
@@ -687,17 +705,24 @@ impl<'a> Relay<'a> {
                             crate::gateway::upstream_message(&crate::gateway::stream::event_error_value(&value))
                                 .unwrap_or_else(|| "turn failed".into())
                         });
-                        if overload {
+                        if overload || limited {
                             // The wait the frame names is this account's. The pool's speaks for the client.
                             let writer = match &request {
                                 Some(request) => self.gateway.compacted_on(self.binding.as_deref(), request).await,
                                 None => None,
                             };
-                            let mut tried = refused.clone();
-                            tried.push(self.account.id.clone());
                             let mut value = value.clone();
-                            fit_pool_wait(self.gateway.pool_state(&route, writer.as_deref(), Operation::WebSocket, &tried), &mut value);
-                            event.data = value.to_string();
+                            if overload {
+                                let mut tried = refused.clone();
+                                tried.push(self.account.id.clone());
+                                fit_pool_wait(self.gateway.pool_state(&route, writer.as_deref(), Operation::WebSocket, &tried), &mut value);
+                                event.data = value.to_string();
+                            } else if let Some((wait, _)) = self.gateway.pool_recovery(&route, writer.as_deref(), Operation::WebSocket)
+                                && (crate::gateway::stream::fit_waits(&mut value, Some(wait))
+                                    | crate::gateway::stream::fit_resets(&mut value, wait))
+                            {
+                                event.data = value.to_string();
+                            }
                         }
                         // The client gets this turn's first frames now, so no other account takes the turn.
                         resend = None;

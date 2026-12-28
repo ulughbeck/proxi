@@ -332,3 +332,28 @@ async fn an_expired_token_with_a_dead_refresh_token_returns_401_not_a_429_cooldo
     assert_eq!(status, StatusCode::OK, "{text}");
     assert_eq!(upstream.calls(), ["new"]);
 }
+
+#[tokio::test]
+async fn a_token_whose_capped_life_starts_inside_the_lead_is_not_renewed_again_at_once() {
+    let refreshes = Arc::new(AtomicUsize::new(0));
+    let upstream = start_with(vec![], token_endpoint(&refreshes, Duration::ZERO)).await;
+    let (gateway, dir) = gateway(&upstream, &[("openai-oauth", "ready")], "");
+    // Each new token lasts an hour, well inside ChatGPT's lead of four days.
+    for _ in 0..3 {
+        gateway.renew_tokens().await;
+    }
+    assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+    // The wait survives a restart.
+    let reload = || Gateway::load(registry(&upstream.url), store(&dir), Settings::default()).unwrap();
+    reload().renew_tokens().await;
+    assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+    // Half of the hour later, the token is due again.
+    let file = dir.path().join("auth/ready.json");
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    for (field, minutes) in [("refreshed_at", -31), ("expires_at", 29)] {
+        saved["credentials"][field] = json!(Utc::now() + chrono::Duration::minutes(minutes));
+    }
+    std::fs::write(&file, saved.to_string()).unwrap();
+    reload().renew_tokens().await;
+    assert_eq!(refreshes.load(Ordering::SeqCst), 2);
+}

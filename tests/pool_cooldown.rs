@@ -217,3 +217,38 @@ async fn a_late_limit_cannot_put_a_recovered_model_back_on_cooldown() {
     assert_eq!(ask().await.0, StatusCode::OK);
     assert_eq!(upstream.calls().len(), 4);
 }
+
+#[tokio::test]
+async fn a_relayed_limit_names_the_pools_soonest_reset() {
+    let limit = |seconds: i64| {
+        let at = chrono::Utc::now().timestamp() + seconds;
+        json!({"type":"usage_limit_reached","message":"limit","resets_at":at,"resets_in_seconds":seconds})
+    };
+    let http = move |seconds| reply(move |_, _| status(429, json!({"error":limit(seconds)})));
+    let late = reply(move |_, _| {
+        sse(&[
+            json!({"type":"response.created","response":{"id":"resp-0"}}),
+            json!({"type":"response.output_text.delta","output_index":0,"delta":"partial"}),
+            json!({"type":"response.failed","response":{"id":"resp-0","status":"failed","error":limit(7200)}}),
+        ])
+    });
+    // The last account refuses with an HTTP error, or in a stream that has begun.
+    for (last, stream) in [(http(7200), false), (late, true)] {
+        let upstream = start(vec![("a-soon", http(600)), ("b-later", last)]).await;
+        let accounts = [("openai-oauth", "a-soon"), ("openai-oauth", "b-later")];
+        let (gateway, _dir) = gateway(&upstream, &accounts, "[routing]\nstrategy = \"fill-first\"\n");
+        let body = json!({"model":"gpt-5.4","input":"question","stream":stream});
+        let (_, _, text) = call(&gateway, "/v1/responses", body).await;
+        assert_eq!(upstream.calls(), ["a-soon", "b-later"]);
+        let error = if stream {
+            let mut events = text.lines().filter_map(|line| line.strip_prefix("data: "));
+            let last: serde_json::Value = serde_json::from_str(events.next_back().unwrap()).unwrap();
+            last["response"]["error"].clone()
+        } else {
+            serde_json::from_str::<serde_json::Value>(&text).unwrap()["error"].clone()
+        };
+        assert!((590..=601).contains(&error["resets_in_seconds"].as_i64().unwrap()), "{text}");
+        let wait = error["resets_at"].as_i64().unwrap() - chrono::Utc::now().timestamp();
+        assert!((585..=601).contains(&wait), "{text}");
+    }
+}

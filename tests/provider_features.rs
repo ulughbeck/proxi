@@ -1131,3 +1131,34 @@ fn a_prompt_id_covers_one_prompt_of_one_session_on_one_account() {
     native.insert("x-claude-code-prompt-id", "the-clients-own".parse().unwrap());
     assert_eq!(send(first, "session", "a", &native).as_deref(), Some("the-clients-own"));
 }
+
+#[test]
+fn cloaked_claude_requests_write_their_keys_in_claude_codes_order() {
+    let body = json!({"stream":true,"max_tokens":1024,"diagnostics":{},"thinking":{"type":"adaptive"},
+        "stop_sequences":["END"],"output_config":{"effort":"high"},"system":"Rules",
+        "tools":[{"name":"one","input_schema":{"type":"object"}}],
+        "messages":[{"role":"user","content":"Question"}],"model":"claude-opus-5-5"});
+    let keys = |body: &Value| body.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    let prepared = prepare(&AnthropicOAuth::default(), body.clone(), Operation::Generate, &HeaderMap::new()).unwrap();
+    let sent = keys(&prepared.body);
+    let expected = [
+        "model",
+        "messages",
+        "system",
+        "tools",
+        "metadata",
+        "max_tokens",
+        "thinking",
+        "context_management",
+        "output_config",
+        "stop_sequences",
+        "diagnostics",
+        "stream",
+    ];
+    assert_eq!(sent, expected);
+    // Claude Code's own request keeps the order it came in.
+    let mut headers = HeaderMap::new();
+    headers.insert("user-agent", "claude-cli/2.1.280 (external, cli)".parse().unwrap());
+    let prepared = prepare(&AnthropicOAuth::default(), body, Operation::Generate, &headers).unwrap();
+    assert_eq!(keys(&prepared.body)[0], "stream");
+}

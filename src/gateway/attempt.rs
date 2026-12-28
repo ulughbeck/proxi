@@ -143,6 +143,46 @@ fn metadata_session(body: &Value) -> Option<String> {
         .then(|| session.to_string())
 }
 
+/// The conversation Antigravity's CLI names in its system prompt. Pointed straight at the Gemini API, it sends no
+/// session field or header. The ID counts only beside the app data directory, and with an artifact directory that ends
+/// in `brain/<the same ID>`, all within 20 lines. The last such group wins, since a prompt can quote an earlier one.
+/// A session the body names itself comes first. Reference: CLIProxyAPI a78e23ba,
+/// AntigravitySystemInstructionSessionID.
+fn antigravity_conversation(body: &Value) -> Option<String> {
+    let named = |field: &&str| body[*field].as_str().is_some_and(|id| !id.trim().is_empty());
+    if ["session_id", "sessionId"].iter().any(named) {
+        return None;
+    }
+    let system = ["systemInstruction", "system_instruction"].into_iter().find_map(|field| body.get(field))?;
+    let texts: Vec<&str> = match (system.as_str(), system["parts"].as_array()) {
+        (Some(text), _) => vec![text],
+        (_, Some(parts)) => parts.iter().filter_map(|part| part["text"].as_str()).collect(),
+        _ => system["text"].as_str().into_iter().collect(),
+    };
+    let mut conversation = None;
+    // The latest value of each line, with the line it was on.
+    let mut group = [None::<(usize, &str)>; 3];
+    for (line, text) in texts.into_iter().flat_map(str::lines).enumerate() {
+        let prefixes = ["App Data Directory:", "Conversation ID:", "Artifact Directory Path:"];
+        let found = prefixes.iter().enumerate().find_map(|(at, prefix)| Some((at, text.trim().strip_prefix(prefix)?)));
+        let Some((at, value)) = found else { continue };
+        group[at] = Some((line, value.trim())).filter(|(_, value)| !value.is_empty());
+        let [Some((first, _)), Some((second, id)), Some((third, artifacts))] = group else { continue };
+        let near = first.max(second).max(third) - first.min(second).min(third) <= 20;
+        let mut path = artifacts.trim_end_matches(['/', '\\']).rsplit(['/', '\\']);
+        if near
+            && id.len() == 36
+            && uuid::Uuid::try_parse(id).is_ok()
+            && path.next().is_some_and(|last| last.eq_ignore_ascii_case(id))
+            && path.next().is_some_and(|parent| parent.eq_ignore_ascii_case("brain"))
+            && path.next().is_some()
+        {
+            conversation = Some(id.to_ascii_lowercase());
+        }
+    }
+    conversation
+}
+
 pub(crate) fn session_identity(headers: &HeaderMap, body: &Value) -> Option<String> {
     fn valid(id: &str) -> Option<&str> {
         let id = id.trim();
@@ -150,31 +190,25 @@ pub(crate) fn session_identity(headers: &HeaderMap, body: &Value) -> Option<Stri
     }
     let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok()).and_then(valid);
     let metadata = metadata_session(body);
+    let antigravity = antigravity_conversation(body);
     // Reference: CLIProxyAPI ExtractSessionInfo at 9717e325. Request IDs are deliberately excluded: clients
     // can change them on every turn, which would split a conversation's cache across accounts.
     let session = header("x-claude-code-session-id")
         .or_else(|| metadata.as_deref().and_then(valid))
+        .or_else(|| ["session_id", "session-id", "x-http-session-id"].into_iter().find_map(header))
+        .or(antigravity.as_deref())
         .or_else(|| {
-            [
-                "session_id",
-                "session-id",
-                "x-http-session-id",
-                "x-session-id",
-                "x-session-affinity",
-                "x-slot-session-id",
-                "x-conversation-id",
-                "x-thread-id",
-                "thread-id",
-            ]
-            .into_iter()
-            .find_map(header)
+            ["x-session-id", "x-session-affinity", "x-slot-session-id", "x-conversation-id", "x-thread-id", "thread-id"]
+                .into_iter()
+                .find_map(header)
         })
         .or_else(|| {
             ["thread_id", "session_id", "sessionId", "prompt_cache_key", "conversation", "conversation_id", "chat_id"]
                 .into_iter()
                 .find_map(|field| body[field].as_str().and_then(valid))
         })
-        .or_else(|| body["conversation"]["id"].as_str().and_then(valid))?;
+        .or_else(|| body["conversation"]["id"].as_str().and_then(valid))
+        .or_else(|| body["labels"]["conversation_id"].as_str().and_then(valid))?;
     Some(format!("{:x}", Sha256::digest(session.as_bytes())))
 }
 
@@ -222,6 +256,9 @@ struct Call<'a> {
     body: &'a Arc<Value>,
     /// The model without its provider prefix.
     model: &'a str,
+    /// The model with it, and the one account that can read the conversation, if it was compacted on one.
+    route: &'a str,
+    writer: Option<&'a str>,
     stream: bool,
     /// A Responses request whose input asks for the conversation to be compacted.
     compaction_trigger: bool,
@@ -497,6 +534,8 @@ impl Gateway {
             headers: &headers,
             body: &body,
             model: &model,
+            route: &routed_model,
+            writer: writer.as_deref(),
             stream,
             compaction_trigger,
             session: &session,
@@ -587,6 +626,8 @@ impl Gateway {
                 if let Some(text) = body["error"]["message"].as_str() {
                     body["error"]["message"] = format!("{text}{reset}").into();
                 }
+                super::stream::fit_waits(&mut body, Some(wait));
+                super::stream::fit_resets(&mut body, wait);
                 Error::Relayed {
                     status,
                     message: format!("{message}{reset}"),
@@ -742,6 +783,8 @@ impl Gateway {
                 gateway: self.clone(),
                 account: account.clone(),
                 model: call.model.into(),
+                route: call.route.into(),
+                writer: call.writer.map(String::from),
                 alone: call.alone,
                 dispatch,
             };
@@ -928,6 +971,43 @@ fn is_output(event: &Event) -> bool {
 }
 
 #[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    #[test]
+    fn antigravitys_cli_names_its_conversation_in_the_system_prompt() {
+        const ID: &str = "3f2b8c1e-9a4d-4e6f-8b7a-1c2d3e4f5a6b";
+        const OTHER: &str = "00000000-9a4d-4e6f-8b7a-1c2d3e4f5a6b";
+        let prompt = |id: &str, artifacts: &str| {
+            format!("App Data Directory: /home/me/.agy\nConversation ID: {id}\nArtifact Directory Path: {artifacts}\n")
+        };
+        let own = prompt(ID, &format!("/home/me/.agy/brain/{ID}"));
+        let ask = |text: &str| json!({"systemInstruction":{"parts":[{"text":"Rules"},{"text":text}]}});
+        let found = |text: &str| antigravity_conversation(&ask(text));
+        assert_eq!(found(&own).as_deref(), Some(ID));
+        assert_eq!(found(&prompt(&ID.to_uppercase(), &format!("C:\\agy\\brain\\{ID}\\"))).as_deref(), Some(ID));
+        // An earlier group is a quote.
+        let quoted = prompt(OTHER, &format!("/tmp/brain/{OTHER}"));
+        assert_eq!(found(&format!("{quoted}{own}")).as_deref(), Some(ID));
+        // Anything that does not agree with itself is ordinary text.
+        assert_eq!(found(&prompt(ID, &format!("/home/me/.agy/brain/{OTHER}"))), None);
+        assert_eq!(found(&prompt(ID, &format!("/home/me/.agy/notbrain/{ID}"))), None);
+        assert_eq!(found(&prompt("one", "/home/me/.agy/brain/one")), None);
+        assert_eq!(found(&own.replace("Conversation", &format!("{}Conversation", "\n".repeat(21)))), None);
+
+        // It outranks a generic session header, but not a session the body names.
+        let mut headers = HeaderMap::new();
+        let unnamed = session_identity(&headers, &ask(&own));
+        assert!(unnamed.is_some());
+        headers.insert("x-session-id", "generic".parse().unwrap());
+        assert_eq!(session_identity(&headers, &ask(&own)), unnamed);
+        let mut body = ask(&own);
+        body["sessionId"] = "named".into();
+        assert_eq!(session_identity(&headers, &body), session_identity(&headers, &json!({})));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::Settings;
@@ -957,6 +1037,8 @@ mod tests {
             headers: &headers,
             body: &body,
             model: "gpt-5.4",
+            route: "gpt-5.4",
+            writer: None,
             stream: true,
             compaction_trigger: false,
             session: "test",
@@ -1003,7 +1085,8 @@ mod tests {
         let attempt = trace.attempt(&account, &plan.model, &plan.body);
         let busy = gateway.busy(&account);
         let dispatch = gateway.dispatch(account.login());
-        let health = Health { gateway, account, model: plan.model.clone(), alone: true, dispatch };
+        let (model, route) = (plan.model.clone(), plan.model.clone());
+        let health = Health { gateway, account, model, route, writer: None, alone: true, dispatch };
         let mut state = StreamState::new(silent(), &plan, Format::Responses, None, Some(attempt), health, busy);
         let start = tokio::time::Instant::now();
         let refusal = tokio::time::timeout(Duration::from_secs(121), state.bootstrap()).await.unwrap().unwrap();

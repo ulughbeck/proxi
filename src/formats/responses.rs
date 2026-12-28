@@ -968,6 +968,36 @@ pub fn private_event(kind: &str, codex_client: bool) -> bool {
     }
 }
 
+/// Closes the gaps that withheld private events leave in a response's `sequence_number`s. Reference: CLIProxyAPI
+/// edad474f, shiftResponsesPayloadSequenceNumberBytes.
+#[derive(Default)]
+pub struct Sequence {
+    withheld: u64,
+}
+
+impl Sequence {
+    /// Counts an event the client does not get.
+    pub fn withhold(&mut self, event: &Value) {
+        self.withheld += u64::from(event["sequence_number"].is_u64());
+    }
+
+    /// Whether [`Self::renumber`] has anything to do, so that a stream with no gap is not parsed for it.
+    pub fn has_gap(&self) -> bool {
+        self.withheld > 0
+    }
+
+    /// Numbers an event the client gets as if the withheld ones had never been sent. Each response counts from its
+    /// own `response.created`. Returns whether the event changed.
+    pub fn renumber(&mut self, event: &mut Value) -> bool {
+        if event["type"] == "response.created" {
+            self.withheld = 0;
+        }
+        let Some(number) = event["sequence_number"].as_u64().filter(|_| self.has_gap()) else { return false };
+        event["sequence_number"] = number.saturating_sub(self.withheld).into();
+        true
+    }
+}
+
 fn status_of_code(code: &str) -> u16 {
     match code {
         "rate_limit_exceeded"

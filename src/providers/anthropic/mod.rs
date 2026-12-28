@@ -294,6 +294,9 @@ impl Provider for AnthropicOAuth {
         }
         let betas = betas::betas(&mut body, request.headers, native, count_tokens);
         insert(&mut headers, "anthropic-beta", &betas)?;
+        if !native && !count_tokens {
+            cloak::order_keys(&mut body);
+        }
         Ok(PreparedRequest { url: format!("{}{path}?beta=true", self.base_url), headers, body, restore })
     }
 

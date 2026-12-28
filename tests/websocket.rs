@@ -499,3 +499,53 @@ async fn a_websocket_closed_before_output_fails_over_to_another_account() {
     assert_eq!(completed["type"], "response.completed", "{events:?}");
     assert_eq!(sockets.tokens(), ["Bearer dropped", "Bearer ready"]);
 }
+
+#[tokio::test]
+async fn withheld_private_events_leave_no_gap_in_a_websocket_turns_sequence_numbers() {
+    let sockets = Sockets::default();
+    let mut events = hello("Bearer ready");
+    events.insert(1, json!({"type":"codex.rate_limits"}));
+    for (number, event) in events.iter_mut().enumerate() {
+        event["sequence_number"] = number.into();
+    }
+    sockets.script("ready", events);
+    let (_upstream, proxy, _dir) = proxy(&sockets, scripted, &["ready"], "").await;
+    let mut ws = connect(&proxy).await;
+    for _ in 0..2 {
+        let numbers = turn(&mut ws, "question")
+            .await
+            .iter()
+            .map(|event| event["sequence_number"].as_u64().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(numbers, [0, 1, 2]);
+    }
+}
+
+#[tokio::test]
+async fn a_refused_websocket_turn_names_the_pools_soonest_reset() {
+    let limit = |seconds: u64, late: bool| {
+        let error = json!({"type":"usage_limit_reached","message":"limit","resets_in_seconds":seconds,"resets_at":1});
+        let mut events =
+            vec![json!({"type":"response.created","response":{"id":"resp_ws"}}), json!({"type":"codex.rate_limits"})];
+        if late {
+            events.push(json!({"type":"response.output_text.delta","output_index":0,"delta":"partial"}));
+        }
+        events.push(json!({"type":"error","status":429,"error":error}));
+        events
+    };
+    // The second account refuses before any output or after some. Either way the first is back sooner.
+    for late in [false, true] {
+        let sockets = Sockets::default();
+        sockets.script("a-soon", limit(600, false));
+        sockets.script("b-later", limit(7200, late));
+        let (_upstream, proxy, _dir) = proxy(&sockets, scripted, &["a-soon", "b-later"], FILL_FIRST).await;
+        let mut ws = connect(&proxy).await;
+        let events = turn(&mut ws, "question").await;
+        assert_eq!(sockets.tokens(), ["Bearer a-soon", "Bearer b-later"], "late {late}");
+        assert!(!events.iter().any(|event| event["type"] == "codex.rate_limits"), "late {late}: {events:?}");
+        let error = &events.last().unwrap()["error"];
+        assert!((590..=601).contains(&error["resets_in_seconds"].as_u64().unwrap()), "late {late}: {events:?}");
+        let wait = error["resets_at"].as_i64().unwrap() - chrono::Utc::now().timestamp();
+        assert!((585..=601).contains(&wait), "late {late}: {events:?}");
+    }
+}

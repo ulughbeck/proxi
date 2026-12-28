@@ -684,6 +684,7 @@ impl Provider for OpenAiOAuth {
             account_id: string(tokens, "account_id")
                 .or_else(|| string(&identity["https://api.openai.com/auth"], "chatgpt_account_id")),
             email: string(&value, "email").or_else(|| string(&identity, "email")),
+            refreshed_at: timestamp(&value["last_refresh"]),
             ..Credentials::default()
         };
         credentials.validate()?;
@@ -838,9 +839,10 @@ fn backend_compatible(body: &mut Value) {
     }
 }
 
-/// The ChatGPT backend reads inline audio only as a data URL beside the part's type, not the public API's nested
-/// `input_audio` object. The rewrite keeps the bytes and the order of the parts, and leaves a part that already has a
-/// URL or has no data. Reference: CLIProxyAPI 3401d71e, NormalizeCodexInputAudioDoc and codexInputAudioMIMEType.
+/// The ChatGPT backend and the public Responses API read inline audio only as a data URL beside the part's type, not
+/// Chat's nested `input_audio` object. The rewrite keeps the bytes and the order of the parts, and leaves a part that already has a
+/// URL or has no data. Reference: CLIProxyAPI 3401d71e and feeed5ea, NormalizeCodexInputAudioDoc and
+/// codexInputAudioMIMEType.
 fn inline_audio(body: &mut Value) {
     let items = body["input"].as_array_mut().into_iter().flatten();
     let parts = items.filter_map(|item| item.get_mut("content")?.as_array_mut()).flatten();
@@ -1129,6 +1131,7 @@ impl Provider for OpenAiApi {
             _ => return Err(Error::InvalidRequest("this operation is not supported with an OpenAI API key".into())),
         };
         crate::compaction::expand_own(&mut body)?;
+        inline_audio(&mut body);
         clamp_efforts(&mut body, request.model);
         let object = body.as_object_mut().expect("validated body");
         if request.operation == Operation::Compact {

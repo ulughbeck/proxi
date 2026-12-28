@@ -308,17 +308,6 @@ async fn compaction_sends_inline_audio_as_a_data_url() {
 }
 
 #[tokio::test]
-async fn an_api_key_keeps_the_public_audio_shape() {
-    let upstream = start(vec![("sk-key", chatgpt())]).await;
-    let (gateway, _dir) = gateway(&upstream, &[("openai-api", "sk-key")], "");
-    let audio = json!({"type":"input_audio","input_audio":{"data":"UklGRg==","format":"wav"}});
-    let (status, _, text) =
-        call(&gateway, "/v1/responses", json!({"model":"gpt-5.4","input":[{"role":"user","content":[audio]}]})).await;
-    assert_eq!(status, StatusCode::OK, "{text}");
-    assert_eq!(upstream.received()[0].body["input"][0]["content"][0], audio);
-}
-
-#[tokio::test]
 async fn incremental_collaboration_namespaces_are_renamed_and_restored_together() {
     let upstream = start(vec![("ready",reply(|_,_| {
         let item=json!({"type":"function_call","call_id":"call","name":"collaboration-optimize.send_message","arguments":"{}"});
@@ -402,4 +391,18 @@ async fn persistent_uses_the_models_template_and_keeps_the_sdk_deadline() {
         assert_eq!(call(&gateway, "/v1/responses", invalid).await.0, StatusCode::BAD_REQUEST);
     }
     assert_eq!(upstream.calls().len(), 2);
+}
+
+#[tokio::test]
+async fn an_openai_api_key_gets_inline_audio_as_a_data_url() {
+    let upstream = start(vec![("sk-key", chatgpt())]).await;
+    let (gateway, _dir) = gateway(&upstream, &[("openai-api", "sk-key")], "");
+    let audio = json!({"type":"input_audio","input_audio":{"data":"UklGRg==","format":"wav"}});
+    let body = json!({"model":"gpt-5.4","input":[{"role":"user","content":[audio]}]});
+    let (status, _, text) = call(&gateway, "/v1/responses", body).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(
+        upstream.received()[0].body["input"][0]["content"][0],
+        json!({"type":"input_audio","audio_url":"data:audio/wav;base64,UklGRg=="})
+    );
 }

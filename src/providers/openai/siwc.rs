@@ -180,6 +180,7 @@ impl Provider for OpenAiSiwc {
             object.remove("instructions");
         }
         super::input_items(&mut body);
+        super::inline_audio(&mut body);
         // Each effort is fitted to the model before the updates collapse into one.
         super::clamp_efforts(&mut body, request.model);
         // Plan usage rejects Codex's per-turn configuration_update items, so the last effort one sets becomes the

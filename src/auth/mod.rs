@@ -62,6 +62,9 @@ pub struct Credentials {
     /// Google's account track when it is not the consumer one. Only an imported credential file can name it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_track: Option<String>,
+    /// When the tokens were issued, if known. See [`Credentials::due`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refreshed_at: Option<DateTime<Utc>>,
     /// What the token endpoint said beyond the tokens, kept only in memory. A linked account writes it to its
     /// client's file.
     #[serde(default, skip_serializing_if = "Issued::is_unsaved")]
@@ -112,6 +115,22 @@ impl Credentials {
     /// Whether the access token can still be sent: present and not past its expiry.
     pub fn works(&self) -> bool {
         !self.access_token.expose().is_empty() && self.expires_at.is_none_or(|expiry| expiry > Utc::now())
+    }
+
+    /// Whether a background refresh that keeps `lead` ahead of expiry is due. A server can cap a new token's life, so
+    /// that a refresh leaves it inside the lead. Refreshing it again at once would only rotate the refresh token, so
+    /// the next refresh waits for half of the life it had left. Reference: CLIProxyAPI 91168178, expiryRefreshDue.
+    pub(crate) fn due(&self, lead: std::time::Duration) -> bool {
+        let Some(expiry) = self.expires_at.filter(|_| self.refresh_token.is_some()) else { return false };
+        let lead = Duration::from_std(lead).unwrap_or(Duration::days(365));
+        let due = match self.refreshed_at {
+            Some(last) if last < expiry && expiry - lead <= last => {
+                let left = expiry - last;
+                last + (left / 2).max(Duration::seconds(30)).min(left)
+            }
+            _ => expiry - lead,
+        };
+        due <= Utc::now()
     }
 
     pub fn needs_refresh(&self) -> bool {
@@ -537,30 +556,22 @@ impl Account {
 
     /// Whether the current token is due for proactive renewal and its refresh token is not latched as spent.
     pub(crate) fn needs_renewal(&self, lead: std::time::Duration) -> bool {
-        let lead = Duration::from_std(lead).unwrap_or(Duration::days(365));
         let current = self.current.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-        current.refresh_token.is_some()
-            && current.expires_at.is_some_and(|expiry| expiry <= Utc::now() + lead)
-            && self.spent(&current).is_none()
+        current.due(lead) && self.spent(&current).is_none()
     }
 
-    /// Refreshes a token that expires within `lead`, so requests rarely wait for a refresh. Returns whether it
-    /// refreshed.
+    /// Refreshes a token that is [due](Credentials::due) under `lead`, so requests rarely wait for a refresh. Returns
+    /// whether it refreshed.
     pub async fn renew(&self, client: &wreq::Client, lead: std::time::Duration) -> Result<bool> {
-        let lead = Duration::from_std(lead).unwrap_or(Duration::days(365));
-        let due = |record: &AccountRecord| {
-            record.credentials.refresh_token.is_some()
-                && record.credentials.expires_at.is_some_and(|expiry| expiry <= Utc::now() + lead)
-        };
         let mut record = self.record.lock().await;
-        if !due(&record) {
+        if !record.credentials.due(lead) {
             return Ok(false);
         }
         let file_lock = self.store.lock(&self.id).await?;
         *record = self.store.read_async(&self.id).await?;
         self.follow_link(&mut record, &file_lock).await;
         self.publish(&record.credentials, false);
-        if !due(&record) {
+        if !record.credentials.due(lead) {
             return Ok(false);
         }
         self.refresh(&mut record, &file_lock, client, true).await?;
@@ -733,6 +744,7 @@ fn same_persisted(a: &Credentials, b: &Credentials) -> bool {
         && a.email == b.email
         && a.device_id == b.device_id
         && a.client_id == b.client_id
+        && a.refreshed_at == b.refreshed_at
         && a.issued.as_ref().and_then(|issued| issued.earliest_refresh_at)
             == b.issued.as_ref().and_then(|issued| issued.earliest_refresh_at)
 }
@@ -892,6 +904,7 @@ pub(crate) fn parse_tokens(value: &Value, previous: Option<&Credentials>) -> Res
         device_id: previous.and_then(|credentials| credentials.device_id.clone()),
         client_id: previous.and_then(|credentials| credentials.client_id.clone()),
         account_track: previous.and_then(|credentials| credentials.account_track.clone()),
+        refreshed_at: Some(Utc::now()),
         issued: Some(Issued {
             id_token: string(value, "id_token").map(Secret::new),
             scopes: string(value, "scope").map(|scope| scope.split_whitespace().map(String::from).collect()),

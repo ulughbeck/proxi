@@ -19,6 +19,7 @@ use crate::auth::Account;
 use crate::formats::{self, End, StreamParser, StreamRenderer};
 use crate::ir::{Aggregate, Event, Format, Upstream};
 use crate::observability::{AttemptTrace, Outcome};
+use crate::providers::Operation;
 use crate::sse::{SseDecoder, SseEvent};
 use crate::{Error, Result};
 
@@ -119,6 +120,31 @@ pub(crate) fn event_headers(value: &Value) -> HeaderMap {
         }
     }
     headers
+}
+
+/// Moves the reset time a limit error states in its body to the pool's soonest recovery. Only numbers already there
+/// change. Returns whether any did. Reference: CLIProxyAPI a0d7e29d, ReconcilePoolCooldownResetDoc.
+pub(crate) fn fit_resets(value: &mut Value, wait: Duration) -> bool {
+    let limit = |field: &str| {
+        value[field].as_str().is_some_and(|code| {
+            let code = code.trim().to_ascii_lowercase();
+            matches!(code.as_str(), "usage_limit_reached" | "subscription_sharing_usage_limit_exceeded")
+        })
+    };
+    let root = ["type", "error_type", "code"].into_iter().any(limit).then_some("");
+    let seconds = wait.as_secs() + 1;
+    let at = chrono::Utc::now().timestamp() + seconds as i64;
+    let mut fitted = false;
+    for path in ["/error", "/body/error", "/response/error"].into_iter().chain(root) {
+        let Some(error) = value.pointer_mut(path) else { continue };
+        for (field, reset) in [("resets_at", Value::from(at)), ("resets_in_seconds", Value::from(seconds))] {
+            if let Some(stated) = error.get_mut(field).filter(|stated| stated.is_number()) {
+                *stated = reset;
+                fitted = true;
+            }
+        }
+    }
+    fitted
 }
 
 /// Replaces the waits an error event or body names, wherever [`event_headers`] would read them, with the pool's
@@ -463,6 +489,9 @@ pub(super) struct Health {
     pub(super) gateway: Arc<Gateway>,
     pub(super) account: Arc<Account>,
     pub(super) model: String,
+    /// The model as the client routed it, with its provider prefix, and the account the conversation is held to.
+    pub(super) route: String,
+    pub(super) writer: Option<String>,
     pub(super) alone: bool,
     pub(super) dispatch: super::routing::Dispatch,
 }
@@ -478,6 +507,7 @@ pub(super) struct StreamState {
     /// Set for a native Responses relay: whether the client is Codex, which decides what private Codex events it
     /// receives. See [`formats::responses::private_event`].
     codex_client: Option<bool>,
+    sequence: formats::responses::Sequence,
     /// Taken by the first error after the commit, so one stream cools its account down once.
     health: Option<Health>,
     /// Counts the stream on its account until the client has it all or goes away.
@@ -512,6 +542,7 @@ impl StreamState {
             refused: None,
             capture,
             codex_client: None,
+            sequence: Default::default(),
             health: Some(health),
             _busy: busy,
         }
@@ -556,12 +587,23 @@ impl StreamState {
         }
     }
 
-    fn relay(&mut self, raw: SseEvent, events: &[Event], end: bool, error: Option<Refusal>) {
+    fn relay(&mut self, mut raw: SseEvent, events: &[Event], end: bool, error: Option<Refusal>) {
         let failed = error.is_some();
         if let Some(refusal) = error
             && let Some(health) = self.health.take()
         {
-            health.gateway.failed_late(&health.account, health.dispatch, &health.model, refusal, health.alone);
+            let late =
+                health.gateway.failed_late(&health.account, health.dispatch, &health.model, refusal, health.alone);
+            // With every account cooling, the client waits for the pool's soonest recovery, not this account's.
+            if self.codex_client.is_some()
+                && late.status() == 429
+                && let Some((wait, _)) =
+                    health.gateway.pool_recovery(&health.route, health.writer.as_deref(), Operation::Generate)
+                && let Ok(mut value) = serde_json::from_str::<Value>(&raw.data)
+                && (fit_waits(&mut value, Some(wait)) | fit_resets(&mut value, wait))
+            {
+                raw.data = value.to_string();
+            }
         }
         if let Some(renderer) = &mut self.renderer {
             let mut frames = Vec::new();
@@ -579,7 +621,15 @@ impl StreamState {
                 }
                 self.pending.push_back(Bytes::from(frame.to_sse()));
             }
-        } else if !raw.data.is_empty() && !self.private(&raw) {
+        } else if self.private(&raw) {
+            self.sequence.withhold(&serde_json::from_str(&raw.data).unwrap_or_default());
+        } else if !raw.data.is_empty() {
+            if self.sequence.has_gap()
+                && let Ok(mut value) = serde_json::from_str::<Value>(&raw.data)
+                && self.sequence.renumber(&mut value)
+            {
+                raw.data = value.to_string();
+            }
             // An empty event marks a stream that ended at EOF, which has no final event of its own to relay.
             if end && let Some(capture) = &self.capture {
                 capture.event(&raw.data);
@@ -830,6 +880,7 @@ mod tests {
             refused: None,
             capture: None,
             codex_client: None,
+            sequence: Default::default(),
             health: None,
             _busy: super::super::Busy::inert(),
         };

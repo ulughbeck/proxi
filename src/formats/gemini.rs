@@ -375,6 +375,12 @@ pub struct Parser {
     shell: bool,
     /// A candidate finished with CONTINUATION, which Antigravity sends when the turn goes on in another request.
     continued: bool,
+    /// The signature of an empty text part, until the part after it shows whose it is.
+    carrier: Option<String>,
+    /// The last part was a tool call or result of Google's own, which proxi does not relay.
+    server_tool: bool,
+    /// The signatures those parts carried.
+    server_signatures: Vec<String>,
 }
 
 struct ActiveTool {
@@ -466,7 +472,19 @@ fn abnormal(candidate: &Value, reason: &str) -> String {
     }
 }
 
+/// Whether a part is a tool call Google runs itself, or its result.
+fn server_side_tool(part: &Value) -> bool {
+    ["toolCall", "tool_call", "toolResponse", "tool_response"].iter().any(|field| part[field].is_object())
+}
+
 impl Parser {
+    /// Sends a signature ahead of the part it belongs to, as a signature-only reasoning block.
+    fn carry(signature: String, out: &mut Vec<Event>) {
+        out.push(Event::ReasoningEnd);
+        out.push(Event::ReasoningSig(Sig::Gemini(signature)));
+        out.push(Event::ReasoningEnd);
+    }
+
     fn finish_tool(&mut self, out: &mut Vec<Event>) {
         if let Some(tool) = self.active_tool.take() {
             out.push(Event::ToolArgs { key: tool.key, delta: tool.args.to_string() });
@@ -707,14 +725,29 @@ impl StreamParser for Parser {
                 // reasoning block, which the request puts back on the part that follows it. Reference: CLIProxyAPI
                 // 9176cb22 and 4a9effcb.
                 let call = part.get("functionCall").or_else(|| part.get("function_call")).filter(|c| c.is_object());
+                // Google rejects a function call that comes back with the signature of its own tool's call, so a
+                // signature beside one of those parts goes nowhere. Reference: CLIProxyAPI 3fd0027d,
+                // ConvertGeminiResponseToOpenAIResponses.
+                if server_side_tool(part) {
+                    self.carrier = None;
+                    self.server_tool = true;
+                    self.server_signatures.extend(signature.map(String::from));
+                    continue;
+                }
+                if let Some(carrier) = self.carrier.take() {
+                    Self::carry(carrier, out);
+                }
+                self.server_tool &= part["text"] == "" && call.is_none();
                 if let Some(signature) = signature
                     && part["thought"] != true
                     && part["text"].is_string()
                     && call.is_none()
                 {
-                    out.push(Event::ReasoningEnd);
-                    out.push(Event::ReasoningSig(Sig::Gemini(signature.into())));
-                    out.push(Event::ReasoningEnd);
+                    if part["text"] != "" {
+                        Self::carry(signature.into(), out);
+                    } else if !self.server_tool && !self.server_signatures.iter().any(|seen| seen == signature) {
+                        self.carrier = Some(signature.into());
+                    }
                 }
                 if let Some(text) = part["text"].as_str().filter(|text| !text.is_empty()) {
                     if part["thought"] == true {
@@ -764,6 +797,12 @@ impl StreamParser for Parser {
                         results,
                     }));
                 }
+            }
+            // The turn is over, so nothing follows to say whose the signature is.
+            if (finish_reason(candidate).is_some() || self.pending_end.is_some())
+                && let Some(carrier) = self.carrier.take()
+            {
+                Self::carry(carrier, out);
             }
             if let Some(reason) = finish_reason(candidate) {
                 self.finish_tool(out);

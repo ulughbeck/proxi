@@ -176,6 +176,30 @@ pub fn cloak_body(body: &mut Value, session_id: &str, version: &str, dates: &Ses
     }
 }
 
+/// Puts the body's top-level keys in the order Claude Code writes them. Keys it does not send keep their order ahead
+/// of `diagnostics` and `stream`. Reference: CLIProxyAPI 18107b36, OrderClaudeTopLevelKeysBytes.
+pub fn order_keys(body: &mut Value) {
+    const FIRST: [&str; 9] = [
+        "model",
+        "messages",
+        "system",
+        "tools",
+        "metadata",
+        "max_tokens",
+        "thinking",
+        "context_management",
+        "output_config",
+    ];
+    let Some(object) = body.as_object_mut() else { return };
+    let mut members: Vec<_> = std::mem::take(object).into_iter().collect();
+    members.sort_by_key(|(key, _)| match key.as_str() {
+        "diagnostics" => FIRST.len() + 1,
+        "stream" => FIRST.len() + 2,
+        key => FIRST.iter().position(|first| *first == key).unwrap_or(FIRST.len()),
+    });
+    object.extend(members);
+}
+
 /// Names the account's own device and account in `metadata.user_id`, as its own Claude Code would. A caller's value,
 /// even Claude Code's own, names the caller's login, and sent to every account it would tie them all to one device.
 /// Only the native session survives. Reference: CLIProxyAPI 1fb379b7, rebuildClaudeMetadataUserID.

@@ -1348,7 +1348,11 @@ fn without_signatures(status: u16, error: &Value, body: &Value) -> Option<Value>
         return None;
     }
     let text = error.to_string().to_ascii_lowercase();
-    if !["thoughtsignature", "thought signature", "thought_signature"].iter().any(|s| text.contains(s)) {
+    // The last one is a function call that carries the signature of a tool call Google ran itself. Reference:
+    // CLIProxyAPI 3fd0027d, clearAntigravityReasoningReplayOnInvalidSignature.
+    let refusals =
+        ["thoughtsignature", "thought signature", "thought_signature", "does not match with tool call context"];
+    if !refusals.iter().any(|refusal| text.contains(refusal)) {
         return None;
     }
     let mut repaired = body.clone();

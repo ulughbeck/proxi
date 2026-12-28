@@ -1136,3 +1136,30 @@ async fn claude_main_requests_keep_the_entrypoint_and_drop_only_empty_text_block
     assert_eq!(sent.headers["user-agent"], "claude-cli/2.1.354 (external, cli)");
     assert_eq!(sent.headers["x-claude-1p-request-class"], "main");
 }
+
+#[tokio::test]
+async fn withheld_private_events_leave_no_gap_in_the_sequence_numbers() {
+    let upstream = start(vec![(
+        "ready",
+        reply(|_, body| {
+            let mut events = responses_hello_events(&body);
+            events.insert(1, json!({"type":"codex.rate_limits"}));
+            events.insert(3, json!({"type":"response.metadata","metadata":{}}));
+            for (number, event) in events.iter_mut().enumerate() {
+                event["sequence_number"] = number.into();
+            }
+            // An event without a number takes no place in the count.
+            events.insert(2, json!({"type":"responsesapi.websocket_timing"}));
+            sse(&events)
+        }),
+    )])
+    .await;
+    let (gateway, _dir) = gateway(&upstream, &[("openai-oauth", "ready")], "");
+    let question = json!({"model":"gpt-5.4","input":"question","stream":true}).to_string();
+    for (originator, expected) in [("another", vec![0, 1, 2]), ("codex_cli_rs", vec![0, 1, 2, 3, 4])] {
+        let request = common::request("/v1/responses").header("originator", originator);
+        let (_, _, text) = common::send(&gateway, request.body(question.clone().into()).unwrap()).await;
+        let numbers = events(&text).iter().filter_map(|event| event["sequence_number"].as_u64()).collect::<Vec<_>>();
+        assert_eq!(numbers, expected, "{originator}: {text}");
+    }
+}

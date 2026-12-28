@@ -611,3 +611,39 @@ fn signatures_on_answer_text_and_empty_parts_replay_in_place() {
         json!([{"text":"Answer continues","thoughtSignature":"text-sig"},{"text":"","thoughtSignature":"tail-sig"}])
     );
 }
+
+#[test]
+fn signatures_of_googles_own_tool_calls_do_not_reach_a_function_call() {
+    let call = json!({"functionCall":{"id":"c1","name":"lookup","args":{}}});
+    let search = json!({"toolCall":{"toolType":"GOOGLE_SEARCH","id":"s1"},"thoughtSignature":"search-sig"});
+    let carrier = |signature: &str| json!({"text":"","thoughtSignature":signature});
+    let skipped = "skip_thought_signature_validator";
+    for (name, parts, expected) in [
+        ("after the tool", vec![search.clone(), carrier("other-sig"), call.clone()], skipped),
+        ("ahead of the tool", vec![carrier("other-sig"), search.clone(), call.clone()], skipped),
+        ("repeated later", vec![search.clone(), json!({"text":"Hi"}), carrier("search-sig"), call.clone()], skipped),
+        ("the call's own", vec![search.clone(), json!({"text":"Hi"}), carrier("call-sig"), call.clone()], "call-sig"),
+    ] {
+        // Each part comes in a frame of its own.
+        let mut parser = formats::parser(Upstream::Gemini);
+        let mut answer = Aggregate::default();
+        let mut frames =
+            parts.iter().map(|part| json!({"candidates":[{"content":{"parts":[part]}}]})).collect::<Vec<_>>();
+        frames.push(json!({"candidates":[{"content":{"parts":[]},"finishReason":"STOP"}]}));
+        for frame in frames {
+            let mut wire = SseEvent { event: None, data: frame.to_string() };
+            parser.normalize(&mut wire).unwrap();
+            let mut events = Vec::new();
+            parser.feed(&wire, &mut events);
+            events.iter().for_each(|event| answer.push(event));
+        }
+        let replay = proxi::ir::Request {
+            messages: vec![proxi::ir::Message { role: proxi::ir::Role::Assistant, parts: answer.parts }],
+            ..Default::default()
+        };
+        let body = formats::gemini::build_request(&replay, "gemini-3-pro");
+        let parts = body["contents"][0]["parts"].as_array().unwrap();
+        let sent = parts.iter().find(|part| part["functionCall"].is_object()).unwrap();
+        assert_eq!(sent["thoughtSignature"], expected, "{name}: {parts:?}");
+    }
+}

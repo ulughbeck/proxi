@@ -783,6 +783,8 @@ fn a_refused_thought_signature_is_retried_with_placeholders() {
     assert!(provider.repair(400, &json!({"error":{"message":"bad schema"}}), &body).is_none());
     assert!(provider.repair(400, &error, &repaired).is_none());
     let corrupted = json!({"error":{"message":"Corrupted thought signature."}});
+    let mismatch = "contents[1].parts[0]: Tool type of function_call part does not match with tool call context.";
+    assert!(provider.repair(400, &json!({"error":{"message":mismatch}}), &body).is_some());
     assert!(proxi::providers::GeminiApi::default().repair(400, &corrupted, &body).is_some());
 }
 
