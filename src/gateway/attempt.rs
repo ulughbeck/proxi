@@ -860,13 +860,15 @@ impl Gateway {
         };
         let value = match provider.output(plan.requested, value, &plan.model, call.body) {
             Ok(value) => value,
+            // The upstream finished the turn, but it holds no usable compaction summary. That says nothing against the
+            // account, and another try would pay for the same work again. Reference: CLIProxyAPI ba140c4d, which does
+            // this for Codex; proxi does it for every provider that compacts through a summary.
             Err(error) => {
                 if let Some(attempt) = &attempt {
                     attempt.error(&error);
                     attempt.finish(Outcome::UpstreamError);
                 }
-                let failure = Failure::from_status(error.status(), &HeaderMap::new());
-                return Err(self.failed(account, dispatch, call.model, &failure, error, call.alone));
+                return Err(Attempt::Stop(error));
             }
         };
         if let Some(attempt) = &attempt {

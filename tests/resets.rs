@@ -31,6 +31,8 @@ struct Upstream {
     /// Readings of the banked reset list.
     lists: Arc<AtomicUsize>,
     spent: Arc<AtomicUsize>,
+    /// The bodies of the requests that spent one.
+    redeemed: Arc<Mutex<Vec<Value>>>,
 }
 
 impl Upstream {
@@ -71,7 +73,7 @@ async fn server(upstream: Upstream) -> Server {
             "/wham/rate-limit-reset-credits",
             get(|State(upstream): State<Upstream>| async move {
                 upstream.lists.fetch_add(1, Ordering::SeqCst);
-                // As many resets as the usage reading counts. Only the first has the configured expiry.
+                // As many resets as the usage reading counts. Only `credit-0`, listed last, has the configured expiry.
                 let banked = upstream
                     .usage
                     .lock()
@@ -80,6 +82,7 @@ async fn server(upstream: Upstream) -> Server {
                     .map_or(0, |usage| usage["rate_limit_reset_credits"]["available_count"].as_u64().unwrap_or(0));
                 let first = Utc::now() + upstream.expires_in.lock().unwrap().unwrap_or(Duration::days(10));
                 let credits = (0..banked.max(1))
+                    .rev()
                     .map(|index| {
                         let expires = if index == 0 { first } else { Utc::now() + Duration::days(20) };
                         json!({"id":format!("credit-{index}"),"status":"available","expires_at":expires.to_rfc3339()})
@@ -90,8 +93,9 @@ async fn server(upstream: Upstream) -> Server {
         )
         .route(
             "/wham/rate-limit-reset-credits/consume",
-            post(|State(upstream): State<Upstream>| async move {
+            post(|State(upstream): State<Upstream>, Json(body): Json<Value>| async move {
                 upstream.spent.fetch_add(1, Ordering::SeqCst);
+                upstream.redeemed.lock().unwrap().push(body);
                 upstream.answer(Some(week(0, 0)));
                 Json(json!({"code":"reset","windows_reset":1}))
             }),
@@ -198,6 +202,22 @@ async fn an_expiring_reset_is_not_spent_on_a_disabled_account() {
     gateway.reload_config();
     gateway.tend_resets().await;
     assert_eq!(upstream.spent.load(Ordering::SeqCst), 1);
+}
+
+/// Reference: Management Center 80a3727e. Left unnamed, the backend picks the reset, and the expiring one can lapse.
+#[tokio::test]
+async fn a_spend_names_the_reset_about_to_expire() {
+    let upstream = Upstream::default();
+    let server = server(upstream.clone()).await;
+    *upstream.expires_in.lock().unwrap() = Some(Duration::minutes(3));
+    upstream.answer(Some(week(80, 3)));
+    let (gateway, _dir) = gateway(&server, SPEND);
+    gateway.read_usage(std::time::Duration::ZERO).await;
+    gateway.tend_resets().await;
+    let redeemed = upstream.redeemed.lock().unwrap().clone();
+    assert_eq!(redeemed.len(), 1);
+    assert_eq!(redeemed[0]["credit_id"], "credit-0");
+    assert!(redeemed[0]["redeem_request_id"].as_str().is_some_and(|id| !id.is_empty()));
 }
 
 #[tokio::test]

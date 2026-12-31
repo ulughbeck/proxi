@@ -198,8 +198,9 @@ async fn a_banked_reset_is_spent_only_when_allowed_and_when_it_would_refresh_a_w
     assert_eq!(status, StatusCode::OK, "{text}");
     let consumed = usage.consumed.lock().unwrap().clone();
     assert_eq!(consumed.len(), 1);
-    // The backend picks the reset.
-    assert_eq!(consumed[0].as_object().unwrap().len(), 1);
+    // The request names the reset, so the backend does not pick another.
+    assert_eq!(consumed[0].as_object().unwrap().len(), 2);
+    assert_eq!(consumed[0]["credit_id"], "credit-1");
     assert!(uuid::Uuid::parse_str(consumed[0]["redeem_request_id"].as_str().unwrap()).is_ok());
     assert_eq!(upstream.calls(), ["banked"]);
 }

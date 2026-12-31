@@ -3,7 +3,9 @@
 mod common;
 
 use axum::http::StatusCode;
-use common::{call, chatgpt, claude, gateway, reply, responses_hello, start, status};
+use common::{
+    call, chatgpt, claude, claude_block, claude_hello, gateway, reply, responses_hello, responses_text, start, status,
+};
 use serde_json::{Value, json};
 
 #[tokio::test]
@@ -69,6 +71,43 @@ async fn compaction_trigger_streams_return_a_replayable_capsule() {
     assert_eq!(status, StatusCode::OK, "{text}");
     assert!(text.contains("response.completed"));
     assert!(text.contains("cpa-ag-compact-v1:"));
+}
+
+/// Reference: CLIProxyAPI ba140c4d. The upstream did the work, so neither another account nor another try repeats it,
+/// and the account stays in use.
+#[tokio::test]
+async fn a_finished_compaction_without_a_summary_is_not_repeated() {
+    for (provider, model) in [("anthropic-oauth", "claude-sonnet-4-6"), ("openai-siwc", "gpt-5.4")] {
+        for tokens in [&["one"][..], &["one", "two"]] {
+            let handler = || {
+                reply(move |_, body| {
+                    let empty = body.to_string().contains("Summarize to nothing");
+                    match (provider, empty) {
+                        ("anthropic-oauth", true) => claude_block(&body, json!({"type":"text","text":""})),
+                        ("anthropic-oauth", false) => claude_hello(&body),
+                        (_, true) => responses_text(""),
+                        (_, false) => responses_hello(&body),
+                    }
+                })
+            };
+            let upstream = start(tokens.iter().map(|token| (*token, handler())).collect()).await;
+            let accounts = tokens.iter().map(|token| (provider, *token)).collect::<Vec<_>>();
+            let (gateway, _dir) = gateway(&upstream, &accounts, "");
+            let compact = |input: &str| call(&gateway, "/v1/responses/compact", json!({"model":model,"input":input}));
+            let (status, _, text) = compact("Summarize to nothing").await;
+            assert_eq!(status, StatusCode::BAD_GATEWAY, "{provider}: {text}");
+            assert!(text.contains("compaction returned no text summary"), "{provider}: {text}");
+            assert_eq!(upstream.calls().len(), 1, "{provider}: {:?}", upstream.calls());
+
+            // New conversations rotate over the accounts, so the one that gave no summary gets its turn.
+            for _ in tokens {
+                let (status, _, text) = compact("Summarize this conversation").await;
+                assert_eq!(status, StatusCode::OK, "{provider}: {text}");
+            }
+            let calls = upstream.calls();
+            assert!(calls[1..].contains(&calls[0]), "{provider}: {calls:?}");
+        }
+    }
 }
 
 #[tokio::test]
