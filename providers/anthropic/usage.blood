@@ -1,0 +1,134 @@
+/// Claude subscription usage, from rate-limit headers and the usage endpoint, and the account's banked resets. Ported from
+/// src/providers/anthropic/usage.rs.
+namespace providers.anthropic.usage
+
+pub const FIVE_HOURS: std.time.Duration = std.time.Duration { ns: 18_000_000_000_000 }
+pub const WEEK: std.time.Duration = std.time.Duration { ns: 604_800_000_000_000 }
+
+priv fn number(text: str) -> Option<f64> {
+    let used = std.num.parse_f64(text) ?? return .None
+    if std.f64.is_finite(used) && used >= 0.0 { .Some(used) } else { .None }
+}
+
+/// `anthropic-ratelimit-unified-5h-*` and `-7d-*`: utilization from 0 to 1, a reset time, and a status.
+pub fn from_headers(headers: wire.Headers, now: stamp.At) -> Option<usage.Usage> {
+    let windows: Vec<usage.Window> = []
+    let limited = false
+    for name in ["5h", "7d"] {
+        let length = if name == "5h" { FIVE_HOURS } else { WEEK }
+        let prefix = "anthropic-ratelimit-unified-$name-"
+        if headers.text("${prefix}status") is .Some(status) { if std.text.eq_ignore_ascii_case(status, "rejected") { limited = true } }
+        let used = number(headers.text("${prefix}utilization") ?? continue) ?? continue
+        let resets_at = providers.shared.reset_time(headers.text("${prefix}reset") ?? continue) ?? continue
+        windows.push(usage.Window { used, length, resets_at })
+    }
+    if windows.is_empty() { return .None }
+    .Some(usage.Usage { windows, limited, observed: .Some(now) })
+}
+
+/// A reset time as text or as whole Unix seconds.
+priv fn moment(v: json.Ref) -> Option<stamp.At> {
+    if v.str() is .Some(text) { return providers.shared.reset_time(text) }
+    stamp.seconds(v.i64() ?? return .None).checked()
+}
+
+priv fn window(percent: json.Ref, resets_at: json.Ref, length: std.time.Duration) -> Option<usage.Window> {
+    let used = percent.f64() ?? return .None
+    if !std.f64.is_finite(used) || !(used >= 0.0) { return .None }
+    .Some(usage.Window { used: used / 100.0, length, resets_at: moment(resets_at) ?? return .None })
+}
+
+/// `five_hour` and `seven_day`, each with `utilization` from 0 to 100 and `resets_at`. Newer responses list `limits`
+/// instead, by `kind`. Limits for one model, such as `seven_day_opus` or `weekly_scoped`, are left out, since other models
+/// stay available.
+pub fn from_endpoint(value: json.Value, now: stamp.At) -> Option<usage.Usage> {
+    let windows: Vec<usage.Window> = []
+    let five = value.at("five_hour")
+    if window(five.at("utilization"), five.at("resets_at"), FIVE_HOURS) is .Some(w) { windows.push(w) }
+    let seven = value.at("seven_day")
+    if window(seven.at("utilization"), seven.at("resets_at"), WEEK) is .Some(w) { windows.push(w) }
+    if windows.is_empty() {
+        for limit in value.at("limits").items() {
+            let length = match limit.at("kind").text() { "session" => FIVE_HOURS, "weekly_all" => WEEK, _ => continue }
+            if window(limit.at("percent"), limit.at("resets_at"), length) is .Some(w) { windows.push(w) }
+        }
+    }
+    if windows.is_empty() { return .None }
+    .Some(usage.Usage { windows, observed: .Some(now) })
+}
+
+/// Banked resets as the usage endpoint lists them, and how many can be spent now.
+pub struct Grants { pub resets: Vec<usage.BankedReset> = [], pub usable: u64 = 0 }
+
+priv struct Grant { reset: usage.BankedReset, next: bool, left: u64 }
+
+/// A missing time is `Some(None)`; one that can't be read is `None`, which makes the block unreadable.
+priv fn time(v: json.Ref) -> Option<Option<stamp.At>> {
+    if v.is_null() { return .Some(.None) }
+    let text = v.str() ?? return .None
+    .Some(.Some(providers.shared.reset_time(text) ?? return .None))
+}
+
+priv fn flag(v: json.Ref) -> Option<bool> { if v.is_null() { .Some(false) } else { v.bool() } }
+
+/// Whether every window the grant names is known to be unused. Any window name counts, and one bad value makes the usage
+/// unknown, not zero, so a refill is not mistaken for a wasted one.
+priv fn unused(percents: json.Ref) -> bool {
+    let .Some(map) = percents.v else { return false }
+    if !map.is_object() || map.kids.is_empty() { return false }
+    for value in map.kids {
+        let percent = value.ref().f64() ?? return false
+        if percent != 0.0 { return false }
+    }
+    true
+}
+
+/// Banked resets from the usage endpoint's `cedar_ember` block, the ones that can be spent now first, and how many can be.
+/// Each grant holds one or more resets. A block it cannot read gives none.
+///
+/// Reference: Management Center `parseGrant`, `parsePercentUsed`, and `anthropicResetGrantBlocker` at 64b4f5ae+.
+pub fn reset_grants(block: json.Ref, now: stamp.At) -> Option<Grants> {
+    let eligible = block.at("eligible").bool() ?? return .None
+    let at_limit = block.at("at_limit").is_true()
+    let cooldown = time(block.at("cooldown_until")) ?? return .None
+    let cooling = if cooldown is .Some(until) { until > now } else { false }
+    let grants: Vec<Grant> = []
+    for grant in block.at("grants").items() {
+        let id = grant.at("id").owned() ?? return .None
+        let left = std.num.min<u64>(grant.at("resets_left").u64() ?? return .None, 100)
+        let starts = time(grant.at("starts_at")) ?? return .None
+        let ends = time(grant.at("ends_at")) ?? return .None
+        let weekly = flag(grant.at("gives_back_weekly")) ?? return .None
+        let ended = if ends is .Some(at) { at <= now } else { false }
+        if grant.at("paused").is_true() || left == 0 || ended { continue }
+        let kind: usage.ResetKind = if weekly { .ModelWeekly } else {
+            match grant.at("type").text() { "weekly" => .Weekly, "session" => .Session, "full" => .Full, _ => .Any }
+        }
+        let started = if starts is .Some(at) { at <= now } else { true }
+        // A grant that does not say it can be spent now is not spent.
+        let usable = eligible && !cooling && grant.at("usable_now").is_true() && started
+            && (at_limit || grant.at("use_requires_limit").bool() == .Some(false)) && !(weekly && unused(grant.at("percent_used")))
+        let next = block.at("next_grant_id").is(id)
+        grants.push(Grant { reset: usage.BankedReset { id, expires_at: ends, kind, usable }, next, left })
+    }
+    grants.sort_by { a, b => order(a, b) }
+    let out = Grants {}
+    for grant in grants {
+        if grant.reset.usable { out.usable += grant.left }
+        for _ in 0..grant.left { out.resets.push(grant.reset.clone()) }
+    }
+    .Some(out)
+}
+
+/// A grant without an end date comes after every other.
+const NEVER: stamp.At = stamp.At { secs: std.i64.MAX }
+
+/// Usable ones first, then the one Claude names next, then by expiry and ID.
+priv fn order(a: Grant, b: Grant) -> Ordering {
+    if a.reset.usable != b.reset.usable { return if a.reset.usable { .Less } else { .Greater } }
+    if a.next != b.next { return if a.next { .Less } else { .Greater } }
+    let x = a.reset.expires_at ?? NEVER
+    let y = b.reset.expires_at ?? NEVER
+    if x != y { return if x.before(y) { .Less } else { .Greater } }
+    std.text.cmp(a.reset.id, b.reset.id)
+}

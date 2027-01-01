@@ -1,0 +1,79 @@
+/// What the upstreams say about each model, and prices. Ported from src/models/mod.rs and src/pricing.rs. Rust keeps
+/// models in a process global; here a `Catalog` is an immutable snapshot that callers pass along.
+namespace catalog
+
+/// Entries by model ID. An entry has `id`, and may have `display_name`, `context_length`, `max_completion_tokens`,
+/// `thinking`, `input_modalities`, and `client`.
+pub struct Catalog { pub models: std.BTreeMap<str, json.Value> = std.BTreeMap.new() }
+
+/// Merges entries from a model list. A field another list already filled is replaced only by a value.
+pub fn Catalog.learn(mut c: Catalog, models: [json.Value]) {
+    for model in models {
+        if !model.is_object() { continue }
+        let .Some(id) = model.at("id").owned() else { continue }
+        let entry = c.models.remove(id) ?? json.object().with_str("id", id)
+        for i in 0..model.keys.len() { if !model.kids[i].is_null() { entry.set(model.keys[i], model.kids[i].clone()) } }
+        c.models.insert(id.clone(), move entry)
+    }
+}
+
+/// The key of a model's entry: the ID itself, or the newest dated snapshot of an undated alias.
+pub fn Catalog.key(c: Catalog, model: str) -> Option<str> {
+    if c.models.contains(model) { return .Some("$model") }
+    let best = ""
+    let found: Option<str> = .None
+    c.models.for_each { id, _ =>
+        if id.len() == model.len() + 9 && id.starts_with(model) && id.byte(model.len()) == '-' {
+            let date: str = id[model.len() + 1..].clone()
+            let digits = true
+            for i in 0..8 { if !std.text.is_ascii_digit(date.byte(i)) { digits = false } }
+            // The last of equal dates wins in Rust too; IDs differ, so dates only tie across aliases.
+            if digits && (found.is_none() || std.text.cmp(date, best) != .Less) { best = date; found = .Some(id.clone()) }
+        }
+    }
+    found
+}
+
+/// The entry for a model, or null.
+pub fn Catalog.entry(c: Catalog, model: str) -> json.Value {
+    let .Some(key) = c.key(model) else { return json.null() }
+    c.models.get_cloned(key) ?? json.null()
+}
+
+/// One account's model list, as last read from its upstream. A value of `accounts` in models.json.
+@derive(std.Json)
+pub struct Listed {
+    pub provider: str
+    pub read: stamp.At
+    pub client_version: Option<str> = .None
+    pub ids: Vec<str>
+    /// A family may resolve to different upstream models on each plan. Left out of the file when empty.
+    pub variants: Map<str, Vec<str>> = Map.new()
+}
+
+/// Token counts of one attempt. `None` means the upstream did not say.
+@derive(std.Json)
+pub struct Tokens {
+    /// Total input, including cache reads and writes, for all wire formats.
+    pub input: Option<u64> = .None
+    /// Total output, including reasoning.
+    pub output: Option<u64> = .None
+    pub cache_read: Option<u64> = .None
+    pub cache_write: Option<u64> = .None
+    pub reasoning: Option<u64> = .None
+    pub cache_write_1h: Option<u64> = .None
+    pub web_search: Option<u64> = .None
+}
+
+/// How the upstream served a request, where that changes its price.
+@derive(std.Json)
+pub struct Served { pub service_tier: Option<str> = .None, pub speed: Option<str> = .None, pub inference_geo: Option<str> = .None }
+
+@derive(std.Json)
+pub struct Price {
+    pub provider: str
+    pub model: str
+    pub fetched_at: i64
+    /// USD per million tokens, exactly as models.dev supplied it, tiers included.
+    pub cost: json.Value
+}

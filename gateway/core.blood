@@ -1,0 +1,53 @@
+/// What requests, the upkeep and the dashboard's view of the gateway share. Each part has its own lock, so preparing a
+/// large body never holds up routing. Closures run under the lock: keep them short, and never lock another part inside.
+namespace gateway
+
+pub struct Core {
+    pub state: routing.State
+    pub jobs: Jobs = Jobs {}
+    /// What the upstreams said about each model.
+    pub known: catalog.Catalog = catalog.Catalog {}
+    /// How long each account rests from a model after Antigravity's generic 404s. Whoever notices a changed login forgets
+    /// the account here too.
+    pub rests: transient.Ladder = transient.ladder()
+    /// Where each provider is, in `provider.ALL` order. The release takes `auth.release()`.
+    pub at: Vec<provider.Endpoints>
+    /// The folder of models.json and compactions.json, or "" to keep both in memory only.
+    pub home: str = ""
+}
+
+pub fn Core.endpoints(c: Core, p: provider.Id) -> provider.Endpoints {
+    for i in 0..provider.ALL.len() { if provider.ALL[i] == p && i < c.at.len() { return c.at[i].clone() } }
+    provider.Endpoints { base: "", token: "" }
+}
+
+pub shareable service Hub {
+    fn core(f: (mut Core) -> ());
+    fn gate(key: str) -> Shared<Mutex<bool>>;
+    fn wake_models();
+    fn wait_models(ns: u64) -> bool;
+    fn memory(f: (mut provider.Memory) -> ());
+    /// Past Responses turns, by response ID.
+    fn history(f: (mut formats.history.History) -> ());
+}
+
+priv fn core_cell(move core: Core) -> Shared<Mutex<Core>> { Shared.new_mutex<Core>(move core) }
+priv fn memory_cell() -> Shared<Mutex<provider.Memory>> { Shared.new_mutex<provider.Memory>(provider.Memory {}) }
+
+priv fn history_cell() -> Shared<Mutex<formats.history.History>> { Shared.new_mutex<formats.history.History>(formats.history.empty()) }
+
+pub layer Hub.Live(move core: Core): Hub {
+    let state: Shared<Mutex<Core>> = core_cell(move core)
+    let remembered: Shared<Mutex<provider.Memory>> = memory_cell()
+    let past: Shared<Mutex<formats.history.History>> = history_cell()
+    let gates: Shared<Mutex<Vec<Gate>>> = locks()
+    defer close_locks(move gates)
+    let added: std.sync.Channel<bool> = model_signal()
+    defer release_signal(move added)
+    fn wake_models() { let _ = added.try_send(true) }
+    fn wait_models(ns: u64) -> bool { added.recv_timeout(ns).is_ok() }
+    fn gate(key: str) -> Shared<Mutex<bool>> { Shared.with_mutex(gates) { mut all => lock_for(mut all, key) } }
+    fn core(f: (mut Core) -> ()) { Shared.with_mutex(state) { mut s => f(mut s) } }
+    fn memory(f: (mut provider.Memory) -> ()) { Shared.with_mutex(remembered) { mut s => f(mut s) } }
+    fn history(f: (mut formats.history.History) -> ()) { Shared.with_mutex(past) { mut s => f(mut s) } }
+}

@@ -1,0 +1,9 @@
+namespace redact_tests
+
+test "credentials in upstream text are redacted and redaction is idempotent" {
+    let text = r#"appeal https://x.test/a?plt=abc123&hl=en, token ya29.a0Secret and "plt=xyz" sk-0123456789abcdefXYZ"#
+    let once = redact.credentials(text)
+    assert once == r#"appeal https://x.test/a?plt=[REDACTED]&hl=en, token [REDACTED] and "plt=[REDACTED]" [REDACTED]"#
+    assert redact.credentials(once) == once
+    assert redact.credentials("nothing secret") == "nothing secret"
+}

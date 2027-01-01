@@ -1,0 +1,319 @@
+/// What each upstream wants, as Rust's `Provider` trait has it: each function is an exhaustive match over `provider.Id`
+/// that calls the provider's own files. Where Rust has a default, the providers without a rule of their own share it.
+/// Ported from src/providers/mod.rs.
+namespace providers
+
+pub fn kind(p: provider.Id) -> provider.Kind { match p { .AnthropicApi | .GeminiApi | .OpenAiApi | .OpenRouter => .ApiKey, _ => .Subscription } }
+
+/// The wire format the upstream takes.
+pub fn format(p: provider.Id) -> ir.Upstream {
+    match p { .AnthropicApi | .AnthropicOAuth => .Claude, .GeminiApi | .GeminiOAuth => .Gemini, .OpenRouter => .Chat, .OpenAiApi | .OpenAiOAuth | .OpenAiSiwc => .Responses }
+}
+
+/// The TLS and HTTP fingerprint of every request to the provider.
+pub fn profile(p: provider.Id) -> wire.Profile {
+    match p {
+        .AnthropicOAuth => .Node, .GeminiOAuth => .Http1, .OpenAiOAuth => .Chrome,
+        .AnthropicApi | .GeminiApi | .OpenAiApi | .OpenAiSiwc | .OpenRouter => .Standard,
+    }
+}
+
+/// Where the release sends each provider's requests. `extra` holds what only that provider has, in the order its file
+/// says.
+pub fn endpoints(p: provider.Id) -> provider.Endpoints {
+    match p {
+        .AnthropicApi => provider.Endpoints { base: "https://api.anthropic.com", token: "" },
+        .AnthropicOAuth => provider.Endpoints { base: "https://api.anthropic.com", token: "https://platform.claude.com/v1/oauth/token" },
+        .GeminiApi => provider.Endpoints { base: "https://generativelanguage.googleapis.com/v1beta", token: "" },
+        // The userinfo URL, then the other hosts asked for a quota summary. Reference: Management Center
+        // ANTIGRAVITY_QUOTA_URLS.
+        .GeminiOAuth => provider.Endpoints {
+            base: "https://daily-cloudcode-pa.googleapis.com"
+            token: "https://oauth2.googleapis.com/token"
+            extra: ["https://www.googleapis.com/oauth2/v2/userinfo?alt=json", "https://daily-cloudcode-pa.sandbox.googleapis.com", "https://cloudcode-pa.googleapis.com"]
+        },
+        .OpenAiApi => provider.Endpoints { base: "https://api.openai.com/v1", token: "" },
+        .OpenAiOAuth => provider.Endpoints { base: "https://chatgpt.com/backend-api/codex", token: "https://auth.openai.com/oauth/token" },
+        .OpenAiSiwc => provider.Endpoints { base: "https://api.openai.com/v1", token: "https://auth.openai.com/api/accounts/oauth/token" },
+        .OpenRouter => provider.Endpoints { base: "https://openrouter.ai/api/v1", token: "https://openrouter.ai/api/v1/auth/keys" },
+    }
+}
+
+/// Vendor quota data kept for the management endpoints.
+pub fn quota_source(p: provider.Id) -> Option<usage.QuotaSource> { match p { .AnthropicOAuth => .Some(.Claude), .OpenAiOAuth => .Some(.Codex), _ => .None } }
+
+/// The client version a provider presents as. A model list read under another version is read again, since the upstream
+/// lists models by client version.
+pub fn client_version(p: provider.Id) -> Option<str> {
+    match p {
+        .AnthropicOAuth => .Some(providers.anthropic.CLAUDE_CODE_VERSION),
+        .GeminiOAuth => .Some(providers.google.VERSION),
+        .OpenAiOAuth => .Some(providers.openai.VERSION),
+        .AnthropicApi | .GeminiApi | .OpenAiApi | .OpenAiSiwc | .OpenRouter => .None,
+    }
+}
+
+/// Whether an account's model list names every model it serves, so routing sends it nothing else. A plan's list can leave
+/// out models it still serves, so only API keys' lists are complete unless the provider knows better.
+pub fn lists_every_model(p: provider.Id) -> bool { kind(p) == .ApiKey || p == .GeminiOAuth }
+
+pub fn accepts_model(p: provider.Id, model: str) -> bool {
+    match p {
+        .AnthropicApi | .AnthropicOAuth => model.starts_with("claude-"),
+        .GeminiApi | .GeminiOAuth => providers.google.is_gemini(model),
+        .OpenAiApi | .OpenAiOAuth | .OpenAiSiwc => providers.openai.accepts(model),
+        .OpenRouter => model.contains("/"),
+    }
+}
+
+pub fn supports_websocket(p: provider.Id) -> bool { p == .OpenAiOAuth }
+
+/// Whether the provider can serve this operation at all. Routing passes over accounts that cannot.
+pub fn handles(p: provider.Id, op: provider.Operation) -> bool {
+    match p {
+        .AnthropicApi | .AnthropicOAuth | .OpenAiOAuth => true,
+        .GeminiApi | .GeminiOAuth => op == .Generate || op == .CountTokens,
+        .OpenAiApi | .OpenAiSiwc => op != .Search,
+        .OpenRouter => op == .Generate,
+    }
+}
+
+pub fn requires_stream(p: provider.Id, op: provider.Operation) -> bool {
+    match p { .OpenAiOAuth => op == .Generate || op == .WebSocket, .OpenAiSiwc => op == .Generate, _ => false }
+}
+
+/// Whether the upstream compacts a conversation itself when a Responses request's input carries a `compaction_trigger`
+/// item. Otherwise the gateway asks it for a separate compaction.
+pub fn compacts_inline(p: provider.Id) -> bool { p == .OpenAiOAuth }
+
+/// What a request for `op` runs as. A provider without a compaction endpoint writes a summary, which `output` seals.
+pub fn upstream_operation(p: provider.Id, op: provider.Operation) -> provider.Operation {
+    match p { .AnthropicApi | .AnthropicOAuth | .OpenAiSiwc => if op == .Compact { .Generate } else { op }, _ => op }
+}
+
+/// Rewrites a request before translation, when the provider must.
+pub fn input(p: provider.Id, from: ir.Format, op: provider.Operation, body: json.Value) -> Option<json.Value> fails { failure.Error } {
+    match p {
+        .AnthropicApi | .AnthropicOAuth => providers.anthropic.input(from, op, body)?,
+        .GeminiApi | .GeminiOAuth => .None,
+        .OpenAiApi | .OpenAiOAuth | .OpenAiSiwc => providers.openai.input(p, from, op, body)?,
+        .OpenRouter => .None,
+    }
+}
+
+/// An answer proxi can give by itself, such as a token count.
+pub fn local_response(p: provider.Id, _op: provider.Operation, _body: json.Value, _model: str, entry: json.Value, now: stamp.At) -> Option<json.Value> fails { failure.Error } {
+    match p {
+        .OpenAiApi | .OpenAiOAuth | .OpenAiSiwc => providers.openai.count(p, _op, _body, _model, entry, now)?,
+        .AnthropicApi | .AnthropicOAuth | .GeminiApi | .GeminiOAuth | .OpenRouter => .None,
+    }
+}
+
+pub fn prepare(p: provider.Id, at: provider.Endpoints, move r: provider.Prepare, c: account.Credentials, mut now: provider.Now) -> provider.Prepared needs { provider.Recall } fails { failure.Error } {
+    match p {
+        .AnthropicOAuth => providers.anthropic.prepare_oauth(at, move r, c, mut now)?,
+        .AnthropicApi => providers.anthropic.prepare_api(at, move r, c)?,
+        .GeminiApi | .GeminiOAuth => providers.google.prepare(p, at, move r, c, mut now)?,
+        .OpenAiApi | .OpenAiOAuth | .OpenAiSiwc => providers.openai.prepare(p, at, move r, c, now.at)?,
+        .OpenRouter => providers.openrouter.prepare(at, move r, c)?,
+    }
+}
+
+/// Last change to the serialized body before it is sent, such as a signature over its exact bytes.
+pub fn finalize(p: provider.Id, op: provider.Operation, move body: Vec<u8>) -> Vec<u8> fails { failure.Error } {
+    match p {
+        .AnthropicOAuth => if op == .Generate { providers.anthropic.cch.sign(move body)? } else { body },
+        .AnthropicApi | .GeminiApi | .GeminiOAuth | .OpenAiApi | .OpenAiOAuth | .OpenAiSiwc | .OpenRouter => body,
+    }
+}
+
+/// The finalized body compressed for the wire, with its `Content-Encoding`, or `None` to send it as it is. The request
+/// log keeps the uncompressed body.
+pub fn compress(p: provider.Id, c: config.Config, body: [u8]) -> Option<(str, Vec<u8>)> {
+    match p { .AnthropicApi | .AnthropicOAuth => providers.anthropic.compression.compress(c, body), _ => .None }
+}
+
+/// Whether an error answer to a compressed request refuses its encoding. The gateway then sends it once more, plain, on
+/// the same account. An error that is not JSON arrives as a string.
+pub fn refused_encoding(p: provider.Id, status: u16, error: json.Value) -> bool {
+    match p { .AnthropicApi | .AnthropicOAuth => providers.anthropic.compression.refused(status, error), _ => false }
+}
+
+/// Gives an answer or event back the client's names. Returns whether anything changed.
+pub fn restore(r: provider.Restore, mut value: json.Value, mut memory: provider.Memory, _now: stamp.At) -> bool {
+    match r { .None => false, .ClaudeTools(names) => providers.anthropic.alias.restore_value(mut value, names), .Codex { collaboration, remember } => providers.openai.restore(collaboration, remember, mut value, mut memory) }
+}
+
+/// A whole answer before it is translated, such as a summary sealed into a capsule or a token count in proxi's shape.
+pub fn output(p: provider.Id, op: provider.Operation, move value: json.Value, model: str, _body: json.Value, created: i64, mut ids: ir.Fresh) -> json.Value fails { failure.Error } {
+    match p {
+        .AnthropicApi | .AnthropicOAuth => providers.anthropic.output(op, move value, model, created, mut ids)?,
+        .GeminiApi | .GeminiOAuth => providers.google.output(p, op, move value)?,
+        .OpenAiSiwc => providers.openai.output(p, op, move value, model, created, mut ids)?,
+        .OpenAiApi | .OpenAiOAuth => value,
+        .OpenRouter => value,
+    }
+}
+
+/// Classifies a response that is not a success. `body` is the parsed error body, or null when it is not JSON.
+pub fn classify(p: provider.Id, status: u16, headers: wire.Headers, body: json.Value, now: stamp.At) -> failure.Failure {
+    match p {
+        .AnthropicApi | .AnthropicOAuth => providers.anthropic.classify(status, headers, body, now),
+        .GeminiApi | .GeminiOAuth => providers.google.errors.classify(status, headers, body, p == .GeminiOAuth, now),
+        .OpenAiApi | .OpenAiOAuth | .OpenAiSiwc => providers.openai.classify(p, status, headers, body, now),
+        .OpenRouter => providers.openrouter.classify(status, headers, body, now),
+    }
+}
+
+/// A refusal of the account the client should read as it is, when no other account is left to take the request.
+pub fn denied(p: provider.Id, _status: u16, _body: json.Value) -> Option<failure.Denied> {
+    match p {
+        .GeminiApi | .GeminiOAuth => providers.google.errors.denied(_body),
+        .AnthropicApi | .AnthropicOAuth | .OpenAiApi | .OpenAiOAuth | .OpenAiSiwc | .OpenRouter => .None,
+    }
+}
+
+/// The request without what the upstream refused in it, retried once on the same account.
+pub fn repair(p: provider.Id, status: u16, error: json.Value, body: json.Value) -> Option<json.Value> {
+    match p {
+        .AnthropicApi | .AnthropicOAuth => providers.anthropic.without_foreign_thinking(status, error, body),
+        .GeminiApi | .GeminiOAuth => providers.google.contents.without_signatures(status, error, body),
+        .OpenAiApi | .OpenAiOAuth | .OpenAiSiwc => providers.openai.repair(p, status, error, body),
+        .OpenRouter => .None,
+    }
+}
+
+/// Usage the upstream reported on a response's headers.
+pub fn usage_from_headers(p: provider.Id, headers: wire.Headers, now: stamp.At) -> Option<usage.Usage> {
+    match p { .AnthropicOAuth => providers.anthropic.usage.from_headers(headers, now), .OpenAiOAuth => providers.openai.from_headers(headers, now), .AnthropicApi | .GeminiApi | .GeminiOAuth | .OpenAiApi | .OpenAiSiwc | .OpenRouter => .None }
+}
+
+/// Usage reported in a WebSocket event.
+pub fn usage_from_event(p: provider.Id, _event: json.Value, _now: stamp.At) -> Option<usage.Usage> {
+    match p { .OpenAiOAuth => providers.openai.from_event(_event, _now), _ => .None }
+}
+
+/// Models this account can use, as entries described in `catalog`. `None` means the upstream has no list.
+pub fn list_models(p: provider.Id, at: provider.Endpoints, c: account.Credentials, now: stamp.At) -> Option<Vec<json.Value>> needs { px.Upstream } fails { failure.Error } {
+    match p {
+        .AnthropicOAuth => .Some(providers.anthropic.list_oauth_models(at, c, now)?),
+        .AnthropicApi => .Some(providers.anthropic.list_api_models(at, c, now)?),
+        .GeminiApi => .Some(providers.google.catalog.list_api(at, c, now)?),
+        .GeminiOAuth => .Some(providers.google.catalog.list_private(at, c, now)?),
+        .OpenAiApi | .OpenAiOAuth | .OpenAiSiwc => .Some(providers.openai.list_models(p, at, c, now)?),
+        .OpenRouter => .Some(providers.openrouter.list_models(at, c, now)?),
+    }
+}
+
+/// Confirms the account works with a request that generates nothing, and describes it in lines for `proxi doctor`.
+pub fn check(p: provider.Id, at: provider.Endpoints, c: account.Credentials, now: stamp.At) -> Vec<str> needs { px.Upstream } fails { failure.Error } {
+    match p {
+        .AnthropicOAuth => providers.anthropic.check(at, c, now)?,
+        .GeminiOAuth => check_by_list(p, at, c, now)?,
+        .OpenAiOAuth | .OpenAiSiwc => providers.openai.check(p, at, c, now)?,
+        .OpenRouter => providers.openrouter.check(at, c, now)?,
+        .AnthropicApi | .GeminiApi | .OpenAiApi => check_by_list(p, at, c, now)?,
+    }
+}
+
+/// Rust's default check: the model list can be read.
+pub fn check_by_list(p: provider.Id, at: provider.Endpoints, c: account.Credentials, now: stamp.At) -> Vec<str> needs { px.Upstream } fails { failure.Error } {
+    if list_models(p, at, c, now)? is .Some(models) { ["${models.len()} models available"] }
+    else { ["credentials load; this provider has no account check"] }
+}
+
+/// Usage and banked resets from the upstream's usage endpoint. `None` when the provider has none. `known` is a recent
+/// reading whose reset list may be kept instead of listed again; `None` asks for a fresh list.
+pub fn read_usage(p: provider.Id, at: provider.Endpoints, c: account.Credentials, known: Option<usage.Usage>, now: stamp.At) -> Option<usage.Usage> needs { px.Upstream, std.Log } fails { failure.Error } {
+    match p {
+        .AnthropicOAuth => .Some(providers.anthropic.read_usage(at, c, now)?),
+        .GeminiOAuth => .Some(providers.google.account.read_usage(at, c, now)?),
+        .OpenAiOAuth => .Some(providers.openai.read_usage(at, c, known, now)?),
+        .AnthropicApi | .GeminiApi | .OpenAiApi | .OpenAiSiwc | .OpenRouter => .None,
+    }
+}
+
+/// Spends a banked reset, which cannot be undone. Ask again only for the same reset under the same `request`. ChatGPT's
+/// request ID comes from the reset itself. It fails when nothing was sent.
+pub fn redeem(p: provider.Id, at: provider.Endpoints, c: account.Credentials, id: str, request: str, now: stamp.At) -> providers.shared.Spent needs { px.Upstream } fails { failure.Error } {
+    match p {
+        .AnthropicOAuth => providers.anthropic.redeem(at, c, id, request, now)?,
+        .OpenAiOAuth => providers.openai.redeem(at, c, id, now)?,
+        .AnthropicApi | .GeminiApi | .GeminiOAuth | .OpenAiApi | .OpenAiSiwc | .OpenRouter => fail .Invalid("this provider cannot spend banked resets"),
+    }
+}
+
+/// How long before expiry `up` refreshes the token in the background. `None` refreshes only on demand.
+pub fn refresh_lead(p: provider.Id) -> Option<std.time.Duration> {
+    match p {
+        // Claude access tokens last about eight hours. Reference: CLIProxyAPI ClaudeAuthenticator.RefreshLead.
+        .AnthropicOAuth => .Some(std.time.seconds(4 * 3600)),
+        .OpenAiOAuth => .Some(std.time.seconds(96 * 3600)),
+        _ => .None,
+    }
+}
+
+/// Whether a saved account must go through `refresh` before use. Some providers also look up a missing identity there.
+pub fn needs_credential_update(p: provider.Id, c: account.Credentials, now: stamp.At) -> bool {
+    match p {
+        .AnthropicOAuth => c.needs_refresh(now) || c.account_id.is_none(),
+        .GeminiOAuth => c.needs_refresh(now) || c.project_id.is_none() || c.email.is_none(),
+        .AnthropicApi | .GeminiApi | .OpenAiApi | .OpenAiOAuth | .OpenAiSiwc | .OpenRouter => c.needs_refresh(now),
+    }
+}
+
+/// Renews the tokens. `std.sys.Clock` is for the pauses between tries, and for times that depend on when an answer came.
+pub fn refresh(p: provider.Id, at: provider.Endpoints, c: account.Credentials, force: bool, now: stamp.At) -> account.Credentials needs { px.Upstream, px.Ids, std.sys.Clock, std.Log } fails { failure.Error } {
+    match p {
+        .AnthropicOAuth => providers.anthropic.refresh(at, c, force, now)?,
+        .GeminiOAuth => providers.google.account.refresh(at, c, force)?,
+        .OpenAiOAuth | .OpenAiSiwc => providers.openai.refresh(p, at, c, now)?,
+        .AnthropicApi | .GeminiApi | .OpenAiApi | .OpenRouter => fail .Authentication("this provider does not support token refresh"),
+    }
+}
+
+/// Turns a sign-in's authorization code into credentials. `client_id` is the client a callback named, if it did.
+pub fn exchange(p: provider.Id, at: provider.Endpoints, code: str, client_id: Option<str>, verifier: str, state: str, now: stamp.At) -> account.Credentials needs { px.Upstream, px.Ids, std.sys.Clock, std.Log } fails { failure.Error } {
+    match p {
+        .AnthropicOAuth => providers.anthropic.exchange(at, code, verifier, state, now)?,
+        .GeminiOAuth => providers.google.account.exchange(at, code, verifier)?,
+        .OpenAiOAuth | .OpenAiSiwc => providers.openai.exchange(p, at, code, client_id, verifier, state, now)?,
+        .OpenRouter => providers.openrouter.exchange(at, code, verifier)?,
+        .AnthropicApi | .GeminiApi | .OpenAiApi => fail .Authentication("this provider does not support OAuth login"),
+    }
+}
+
+/// Credentials from a file of the provider's own client, or proxi's.
+pub fn import(p: provider.Id, value: json.Value) -> account.Credentials needs { px.Ids } fails { failure.Error } {
+    match p {
+        .AnthropicOAuth => providers.anthropic.import_oauth(value)?,
+        .AnthropicApi => providers.anthropic.import_key(value)?,
+        .GeminiApi => providers.shared.import_api_key(value, ["GEMINI_API_KEY", "GOOGLE_API_KEY"])?,
+        .GeminiOAuth => providers.google.account.import(value)?,
+        .OpenAiApi => providers.shared.import_api_key(value, ["OPENAI_API_KEY"])?,
+        .OpenAiOAuth => providers.openai.import_codex(value)?,
+        .OpenAiSiwc => fail .Authentication("Sign in with ChatGPT accounts are added with `proxi login openai-siwc`"),
+        .OpenRouter => providers.openrouter.import_key(value)?,
+    }
+}
+
+pub fn sign_in(p: provider.Id, at: provider.Endpoints, saved: Option<account.Credentials>) -> Option<providers.oauth.Config> needs { px.Ids } {
+    match p {
+        .AnthropicOAuth => .Some(providers.anthropic.oauth(at)),
+        .OpenAiOAuth => .Some(providers.openai.oauth(p, at, saved, "")),
+        .OpenAiSiwc => .Some(providers.openai.oauth(p, at, saved, px.Ids.uuid())),
+        .OpenRouter => .Some(providers.openrouter.oauth(at)),
+        .GeminiOAuth => .Some(providers.google.account.oauth(at)),
+        _ => .None,
+    }
+}
+
+pub fn device(p: provider.Id, _at: provider.Endpoints) -> Option<providers.oauth.Device> {
+    if p != .OpenAiOAuth { return .None }
+    .Some(providers.oauth.Device {
+        user_code_url: "https://auth.openai.com/api/accounts/deviceauth/usercode"
+        poll_url: "https://auth.openai.com/api/accounts/deviceauth/token"
+        verification_url: "https://auth.openai.com/codex/device"
+        redirect_uri: "https://auth.openai.com/deviceauth/callback"
+    })
+}

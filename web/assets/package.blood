@@ -1,0 +1,2 @@
+/// The dashboard's built files, embedded. `generated.blood` is written by the web build; everything else is by hand.
+Package { name: "assets", caps: [] }

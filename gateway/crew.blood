@@ -1,0 +1,55 @@
+namespace gateway
+
+/// Work on its way to the workers. The one that became idle last gets the next job: its stack, memory and caches are warm, and a
+/// quiet server uses two or three threads instead of touching all of them in turn.
+pub struct Crew {
+    priv state: Shared<Mutex<Idle>>
+    /// Jobs for which nobody was idle.
+    priv common: std.sync.Channel<Job>
+    /// Where each worker waits.
+    priv doors: Vec<std.sync.Channel<Job>>
+}
+
+priv struct Idle { workers: Vec<u64> = [], closed: bool = false }
+
+pub fn Crew.new() -> Crew {
+    Crew { state: Shared.new_mutex<Idle>(Idle {}), common: std.sync.Channel.unbounded<Job>(), doors: [std.sync.Channel.new<Job>(1) for _ in 0..WORKERS] }
+}
+
+/// Whether the job will be done. It will not once the server has closed.
+pub fn Crew.send(q: Crew, move job: Job) -> bool {
+    let slot: Option<Job> = .Some(move job)
+    let (worker, taken) = Shared.with_mutex(q.state) { mut s =>
+        if s.closed { return (Option<u64>.None, false) }
+        if (try s.workers.pop()) is .Ok(k) { return (Option.Some(k), true) }
+        let .Some(job) = std.mem.replace<Option<Job>>(mut slot, .None) else { return (Option<u64>.None, false) }
+        (Option<u64>.None, q.common.send(move job).is_ok())
+    }
+    let .Some(k) = worker else { return taken }
+    let .Some(mine) = move slot else { return false }
+    q.doors[k].send(move mine).is_ok()
+}
+
+/// The next job of worker `k`, or `None` when there will be no more.
+pub fn Crew.next(q: Crew, k: u64) -> Option<Job> {
+    let found: Option<Job> = Shared.with_mutex(q.state) { mut s =>
+        if move q.common.try_recv() is .Ok(job) { return Option.Some(move job) }
+        if !s.closed { s.workers.push(k) }
+        .None
+    }
+    if found.is_some() { return move found }
+    (try q.doors[k].recv()).ok()
+}
+
+/// No more jobs. Those already sent are still done.
+pub fn Crew.close(q: Crew) {
+    Shared.with_mutex(q.state) { mut s => s.closed = true }
+    for d in q.doors { d.close() }
+}
+
+pub fn Crew.release(move q: Crew) {
+    let Crew { state, common, doors } = move q
+    Shared.release_mutex(move state)
+    common.release()
+    for d in move doors { d.release() }
+}

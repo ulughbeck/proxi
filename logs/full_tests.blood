@@ -1,0 +1,50 @@
+namespace logs
+
+/// Fail the actual WAL write after a committed row. No device or disk shared with other tests is filled.
+priv shareable service Volume {
+    fn set(full: bool);
+    fn full() -> bool;
+}
+
+priv fn volume() -> Shared<Mutex<bool>> { Shared.new_mutex<bool>(false) }
+
+priv layer Volume.Test: Volume {
+    let state: Shared<Mutex<bool>> = volume()
+    fn set(full: bool) { state.with_mutex { mut flag => flag = full } }
+    fn full() -> bool { state.with_mutex { mut flag => flag } }
+}
+
+priv layer Fs.Limited: std.sys.Fs needs { std.sys.Fs, Volume } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if Volume.full() { fail std.sys.io(.Other { code: std.os.ENOSPC }, "") }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    ..
+}
+
+test "a full disk reports loss and preserves the preceding commit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Volume.Test } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let path = "${home.path()}/logs.sqlite"
+        provide { Fs.Limited, Live(path, config.Observability {}, false) } { scope {
+            let t = fork { Writer.run() }
+            defer { Writer.stop(); t.join_ok() }
+            Writer.ready()?
+            px.Journal.record(row("first", now(), .Completed))
+            px.Journal.flush()?
+            assert px.Journal.lost() == 0
+            Volume.set(true)
+            px.Journal.record(row("second", now(), .Completed))
+            px.Journal.flush()?
+            assert px.Journal.lost() > 0
+            Volume.set(false)
+        } }
+        let db = reader(path)?
+        defer db.close()
+        assert col(db.query("PRAGMA integrity_check")?, 0, 0) == .Some("ok")
+        assert col(db.query("SELECT id FROM requests")?, 0, 0) == .Some("first")
+        assert num(db.query("SELECT count(*) FROM requests")?, 0, 0) == .Some(1)
+    }
+}

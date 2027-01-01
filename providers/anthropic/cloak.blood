@@ -1,0 +1,401 @@
+/// Claude Code's identity on a third-party subscription request: its billing block and system prompt, the caller's
+/// instructions moved into the conversation, the date reminder, and its metadata. Ported from
+/// src/providers/anthropic/cloak.rs.
+namespace providers.anthropic.cloak
+
+pub const CC_IDENTITY: str = "You are Claude Code, Anthropic's official CLI for Claude."
+const CC_FINGERPRINT_SALT: str = "59cf53e54c78"
+const BILLING: str = "x-anthropic-billing-header"
+
+/// Claude Code's billing system block. The signature is added when the request is finalized.
+pub fn billing_header(first_user_text: str, version: str, entrypoint: str) -> str {
+    "x-anthropic-billing-header: cc_version=$version.${cc_fingerprint(first_user_text, version)}; cc_entrypoint=$entrypoint;"
+}
+
+/// JavaScript-compatible 3-char build fingerprint Claude Code puts in its billing header: the UTF-16 units 4, 7 and 20.
+pub fn cc_fingerprint(message: str, version: str) -> str {
+    let sampled: Vec<u16> = ['0', '0', '0']
+    let unit: u64 = 0
+    let at: u64 = 0
+    while at < message.len() && unit <= 20 {
+        let c = std.text.decode_char(message, at)
+        at += c.len
+        let scalar: u32 = c.c
+        if scalar < 0x10000 {
+            sample(mut sampled, unit, scalar.to_u16())
+            unit += 1
+        } else {
+            sample(mut sampled, unit, (0xD800 + ((scalar - 0x10000) >> 10)).to_u16())
+            sample(mut sampled, unit + 1, (0xDC00 + ((scalar - 0x10000) & 0x3FF)).to_u16())
+            unit += 2
+        }
+    }
+    let digest = std.crypto.sha256("$CC_FINGERPRINT_SALT${std.utf16.utf16_to_utf8_lossy(sampled)}$version")
+    let hex = std.enc.hex_str(digest)
+    hex[0..3].clone()
+}
+
+priv fn sample(mut sampled: Vec<u16>, at: u64, unit: u16) {
+    match at { 4 => sampled[0] = unit, 7 => sampled[1] = unit, 20 => sampled[2] = unit, _ => () }
+}
+
+/// The index of the first message from the user.
+pub fn first_user(messages: [json.Value]) -> Option<u64> {
+    for i in 0..messages.len() { if messages[i].at("role").is("user") { return .Some(i) } }
+    .None
+}
+
+pub fn first_user_text(body: json.Value) -> view str {
+    let messages = body.at("messages").items()
+    if first_user(messages) is .Some(i) { return message_text(messages[i]) }
+    ""
+}
+
+/// A message's first text that is not a reminder.
+priv fn message_text(message: json.Value) -> view str {
+    let content = message.at("content")
+    if content.str() is .Some(text) { return text }
+    let blocks = content.items()
+    for i in 0..blocks.len() {
+        if !blocks[i].at("type").is("text") { continue }
+        if blocks[i].at("text").str() is .Some(text) { if !text.starts_with("<system-reminder>") { return text } }
+    }
+    ""
+}
+
+/// Claude Code's identity line, or the Agent SDK's, which the CLI identity replaces. Reference: CLIProxyAPI
+/// isClaudeCodeIdentitySystemText.
+pub fn identity(text: str) -> bool {
+    match trim.both(text) {
+        "You are Claude Code, Anthropic's official CLI for Claude."
+        | "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK."
+        | "You are a Claude agent, built on Anthropic's Claude Agent SDK." => true,
+        _ => false,
+    }
+}
+
+/// Which of Claude Code's own two system blocks the caller already sent this one as.
+priv fn own_block(text: str) -> Option<u64> {
+    if identity(text) { .Some(1) } else if text.starts_with(BILLING) { .Some(0) } else { .None }
+}
+
+/// The content of a message or system prompt as blocks.
+pub fn into_blocks(move content: json.Value) -> Vec<json.Value> {
+    match content.kind {
+        .String => [json.typed("text").with("text", move content)],
+        .Array => std.mem.take(mut content.kids),
+        _ => [],
+    }
+}
+
+/// Puts `items` in front of element `at`.
+pub fn splice(mut list: Vec<json.Value>, at: u64, move items: Vec<json.Value>) {
+    let rest: Vec<json.Value> = []
+    while list.len() > at { rest.push(list.try_pop() ?? break) }
+    list.append_move(move items)
+    loop { list.push(rest.try_pop() ?? break) }
+}
+
+pub fn leading_tool_results(blocks: Vec<json.Value>) -> u64 {
+    let at: u64 = 0
+    while at < blocks.len() && blocks[at].at("type").is("tool_result") { at += 1 }
+    at
+}
+
+priv fn short_cache(block: json.Value) -> bool {
+    let cache = block.at("cache_control")
+    !cache.is_null() && !cache.at("ttl").is("1h")
+}
+
+priv fn reminder(text: view str) -> str { "<system-reminder>\n$text\n</system-reminder>" }
+
+/// Makes a third-party request look like Claude Code: Claude Code's system prompt on top, the caller's instructions moved
+/// into the first user turn, the date reminder, and Claude Code's context management.
+pub fn cloak_body(mut body: json.Value, session_id: str, version: str, now: provider.Now) needs { provider.Recall } {
+    let configured_cache = providers.anthropic.policy.has_cache_control(body)
+    let modern = !providers.anthropic.family.legacy(body.at("model").text().to_owned())
+    let billing = billing_header(first_user_text(body), version, "cli")
+    let slot = body.ensure("system")
+    let original = into_blocks(std.mem.take(mut body.kids[slot]))
+    // The caller's own instructions, without a reminder's tags.
+    let caller: Vec<json.Value> = []
+    let own: Vec<json.Value> = [json.typed("text").with("text", json.take(move billing)), json.typed("text").with_str("text", CC_IDENTITY)]
+    for block in original {
+        let .Some(text) = block.at("text").str() else { continue }
+        let cache = block.at("cache_control")
+        if own_block(text) is .Some(i) {
+            if !cache.is_null() { own[i].set("cache_control", cache.to_value()) }
+            continue
+        }
+        if trim.both(text).is_empty() { continue }
+        let kept = json.typed("text").with_str("text", trim.end(text))
+        if !cache.is_null() { kept.set("cache_control", cache.to_value()) }
+        caller.push(move kept)
+    }
+    // An extra 5m breakpoint could exceed Anthropic's four-breakpoint limit or precede the caller's 1h breakpoint. Respect
+    // explicit and automatic caching.
+    if !configured_cache { own[1].set("cache_control", json.typed("ephemeral")) }
+
+    let list = body.ensure("messages")
+    if first_user(body.kids[list].items()) is .Some(first) {
+        if caller.is_empty() { body.kids[slot] = json.array(move own) }
+        else { place_caller(mut body, slot, list, first, original, move own, move caller, modern) }
+    } else { body.kids[slot] = in_original_order(original, own, move caller) }
+
+    let stated = caller_date(body)
+    let date = ""
+    provider.Recall.memory { mut m => date = pin(mut m, session_id, stated, now) }
+    add_current_date(mut body, date)
+    // Claude Code sends this with thinking on. `keep: all` keeps every thinking block, so nothing changes upstream.
+    // Anthropic rejects it when thinking is off.
+    if !body.has("context_management") && (body.at("thinking").at("type").is("enabled") || body.at("thinking").at("type").is("adaptive")) {
+        let edit = json.typed("clear_thinking_20251015").with_str("keep", "all")
+        body.set("context_management", json.object().with("edits", json.array([move edit])))
+    }
+}
+
+/// Moves the caller's instructions into the conversation: a reminder in the first user turn, or on a modern model system
+/// turns after the user's opening ones.
+priv fn place_caller(
+    mut body: json.Value, slot: u64, list: u64, first: u64, original: Vec<json.Value>, move own: Vec<json.Value>,
+    move caller: Vec<json.Value>, modern: bool,
+) {
+    let long = caller.any({ b => b.at("cache_control").at("ttl").is("1h") })
+    let earlier_short = own.any({ b => short_cache(b) })
+    for i in 0..first { for block in body.kids[list].kids[i].at("content").items() { if short_cache(block) { earlier_short = true } } }
+    let c = body.kids[list].kids[first].ensure("content")
+    let blocks = into_blocks(std.mem.take(mut body.kids[list].kids[first].kids[c]))
+    let at = leading_tool_results(blocks)
+    for i in 0..at { if short_cache(blocks[i]) { earlier_short = true } }
+    if long && earlier_short {
+        // Keep the original system-cache order before any earlier assistant or leading tool-result block with a shorter
+        // cache lifetime.
+        body.kids[slot] = in_original_order(original, own, move caller)
+        body.kids[list].kids[first].kids[c] = json.array(move blocks)
+        return
+    }
+    body.kids[slot] = json.array(move own)
+    if !modern {
+        for block in mut caller { let t = reminder(block.at("text").text()); block.set("text", json.take(move t)) }
+        splice(mut blocks, at, move caller)
+        body.kids[list].kids[first].kids[c] = json.array(move blocks)
+        return
+    }
+    body.kids[list].kids[first].kids[c] = json.array(move blocks)
+    let turns: Vec<json.Value> = []
+    for block in move caller { turns.push(json.object().with_str("role", "system").with("content", json.array([move block]))) }
+    let insert_at = first + user_run(body.kids[list].kids, first)
+    let there = insert_at + turns.len() <= body.kids[list].kids.len()
+    if there { for i in 0..turns.len() { if !json.same(turns[i], body.kids[list].kids[insert_at + i]) { there = false; break } } }
+    if !there { splice(mut body.kids[list].kids, insert_at, move turns) }
+}
+
+/// How many messages in a row from `first` on are the user's.
+pub fn user_run(messages: Vec<json.Value>, first: u64) -> u64 {
+    let at = first
+    while at < messages.len() && messages[at].at("role").is("user") { at += 1 }
+    at - first
+}
+
+priv fn in_original_order(original: Vec<json.Value>, own: Vec<json.Value>, move caller: Vec<json.Value>) -> json.Value {
+    let system: Vec<json.Value> = []
+    for index in 0..2 {
+        let present = false
+        for block in original {
+            let text = block.at("text").text()
+            if if index == 0 { text.starts_with(BILLING) } else { identity(text) } { present = true }
+        }
+        if !present { system.push(own[index].clone()) }
+    }
+    caller.reverse()
+    for block in original {
+        let text = block.at("text").text()
+        if own_block(text) is .Some(i) { system.push(own[i].clone()) }
+        else if !trim.both(text).is_empty() {
+            let next = caller.try_pop() ?? continue
+            let t = reminder(next.at("text").text())
+            next.set("text", json.take(move t))
+            system.push(move next)
+        }
+    }
+    json.array(move system)
+}
+
+const ORDER: [str; 9] = ["model", "messages", "system", "tools", "metadata", "max_tokens", "thinking", "context_management", "output_config"]
+
+/// Puts the body's top-level keys in the order Claude Code writes them. Keys it does not send keep their order ahead of
+/// `diagnostics` and `stream`. Reference: CLIProxyAPI 18107b36, OrderClaudeTopLevelKeysBytes.
+pub fn order_keys(mut body: json.Value) {
+    if !body.is_object() { return }
+    let keys = std.mem.take(mut body.keys)
+    let kids = std.mem.take(mut body.kids)
+    for wanted in 0..12 {
+        for i in 0..keys.len() {
+            if key_rank(keys[i]) != wanted { continue }
+            body.keys.push(keys[i].clone())
+            body.kids.push(std.mem.take(mut kids[i]))
+        }
+    }
+}
+
+priv fn key_rank(key: str) -> u64 {
+    for i in 0..9 { if ORDER[i] == key { return i } }
+    match key { "diagnostics" => 10, "stream" => 11, _ => 9 }
+}
+
+/// Names the account's own device and account in `metadata.user_id`, as its own Claude Code would. A caller's value, even
+/// Claude Code's own, names the caller's login, and sent to every account it would tie them all to one device. Only the
+/// native session survives. Reference: CLIProxyAPI 1fb379b7, rebuildClaudeMetadataUserID.
+pub fn identify(mut body: json.Value, c: account.Credentials, session_id: str, native: bool) {
+    let session: str = session_id.clone()
+    if native {
+        // Only Claude Code itself keeps the session it names. Any other caller's session is already folded into
+        // `session_id`, which is scoped to this account.
+        let user = body.at("metadata").at("user_id")
+        let named = if user.str() is .Some(text) { (json.parse(text) ?? json.null()).at("session_id").owned() } else { user.at("session_id").owned() }
+        if named is .Some(s) { if !s.is_empty() { session = s.clone() } }
+    }
+    let user_id = json.object().with_str("device_id", c.device_id ?? "").with_str("account_uuid", c.account_id ?? "").with("session_id", json.take(move session))
+    if !body.at("metadata").is_object() { body.set("metadata", json.object()) }
+    body.set_in("metadata", "user_id", json.take(user_id.encode()))
+}
+
+/// The session ID a translated request presents to one account: a UUIDv4, as Claude Code sends, derived from the client's
+/// session and the account. A conversation that fails over to another account appears there as a different session, so the
+/// two accounts are not tied together. Reference: CLIProxyAPI 901b3aa6 ClaudeAgentSessionUUIDForRequestWithCredential.
+pub fn account_session(session: str, c: account.Credentials) -> str {
+    let named = c.account_id ?? ""
+    let device = c.device_id ?? ""
+    let scope = if !named.is_empty() { "account:$named" } else if !device.is_empty() { "device:$device" } else { "" }
+    derived_uuid(["proxi", "claude", "agent-conversation", "cred", scope, session.clone()])
+}
+
+/// The ID of the prompt a request works on, shared by every step of its tool loop, as Claude Code's is. It is derived from
+/// the session the account sees, the prompt's place in the conversation, and its text, so nothing is stored and two
+/// accounts never send the same one. `None` when the request holds no prompt, as a Threads continuation with only tool
+/// results. Reference: CLIProxyAPI IsClaudeNewPromptTurn and de9cd278, deriveClaudeDeterministicPromptID, which derives it
+/// from the first message because it also signs the ID into the billing block, ahead of the cached prefix. proxi sends only
+/// the header, so a new prompt can have a new ID without touching the prompt cache.
+pub fn prompt_id(body: json.Value, session: str, c: account.Credentials) -> Option<str> {
+    let messages = body.at("messages").items()
+    let prompts: u64 = 0
+    let last: u64 = 0
+    for i in 0..messages.len() {
+        if !messages[i].at("role").is("user") { continue }
+        let result = false
+        for block in messages[i].at("content").items() { if block.at("type").is("tool_result") { result = true; break } }
+        if !result { prompts += 1; last = i }
+    }
+    if prompts == 0 { return .None }
+    // The session alone would do for a cloaked request, whose session is already scoped to the account.
+    .Some(derived_uuid(["proxi", "claude", "prompt", account_session(session, c), "${prompts - 1}", message_text(messages[last]).to_owned()]))
+}
+
+/// A UUID from the SHA-256 of `parts` with a zero byte between them.
+priv fn derived_uuid(parts: [str]) -> str {
+    let zero: [u8; 1] = [0]
+    let h = std.crypto.Sha256.new()
+    for i in 0..parts.len() {
+        if i > 0 { h.update(zero) }
+        h.update(parts[i])
+    }
+    providers.shared.uuid_from(h.finish())
+}
+
+// ---------------------------------------------------------------- the session's date
+
+const DAY: i64 = 86_400_000_000_000
+
+/// The date pinned for a session, so its first message, and with it the prompt cache, stays the same across midnight. A new
+/// session takes the date the caller's own reminder states, or today. Reference: CLIProxyAPI 6d57ac90 and
+/// resolveClaudeSessionPinnedDate.
+priv fn pin(mut memory: provider.Memory, session: str, stated: Option<str>, now: provider.Now) -> str {
+    if memory.session_dates.len() >= 4096 {
+        let kept: Map<str, (str, stamp.At)> = Map.new()
+        memory.session_dates.for_each { k, v => if now.at.since(v.1).ns < DAY { kept.insert(k.clone(), v.clone()) } }
+        // Requests without a session each have a new ID. Forgetting the dates costs at most one cache miss.
+        memory.session_dates = if kept.len() >= 4096 { Map.new() } else { kept }
+    }
+    let known = memory.session_dates.lookup(session)
+    let date: str = if known is .Some(entry) { entry.0.clone() } else { stated.clone() ?? now.local_date.clone() }
+    memory.session_dates.insert(session.clone(), (date.clone(), now.at))
+    date
+}
+
+const DATE_REMINDER: str = "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# currentDate\nToday's date is "
+const DATE_NOTE: str = ".\n\n      IMPORTANT: this context may or may not be relevant to your tasks. You should not respond to this context unless it is highly relevant to your task.\n</system-reminder>\n\n"
+
+/// The date in the caller's own reminder at the start of the first user message, as `YYYY-MM-DD`.
+priv fn caller_date(body: json.Value) -> Option<str> {
+    let messages = body.at("messages").items()
+    let content = messages[first_user(messages) ?? return .None].at("content")
+    if content.str() is .Some(text) { return stated_date(text) }
+    for block in content.items() {
+        if block.at("text").str() is .Some(text) { if text.starts_with(DATE_REMINDER) { return stated_date(text) } }
+    }
+    .None
+}
+
+priv fn stated_date(text: str) -> Option<str> {
+    let end = DATE_REMINDER.len() + 10
+    if !text.starts_with(DATE_REMINDER) || text.len() < end || !text.is_char_boundary(end) { return .None }
+    let date: str = text[DATE_REMINDER.len()..end].clone()
+    if real_date(date) { .Some(date) } else { .None }
+}
+
+/// Whether chrono's `%Y-%m-%d` takes the whole text: numbers may miss their zeros and follow spaces.
+priv fn real_date(text: str) -> bool {
+    let at: u64 = 0
+    let year = field(text, mut at, 4) ?? return false
+    if at >= text.len() || text.byte(at) != '-' { return false }
+    at += 1
+    let month = field(text, mut at, 2) ?? return false
+    if at >= text.len() || text.byte(at) != '-' { return false }
+    at += 1
+    let day = field(text, mut at, 2) ?? return false
+    if at != text.len() || month < 1 || month > 12 || day < 1 { return false }
+    let days: u64 = match month { 2 => if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 29 } else { 28 }, 4 | 6 | 9 | 11 => 30, _ => 31 }
+    day <= days
+}
+
+/// White space, then digits. A year may have a sign, and then any number of digits.
+priv fn field(text: str, mut at: u64, width: u64) -> Option<u64> {
+    let rest = trim.start(text[at..])
+    at = text.len() - rest.len()
+    let most = width
+    if width == 4 && at < text.len() && (text.byte(at) == '-' || text.byte(at) == '+') { at += 1; most = 10 }
+    let from = at
+    let n: u64 = 0
+    while at < text.len() && at - from < most && std.text.is_ascii_digit(text.byte(at)) {
+        n = n * 10 + (text.byte(at) - '0').to_u64()
+        at += 1
+    }
+    if at == from { .None } else { .Some(n) }
+}
+
+/// Claude Code's date reminder leads the first user message, after any tool results, which Anthropic requires first. A
+/// reminder already there is replaced. Reference: CLIProxyAPI injectClaudeCodeCurrentDate.
+priv fn add_current_date(mut body: json.Value, date: str) {
+    let list = body.ensure("messages")
+    let first = first_user(body.kids[list].items()) ?? return
+    let c = body.kids[list].kids[first].ensure("content")
+    if body.kids[list].kids[first].kids[c].kind != .String && body.kids[list].kids[first].kids[c].kind != .Array { return }
+    let blocks: Vec<json.Value> = []
+    for block in move into_blocks(std.mem.take(mut body.kids[list].kids[first].kids[c])) {
+        // An existing reminder is cut out. Text after it in the same block is the user's and stays.
+        if block.at("type").is("text") && block.at("text").text().starts_with(DATE_REMINDER) {
+            let rest = after_reminder(block.at("text").text()).to_owned()
+            if rest.is_empty() { continue }
+            block.set("text", json.take(move rest))
+        }
+        blocks.push(move block)
+    }
+    let at = leading_tool_results(blocks)
+    splice(mut blocks, at, [json.typed("text").with("text", json.take("$DATE_REMINDER$date$DATE_NOTE"))])
+    body.kids[list].kids[first].kids[c] = json.array(move blocks)
+}
+
+priv fn after_reminder(text: str) -> view str {
+    let end = std.text.find(text, "</system-reminder>") ?? return text[text.len()..]
+    trim.start(text[end + 18..])
+}

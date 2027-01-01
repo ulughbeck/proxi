@@ -1,0 +1,240 @@
+/// The checks on requests to the Responses API, named as in tests/translation.rs, tests/mappings.rs, tests/format_parsing.rs and
+/// the tests of src/formats. The other halves of these tests are in requests_tests.blood and translation_tests.blood.
+namespace formats.responses_upstream_tests
+
+const DEEP: str = "gpt-5.4"
+
+priv fn sent(from_format: ir.Format, body: str) -> json.Value fails { failure.Error } { sent_to(from_format, body, DEEP)? }
+priv fn sent_to(from_format: ir.Format, body: str, model: str) -> json.Value fails { failure.Error } {
+    let ids = ir.Fresh { seed: "test" }
+    let notes: Vec<record.Note> = []
+    formats.translate(from_format, .Responses, v(body), model, .None, catalog.Catalog {}, mut ids, mut notes)?.body
+}
+priv fn v(text: str) -> json.Value { json.parse(text) catch { json.Bad { .. } => json.null() } }
+priv fn at(value: json.Value, path: str) -> json.Value {
+    let here = value.clone()
+    for step in path.split(".") {
+        let n: Option<u64> = try std.num.parse_u64(step)
+        here = if n is .Some(i) { if i < here.items().len() { here.items()[i].clone() } else { json.null() } } else { here.at(step).to_value() }
+    }
+    here
+}
+priv fn eq(value: json.Value, path: str, text: str) -> bool { json.same(at(value, path), v(text)) }
+priv fn each(value: json.Value, path: str, field: str) -> str { std.text.join([i.at(field).text().to_owned() for i in at(value, path).items()], " ") }
+priv fn of_type(value: json.Value, kind: str) -> json.Value { json.array([i.clone() for i in value.at("input").items() if i.at("type").text().ends_with(kind)]) }
+
+test "a_forced_choice_follows_its_tool_to_the_wire_name_and_back" {
+    let req = formats.responses.parse_request(v(r#"{"model":"m","tool_choice":{"type":"custom","name":"apply_patch"},"tools":[{"type":"custom","name":"apply_patch"}],"input":"patch"}"#))?
+    assert eq(formats.responses.build_request(req, DEEP, json.null().ref()), "tool_choice", r#"{"type":"custom","name":"apply_patch"}"#)
+}
+
+test "claude_code_quota_probes_fit_the_openai_api" {
+    // Claude Code checks its quota with a one-token request, below the API's minimum of 16.
+    let probe = sent(.Claude, r#"{"model":"m","max_tokens":1,"messages":[{"role":"user","content":"quota"}]}"#)?
+    assert eq(probe, "max_output_tokens", "16") && !probe.has("service_tier")
+    // Its fast mode is OpenAI's priority processing.
+    assert at(sent(.Claude, r#"{"model":"m","max_tokens":100,"speed":"fast","messages":[{"role":"user","content":"q"}]}"#)?, "service_tier").is("priority")
+}
+
+test "output_constraints_survive_or_are_rejected" {
+    let exact = r#"{"type":"object","properties":{"a":{"type":"string"}},"required":["a"],"additionalProperties":false}"#
+    let strict = sent(.Claude, "{\"model\":\"m\",\"max_tokens\":100,\"output_config\":{\"format\":{\"type\":\"json_schema\",\"schema\":$exact}},\"messages\":[{\"role\":\"user\",\"content\":\"q\"}]}")?
+    assert eq(strict, "text.format.schema", exact) && eq(strict, "text.format.strict", "true")
+    // Claude Code's session-title schema leaves its property optional, which OpenAI's strict mode refuses.
+    for loose in [
+        r#"{"type":"object","properties":{"title":{"type":"string"}}}"#, r#"{"type":"object","properties":{"title":{"type":"string"}},"required":["title"]}"#,
+        r#"{"type":"object","properties":{"a":{"type":"array","items":{"type":"object","properties":{"b":{"type":"string"}},"additionalProperties":false}}},"required":["a"],"additionalProperties":false}"#,
+    ] {
+        let body = sent(.Claude, "{\"model\":\"m\",\"max_tokens\":100,\"output_config\":{\"format\":{\"type\":\"json_schema\",\"schema\":$loose}},\"messages\":[{\"role\":\"user\",\"content\":\"q\"}]}")?
+        assert eq(body, "text.format.strict", "false") && eq(body, "text.format.schema", loose)
+    }
+    assert sent(.Chat, r#"{"model":"m","response_format":{"type":"json_object"},"messages":[{"role":"user","content":"q"}]}"#)?.is_object()
+    let tools = sent(.Chat, "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"q\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"exact\",\"strict\":true,\"parameters\":$exact}},{\"type\":\"function\",\"function\":{\"name\":\"loose\",\"parameters\":{\"type\":\"object\"}}}]}")?
+    assert eq(tools, "tools.0.strict", "true") && eq(tools, "tools.1.strict", "false")
+}
+
+test "later_system_messages_keep_their_place" {
+    let body = sent(.Chat, r#"{"model":"m","messages":[{"role":"system","content":"leading"},{"role":"user","content":"first"},{"role":"assistant","content":"reply"},{"role":"developer","content":"switch to French"},{"role":"user","content":"second"}]}"#)?
+    assert each(body, "input", "role") == "developer user assistant developer user" && at(body, "input.3.content.0.text").is("switch to French")
+}
+
+test "tool_calls_and_results_are_paired_before_they_reach_either_upstream" {
+    let body = sent(.Chat, r#"{"model":"m","messages":[{"role":"user","content":"start"},{"role":"assistant","tool_calls":[{"id":"call_a","type":"function","function":{"name":"slow","arguments":"{}"}}]},
+        {"role":"user","content":"never mind"},{"role":"tool","tool_call_id":"call_gone","content":"late output"}]}"#)?
+    let outputs = of_type(body, "function_call_output")
+    assert outputs.kids.len() == 1 && at(outputs, "0.call_id").is("call_a") && body.encode().contains("late output")
+}
+
+test "late_chat_tool_results_reach_responses_as_results_when_their_ids_are_unambiguous" {
+    let body = sent(.Chat, r#"{"model":"m","tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}},{"type":"custom","custom":{"name":"apply_patch"}}],"messages":[
+        {"role":"user","content":"start"},{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}},{"id":"call_c","type":"custom","custom":{"name":"apply_patch","input":"*** Begin Patch"}}]},
+        {"role":"user","content":"while those run"},{"role":"assistant","tool_calls":[{"id":"call_2","type":"function","function":{"name":"lookup","arguments":"{}"}},{"id":"call_r","type":"function","function":{"name":"lookup","arguments":"{}"}}]},
+        {"role":"tool","tool_call_id":"call_2","content":"two"},{"role":"tool","tool_call_id":"call_c","content":"patched"},{"role":"tool","tool_call_id":"call_1","content":"one"},{"role":"user","content":"go on"},
+        {"role":"assistant","tool_calls":[{"id":"call_r","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_r","content":"r"}]}"#)?
+    let outputs = json.object().with("all", of_type(body, "_output"))
+    assert each(outputs, "all", "type") == "function_call_output custom_tool_call_output function_call_output function_call_output function_call_output"
+    assert each(outputs, "all", "call_id") == "call_2 call_c call_1 call_r call_r"
+    assert at(outputs, "all.1.output").is("patched") && at(outputs, "all.2.output").is("one") && at(outputs, "all.4.output").is("r")
+    // The first call_r was never answered in its batch, so it is closed as interrupted; the second keeps its result.
+    assert at(outputs, "all.3.output").encode().contains("interrupted")
+    // No real result was flattened into user text.
+    assert body.at("input").items().count({ i => i.at("role").is("user") }) == 3
+}
+
+test "claude_code_tool_search_history_reaches_gpt_with_every_tool_offered" {
+    let body = sent(.Claude, r#"{"model":"m","max_tokens":1024,"tools":[{"name":"ToolSearch","description":"Find tools","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},
+        {"name":"mcp__docs__fetch","description":"Fetch a page","input_schema":{"type":"object","properties":{"url":{"type":"string"}}},"defer_loading":true}],"messages":[{"role":"user","content":"read the docs"},
+        {"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"ToolSearch","input":{"query":"docs"}}]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"tool_reference","tool_name":"mcp__docs__fetch"}]},{"type":"tool_addition","tool":{"type":"tool_reference","name":"mcp__docs__fetch"}}]},
+        {"role":"assistant","content":[{"type":"tool_use","id":"toolu_2","name":"mcp__docs__fetch","input":{"url":"https://docs.rs"}}]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_2","content":"the page"},{"type":"tool_removal","tool":{"type":"tool_reference","name":"mcp__docs__fetch"}}]}]}"#)?
+    assert each(body, "tools", "name") == "ToolSearch mcp__docs__fetch"
+    let outputs = of_type(body, "function_call_output")
+    assert at(outputs, "0.output").is("Loaded the mcp__docs__fetch tool; it can be called now.") && at(outputs, "1.output").is("the page")
+    assert !body.encode().contains("tool_addition") && !body.encode().contains("tool_removal")
+}
+
+test "claude_code_requests_reach_gpt_without_their_billing_line_and_with_named_files" {
+    let body = sent(.Claude, r#"{"model":"m","max_tokens":100,"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.280.abc; cc_entrypoint=cli;"},{"type":"text","text":"You are Claude Code."}],
+        "messages":[{"role":"user","content":[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBER"}},{"type":"text","text":"summarize"}]}]}"#)?
+    assert !body.encode().contains("billing-header") && body.encode().contains("You are Claude Code.")
+    assert at(body, "input.1.content.0.type").is("input_file") && at(body, "input.1.content.0.filename").is("document.pdf")
+}
+
+test "tools_declared_in_the_middle_of_a_claude_code_conversation_reach_every_target" {
+    let body = sent(.Claude, r#"{"model":"m","max_tokens":1024,"tools":[{"name":"Read","description":"Read a file","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}},{"name":"SubagentHandback","description":"Old","input_schema":{"type":"object"}}],
+        "messages":[{"role":"user","content":"start"},{"role":"system","content":[{"type":"text","text":"SubagentHandback is now available"},{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"SubagentHandback","description":"Deliver the report",
+        "input_schema":{"type":"object","properties":{"summary":{"type":"string"}},"required":["summary"]}}}}]},{"role":"user","content":"go"}]}"#)?
+    // The later definition replaces the earlier one in place.
+    assert each(body, "tools", "name") == "Read SubagentHandback" && at(body, "tools.1.description").is("Deliver the report")
+    assert eq(body, "tools.1.parameters.required", r#"["summary"]"#) && body.encode().contains("SubagentHandback is now available")
+}
+
+test "assistant_text_from_claude_history_goes_to_gpt_with_its_phase" {
+    let body = r#"{"model":"gpt-5.4","max_tokens":100,"messages":[{"role":"user","content":"fix it"},{"role":"assistant","content":[{"type":"text","text":"Let me look."},{"type":"tool_use","id":"toolu_1","name":"read","input":{}}]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"file"}]},{"role":"assistant","content":[{"type":"text","text":"Found it."},{"type":"text","text":"Fixed."}]},{"role":"user","content":"thanks"}]}"#
+    let phases = ["${i.at("content").items()[0].at("text").text()}:${i.at("phase").text()}" for i in sent(.Claude, body)?.at("input").items() if i.at("role").is("assistant")]
+    assert phases == ["Let me look.:commentary", "Found it.:final_answer"]
+    // Only GPT models read phases.
+    assert sent_to(.Claude, body, "o3")?.at("input").items().all({ i => i.at("phase").is_null() })
+}
+
+test "shortened_gateway_mcp_tools_stay_readable_and_distinct" {
+    let one = "mcp__gateway__mcp_github-12345678-9abc-def0-1234-56789abcdef0-12345678_"
+    let tools = ["${one}add-comment-to-pending-review", "${one}create-branch", "${one}get_file_contents", "mcp__gateway__mcp_github-0b9e7c1d-1111-2222-3333-444455556666-89abcdef_create-branch"]
+    let declared = std.text.join(["{\"name\":\"$name\",\"input_schema\":{\"type\":\"object\",\"properties\":{}}}" for name in tools], ",")
+    let ids = ir.Fresh { seed: "test" }
+    let notes: Vec<record.Note> = []
+    let t = formats.translate(.Claude, .Responses, v("{\"model\":\"m\",\"max_tokens\":100,\"tools\":[$declared],\"messages\":[{\"role\":\"user\",\"content\":\"q\"}]}"), DEEP, .None, catalog.Catalog {}, mut ids, mut notes)?
+    let wire = ["mcp__github_add-comment-to-pending-review", "mcp__github_create-branch", "mcp__github_get_file_contents", "mcp__github_create-branch_1"]
+    assert each(t.body, "tools", "name") == std.text.join(wire.to_vec(), " ")
+    // The model's call for either instance comes back under the name the client declared.
+    for i in 0..4 {
+        let all = ir.aggregate()
+        all.push(.ToolStart { key: 0, id: "call", name: wire[i].clone() })
+        assert at(formats.render_full(.Claude, all.answer(), DEEP, t.request, mut ids, 0), "content.0.name").is(tools[i])
+    }
+}
+
+test "a_short_mcp_name_keeps_its_server_after_cleaning" {
+    let body = sent(.Claude, r#"{"model":"m","max_tokens":100,"tools":[{"name":"mcp__my.server__search","input_schema":{"type":"object","properties":{}}},{"name":"mcp__other.server__search","input_schema":{"type":"object","properties":{}}}],"messages":[{"role":"user","content":"q"}]}"#)?
+    assert each(body, "tools", "name") == "mcp__my_server__search mcp__other_server__search"
+}
+
+test "claude_thinking_display_decides_whether_another_model_shows_its_thoughts" {
+    assert at(sent(.Claude, r#"{"model":"m","max_tokens":4096,"thinking":{"type":"adaptive","display":"updates"},"messages":[{"role":"user","content":"question"}]}"#)?, "reasoning.summary").is("auto")
+}
+
+test "nested_custom_chat_tool_round_trips_as_a_custom_tool" {
+    let body = sent(.Chat, r#"{"model":"m","tools":[{"type":"custom","custom":{"name":"apply_patch","description":"Patch files","format":{"type":"grammar","grammar":{"syntax":"lark","definition":"start: x"}}}}],
+        "tool_choice":{"type":"custom","custom":{"name":"apply_patch"}},"messages":[{"role":"user","content":"go"},{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"custom","custom":{"name":"apply_patch","input":"*** Begin"}}]},
+        {"role":"tool","tool_call_id":"call_1","content":"ok"}]}"#)?
+    // The model writes raw input, so it reads the client's own description and the grammar, in the Responses shape.
+    assert at(body, "tools.0.type").is("custom") && at(body, "tools.0.name").is("apply_patch") && at(body, "tools.0.description").is("Patch files")
+    assert eq(body, "tools.0.format", r#"{"type":"grammar","syntax":"lark","definition":"start: x"}"#) && at(body, "tool_choice.name").is("apply_patch")
+    let call = of_type(body, "custom_tool_call")
+    assert at(call, "0.name").is("apply_patch") && at(call, "0.input").text.contains("*** Begin")
+}
+
+test "codex_reasoning_round_trips_through_claude_clients" {
+    // Render a Codex signature to a Claude client...
+    let r = formats.renderer(.Claude, "gpt-6-astra", ir.Request {}, ir.Fresh { seed: "test" }, 0)
+    let frames: Vec<ir.Frame> = []
+    r.push(.Reasoning("t"), mut frames)
+    r.push(.ReasoningSig(.Codex("ENC")), mut frames)
+    r.finish(mut frames)
+    let sig = ""
+    for f in frames { let given = at(v(f.data), "delta.signature"); if given.kind == .String { sig = given.text.clone() } }
+    // ...and parse it back when the client replays the conversation.
+    let body = sent(.Claude, "{\"model\":\"gpt-6-astra\",\"messages\":[{\"role\":\"user\",\"content\":\"q\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"t\",\"signature\":\"$sig\"},{\"type\":\"text\",\"text\":\"a\"}]},{\"role\":\"user\",\"content\":\"q2\"}]}")?
+    assert at(of_type(body, "reasoning"), "0.encrypted_content").is("ENC")
+}
+
+test "openai_cache_hints_and_exact_text_boundaries_survive_translation" {
+    let body = v(r#"{"model":"gpt-6-astra","prompt_cache_key":"task","prompt_cache_retention":"24h","prompt_cache_options":{"mode":"explicit","ttl":"30m"},"messages":[
+        {"role":"system","content":[{"type":"text","text":"stable instructions","prompt_cache_breakpoint":{"mode":"explicit"}},{"type":"text","text":"variable instructions"}]},
+        {"role":"user","content":[{"type":"text","text":"stable context","prompt_cache_breakpoint":{"mode":"explicit"}},{"type":"text","text":"changing question"}]},{"role":"user","content":"another user turn"},
+        {"role":"assistant","content":[{"type":"text","text":"stable answer","prompt_cache_breakpoint":{"mode":"explicit"}},{"type":"text","text":"answer suffix"}]}]}"#)
+    let out = sent(.Chat, body.encode())?
+    for field in ["prompt_cache_key", "prompt_cache_retention", "prompt_cache_options"] { assert json.same(at(out, field), at(body, field)) }
+    for i in [0u64, 1, 3] {
+        assert eq(out, "input.$i.content.0.prompt_cache_breakpoint", r#"{"mode":"explicit"}"#) && at(out, "input.$i.content.1.prompt_cache_breakpoint").is_null()
+    }
+    assert at(out, "input").kids.len() == 4
+}
+
+test "openai_cache_breakpoints_preserve_images_and_tool_text_boundaries" {
+    let out = sent(.Chat, r#"{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.com/image.png"},"prompt_cache_breakpoint":{"mode":"explicit"}},{"type":"text","text":"describe this"}]},
+        {"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},
+        {"role":"tool","tool_call_id":"call_1","content":[{"type":"text","text":"stable result","prompt_cache_breakpoint":{"mode":"explicit"}},{"type":"text","text":"volatile result"}]}]}"#)?
+    assert eq(out, "input.0.content.0.prompt_cache_breakpoint", r#"{"mode":"explicit"}"#) && eq(out, "input.2.output.0.prompt_cache_breakpoint", r#"{"mode":"explicit"}"#)
+    assert at(out, "input.2.output.1.prompt_cache_breakpoint").is_null()
+}
+
+/// As `translated_cache_request` in Rust: without the checks that refuse a provider's file.
+priv fn cached(body: str, mut notes: Vec<record.Note>) -> json.Value fails { failure.Error } {
+    let out = formats.responses.build_request(formats.chat.parse_request(v(body))?, "gpt-6-astra", json.null().ref())
+    formats.openai.preserve_cache_hints(.Chat, .Responses, v(body), mut out, mut notes)?
+    out
+}
+
+test "cache_translation_rejects_unsupported_boundaries_and_responses_only_prewarm" {
+    let notes: Vec<record.Note> = []
+    // Boundaries that can't be kept fall back to default caching; the request still goes.
+    let out = cached(r#"{"messages":[{"role":"user","content":[{"type":"file","file":{"file_id":"file_1"}},{"type":"text","text":"cached suffix","prompt_cache_breakpoint":{"mode":"explicit"}}]}],"prompt_cache_key":"task","prompt_cache_options":{"mode":"explicit"}}"#, mut notes)?
+    assert at(out, "prompt_cache_options").is_null() && at(out, "prompt_cache_key").is("task") && !out.encode().contains("prompt_cache_breakpoint")
+    assert eq(cached(r#"{"messages":[{"role":"user","content":"context"}],"prompt_cache_options":{"prewarm":true}}"#, mut notes)?, "prompt_cache_options", r#"{"prewarm":true}"#)
+}
+
+test "cache_translation_keeps_intentional_explicit_mode_without_breakpoints" {
+    let notes: Vec<record.Note> = []
+    let out = cached(r#"{"messages":[{"role":"user","content":"uncached question"}],"prompt_cache_options":{"mode":"explicit","ttl":"30m"}}"#, mut notes)?
+    assert eq(out, "prompt_cache_options", r#"{"mode":"explicit","ttl":"30m"}"#) && notes.is_empty()
+}
+
+test "cache_translation_drops_breakpoints_that_reordering_would_move" {
+    // Why each request can't keep its breakpoints, and that it still goes out without them.
+    let notes: Vec<record.Note> = []
+    let late = cached(r#"{"messages":[{"role":"user","content":"question"},{"role":"system","content":[{"type":"text","text":"late instructions","prompt_cache_breakpoint":{"mode":"explicit"}}]}]}"#, mut notes)?
+    let file = cached(r#"{"messages":[{"role":"user","content":[{"type":"file","file":{"file_id":"file_1"}},{"type":"text","text":"cached suffix","prompt_cache_breakpoint":{"mode":"explicit"}}]}]}"#, mut notes)?
+    assert !late.encode().contains("prompt_cache_breakpoint") && !file.encode().contains("prompt_cache_breakpoint")
+    assert notes.len() == 2 && notes[0].fields.at("message").text().contains("interleaved") && notes[1].fields.at("message").text().contains("unsupported content")
+}
+
+test "pdf_content_and_file_urls_map_between_responses_and_claude" {
+    let input = v(r#"{"model":"claude-sonnet-4-6","input":[{"role":"user","content":[{"type":"input_file","filename":"notes.pdf","file_data":"data:application/pdf;base64,JVBERg=="},{"type":"input_file","file_url":"https://example.invalid/notes.pdf"}]}]}"#)
+    let ids = ir.Fresh { seed: "test" }
+    let notes: Vec<record.Note> = []
+    let claude = formats.translate(.Responses, .Claude, input, "claude-sonnet-4-6", .None, catalog.Catalog {}, mut ids, mut notes)?
+    let back = sent(.Claude, claude.body.encode())?
+    assert at(back, "input.0.content.0.file_data").is("data:application/pdf;base64,JVBERg==")
+    assert at(back, "input.0.content.1.file_url").is("https://example.invalid/notes.pdf")
+}
+
+test "codex_subagent_tasks_and_long_call_ids_translate_for_claude_and_gpt" {
+    let id = "toolu_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    let body = r#"{"model":"gpt-5.4","max_tokens":16,"messages":[{"role":"user","content":"run it"},{"role":"assistant","content":[{"type":"tool_use","id":"LONG","name":"shell","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"LONG","content":"done"}]}]}"#
+    let out = sent(.Claude, body.replace("LONG", id))?
+    let ids = [item.at("call_id").text().to_owned() for item in out.at("input").items() if item.has("call_id")]
+    assert ids.len() == 2 && ids[0] == ids[1] && ids[0].len() <= 64
+}

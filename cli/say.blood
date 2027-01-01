@@ -1,0 +1,8 @@
+/// Lines on standard output. A closed pipe stops the command with an error.
+namespace say
+
+pub fn line(text: str) needs { std.sys.Stdio } fails { stop.Stop } { raw("$text\n")? }
+
+pub fn raw(text: str) needs { std.sys.Stdio } fails { stop.Stop } {
+    std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(text)) catch { std.sys.IoError { kind, .. } => fail stop.of(failure.os_error(kind)) }
+}

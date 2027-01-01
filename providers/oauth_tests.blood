@@ -1,0 +1,50 @@
+namespace providers.oauth
+
+test "refresh retries only a refusal before sending or a rate limit" {
+    let replies: Vec<Result<wire.Response, wire.Broken>> = [
+        .Err(wire.Broken { phase: .Connect, detail: "" })
+        .Ok(wire.Response { status: 429 })
+        .Ok(wire.Response { status: 200, body: std.bytes.of_str(r#"{"access_token":"fresh"}"#) })
+    ]
+    provide { px.Upstream.Script(move replies), std.sys.Clock.Test, std.Log.Null } {
+        let config = Config { client_id: "cli", token_url: "mock", refresh_scope: .Some("default") }
+        let c = account.Credentials { refresh_token: .Some(std.Redacted.new("a &+")), issued: .Some(account.Issued { scopes: .Some(["a", "b"]) }) }
+        let v = refresh_token(.Chrome, config, c, stamp.seconds(0))?
+        assert v.at("access_token").is("fresh")
+        let reqs = px.UpstreamLog.asked()
+        assert reqs.len() == 3
+        for r in reqs {
+            assert r.unpooled && r.profile == .Chrome
+            assert std.text.from_utf8(r.body)? == "client_id=cli&grant_type=refresh_token&refresh_token=a+%26%2B&scope=a+b"
+        }
+    }
+}
+
+test "refresh never retries when the answer is unknown" {
+    for reply in [wire.Response { status: 500 }, wire.Response { status: 200 }] {
+        let replies: Vec<Result<wire.Response, wire.Broken>> = [.Ok(reply.clone())]
+        provide { px.Upstream.Script(move replies), std.sys.Clock.Test, std.Log.Null } {
+            let config = Config { client_id: "cli", token_url: "mock" }
+            let c = account.Credentials { refresh_token: .Some(std.Redacted.new("a")) }
+            let .Err(e) = try refresh_token(.Chrome, config, c, stamp.seconds(0)) else { assert false; return }
+            assert is_unknown_outcome(e) && is_spent(e)
+            assert px.UpstreamLog.asked().len() == 1
+        }
+    }
+}
+
+test "held accounts are named without the reference URI" {
+    let err = refused(json.parse(r#"{"error":"invalid_grant","error_uri":"https://claude.ai/restricted/private"}"#)?, 400)
+    assert is_on_hold(err) && is_dead_grant(err) && !err.message().contains("private")
+    assert refusal_code(err) is .Some("invalid_grant")
+}
+
+test "token parsing keeps the client's granted scopes and expiry" {
+    let body = json.parse(r#"{"access_token":"x.eyJlbWFpbCI6ImEifQ.z","scope":"one  two","expires_in":"3600.0","earliest_refresh_at":1234567890123}"#)?
+    let c = parse_tokens(body, .None, stamp.seconds(1))?
+    assert c.email is .Some("a")
+    assert c.expires_at is .Some(t) && t.seconds() == 3601
+    let .Some(issued) = c.issued else { assert false; return }
+    assert issued.earliest_refresh_at is .Some(t) && t.ms() == 1234567890123
+    assert issued.scopes is .Some(s) && s == ["one", "two"]
+}

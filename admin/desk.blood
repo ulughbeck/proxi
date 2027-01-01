@@ -1,0 +1,20 @@
+/// What `/admin` remembers between requests. All of it is lost on restart, which signs every browser out.
+namespace admin
+
+pub struct Desk {
+    /// Shown to a signed-in page and sent back with every request. A page from before a restart must reload.
+    pub token: str
+    pub sessions: Sessions = Sessions {}
+    pub turns: Turns = Turns {}
+    pub devices: Devices = Devices {}
+    pub logins: Logins = Logins {}
+}
+
+/// One per process, shared by the workers that answer `/admin`. Close it with `Shared.release_mutex`.
+pub fn open() -> Shared<Mutex<Desk>> needs { px.Ids } {
+    let token = secret()
+    Shared.new_mutex<Desk>(Desk { token })
+}
+
+/// 32 random bytes as a cookie or header can carry them.
+priv fn secret() -> str needs { px.Ids } { std.enc.base64_str(px.Ids.bytes(32), .UrlNoPad) }

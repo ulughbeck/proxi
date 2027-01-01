@@ -1,0 +1,325 @@
+/// Requests: tests/translation.rs, tests/mappings.rs, tests/openrouter_chat.rs and the tests in src/formats.
+namespace formats.tests
+
+test "a_forced_choice_follows_its_tool_to_the_wire_name_and_back" {
+    let tools = r#""model":"m","input":"q","tools":[{"type":"namespace","name":"files","tools":[{"type":"function","name":"read","parameters":{"type":"object"}}]}]"#
+    let sent = go(.Responses, .Claude, v("{$tools,\"tool_choice\":{\"type\":\"function\",\"name\":\"read\",\"namespace\":\"files\"}}"), "claude-sonnet-4-6")?
+    assert eq(sent.body, "tool_choice.name", "\"files__read\"")
+    let echoed = whole(.Responses, sent.request, [])
+    assert eq(echoed, "tool_choice", r#"{"type":"function","name":"read","namespace":"files"}"#)
+    assert refused(.Responses, .Claude, "{$tools,\"tool_choice\":{\"type\":\"function\",\"name\":\"write\",\"namespace\":\"files\"}}")
+    // An allowed list naming a namespaced tool by its own name keeps every tool rather than losing it.
+    let kept = wire(.Responses, .Claude, "{$tools,\"tool_choice\":{\"type\":\"allowed_tools\",\"mode\":\"auto\",\"tools\":[{\"type\":\"function\",\"name\":\"read\"}]}}", "claude-sonnet-4-6")?
+    assert at(kept, "tools.0.name").is("files__read") && at(kept, "tool_choice.type").is("auto")
+    let custom = wire(.Responses, .Claude, r#"{"model":"m","tool_choice":{"type":"custom","name":"apply_patch"},"tools":[{"type":"custom","name":"apply_patch"}],"input":"patch"}"#, "claude-sonnet-4-6")?
+    assert at(custom, "tool_choice.name").is("apply_patch")
+}
+
+test "a_codex_output_schema_is_fitted_to_what_claude_enforces" {
+    let sent = wire(.Responses, .Claude, r#"{"model":"m","input":"q","text":{"format":{"type":"json_schema","name":"out","strict":true,"schema":{"type":"object","properties":{
+        "name":{"type":"string","description":"Who","minLength":2,"format":"email"},"age":{"type":"integer","minimum":0},
+        "tags":{"type":"array","items":{"type":"string","pattern":"^[a-z]+$"},"minItems":2},
+        "kind":{"oneOf":[{"type":"string","enum":["a","b"]},{"type":"object","properties":{"x":{"type":"number"}}}]}},"required":["name"]}}}}"#, "claude-sonnet-4-6")?
+    let fitted = at(sent, "output_config.format.schema")
+    assert eq(fitted, "additionalProperties", "false") && eq(fitted, "required", r#"["name"]"#)
+    let p = fitted.at("properties").to_value()
+    assert at(p, "name.format").is("email") && at(p, "name.description").is("Who\n\n{minLength: 2}")
+    assert eq(p, "age", r#"{"type":"integer","description":"{minimum: 0}"}"#)
+    assert at(p, "tags.description").is("{minItems: 2}")
+    assert at(p, "tags.items.description").is("{pattern: \"^[a-z]+$\"}")
+    assert at(p, "kind.oneOf").is_null() && eq(p, "kind.anyOf.0.enum", r#"["a","b"]"#)
+    assert eq(p, "kind.anyOf.1.additionalProperties", "false")
+}
+
+test "a_reminder_before_tool_results_leaves_them_first" {
+    let sent = wire(.Responses, .Claude, r#"{"model":"m","input":[{"role":"user","content":"go"},{"type":"function_call","call_id":"c1","name":"run","arguments":"{}"},
+        {"role":"developer","content":"approval granted"},{"type":"function_call_output","call_id":"c1","output":"done"}],
+        "tools":[{"type":"function","name":"run","parameters":{"type":"object"}}]}"#, "claude-sonnet-4-6")?
+    assert at(sent, "messages.2.content.0.type").is("tool_result")
+    assert at(sent, "messages.2.content.1.text").text.contains("approval granted")
+}
+
+test "a_schema_with_a_root_union_becomes_one_object_for_claude" {
+    // Codex desktop's automation tool takes one of two argument shapes.
+    let sent = wire(.Responses, .Claude, r#"{"model":"m","input":"schedule it","tools":[{"type":"function","name":"automation_update","parameters":{"anyOf":[
+        {"type":"object","properties":{"id":{"type":"string"},"prompt":{"type":"string"}},"required":["id"]},
+        {"type":"object","properties":{"name":{"type":"string"}},"required":["name"]},{"type":"string"}]}},
+        {"type":"function","name":"both","parameters":{"type":"object","properties":{"a":{"type":"string"}},"allOf":[{"properties":{"b":{"type":"number"}},"required":["b"]}]}}]}"#, "claude-sonnet-4-6")?
+    assert eq(sent, "tools.0.input_schema", r#"{"type":"object","properties":{"id":{"type":"string"},"prompt":{"type":"string"},"name":{"type":"string"}}}"#)
+    assert eq(sent, "tools.1.input_schema", r#"{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"number"}},"required":["b"]}"#)
+}
+
+test "tool_calls_and_results_are_paired_before_they_reach_either_upstream" {
+    // A session that died while `slow` ran, then a result whose call a rewind removed, then a turn that ends in a call.
+    let sent = wire(.Responses, .Claude, r#"{"model":"m","tools":[{"type":"function","name":"slow","parameters":{"type":"object"}}],"input":[
+        {"role":"user","content":"start"},{"type":"function_call","call_id":"call_a","name":"slow","arguments":"{}"},
+        {"type":"function_call","call_id":"call_b","name":"slow","arguments":"{}"},{"type":"function_call_output","call_id":"call_b","output":"b done"},
+        {"role":"user","content":"never mind"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]},
+        {"type":"function_call_output","call_id":"call_gone","output":"late output"},{"role":"user","content":"again"},
+        {"type":"function_call","call_id":"call_c","name":"slow","arguments":"{}"}]}"#, "claude-sonnet-4-6")?
+    assert each(sent, "messages.1.content", "type") == "tool_use tool_use"
+    assert each(sent, "messages.2.content", "type") == "tool_result tool_result text"
+    assert each(sent, "messages.2.content", "tool_use_id") == "call_b call_a "
+    assert at(sent, "messages.2.content.1.is_error").kind == .True
+    assert each(sent, "messages.4.content", "type") == "text text" && at(sent, "messages.4.content.0.text").is("late output")
+    assert at(last(sent.at("messages").to_value()), "content.0.tool_use_id").is("call_c")
+}
+
+test "an_assistant_turn_of_only_tool_calls_keeps_an_empty_content_string_for_chat_upstreams" {
+    let sent = wire(.Claude, .Chat, r#"{"model":"m","max_tokens":64,"tools":[{"name":"lookup","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"go"},
+        {"role":"assistant","content":[{"type":"tool_use","id":"call_a","name":"lookup","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_a","content":"done"}]}]}"#, "gpt-5.4")?
+    assert at(sent, "messages.1.role").is("assistant") && at(sent, "messages.1.content").is("")
+    assert at(sent, "messages.1.tool_calls.0.id").is("call_a")
+}
+
+test "tools_declared_in_the_middle_of_a_claude_code_conversation_reach_every_target" {
+    // A tool that was only ever declared inline is added at the end.
+    let sent = wire(.Claude, .Chat, r#"{"model":"m","max_tokens":1024,"tools":[{"name":"Read","description":"Read a file","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}}],
+        "messages":[{"role":"user","content":"start"},{"role":"system","content":[{"type":"text","text":"SubagentHandback is now available"},
+        {"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"SubagentHandback","description":"Deliver the report","input_schema":{"type":"object","properties":{"summary":{"type":"string"}},"required":["summary"]}}}}]},
+        {"role":"user","content":"go"}]}"#, "gpt-5.4")?
+    assert at(sent, "tools").items().len() == 2 && at(sent, "tools.1.function.name").is("SubagentHandback")
+    assert at(sent, "tools.1.function.parameters.properties.summary.type").is("string")
+}
+
+test "allowed_tools_and_hosted_tool_choices_reach_claude" {
+    let sent = wire(.Responses, .Claude, r#"{"model":"m","input":"q","tools":[{"type":"web_search_preview"}],"tool_choice":{"type":"web_search_preview"}}"#, "claude-sonnet-4-6")?
+    assert eq(sent, "tool_choice", r#"{"type":"tool","name":"web_search"}"#)
+}
+
+test "gpt_commentary_in_claude_history_stays_as_text_for_claude" {
+    let sent = wire(.Claude, .Claude, r#"{"model":"m","max_tokens":100,"messages":[{"role":"user","content":"fix it"},{"role":"assistant","content":[
+        {"type":"thinking","thinking":"I'll check the tests first.","signature":"cpx-commentary:"},{"type":"thinking","thinking":"hidden","signature":"cpx-codex:ENC"},
+        {"type":"text","text":"Done."}]},{"role":"user","content":"and now?"}]}"#, "claude-sonnet-4-6")?
+    assert eq(sent, "messages.1.content", r#"[{"type":"text","text":"I'll check the tests first."},{"type":"text","text":"Done."}]"#)
+    assert !sent.encode().contains("cpx-")
+}
+
+test "client_tool_search_round_trips_discoveries_and_calls" {
+    let sent = go(.Responses, .Claude, v(r#"{"tools":[{"type":"tool_search","execution":"client"}],"input":[{"role":"user","content":"find the right tool"},
+        {"type":"tool_search_call","execution":"client","call_id":"search1","arguments":{"query":"files"}},
+        {"type":"tool_search_output","call_id":"search1","tools":[{"type":"function","name":"read_file","parameters":{"type":"object"}}]}]}"#), "claude-sonnet-4-6")?
+    assert each(sent.body, "tools", "name").contains("read_file")
+    assert sent.request.messages.any { m => m.role == .Assistant && m.parts.any({ p => if p is .ToolCall { name, .. } { name == "tool_search" } else { false } }) }
+    let events: Vec<ir.Event> = [.ToolStart { key: 0, id: "search2", name: "tool_search" }, .ToolArgs { key: 0, delta: r#"{"query":"files"}"# }]
+    let values = rendered(.Responses, sent.request, events)
+    let done = [e.clone() for e in values.items() if e.at("type").is("response.output_item.done")]
+    assert at(done[0], "item.type").is("tool_search_call") && at(done[0], "item.execution").is("client")
+    assert at(done[0], "item.id").is("tsc_search2") && at(done[0], "item.arguments.query").is("files")
+    assert !values.items().any({ e => e.at("type").is("response.function_call_arguments.delta") })
+    assert at(whole(.Responses, sent.request, events), "output.0.type").is("tool_search_call")
+}
+
+test "long_and_nonstandard_tool_names_have_stable_reversible_wire_names" {
+    let name = "mcp.server."
+    for _ in 0..10 { name.push("long-tool-name-") }
+    let body = v("{\"tools\":[{\"type\":\"function\",\"name\":\"$name\",\"parameters\":{\"type\":\"object\"}}],\"input\":[{\"role\":\"user\",\"content\":\"question\"}]}")
+    let first = go(.Responses, .Claude, body, "claude-sonnet-4-6")?
+    let second = go(.Responses, .Claude, body, "claude-sonnet-4-6")?
+    let short = at(first.body, "tools.0.name").text
+    assert short.len() <= 64 && !short.is_empty()
+    assert json.same(first.body, second.body)
+    assert at(whole(.Responses, first.request, [.ToolStart { key: 0, id: "call", name: short.clone() }]), "output.0.name").is(name)
+}
+
+test "unsupported_hosted_tools_and_content_fail_before_translation" {
+    assert refused(.Responses, .Claude, r#"{"tools":[{"type":"tool_search","execution":"server"}],"input":"question"}"#)
+    assert refused(.Responses, .Claude, r#"{"input":[{"role":"user","content":[{"type":"input_file","file_id":"private-file"}]}]}"#)
+    // Only OpenAI can read stored items, and dropping a reference would lose the conversation it stands for.
+    assert refused(.Responses, .Claude, r#"{"input":[{"type":"item_reference","id":"msg_1"},{"role":"user","content":"go on"}]}"#)
+}
+
+test "codex_history_from_gpt_tools_reaches_claude_without_them" {
+    // Codex offers image generation on every turn and replays the images GPT made.
+    let sent = wire(.Responses, .Claude, r#"{"tools":[{"type":"image_generation","output_format":"png"},{"type":"file_search","vector_store_ids":["store"]},
+        {"type":"function","name":"lookup","parameters":{"type":"object"}}],"input":[{"role":"user","content":"draw a cat"},
+        {"type":"image_generation_call","id":"ig_1","status":"completed","result":"aGVsbG8=","revised_prompt":"a tabby cat"},
+        {"type":"code_interpreter_call","id":"ci_1","code":"1+1","outputs":[]},{"role":"user","content":"now a dog"}]}"#, "claude-sonnet-4-6")?
+    assert each(sent, "tools", "name") == "lookup" && each(sent, "messages", "role") == "user assistant user"
+    assert at(sent, "messages.1.content").encode().contains("a tabby cat")
+    assert !sent.encode().contains("aGVsbG8=")
+}
+
+test "a_tool_search_result_names_only_the_tools_it_found" {
+    let sent = go(.Responses, .Claude, v(r#"{"tools":[{"type":"tool_search","execution":"client"},{"type":"function","name":"write_file","defer_loading":true,"parameters":{"type":"object"}},
+        {"type":"function","name":"read_file","defer_loading":true,"parameters":{"type":"object"}}],"input":[{"role":"user","content":"find the right tool"},
+        {"type":"tool_search_call","execution":"client","call_id":"search1","arguments":{"query":"read"}},
+        {"type":"tool_search_output","call_id":"search1","tools":[{"type":"function","name":"read_file","parameters":{"type":"object"}}]}]}"#), "claude-sonnet-4-6")?
+    let found = ""
+    for m in sent.request.messages { for p in m.parts { if p is .ToolResult { content, .. } { found.push(ir.parts_text(content)) } } }
+    assert found.contains("read_file") && !found.contains("write_file")
+}
+
+test "claude_thinking_display_decides_whether_another_model_shows_its_thoughts" {
+    for display in ["summarized", "updates", "omitted"] {
+        let sent = wire(.Claude, .Gemini, "{\"model\":\"m\",\"max_tokens\":4096,\"thinking\":{\"type\":\"adaptive\",\"display\":\"$display\"},\"messages\":[{\"role\":\"user\",\"content\":\"question\"}]}", "gemini-3-flash")?
+        assert (at(sent, "generationConfig.thinkingConfig.includeThoughts").kind == .True) == (display != "omitted")
+    }
+    // Display without thinking turned on means nothing.
+    let off = wire(.Claude, .Gemini, r#"{"model":"m","max_tokens":4096,"thinking":{"type":"disabled","display":"summarized"},"messages":[{"role":"user","content":"question"}]}"#, "gemini-3-flash")?
+    assert at(off, "generationConfig.thinkingConfig.includeThoughts").is_null()
+}
+
+test "translated_media_tools_and_budget_keep_their_content" {
+    let sent = wire(.Claude, .Chat, r#"{"system":"instructions","thinking":{"type":"enabled","budget_tokens":4096},"messages":[{"role":"user","content":[{"type":"text","text":"inspect"},
+        {"type":"image","source":{"type":"base64","media_type":"image/png","data":"aW1n"}},{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"cGRm"}}]}],
+        "tools":[{"name":"inspect","input_schema":{"type":"object"}}],"tool_choice":{"type":"tool","name":"inspect"}}"#, "anthropic/test")?
+    assert at(sent, "messages.0.content").is("instructions")
+    assert at(sent, "messages.1.content.1.image_url.url").is("data:image/png;base64,aW1n")
+    assert at(sent, "messages.1.content.2.file.file_data").is("data:application/pdf;base64,cGRm")
+    assert eq(sent, "reasoning.max_tokens", "4096") && at(sent, "tool_choice.function.name").is("inspect")
+    assert refused(.Chat, .Chat, r#"{"messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"abc"}}]}]}"#)
+    assert refused(.Chat, .Chat, r#"{"messages":[{"role":"user","content":[{"type":"file","file":{"file_id":"owned"}}]}]}"#)
+}
+
+test "tool_result_media_follows_tool_messages_as_user_content" {
+    let image = "data:image/png;base64,aW1n"
+    // One call: the tool keeps its text and the image joins the following text-only user turn.
+    let one = wire(.Responses, .Chat, r#"{"input":[{"role":"user","content":"look"},{"type":"function_call","call_id":"call_1","name":"inspect","arguments":"{}"},
+        {"type":"function_call_output","call_id":"call_1","output":[{"type":"input_text","text":"screenshot"},{"type":"input_image","image_url":"data:image/png;base64,aW1n"}]},
+        {"role":"user","content":"continue"}]}"#, "test")?
+    assert at(one, "messages").items().len() == 4
+    assert eq(one, "messages.2", r#"{"role":"tool","tool_call_id":"call_1","content":"screenshot"}"#)
+    assert eq(one, "messages.3.content", "[{\"type\":\"text\",\"text\":\"Images returned by the preceding tool call(s):\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"$image\"}},{\"type\":\"text\",\"text\":\"continue\"}]")
+    // Several calls: labels name each call, an image-only output gets a stand-in, and a user turn with its own image stays
+    // separate from the relay.
+    let two = wire(.Responses, .Chat, r#"{"input":[{"role":"user","content":"look"},{"type":"function_call","call_id":"call_1","name":"inspect","arguments":"{}"},
+        {"type":"function_call","call_id":"call_2","name":"inspect","arguments":"{}"},{"type":"function_call_output","call_id":"call_1","output":[{"type":"input_image","image_url":"data:image/png;base64,aW1n"}]},
+        {"type":"function_call_output","call_id":"call_2","output":"plain text"},
+        {"role":"user","content":[{"type":"input_text","text":"compare"},{"type":"input_image","image_url":"data:image/png;base64,aW1n"}]}]}"#, "test")?
+    assert at(two, "messages").items().len() == 6
+    assert at(two, "messages.2.content").is("[Tool returned image content; the images follow in the next user message.]")
+    assert at(two, "messages.3.content").is("plain text")
+    assert eq(two, "messages.4", "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Images returned by the preceding tool call(s):\"},{\"type\":\"text\",\"text\":\"Tool call call_1:\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"$image\"}}]}")
+    assert at(two, "messages.5.content.0.text").is("compare")
+    // A trailing document output gets its own user turn with the document notice.
+    let three = wire(.Responses, .Chat, r#"{"input":[{"role":"user","content":"read"},{"type":"function_call","call_id":"call_1","name":"inspect","arguments":"{}"},
+        {"type":"function_call_output","call_id":"call_1","output":[{"type":"input_file","filename":"r.pdf","file_data":"data:application/pdf;base64,cGRm"}]}]}"#, "test")?
+    assert at(three, "messages").items().len() == 4
+    assert at(three, "messages.2.content").is("[Tool returned document content; the documents follow in the next user message.]")
+    assert at(three, "messages.3.content.0.text").is("Documents returned by the preceding tool call(s):") && at(three, "messages.3.content.1.type").is("file")
+    assert at(three, "messages").items().all({ m => !m.at("role").is("tool") || m.at("content").str().is_some() })
+}
+
+test "nested_custom_chat_tool_round_trips_as_a_custom_tool" {
+    let sent = go(.Chat, .Claude, v(r#"{"model":"m","tools":[{"type":"custom","custom":{"name":"apply_patch","description":"Patch files","format":{"type":"grammar","grammar":{"syntax":"lark","definition":"start: x"}}}}],
+        "tool_choice":{"type":"custom","custom":{"name":"apply_patch"}},"messages":[{"role":"user","content":"go"},
+        {"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"custom","custom":{"name":"apply_patch","input":"*** Begin"}}]},{"role":"tool","tool_call_id":"call_1","content":"ok"}]}"#), "claude-test")?
+    // Claude has no freeform tools, so its function describes the grammar.
+    assert at(sent.body, "tools.0.description").text.contains("must follow this lark grammar:\nstart: x")
+    assert sent.request.custom_tools.len() == 1 && sent.request.custom_tools.contains("apply_patch")
+    assert sent.request.messages.any { m => m.parts.any({ p => if p is .ToolCall { name, args, .. } { name == "apply_patch" && args.contains("*** Begin") } else { false } }) }
+    // The model's next call comes back in Chat's custom shape, with its raw input.
+    let events = full_events(.Responses, r#"{"id":"resp_1","status":"completed","output":[{"type":"custom_tool_call","call_id":"call_2","name":"apply_patch","input":"*** End"}]}"#)
+    assert eq(whole(.Chat, sent.request, events), "choices.0.message.tool_calls.0", r#"{"id":"call_2","type":"custom","custom":{"name":"apply_patch","input":"*** End"}}"#)
+    assert refused(.Chat, .Responses, r#"{"model":"m","tools":[{"type":"custom","custom":{}}],"messages":[]}"#)
+}
+
+test "consecutive_assistant_messages_merge_into_one_turn" {
+    let req = ir.Request { messages: [ir.Message { role: .User, parts: [.Text("hi")] }, ir.Message { role: .Assistant, parts: [.Text("part 1")] }, ir.Message { role: .Assistant, parts: [.Text("part 2")] }] }
+    let ids = ir.Fresh { seed: "test" }
+    let built = formats.claude.build_request(req, "claude-sonnet-4-6", json.null().ref(), mut ids)
+    assert each(built, "messages", "role") == "user assistant" && at(built, "messages.1.content").items().len() == 2
+}
+
+test "a_token_limit_above_what_claude_can_write_is_lowered_to_it" {
+    let known = catalog.Catalog {}
+    known.learn([v(r#"{"id":"claude-limit-test","max_completion_tokens":64000}"#)])
+    let ids = ir.Fresh { seed: "test" }
+    let notes: Vec<record.Note> = []
+    let sent = formats.translate(.Responses, .Claude, v(r#"{"model":"m","max_output_tokens":100000,"input":"q"}"#), "claude-limit-test", .None, known, mut ids, mut notes)?
+    assert eq(sent.body, "max_tokens", "64000")
+}
+
+test "chat_to_claude_orders_tool_results_and_drops_unsigned_thinking" {
+    let sent = wire(.Chat, .Claude, r#"{"model":"claude-opus-5-5","reasoning_effort":"high","messages":[{"role":"system","content":"be brief"},{"role":"user","content":"weather?"},
+        {"role":"assistant","content":null,"tool_calls":[{"id":"call.1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]},
+        {"role":"tool","tool_call_id":"call.1","content":"sunny"},{"role":"user","content":"thanks"}]}"#, "claude-opus-5-5")?
+    assert at(sent, "system.0.text").is("be brief") && at(sent, "messages").items().len() == 3
+    // Tool ids are sanitized and the result leads the following user turn.
+    assert at(sent, "messages.1.content.0.id").is("call_1") && at(sent, "messages.2.content.0.type").is("tool_result")
+    assert at(sent, "messages.2.content.0.tool_use_id").is("call_1") && at(sent, "messages.2.content.1.text").is("thanks")
+    // Adaptive thinking accepts unsigned tool history without changing effort.
+    assert at(sent, "thinking.type").is("adaptive") && at(sent, "output_config.effort").is("high")
+}
+
+test "effort_maps_to_adaptive_or_budget_thinking" {
+    // What Anthropic's model list reports about a model that only takes budgets.
+    let known = catalog.Catalog {}
+    known.learn([v(r#"{"id":"claude-sonnet-4-5-20250929","max_completion_tokens":64000,"thinking":{"min":1024,"max":64000,"zero_allowed":true,"levels":[]}}"#)])
+    let req = formats.chat.parse_request(v(r#"{"model":"x","reasoning_effort":"low","messages":[{"role":"user","content":"hi"}]}"#))?
+    let ids = ir.Fresh { seed: "test" }
+    let adaptive = formats.claude.build_request(req, "claude-sonnet-5-5", known.entry("claude-sonnet-5-5").ref(), mut ids)
+    assert at(adaptive, "thinking.type").is("adaptive") && at(adaptive, "output_config.effort").is("low")
+    let budget = formats.claude.build_request(req, "claude-sonnet-4-5-20250929", known.entry("claude-sonnet-4-5-20250929").ref(), mut ids)
+    assert at(budget, "thinking.type").is("enabled") && eq(budget, "thinking.budget_tokens", "1024")
+}
+
+test "cache_breakpoints_keep_parallel_tool_calls_in_one_assistant_turn" {
+    let req = formats.responses.parse_request(v(r#"{"input":[{"role":"user","content":[{"type":"input_text","text":"context","prompt_cache_breakpoint":{"mode":"explicit"}}]},
+        {"type":"function_call","call_id":"a","name":"first","arguments":"{}"},{"type":"function_call","call_id":"b","name":"second","arguments":"{}"},
+        {"type":"function_call_output","call_id":"a","output":"first result"},{"type":"function_call_output","call_id":"b","output":"second result"}]}"#))?
+    let calls = [m.parts.count({ p => p is .ToolCall { .. } }) for m in req.messages]
+    assert calls == [0, 2, 0, 0]
+}
+
+test "cache_translation_rejects_unsupported_boundaries_and_responses_only_prewarm" {
+    let notes: Vec<record.Note> = []
+    let claude = json.object()
+    let refusal: str = try { formats.openai.preserve_cache_hints(.Chat, .Claude, v(r#"{"messages":[{"role":"user","content":"context"}],"prompt_cache_options":{"prewarm":true}}"#), mut claude, mut notes)?; "" } catch { e => e.message() }
+    assert refusal.contains("prewarming")
+    formats.openai.preserve_cache_hints(.Chat, .Claude, v(r#"{"messages":[{"role":"user","content":"question"}],"prompt_cache_options":{"mode":"explicit"}}"#), mut claude, mut notes)?
+    assert claude.encode() == "{}" && notes.len() == 1
+    // Options that are in the translation already go with the marks they belong to.
+    let prepared = json.object().with("prompt_cache_options", json.object().with_str("mode", "explicit"))
+    formats.openai.preserve_cache_hints(.Chat, .Claude, v(r#"{"messages":[],"prompt_cache_options":{"mode":"explicit"}}"#), mut prepared, mut notes)?
+    assert prepared.encode() == "{}"
+    let out = json.object()
+    formats.openai.preserve_cache_hints(.Claude, .Responses, v(r#"{"cache_control":{"type":"ephemeral","ttl":"1h"}}"#), mut out, mut notes)?
+    assert out.encode() == "{}"
+}
+
+test "cache_translation_preserves_explicit_openai_extensions_from_claude" {
+    let original = v(r#"{"messages":[{"role":"user","content":"question"}],"cache_control":{"type":"ephemeral","ttl":"1h"},"prompt_cache_key":"task","prompt_cache_retention":"24h","prompt_cache_options":{"mode":"implicit","ttl":"30m"}}"#)
+    let notes: Vec<record.Note> = []
+    let out = json.object()
+    formats.openai.preserve_cache_hints(.Claude, .Responses, original, mut out, mut notes)?
+    for field in ["prompt_cache_key", "prompt_cache_retention", "prompt_cache_options"] { assert json.same(out.at(field).to_value(), original.at(field).to_value()) }
+    assert !out.has("cache_control")
+}
+
+/// Ported from tests/provider_features.rs, like the three after it.
+test "discovered_tools_are_deferred_and_referenced_after_a_stable_anchor" {
+    let sent = wire(.Responses, .Claude, r#"{"tools":[{"type":"tool_search","execution":"client"},{"type":"function","name":"hidden","defer_loading":true,"parameters":{"type":"object"}}],"input":[
+        {"role":"user","content":"find tool"},
+        {"type":"tool_search_call","execution":"client","call_id":"search1","arguments":{"query":"file"}},
+        {"type":"tool_search_output","call_id":"search1","tools":[{"type":"function","name":"read_file","parameters":{"type":"object"}}]}]}"#, "claude-sonnet-4-6")?
+    let names = [tool.at("name").text().to_owned() for tool in at(sent, "tools").items()]
+    assert !names.contains("hidden")
+    let anchor = names.index_of("tool_search_deferred_anchor") ?? 99
+    let found = names.index_of("read_file") ?? 0
+    assert anchor < found && eq(sent, "tools.$found.defer_loading", "true")
+    assert at(sent, "messages").encode().contains("tool_reference")
+}
+
+test "incomplete_codex_tool_output_becomes_a_claude_tool_error" {
+    let sent = wire(.Responses, .Claude, r#"{"model":"claude-sonnet-4-6","input":[{"type":"function_call","call_id":"call_1","name":"shell","arguments":"{}"},
+        {"type":"function_call_output","call_id":"call_1","output":"interrupted","status":"incomplete"}]}"#, "claude-sonnet-4-6")?
+    let errors: u64 = 0
+    for m in at(sent, "messages").items() { for b in m.at("content").items() { if b.at("type").is("tool_result") && b.at("is_error").is_true() { errors += 1 } } }
+    assert errors == 1
+}
+
+/// The way back to Responses waits for `formats.responses.build_request`.
+test "pdf_content_and_file_urls_map_between_responses_and_claude" {
+    let sent = wire(.Responses, .Claude, r#"{"model":"claude-sonnet-4-6","input":[{"role":"user","content":[{"type":"input_file","filename":"notes.pdf","file_data":"data:application/pdf;base64,JVBERg=="},{"type":"input_file","file_url":"https://example.invalid/notes.pdf"}]}]}"#, "claude-sonnet-4-6")?
+    assert at(sent, "messages.0.content.0.type").is("document") && at(sent, "messages.0.content.0.source.media_type").is("application/pdf")
+    assert at(sent, "messages.0.content.0.source.data").is("JVBERg==")
+    assert at(sent, "messages.0.content.1.source.type").is("url") && at(sent, "messages.0.content.1.source.url").is("https://example.invalid/notes.pdf")
+}
+
+/// The long call IDs a GPT model gets wait for `formats.responses.build_request`.
+test "codex_subagent_tasks_and_long_call_ids_translate_for_claude_and_gpt" {
+    let sent = wire(.Responses, .Claude, r#"{"model":"claude-sonnet-4-6","input":[{"type":"agent_message","author":"root","recipient":"worker","content":[{"type":"encrypted_content","encrypted_content":"Review the diff"}]}]}"#, "claude-sonnet-4-6")?
+    assert at(sent, "messages.0.role").is("user") && at(sent, "messages.0").encode().contains("Review the diff")
+}

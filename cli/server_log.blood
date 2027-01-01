@@ -1,0 +1,53 @@
+/// `proxi logs`, which shows what the server logged from the request log, where every server logs, with or without a
+/// terminal. Ported from src/cli/server_log.rs.
+namespace server_log
+
+/// Prints the last `lines` lines the server logged, then with `follow`, the ones it logs next until interrupted.
+pub fn show(path: str, lines: u64, follow: bool)
+    needs { px.Reports, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { stop.Stop }
+{
+    let shown = read(path, admin.LogFilter { limit: lines })?
+    say.raw(std.text.join([("${format(l)}\n") for l in shown], ""))?
+    if !follow { return }
+    let after: i64 = if shown.get_view(shown.len().saturating_sub(1)) is .Some(l) { l.id } else {
+        // With `--lines 0`, start from the newest line without showing it.
+        let last = read(path, admin.LogFilter { limit: 1 })?
+        if last.get_view(0) is .Some(l) { l.id } else { 0 }
+    }
+    loop {
+        std.sys.Clock.sleep(std.time.millis(500))
+        let next = read(path, admin.LogFilter { after: .Some(after), limit: 1000 })?
+        for l in next { after = l.id }
+        if !next.is_empty() { say.raw(std.text.join([("${format(l)}\n") for l in next], ""))? }
+    }
+}
+
+priv fn read(path: str, filter: admin.LogFilter) -> Vec<admin.LogLine> needs { px.Reports, std.sys.Fs } fails { stop.Stop } {
+    let page = px.Reports.lines(filter) catch { e => fail reports.unreadable(path, e) }
+    page.lines.clone()
+}
+
+/// A line as the server prints it to a terminal: time, level, the request it belongs to, message, and fields by name.
+pub fn format(l: admin.LogLine) -> str {
+    let out = "${time(l.at)} ${std.text.repeat(" ", 5 - std.num.min<u64>(5, std.text.char_count(l.level)))}${l.level} "
+    if l.request_id is .Some(id) { out.push("request{request_id=$id}: ") }
+    out.push(l.fields.at("message").text())
+    let order: Vec<u64> = [i for i in 0..l.fields.keys.len()]
+    order.sort_by { a, b => l.fields.keys[a].cmp(l.fields.keys[b]) }
+    for i in order {
+        let name = l.fields.keys[i]
+        if name == "message" { continue }
+        let v = l.fields.kids[i]
+        out.push(" $name=")
+        if v.str() is .Some(text) { out.push(text) } else { out.push(v.encode()) }
+    }
+    out
+}
+
+/// `2026-10-27T17:37:53.603Z`, always with milliseconds.
+priv fn time(ms: i64) -> str {
+    let t = stamp.ms(ms).checked() ?? return ""
+    let whole = stamp.seconds(t.seconds()).text()
+    let millis = "${std.i64.rem_floor(ms, 1000)}"
+    "${whole.replace("Z", "")}.${std.text.repeat("0", 3 - millis.len())}${millis}Z"
+}

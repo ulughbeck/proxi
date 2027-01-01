@@ -1,0 +1,65 @@
+/// The job runner. Rust's tests in src/runtime.rs and tests/runtime.rs, where they need no gateway.
+namespace background_tests
+
+/// A process whose end only notes the exit code.
+shareable service Ended { fn end(code: i64); fn code() -> i64; }
+priv fn none() -> Shared<Mutex<i64>> { Shared.new_mutex<i64>(-1) }
+layer Noted: Ended {
+    let code: Shared<Mutex<i64>> = none()
+    fn end(c: i64) { Shared.with_mutex(code) { mut x => x = c } }
+    fn code() -> i64 { Shared.with_mutex(code) { mut x => x } }
+}
+layer Staying: std.sys.Process needs { std.sys.Process, Ended } {
+    fn exit(c: u8) { Ended.end(c.to_i64()) }
+    ..
+}
+
+test "a_stalled_background_job_cannot_block_shutdown" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { Noted, Staying, px.Journal.Memory } {
+            let done = std.sync.WaitFlag.new()
+            let cleaned = false
+            background.watchdog(done, 1_000_000) { => cleaned = true }
+            std.sync.WaitFlag.close(move done)
+            assert cleaned && Ended.code() == 0
+            assert px.JournalLog.lines()[0].fields.at("message").is("background jobs did not finish within ten seconds; stopping them")
+        }
+    }
+}
+
+test "jobs that finish leave the process alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { Noted, Staying, px.Journal.Memory } {
+            let done = std.sync.WaitFlag.new()
+            done.notify_all()
+            background.watchdog(done, background.PATIENCE) { => () }
+            std.sync.WaitFlag.close(move done)
+            assert Ended.code() == -1 && px.JournalLog.lines().is_empty()
+        }
+    }
+}
+
+test "a job waiting for its next run stops at once, and a running one finishes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let begun = std.sync.WaitFlag.new()
+        let go_on = std.sync.WaitFlag.new()
+        let stop = std.sync.WaitFlag.new()
+        let finished = std.sync.Atomic.new<u64>(0)
+        let timer = std.time.Timer.start()
+        scope {
+            let job = fork { gateway.every(3600, true, stop) { =>
+                begun.notify_all()
+                let _ = go_on.wait_timeout(30_000_000_000)
+                let _ = finished.fetch_add(1, .AcqRel)
+            } }
+            assert begun.wait_timeout(30_000_000_000)
+            stop.notify_all()
+            go_on.notify_all()
+            job.join_ok()
+        }
+        std.sync.WaitFlag.close(move begun)
+        std.sync.WaitFlag.close(move go_on)
+        std.sync.WaitFlag.close(move stop)
+        assert finished.load(.Acquire) == 1 && timer.elapsed_ms() < 30_000
+    }
+}

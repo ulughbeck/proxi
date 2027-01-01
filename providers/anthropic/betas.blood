@@ -1,0 +1,302 @@
+/// The `anthropic-beta` header: the list Claude Code would send for a subscription request, and the betas a translated
+/// request needs on an API key. Ported from src/providers/anthropic/betas.rs.
+namespace providers.anthropic.betas
+
+const CLAUDE_CODE: str = "claude-code-20250219"
+const OAUTH: str = "oauth-2025-04-20"
+const EXTENDED_CACHE_TTL: str = "extended-cache-ttl-2025-04-11"
+const BINDING: str = "thinking-binding-controls-2026-08-01"
+const MESSAGE_THREADS: str = "message-threads-2026-08-12"
+const UPDATES: str = "thinking-display-updates-2026-08-18"
+const FALLBACK: str = "server-side-fallback-2026-06-01"
+const EFFORT: str = "effort-2025-11-24"
+const ADVISOR: str = "advisor-tool-2026-03-01"
+const INTERLEAVED: str = "interleaved-thinking-2025-05-14"
+const CONTEXT: str = "context-management-2025-06-27"
+const COUNTING: str = "token-counting-2024-11-01"
+
+/// Betas proxi decides itself, the ones Claude Code's own list is made of. A caller's other betas belong to features newer
+/// than the Claude Code version proxi presents as, and pass through. Reference: CLIProxyAPI claudeManagedBetaSet.
+priv fn managed(beta: str) -> bool {
+    match beta {
+        "claude-code-20250219" | "oauth-2025-04-20" | "token-counting-2024-11-01" | "context-1m-2025-08-07"
+        | "interleaved-thinking-2025-05-14" | "redact-thinking-2026-02-12" | "context-management-2025-06-27"
+        | "prompt-caching-scope-2026-01-05" | "mid-conversation-system-2026-04-07" | "per-turn-control-2026-07-01"
+        | "timing-2026-09-09" | "mid-conversation-tool-changes-2026-07-01" | "inline-tools-2026-09-15" | "advisor-tool-2026-03-01"
+        | "advanced-tool-use-2025-11-20" | "tool-provenance-2026-10-26" | "mid-conversation-system-clear-at-2026-08-21"
+        | "dangerous-tool-use-2026-09-03" | "effort-2025-11-24" | "server-side-fallback-2026-06-01" | "fallback-credit-2026-06-01"
+        | "structured-outputs-2025-12-15" | "thinking-binding-controls-2026-08-01" | "thinking-display-updates-2026-08-18"
+        | "thinking-resumption-2026-07-17" | "fast-mode-2026-02-01" | "afk-mode-2026-01-31" | "extended-cache-ttl-2025-04-11"
+        | "prompt-caching-evict-2026-05-12" | "cache-diagnosis-2026-04-07" | "thinking-token-count-2026-05-13"
+        | "message-threads-2026-08-12" => true,
+        _ => false,
+    }
+}
+
+/// The betas of one request, in order.
+priv struct List { names: Vec<str> = [] }
+
+priv fn List.add(mut l: List, name: str, enabled: bool) { if enabled { l.names.push(name.clone()) } }
+priv fn List.remove(mut l: List, name: str) { l.names.retain { beta => beta != name } }
+
+/// The header value, each beta once, where it first appears.
+priv fn List.join(l: List) -> str {
+    // The caller chooses some of the names and how many, so the seen ones are in a tree.
+    let seen: std.BTreeMap<str, ()> = std.BTreeMap.new()
+    let out = ""
+    for beta in l.names {
+        if seen.contains(beta) { continue }
+        seen.insert(beta.clone(), ())
+        if !out.is_empty() { out.push(",") }
+        out.push(beta)
+    }
+    out
+}
+
+/// The `anthropic-beta` list for a subscription request. Claude Code's own requests keep their list, plus the OAuth beta and
+/// long cache TTL that a Claude Code signed in to the account would send. Any other request gets the list Claude Code would
+/// send for its body, in Claude Code's order: a caller's managed betas only switch on the ones Claude Code sends when asked,
+/// since appending them would make a list Claude Code never sends. Reference: CLIProxyAPI claudeCodeCLIBetas and
+/// applyClaudeHeadersWithNativeProfile.
+pub fn betas(mut body: json.Value, headers: wire.Headers, native: bool, count: bool) -> str {
+    let requested = requested(mut body, headers)
+    let helper = probe_or_helper(body)
+    let long_cache = providers.anthropic.caching.long_ttl(body)
+    let subagent = headers.text("x-claude-code-agent-id").is_some() || headers.text("x-claude-code-parent-agent-id").is_some() || subagent(body)
+    // A subagent that asks for the long cache TTL keeps it.
+    let subagent_long_cache = long_cache || requested.contains(EXTENDED_CACHE_TTL)
+    // Claude Code's Haiku helpers send a short list of their own, without its main beta or the long cache TTL.
+    let short_helper = false
+    // Anthropic requires every turn of a Thread to share one beta list, and a continuation carries no system prompt or tools
+    // to derive it from. So Claude Code's own Thread turns, the creating one included, keep the caller's list, with the betas
+    // a signed-in Claude Code adds and the advisor beta when the body has an advisor tool. A continuation without tools lacks
+    // the advisor beta unless the caller's header names it: proxi keeps no per-thread list, and accepts that. A cloaked
+    // request gets the list Claude Code would send for its body. Reference: CLIProxyAPI claude_executor_request.go
+    // preserveThreadCapabilities (keyed on the `thread` object).
+    let preserved = native && !count && body.at("thread").is_object() && !requested.is_empty()
+    let list = List {}
+    if native && !requested.is_empty() {
+        short_helper = !preserved && !count && !requested.contains(CLAUDE_CODE)
+        let signed_in = requested.contains(OAUTH)
+        for i in 0..requested.len() {
+            // The OAuth beta follows Claude Code's own when that leads.
+            if i == 0 && requested[0] != CLAUDE_CODE { list.add(OAUTH, !signed_in) }
+            list.add(requested[i], true)
+            if i == 0 && requested[0] == CLAUDE_CODE { list.add(OAUTH, !signed_in) }
+        }
+        list.add(EXTENDED_CACHE_TTL, preserved || (!count && !short_helper && !helper && (!subagent || subagent_long_cache)))
+        // The advisor tool is rejected without its beta, whatever list the caller sent. Reference: CLIProxyAPI
+        // applyClaudeHeadersWithNativeProfile advisorNeeded.
+        list.add(ADVISOR, advisor_tool(body))
+    } else if count {
+        for name in [CLAUDE_CODE, OAUTH, INTERLEAVED, CONTEXT, COUNTING] { list.add(name, true) }
+    } else {
+        claude_code_betas(mut list, body, Asked { requested: requested.clone(), helper, long_cache, subagent })
+        // Without a one-hour breakpoint left in the body, as when the caller kept five minutes, the long TTL beta has nothing
+        // to do. Reference: CLIProxyAPI bb282dba.
+        if !long_cache { list.remove(EXTENDED_CACHE_TTL) }
+        for beta in requested { list.add(beta, !managed(beta)) }
+    }
+    // Claude Code's rules for the body hold whoever built the list.
+    if !preserved {
+        if !supports_effort(body, helper) { list.remove(EFFORT) }
+        if helper && !short_helper {
+            list.remove(FALLBACK)
+            list.remove(UPDATES)
+            list.remove(EXTENDED_CACHE_TTL)
+        }
+        let mode = body.at("thinking").at("type")
+        if mode.is("disabled") || mode.is("between_tools") { list.remove(UPDATES) }
+        if subagent && !subagent_long_cache { list.remove(EXTENDED_CACHE_TTL) }
+        if body.at("model").text().contains("haiku") && !body.has("fallbacks") && !short_helper { list.remove(FALLBACK) }
+    }
+    // A one-hour cache breakpoint needs the long TTL beta, and the thinking binding needs its own, on every path.
+    list.add(EXTENDED_CACHE_TTL, long_cache && !helper && !count)
+    list.add(BINDING, body.at("thinking").at("block_binding").v.is_some())
+    list.join()
+}
+
+/// The betas the caller asked for: the header's, then those in the body's `betas`, which is removed so that only the header
+/// carries them.
+priv fn requested(mut body: json.Value, headers: wire.Headers) -> Vec<str> {
+    let out: Vec<str> = []
+    if headers.text("anthropic-beta") is .Some(value) { for part in value.split(",") { push_name(mut out, part) } }
+    if body.shift_remove("betas") is .Some(list) {
+        for item in list.items() { push_name(mut out, item.ref().text()) }
+    }
+    out
+}
+
+priv fn push_name(mut out: Vec<str>, text: view str) {
+    let name = trim.both(text)
+    if !name.is_empty() { out.push(name.to_owned()) }
+}
+
+priv fn advisor_tool(body: json.Value) -> bool {
+    for tool in body.at("tools").items() { if tool.at("type").text().starts_with("advisor_") { return true } }
+    false
+}
+
+priv struct Asked { requested: Vec<str>, helper: bool, long_cache: bool, subagent: bool }
+priv fn Asked.asked(c: Asked, name: str) -> bool { c.requested.contains(name) }
+
+/// What Claude Code's list depends on in the tools and the conversation, read in one pass over each.
+priv struct Seen { timing: bool = false, clear_at: bool = false, inline: bool = false, advanced: bool = false }
+
+priv fn seen(body: json.Value) -> Seen {
+    let s = Seen {}
+    for m in body.at("messages").items() {
+        if m.at("output_config").at("timing").v.is_some() { s.timing = true }
+        if m.has("clear_at") { s.clear_at = true }
+        for block in m.at("content").items() { if block.at("type").is("tool_addition") && block.at("tool").at("definition").v.is_some() { s.inline = true } }
+    }
+    for t in body.at("tools").items() {
+        if providers.anthropic.policy.deferred(t) || t.has("input_examples") || t.has("allowed_callers") || t.at("type").text().starts_with("tool_search_tool_") { s.advanced = true }
+    }
+    s
+}
+
+/// The betas Claude Code 2.1.351 sends for this body, in its order. Reference: CLIProxyAPI b4e7dbd2 claudeCodeCLIBetas.
+priv fn claude_code_betas(mut list: List, body: json.Value, c: Asked) {
+    let model: str = body.at("model").text().to_owned()
+    // Quota probes omit the main beta. Haiku 5.5 sends it after the cache scope beta.
+    let quota_probe = probe(body)
+    let code_after_scope = providers.anthropic.family.haiku_5_5(model)
+    let modern = !providers.anthropic.family.legacy(model)
+    let progress = providers.anthropic.family.progress_display(model)
+    let thinking = body.at("thinking")
+    let off = thinking.at("type").is("disabled")
+    let s = seen(body)
+    list.add(CLAUDE_CODE, !quota_probe && !code_after_scope)
+    list.add(OAUTH, true)
+    list.add("context-1m-2025-08-07", c.asked("context-1m-2025-08-07"))
+    list.add(INTERLEAVED, true)
+    list.add("redact-thinking-2026-02-12", trim.both(thinking.at("display").text()).is_empty())
+    list.add(CONTEXT, true)
+    list.add("prompt-caching-scope-2026-01-05", true)
+    list.add(CLAUDE_CODE, !quota_probe && code_after_scope)
+    list.add("mid-conversation-system-2026-04-07", modern && c.asked("mid-conversation-system-2026-04-07"))
+    list.add("per-turn-control-2026-07-01", c.asked("per-turn-control-2026-07-01") || providers.anthropic.family.per_turn_effort(model))
+    let timed = body.at("output_config").at("timing").v.is_some() || s.timing
+    list.add("timing-2026-09-09", c.asked("timing-2026-09-09") || (providers.anthropic.family.per_turn_timing(model) && timed))
+    list.add("mid-conversation-tool-changes-2026-07-01", modern && !providers.anthropic.family.sonnet_5(model))
+    list.add("inline-tools-2026-09-15", modern && (c.asked("inline-tools-2026-09-15") || s.inline))
+    list.add(ADVISOR, c.asked(ADVISOR) || advisor_tool(body))
+    // Native Claude Code sends it ahead of the thinking token count. Reference: CLIProxyAPI 704d76b3 and 53e6d28d.
+    list.add("tool-provenance-2026-10-26", (!quota_probe && !c.helper) || c.asked("tool-provenance-2026-10-26"))
+    list.add("thinking-token-count-2026-05-13", !quota_probe || c.asked("thinking-token-count-2026-05-13"))
+    list.add("advanced-tool-use-2025-11-20", c.asked("advanced-tool-use-2025-11-20") || s.advanced)
+    list.add("mid-conversation-system-clear-at-2026-08-21", modern && (c.asked("mid-conversation-system-clear-at-2026-08-21") || progress || s.clear_at))
+    list.add(EFFORT, supports_effort(body, c.helper))
+    list.add("dangerous-tool-use-2026-09-03", c.asked("dangerous-tool-use-2026-09-03") || body.has("safeguards"))
+    let fallbacks = body.has("fallbacks")
+    list.add(FALLBACK, !c.helper && (c.asked(FALLBACK) || fallbacks))
+    list.add("fallback-credit-2026-06-01", c.asked("fallback-credit-2026-06-01") || fallbacks || body.has("fallback_credit_token"))
+    list.add("structured-outputs-2025-12-15", c.asked("structured-outputs-2025-12-15") || body.at("output_config").at("format").is_object())
+    list.add(BINDING, c.asked(BINDING) || thinking.at("block_binding").v.is_some() || (!c.helper && progress && !off))
+    list.add(UPDATES, !c.helper && !off && !thinking.at("type").is("between_tools") && (c.asked(UPDATES) || thinking.at("display").is("updates")))
+    list.add("thinking-resumption-2026-07-17", c.asked("thinking-resumption-2026-07-17"))
+    list.add("fast-mode-2026-02-01", c.asked("fast-mode-2026-02-01") || body.at("speed").is("fast"))
+    list.add("afk-mode-2026-01-31", c.asked("afk-mode-2026-01-31"))
+    list.add(EXTENDED_CACHE_TTL, !c.helper && (!c.subagent || c.asked(EXTENDED_CACHE_TTL) || c.long_cache))
+    list.add("prompt-caching-evict-2026-05-12", c.asked("prompt-caching-evict-2026-05-12") || has_key(body, "evict_on_complete"))
+    list.add("cache-diagnosis-2026-04-07", body.at("diagnostics").is_object())
+    list.add(MESSAGE_THREADS, c.asked(MESSAGE_THREADS) || body.at("thread").is_object())
+}
+
+/// Whether any object in the body has this member. The body can hold megabytes of images, so it is walked instead of
+/// serialized.
+priv fn has_key(value: json.Value, key: str) -> bool {
+    if value.has(key) { return true }
+    for kid in value.kids { if !kid.kids.is_empty() && has_key(kid, key) { return true } }
+    false
+}
+
+/// Claude Code sends no effort beta for Haiku before 5.5, with thinking off, or on its probes and helpers.
+priv fn supports_effort(body: json.Value, helper: bool) -> bool {
+    let model: str = body.at("model").text().to_owned()
+    !helper && (!model.contains("haiku") || providers.anthropic.family.haiku_5_5(model)) && !body.at("thinking").at("type").is("disabled")
+}
+
+/// A Claude Code subagent, by its session in `metadata.user_id` or its billing block.
+pub fn subagent(body: json.Value) -> bool {
+    let user = body.at("metadata").at("user_id")
+    if user.at("parent_session_id").v.is_some() || user.text().contains("\"parent_session_id\"") { return true }
+    let system = body.at("system")
+    let blocks = system.items()
+    if blocks.len() > 0 { if blocks[0].at("text").str() is .Some(text) { return text.contains("cc_is_subagent=true") } }
+    system.text().contains("cc_is_subagent=true")
+}
+
+/// A Claude Code quota probe, which asks for one token, or session-title helper. Claude Code sends both without the betas
+/// its conversations carry. Reference: CLIProxyAPI IsClaudeProbeOrHelperRequest.
+pub fn probe_or_helper(body: json.Value) -> bool { probe(body) || title_helper(body) }
+
+priv fn probe_word(input: view str) -> bool {
+    match trim.both(input) { "quota" | "test" | "." | "probe" => true, _ => false }
+}
+
+priv fn probe(body: json.Value) -> bool {
+    // `1.0` is not the integer Claude Code sends.
+    if body.at("max_tokens").u64() != .Some(1) || body.at("tools").items().len() > 0 { return false }
+    let messages = body.at("messages").items()
+    if messages.len() != 1 { return messages.len() == 0 }
+    if !messages[0].at("role").is("user") { return false }
+    let content = messages[0].at("content")
+    if content.str() is .Some(text) { return probe_word(text) }
+    let parts = content.items()
+    let found: Option<u64> = .None
+    for i in 0..parts.len() {
+        if parts[i].at("text").text().contains("<system-reminder>") { continue }
+        if found.is_some() { return false }
+        found = .Some(i)
+    }
+    let .Some(i) = found else { return false }
+    let text = parts[i].at("text").text()
+    probe_word(text) || (trim.both(text) == "Hi" && parts[i].has("cache_control"))
+}
+
+/// Whether a text asks for a session title. A structured request may only wrap the session in tags.
+priv fn titles(text: view str, structured: bool) -> bool {
+    text.contains("naming a coding session") || text.contains("Return a short title")
+        || text.contains("Write the title in the predominant language") || (structured && text.contains("<session>"))
+}
+
+/// The same for a system prompt or a message's content: a text, or blocks with text.
+priv fn any_titles(value: json.Ref, structured: bool) -> bool {
+    if titles(value.text(), structured) { return true }
+    for part in value.items() { if titles(part.at("text").text(), structured) { return true } }
+    false
+}
+
+priv fn title_helper(body: json.Value) -> bool {
+    let messages = body.at("messages").items()
+    let properties = body.at("output_config").at("format").at("schema").at("properties")
+    if properties.v is .Some(p) {
+        if p.is_object() {
+            // A structured title request may carry its instructions in any message.
+            if p.keys.len() != 1 || p.keys[0] != "title" { return false }
+            if any_titles(body.at("system"), true) { return true }
+            for m in messages { if any_titles(m.at("content"), true) { return true } }
+            return false
+        }
+    }
+    if any_titles(body.at("system"), false) { return true }
+    for m in messages { if m.at("role").is("system") && any_titles(m.at("content"), false) { return true } }
+    false
+}
+
+/// Betas for an API key: the client's own, plus those its translated request needs.
+pub fn api_betas(mut body: json.Value, headers: wire.Headers, native: bool) -> str {
+    let list = List { names: requested(mut body, headers) }
+    if !native {
+        let deferred = false
+        for tool in body.at("tools").items() { if providers.anthropic.policy.deferred(tool) { deferred = true } }
+        list.add(INTERLEAVED, providers.anthropic.policy.thinks(body))
+        list.add(EFFORT, body.at("output_config").at("effort").str().is_some())
+        list.add("structured-outputs-2025-12-15", body.at("output_config").at("format").is_object())
+        list.add("advanced-tool-use-2025-11-20", deferred)
+    }
+    list.add(BINDING, body.at("thinking").at("block_binding").v.is_some())
+    list.join()
+}

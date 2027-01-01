@@ -1,0 +1,377 @@
+namespace web.view
+
+// The add-provider dialog, drawn from `Model.wizard`. The steps and their order are in update.blood.
+
+priv const SOURCES: [(str, str, str); 3] = [
+    ("codex", "Codex", "Login on this machine"),
+    ("claude", "Claude Code", "Login on this machine"),
+    ("file", "Credential file", "A login file at a path on this machine"),
+]
+
+pub fn source_label(source: str) -> str {
+    for s in SOURCES { if s.0 == source { return s.1.clone() } }
+    "$source"
+}
+
+priv fn method_text(method: str) -> (str, str) {
+    match method {
+        "browser" => ("Browser", "Opens on this machine"),
+        "manual" => ("Redirect URL", "Sign in on another machine, then paste the URL"),
+        _ => ("Device code", "Enter a code on another device"),
+    }
+}
+
+/// The providers the chosen kind of connection can use, in the language's order of their names.
+pub fn offered(w: Wizard) -> Vec<u64> needs { Locale } {
+    let fits: Vec<u64> = []
+    let labels: Vec<str> = []
+    for i in 0..w.providers.len() {
+        let p: view Provider = w.providers[i]
+        if (w.kind == "key" && p.kind == "api-key") || (w.kind != "key" && (p.oauth || p.device)) {
+            fits.push(i)
+            labels.push(p.label.clone())
+        }
+    }
+    let none: Vec<str> = []
+    let out: Vec<u64> = []
+    for k in order_text(labels.view_of(), none.view_of()) { out.push(fits[k]) }
+    out
+}
+
+/// The sign-in methods a provider offers, in the order they are listed.
+pub fn methods_of(p: Provider) -> Vec<str> {
+    let out: Vec<str> = []
+    if p.oauth {
+        out.push("browser")
+        out.push("manual")
+    }
+    if p.device { out.push("device") }
+    out
+}
+
+priv fn provider_label(w: Wizard, id: str) -> str {
+    for p in w.providers { if p.id == id { return p.label.clone() } }
+    "$id"
+}
+
+pub fn wizard_title(w: Wizard) -> str {
+    let label = if w.provider is .Some(p) { p.label.clone() } else { "" }
+    match w.step {
+        "provider" => if w.kind == "key" { "Add an API key" } else { "Sign in with an account" },
+        "details" => "$label API key",
+        "source" => "Import an existing login",
+        "path" => "Import a credential file",
+        "name" => if w.kind == "import" { "Import from ${source_label(w.source)}" } else { "Sign in to $label" },
+        "login" => "Sign in to $label",
+        "done" => if w.result is .Some(r) { r.verb.clone() } else { "" },
+        _ => "Add provider",
+    }
+}
+
+/// Whether the sign-in in progress can no longer be cancelled, because the account is being saved.
+pub fn login_fixed(w: Wizard) -> bool {
+    if w.login is .Some(l) && l.cancellable is .Some(can) { !can } else { false }
+}
+
+priv fn choice(mut b: html.Buffer, w: Wizard, label: str, detail: str, meta: str, act: str, locked: bool) {
+    b.element_with("button", { mut t =>
+        t.attr("type", "button")
+        t.attr("class", "choice")
+        t.attr("data-act", act)
+        // A control that cannot be used keeps `data-locked`, so it stays off when the dialog stops being busy.
+        if locked { t.attr("data-locked", "true") }
+        t.flag("disabled", locked || w.busy)
+    }, { mut b =>
+        b.open("span", [("class", "choice-text")])
+        leaf(mut b, "span", "choice-label", label)
+        if !detail.is_empty() { leaf(mut b, "span", "choice-detail", detail) }
+        b.close("span")
+        if !meta.is_empty() { leaf(mut b, "span", "choice-meta", meta) }
+    })
+}
+
+priv fn field_open(mut b: html.Buffer, label: str, id: str) {
+    b.open("div", [("class", "field")])
+    b.element("label", [at("for", id)], label)
+}
+
+priv fn field_close(mut b: html.Buffer, hint: str) {
+    if !hint.is_empty() { leaf(mut b, "p", "hint", hint) }
+    b.close("div")
+}
+
+priv fn name_field(mut b: html.Buffer, w: Wizard) {
+    field_open(mut b, "Account name (optional)", "wizard-name")
+    b.void_element_with("input", { mut t =>
+        t.attr("id", "wizard-name")
+        t.attr("name", "name")
+        t.attr("type", "text")
+        t.attr("autocomplete", "off")
+        t.attr("maxlength", "128")
+        t.attr("pattern", "[A-Za-z0-9_\\-]+")
+        t.attr("title", "Letters, numbers, hyphens, or underscores")
+        t.attr("placeholder", "Generated if blank")
+        t.attr("value", w.name)
+        t.attr("data-input", "wiz:name")
+        t.attr("data-rev", "${w.rev}")
+        t.flag("disabled", w.busy)
+    })
+    field_close(mut b, "")
+}
+
+priv fn method_field(mut b: html.Buffer, w: Wizard) {
+    let .Some(p) = w.provider else { return }
+    b.open("fieldset", [("class", "option-list")])
+    b.element("legend", [], "Sign in with")
+    for method in methods_of(p) {
+        let words = method_text(method)
+        b.open("label", [("class", "option")])
+        b.void_element_with("input", { mut t =>
+            t.attr("name", "method")
+            t.attr("type", "radio")
+            t.attr("value", method)
+            t.flag("checked", method == w.method)
+            t.attr("data-change", "wiz:method")
+            t.attr("data-rev", "${w.rev}")
+            t.flag("disabled", w.busy)
+        })
+        b.open("span", [("class", "choice-text")])
+        leaf(mut b, "span", "choice-label", words.0)
+        leaf(mut b, "span", "choice-detail", words.1)
+        b.close("span")
+        b.close("label")
+    }
+    b.close("fieldset")
+}
+
+priv fn sign_in_link(mut b: html.Buffer, login: Login) {
+    b.element_with("a", { mut t =>
+        t.attr("href", login.url ?? "")
+        t.attr("target", "_blank")
+        t.attr("rel", "noopener noreferrer")
+    }, { mut b => b.text("Open sign-in page") })
+}
+
+priv fn login_body(mut b: html.Buffer, w: Wizard, login: Login) {
+    let status = login.status ?? ""
+    let method = login.method ?? ""
+    b.open("div", [("class", "login-status")])
+    if status == "pending" {
+        if method == "manual" {
+            b.element("p", [], "Open the sign-in page, then paste the full redirect URL.")
+            sign_in_link(mut b, login)
+            field_open(mut b, "Redirect URL", "wizard-redirect")
+            b.void_element_with("input", { mut t =>
+                t.attr("id", "wizard-redirect")
+                t.attr("name", "redirect")
+                t.attr("type", "text")
+                t.attr("autocomplete", "off")
+                t.flag("required")
+                t.attr("placeholder", "http://localhost/…?code=…")
+                t.attr("value", w.redirect)
+                t.attr("data-input", "wiz:redirect")
+                t.attr("data-rev", "${w.rev}")
+                t.flag("disabled", w.busy)
+            })
+            field_close(mut b, "")
+        } else {
+            b.element("p", [], if method == "device" { "Open the sign-in page and enter this code." } else { "Continue sign-in in your browser." })
+            sign_in_link(mut b, login)
+            if login.user_code is .Some(code) && !code.is_empty() { leaf(mut b, "code", "user-code", code) }
+            leaf(mut b, "p", "muted", if login_fixed(w) { "Saving the account…" } else { "Waiting for provider sign-in…" })
+        }
+    } else if status == "failed" {
+        leaf(mut b, "strong", "problem", "Sign-in failed")
+        b.element("p", [], if login.error is .Some(e) && !e.is_empty() { "$e" } else { "The provider did not complete sign-in." })
+    } else {
+        b.element("p", [], "Sign-in cancelled.")
+    }
+    b.close("div")
+}
+
+priv fn done_body(mut b: html.Buffer, w: Wizard, r: WizardResult) {
+    b.open("div", [("class", "login-status")])
+    b.open("dl", [("class", "detail-list")])
+    b.element("dt", [], "Account")
+    b.element("dd", [], dash(r.account.id))
+    if r.account.email is .Some(email) && !email.is_empty() {
+        b.element("dt", [], "Email")
+        b.element("dd", [], email)
+    }
+    b.element("dt", [], "Provider")
+    b.element("dd", [], provider_label(w, r.account.provider))
+    if r.account.shared_with is .Some(shared) && !shared.is_empty() {
+        b.element("dt", [], "Shared with")
+        b.element("dd", [], shared)
+    }
+    b.close("dl")
+    // The account is saved; this only reports that the config or reload failed.
+    let warning = if !r.error.is_empty() { r.error.clone() } else { r.config_error.clone() }
+    if !warning.is_empty() { leaf(mut b, "p", "warning", "Account saved. $warning") }
+    b.close("div")
+}
+
+priv fn body(mut b: html.Buffer, w: Wizard) needs { Locale } {
+    match w.step {
+        "kind" => {
+            let account = w.providers.any { p => p.oauth || p.device }
+            let key = w.providers.any { p => p.kind == "api-key" }
+            let import = !w.providers.is_empty()
+            b.open("div", [("class", "choice-list")])
+            choice(mut b, w, "Sign in with an account", "Use a Claude, ChatGPT, or Gemini account", if account { "" } else { "No providers" }, "wiz-kind:account", !account)
+            choice(mut b, w, "Use an API key", "Pay per request with a provider key", if key { "" } else { "No providers" }, "wiz-kind:key", !key)
+            choice(mut b, w, "Import an existing login", "Reuse a login from Codex, Claude Code, or a file", if import { "" } else { "No providers" }, "wiz-kind:import", !import)
+            b.close("div")
+        },
+        "provider" => {
+            let order = offered(w)
+            b.open("div", [("class", "choice-list")])
+            for i in order {
+                let p: view Provider = w.providers[i]
+                let saved: u64 = 0
+                for a in w.accounts { if a.provider == p.id { saved += 1 } }
+                choice(mut b, w, p.label, "", if saved > 0 { "$saved saved" } else { "" }, "wiz-provider:${p.id}", false)
+            }
+            b.close("div")
+        },
+        "name" => {
+            if w.kind == "import" {
+                name_field(mut b, w)
+            } else {
+                b.open("div", [("class", "wizard-fields")])
+                name_field(mut b, w)
+                method_field(mut b, w)
+                b.close("div")
+            }
+        },
+        "details" => {
+            b.open("div", [("class", "wizard-fields")])
+            name_field(mut b, w)
+            field_open(mut b, "API key", "wizard-key")
+            b.void_element_with("input", { mut t =>
+                t.attr("id", "wizard-key")
+                t.attr("name", "key")
+                t.attr("type", "password")
+                t.attr("autocomplete", "new-password")
+                t.flag("required")
+                t.attr("data-rev", "${w.rev}")
+                t.flag("disabled", w.busy)
+            })
+            field_close(mut b, "Saved only in the proxi credential store. It is never shown again.")
+            b.close("div")
+        },
+        "source" => {
+            b.open("div", [("class", "choice-list")])
+            for s in SOURCES { choice(mut b, w, s.1, s.2, "", "wiz-source:${s.0}", false) }
+            b.close("div")
+        },
+        "path" => {
+            b.open("div", [("class", "wizard-fields")])
+            field_open(mut b, "File path", "wizard-path")
+            b.void_element_with("input", { mut t =>
+                t.attr("id", "wizard-path")
+                t.attr("name", "path")
+                t.attr("type", "text")
+                t.attr("autocomplete", "off")
+                t.flag("required")
+                t.attr("placeholder", "/path/to/login.json")
+                t.attr("value", w.path)
+                t.attr("data-input", "wiz:path")
+                t.attr("data-rev", "${w.rev}")
+                t.flag("disabled", w.busy)
+            })
+            field_close(mut b, "")
+            field_open(mut b, "Provider", "wizard-provider")
+            b.element_with("select", { mut t =>
+                t.attr("id", "wizard-provider")
+                t.attr("name", "provider")
+                t.attr("data-change", "wiz:provider")
+                t.attr("data-rev", "${w.rev}")
+                t.flag("disabled", w.busy)
+            }, { mut b =>
+                option(mut b, "", "Detect from file", w.import_provider.is_empty())
+                for p in w.providers { option(mut b, p.id, p.label, p.id == w.import_provider) }
+            })
+            field_close(mut b, "")
+            name_field(mut b, w)
+            b.close("div")
+        },
+        "login" => {
+            if w.login is .Some(login) { login_body(mut b, w, login) }
+        },
+        _ => {
+            if w.result is .Some(r) { done_body(mut b, w, r) }
+        },
+    }
+}
+
+priv fn actions(mut b: html.Buffer, w: Wizard) {
+    let secondary = ""
+    let primary = match w.step {
+        "name" => if w.kind == "import" { "Import" } else { "Continue" },
+        "details" => "Add key",
+        "path" => "Import",
+        "done" => "Done",
+        _ => "",
+    }
+    if w.step == "login" && w.login is .Some(login) {
+        if (login.status ?? "") == "pending" {
+            secondary = "Cancel sign-in"
+            primary = if (login.method ?? "") == "manual" { "Submit redirect" } else { "" }
+        } else {
+            primary = "Try again"
+        }
+    }
+    if !secondary.is_empty() {
+        let locked = login_fixed(w)
+        b.element_with("button", { mut t =>
+            t.attr("type", "button")
+            t.attr("class", "button secondary")
+            t.attr("data-act", "wiz-back")
+            if locked { t.attr("data-locked", "true") }
+            t.flag("disabled", locked || w.busy)
+        }, { mut b => b.text(secondary) })
+    }
+    if !primary.is_empty() {
+        b.element_with("button", { mut t =>
+            t.attr("type", "submit")
+            t.attr("class", "button")
+            t.flag("disabled", w.busy)
+        }, { mut b => b.text(primary) })
+    }
+}
+
+/// Everything inside the wizard's form. With no wizard open it is the empty dialog of the page.
+pub fn wizard(mut b: html.Buffer, m: Model) needs { Locale } {
+    let w: view Wizard = m.wizard
+    let live = w.open
+    let back_locked = live && w.step == "login" && login_fixed(w)
+    b.open("div", [("class", "dialog-heading")])
+    b.element_with("button", { mut t =>
+        t.attr("type", "button")
+        t.attr("id", "wizard-back")
+        t.attr("class", "icon-button")
+        t.attr("aria-label", "Back")
+        t.attr("data-act", "wiz-back")
+        t.flag("hidden", w.history.is_empty())
+        if back_locked { t.attr("data-locked", "true") }
+        t.flag("disabled", back_locked || w.busy)
+    }, { mut b => icon(mut b, "0 0 24 24", "M15 5l-7 7 7 7") })
+    b.element("h2", [("id", "wizard-title")], if live { wizard_title(w) } else { "Add provider" })
+    b.element_with("button", { mut t =>
+        t.attr("type", "button")
+        t.attr("class", "icon-button")
+        t.attr("data-close-wizard", "")
+        t.attr("aria-label", "Close")
+        t.attr("data-act", "wiz-close")
+        t.flag("disabled", w.busy)
+    }, { mut b => b.text("×") })
+    b.close("div")
+    b.open("div", [("id", "wizard-body"), ("data-keys", "wizard")])
+    if live { body(mut b, w) }
+    b.close("div")
+    b.element("p", [("id", "wizard-feedback"), at("class", if w.feedback_kind.is_empty() { "feedback" } else { "feedback ${w.feedback_kind}" }), ("role", "status")], w.feedback)
+    b.open("div", [("id", "wizard-actions"), ("class", "dialog-actions")])
+    if live { actions(mut b, w) }
+    b.close("div")
+}

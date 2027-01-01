@@ -1,0 +1,531 @@
+namespace web.view
+
+// The dashboard without a browser: events go in, effects and HTML come out. The Rust tests of
+// the page (tests/web.rs) are about serving its files, which is the admin package's; none of
+// their names applies to what is drawn, so these tests are named for what they check.
+
+priv const OVERVIEW: str = r#"{"uptime_seconds":3600,"listen":"127.0.0.1:18511","account_count":4,"enabled_count":3,"signed_out":["claude-old"],"stats":{"groups":[{"group":"claude-opus-4-1","requests":33,"completed":28,"failed":3,"input_tokens":95824,"output_tokens":22832,"cache_read_tokens":698400,"cache_write_tokens":20176,"cache_hit_rate":0.42,"cost_usd":6.1614,"p50_duration_ms":2827},{"group":null,"requests":2,"failed":0,"input_tokens":null,"output_tokens":null,"cache_read_tokens":null,"cache_write_tokens":null,"cache_hit_rate":null,"cost_usd":null,"p50_duration_ms":null}]}}"#
+
+priv const HISTORY: str = r#"{"available":true,"earliest":1798327636424,"generated_at":1798761600000,"from":1798156800000,"hours":24,"groups":[{"provider":"anthropic-oauth","label":"Claude <Max>","accounts":[{"id":"a","name":"work@example.com","remaining":12.5,"resets_at":1798848000000},{"id":"b","name":"home@example.com","remaining":null,"resets_at":null}],"missing_accounts":1,"capacity":100.0,"remaining":40.0,"burn_per_hour":1.25,"next_reset":1798848000000,"empty_at":null,"recorded":[{"at":1798675200000,"remaining":80.0},{"at":1798718400000,"remaining":60.0},{"at":1798761600000,"remaining":40.0}],"projected":[{"at":1798761600000,"remaining":40.0},{"at":1798848000000,"remaining":10.0}]}],"ended":[{"account":"claude-work","length_seconds":604800,"resets_at":1798243200000,"used":0.75}]}"#
+
+priv const PROVIDERS: str = r#"{"providers":[{"id":"anthropic-oauth","label":"Anthropic (Claude Pro/Max)","kind":"subscription","oauth":true,"device":false},{"id":"openai-oauth","label":"OpenAI (ChatGPT Plus/Pro)","kind":"subscription","oauth":true,"device":true},{"id":"openai-api","label":"OpenAI","kind":"api-key","oauth":false,"device":false}],"accounts":[{"id":"claude-work","provider":"anthropic-oauth","email":"work@example.com","expires_at":"2099-01-01T00:00:00Z","shared_with":null,"disabled":false},{"id":"openai-key","provider":"openai-api","email":null,"expires_at":null,"shared_with":null,"disabled":true}]}"#
+
+priv const QUOTA: str = r#"{"accounts":[{"id":"claude-work","provider":"anthropic-oauth","email":"work@example.com","disabled":false,"usage":{"polled":"2027-01-01T00:00:00Z","observed":"2027-01-01T00:00:00Z","windows":[{"label":"session","remaining_percent":64.0,"used":0.36,"length_seconds":18000,"resets_at":"2027-01-01T03:00:00Z"},{"label":"week","remaining_percent":20.0,"used":0.8,"length_seconds":604800,"resets_at":"2027-01-04T00:00:00Z"}],"banked_resets":1,"reset_expires_at":"2027-01-09T00:00:00Z"}},{"id":"codex-main","provider":"openai-oauth","email":null,"disabled":true,"usage":{"polled":"2027-01-01T00:00:00Z","observed":null,"windows":[],"banked_resets":0,"reset_expires_at":null}}]}"#
+
+priv const CONFIG: str = r#"{"revision":"abc","routing":{"strategy":"use-expiring","avoid_above":0.875,"weekly_pacing":true,"extra_usage":"never","api_keys":"fallback","max_attempts":3},"banked_resets":{"when_usage_exhausted":false,"redeem_if_reset_farther_than":"1d","when_reset_expiring":false,"before_expiry_above":0.0},"accounts":[{"id":"claude-work","provider":"anthropic-oauth","email":"work@example.com","weight":1.0,"order":null}],"server":{"listen":"127.0.0.1:18511","log":"info"},"keys":[{"name":"laptop"}],"observability":{"capture_content":false,"retention_days":30,"max_requests":100000,"trusted_proxies":["10.0.0.1"]}}"#
+
+priv const REQUESTS: str = r#"{"available":true,"requests":[{"id":"r2","cursor":"2:r2","started_at":1798761500000,"client":"laptop","client_ip":"127.0.0.1","device":"this machine","user_agent":"curl/8","tailscale_user":null,"model":"gpt-5","path":"/v1/chat/completions","transport":"http","operation":"Generate","stream":false,"status":502,"outcome":"in_progress","duration_ms":4,"first_output_ms":null,"input_tokens":null,"output_tokens":null,"cache_read_tokens":null,"cache_write_tokens":null,"session_id":null,"affinity":null,"estimated_usd":null,"attempts":[{"number":1,"provider":"openai-oauth","account":"codex-main","model":"gpt-5","outcome":"transport_error","status":null,"error":"<script>alert(1)</script>","started_at":1798761500002,"first_output_ms":null,"upstream_request_id":null,"duration_ms":0,"cache_write_tokens":null,"prefix_reused":null,"prefix_changed":null}]},{"id":"r1","cursor":"1:r1","started_at":1798761400000,"client":"laptop","client_ip":"127.0.0.1","device":"this machine","user_agent":null,"tailscale_user":null,"model":"claude-opus-4-1","path":"/v1/messages","transport":"http","operation":"Generate","stream":true,"status":200,"outcome":"completed","duration_ms":1234,"first_output_ms":300,"input_tokens":1200,"output_tokens":180,"cache_read_tokens":0,"cache_write_tokens":0,"session_id":"s","affinity":{"reason":"reused","previous_account":null},"estimated_usd":0.0042,"attempts":[]}],"has_older":true,"has_more":false}"#
+
+priv const DETAIL: str = r#"{"request":{"id":"r2","cursor":"2:r2","started_at":1798761500000,"client":"laptop","status":502,"outcome":"error","duration_ms":4,"attempts":[{"number":1,"provider":"openai-oauth","account":"codex-main","model":"gpt-5","outcome":"transport_error","started_at":1798761500002,"duration_ms":1}]},"events":[{"kind":"routing","elapsed_ms":2,"data":{"strategy":"UseExpiring","candidates":["codex-main","openai-key"],"ranking":[{"account":"codex-main","priority":0,"bucket":0,"score":1.0,"busy":0}],"skipped":[{"account":"x","reason":"cooldown","retry_after_seconds":30}]}},{"kind":"account_skipped","elapsed_ms":3,"data":{"account":"x","reason":"someNewReason","status":429}}],"logs":[{"id":7,"at":1798761500003,"level":"WARN","request_id":"r2","fields":{"message":"upstream failed","account":"codex-main","secret":"no"}}],"logs_truncated":true}"#
+
+priv const LOGS: str = r#"{"available":true,"has_more":false,"has_older":true,"lines":[{"id":5,"at":1798761400000,"level":"WARN","request_id":null,"fields":{"account":"claude-work","message":"could not read the model list"}},{"id":6,"at":1798761401000,"level":"INFO","request_id":"r1","fields":{"n":{"a":1}}}]}"#
+
+priv fn desk() -> Screen { Screen { now_ms: 1798761600000.0, zone_ms: 5.0 * HOUR_MS, width: 1272.0 } }
+
+/// Sends an event and returns the effects it caused.
+priv fn feed(mut m: Model, move e: Event) -> Vec<Effect> {
+    let out: Vec<Effect> = []
+    let _ = provide { Locale.English } { update(mut m, move e, mut out) }
+    out
+}
+
+/// The token and path of the request the model last sent.
+priv fn last_fetch(effects: [Effect]) -> (u32, str, str, str) {
+    let found = (0, "", "", "")
+    for e in effects {
+        if e is .Fetch { token, method, path, body } { found = (token, method.clone(), path.clone(), body.clone()) }
+    }
+    found
+}
+
+priv fn asked_for(effects: [Effect]) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in effects {
+        if e is .Fetch { method, path, .. } { out.push("$method $path") }
+    }
+    out
+}
+
+/// Answers the request of one kind that is in flight.
+priv fn reply(mut m: Model, name: str, status: u32, body: str) -> Vec<Effect> {
+    let found = m.pending.find_index { p => p.req.name() == name }
+    let token = if found is .Some(i) { m.pending[i].token } else { 0 }
+    assert token != 0
+    feed(mut m, Event.Fetched { token, status, body: "$body" })
+}
+
+priv fn press(mut m: Model, verb: str, subject: str) -> Vec<Effect> {
+    feed(mut m, Event.Dom { kind: "click", verb: "$verb", subject: "$subject", value: "", x: 0.0, y: 0.0 })
+}
+
+/// A model signed in and on the Dashboard tab, with its first answers in.
+priv fn signed_in() -> Model {
+    let m = Model { screen: desk() }
+    let _ = feed(mut m, Event.Start { path: "/", theme: "" })
+    let _ = reply(mut m, "bootstrap", 200, r#"{"token":"admin-token"}"#)
+    let _ = reply(mut m, "overview", 200, OVERVIEW)
+    let _ = reply(mut m, "quota-history", 200, HISTORY)
+    m
+}
+
+priv fn counted(x: f64) -> str { provide { Locale.English } { count(.Some(x)) } }
+
+priv fn compacted(x: f64) -> str { provide { Locale.English } { compact(.Some(x)) } }
+
+priv fn tenths(x: f64) -> str { provide { Locale.English } { tenth(.Some(x)) } }
+
+priv fn html_of(m: Model, r: Region) -> str {
+    let page: Result<html.Html, html.Error> = provide { Locale.English } { try render_strict(m, r) }
+    if page is .Ok(drawn) { drawn.as_str().to_owned() } else { "REFUSED" }
+}
+
+test "numbers and dates read as the reference page shows them" {
+    let s = desk()
+    assert date(1798761600000.0, true, s) == "01/01/2027 05:00:00"
+    assert date_text("2099-01-01T00:00:00Z", false, s) == "01/01/2099 05:00"
+    assert day_time(1798761600000.0, s) == "Fri 01/01 05:00"
+    assert span(90.0 * 60000.0) == "1 h 30 min"
+    assert relative(1798761600000.0 + 3.0 * DAY_MS, s) == "in 3 d"
+    assert money(.Some(1234.565)) == "$$1,234.57"
+    assert money(.Some(1.005)) == "$$1.01" && money(.Some(0.0)) == "$$0.00" && money(.Some(6.1614)) == "$$6.16"
+    assert compacted(655650.0) == "655.7K" && compacted(999.96) == "1K" && compacted(1234567.0) == "1.2M"
+    assert compacted(12.34) == "12.3" && compacted(0.0) == "0" && compacted(2500000000000000.0) == "2,500T"
+    assert number(1999.95, 1) == "2,000" && tenths(12.25) == "12.3" && counted(-1234.5) == "-1,234.5"
+    assert money(.Some(18.08)) == "$$18.08"
+    assert request_cost(.Some(0.0042)) == "$$0.0042"
+    assert counted(282720.0) == "282,720"
+    assert compacted(282720.0) == "282.7K"
+    assert compacted(999950.0) == "1M"
+    assert compacted(950.0) == "950"
+    assert percent(.Some(0.4249)) == "42%"
+    assert ms(.Some(999.4)) == "999 ms"
+    assert ms(.Some(1500.0)) == "1.50 s"
+    assert ms(.Some(2000.0)) == "2 s"
+    assert ms(.Some(3600000.0)) == "1 hr 0 min"
+    assert ms(.Some(90000000.0)) == "1 day 1 hr"
+    assert outcome_name(.Some("client_disconnected")) == "Client disconnected"
+    assert outcome_name(.Some("in_progress")) == "Running"
+    assert outcome_tone(.Some("completed"), .Some(502.0)) == "bad"
+    assert plain(87.5) == "87.5" && plain(3.0) == "3"
+}
+
+test "the page starts by asking who is signed in and shows the password form on 401" {
+    let m = Model { screen: desk() }
+    let first = feed(mut m, Event.Start { path: "/logs", theme: "dark" })
+    assert asked_for(first.view_of()) == ["GET /admin/bootstrap"]
+    assert m.theme == "dark"
+    let _ = reply(mut m, "bootstrap", 401, r#"{"error":"Sign in to the dashboard","password_configured":true}"#)
+    assert !m.booted && m.configured
+    let page = html_of(m, .Shell)
+    assert page.contains("id=\"dashboard-password\"")
+    assert !page.contains("id=\"dashboard-password\" name=\"password\" type=\"password\" autocomplete=\"current-password\" required disabled")
+    let sent = feed(mut m, Event.Dom { kind: "submit", verb: "signin", subject: "", value: r#"{"password":"p\"w"}"#, x: 0.0, y: 0.0 })
+    assert last_fetch(sent.view_of()).3 == r#"{"password":"p\"w"}"#
+    assert m.signin_message == "Signing in…"
+    let _ = reply(mut m, "sign-in", 401, r#"{"error":"Incorrect password."}"#)
+    assert m.signin_message == "Incorrect password." && m.signin_kind == "error"
+}
+
+test "a dashboard without a password says how to set one" {
+    let m = Model { screen: desk() }
+    let _ = feed(mut m, Event.Start { path: "/", theme: "" })
+    let _ = reply(mut m, "bootstrap", 401, r#"{"error":"x","password_configured":false}"#)
+    assert m.signin_message == "Set password under [dashboard] in config.toml to enable dashboard sign-in."
+    assert !m.configured
+    let m2 = Model { screen: desk() }
+    let _ = feed(mut m2, Event.Start { path: "/", theme: "" })
+    let _ = reply(mut m2, "bootstrap", 0, "")
+    assert m2.signin_message == "Could not connect to the local dashboard. Failed to fetch"
+}
+
+test "signing in opens the tab of the address and loads it" {
+    let m = Model { screen: desk() }
+    let _ = feed(mut m, Event.Start { path: "/settings", theme: "" })
+    let loaded = reply(mut m, "bootstrap", 200, r#"{"token":"t"}"#)
+    assert m.admin == "t" && m.tab is .Some(tab) && tab == Tab.Settings
+    let asked = asked_for(loaded.view_of())
+    assert asked.contains("GET /admin/config") && asked.contains("GET /admin/overview?since=24h") && asked.contains("POST /admin/doctor")
+}
+
+test "the dashboard tab draws totals, pools, spend and models, escaped" {
+    let m = signed_in()
+    let page = html_of(m, .Dashboard)
+    assert page != "REFUSED"
+    assert page.contains("claude-old is signed out and serves no requests. ")
+    assert page.contains("3 of 4 accounts enabled")
+    assert page.contains("<dd>$$6.16</dd>")
+    assert page.contains("aria-label=\"3 failed, show them in Logs\"")
+    assert page.contains("<span class=\"metric-note\">8.6%</span>")
+    assert page.contains("<h3>Claude &lt;Max&gt;</h3>")
+    assert page.contains("class=\"pool pool-anthropic\"")
+    assert page.contains("class=\"pool-line recorded\"") && page.contains("class=\"pool-line projected\"")
+    assert page.contains("<span class=\"pool-missing\">1 without readings</span>")
+    assert page.contains("<span class=\"primary\">Unknown model</span>")
+    assert page.contains("Cost by model")
+    assert page.contains("id=\"overview-content\" class=\"wide paired\"")
+}
+
+test "pointing at a chart shows the reading, and leaving hides it" {
+    let m = signed_in()
+    let moved = feed(mut m, Event.Dom { kind: "move", verb: "pool", subject: "anthropic-oauth", value: "", x: 0.12, y: 0.5 })
+    assert m.hover.is_some()
+    assert moved.any { e => e is .Patch(r) && r == Region.Dashboard }
+    assert html_of(m, .Dashboard).contains("class=\"pool-marker\" visibility=\"visible\"")
+    let _ = feed(mut m, Event.Dom { kind: "leave", verb: "pool", subject: "anthropic-oauth", value: "", x: 0.0, y: 0.0 })
+    assert m.hover.is_none()
+    assert html_of(m, .Dashboard).contains("class=\"pool-marker\" visibility=\"hidden\"")
+}
+
+test "closing a pool keeps its head, and the quota controls ask for the history again" {
+    let m = signed_in()
+    let _ = press(mut m, "pool-toggle", "anthropic-oauth")
+    let page = html_of(m, .Dashboard)
+    assert page.contains("class=\"pool pool-anthropic closed last-odd\"") && !page.contains("pool-chart")
+    let asked = press(mut m, "quota-window", "session")
+    assert last_fetch(asked.view_of()).2.starts_with("/admin/quota/history?window=session&hours=24&from=")
+    let again = press(mut m, "quota-hours", "6")
+    assert last_fetch(again.view_of()).2.contains("&hours=6&")
+    // The first request was dropped: only one history request is in flight.
+    let waiting_now: u64 = 0
+    for p in m.pending { if p.req.name() == "quota-history" { waiting_now += 1 } }
+    assert waiting_now == 1
+}
+
+test "a session that ended asks for the password again and forgets the page" {
+    let m = signed_in()
+    let _ = press(mut m, "quota-window", "session")
+    let out = reply(mut m, "quota-history", 401, r#"{"error":"Sign in to the dashboard"}"#)
+    assert !m.booted && m.admin.is_empty() && m.overview.is_none()
+    assert m.signin_message == "Your session ended. Sign in again."
+    assert out.any { e => e is .Focus(_) }
+    assert m.pending.is_empty()
+}
+
+test "the providers tab draws accounts, the timeline and the quota table" {
+    let m = signed_in()
+    let opened = press(mut m, "tab", "providers")
+    assert opened.any { e => e is .Push(path) && path == "/providers" }
+    let _ = reply(mut m, "providers", 200, PROVIDERS)
+    let after = reply(mut m, "quota", 200, QUOTA)
+    assert last_fetch(after.view_of()).2.starts_with("/admin/quota/history?window=week&from=")
+    let _ = reply(mut m, "timeline-history", 200, HISTORY)
+    let page = html_of(m, .Providers)
+    assert page != "REFUSED"
+    assert page.contains("2 total · 1 enabled")
+    assert page.contains("aria-label=\"Enable work@example.com\"")
+    assert page.contains("class=\"timeline-grid week\"")
+    assert page.contains("class=\"timeline-bar low\"")
+    assert page.contains("80% used")
+    assert page.contains("No current quota reading")
+    assert page.contains("class=\"timeline-bar ended\"")
+    let _ = press(mut m, "tl-measure", "left")
+    assert html_of(m, .Providers).contains("20% left")
+    let hours = press(mut m, "tl-scale", "hours")
+    assert last_fetch(hours.view_of()).2.starts_with("/admin/quota/history?window=session&from=")
+    let _ = press(mut m, "tl-view", "table")
+    let table = html_of(m, .Providers)
+    assert table.contains("<span class=\"usage-left\">64% left</span>")
+    assert table.contains("No usage reading available")
+}
+
+test "switching an account off sends the change and takes the answer" {
+    let m = signed_in()
+    let _ = press(mut m, "tab", "providers")
+    let _ = reply(mut m, "providers", 200, PROVIDERS)
+    let sent = feed(mut m, Event.Dom { kind: "change", verb: "account-enable", subject: "claude-work", value: "false", x: 0.0, y: 0.0 })
+    let call = last_fetch(sent.view_of())
+    assert call.1 == "PATCH" && call.2 == "/admin/accounts/claude-work" && call.3 == "{\"disabled\":true}"
+    let _ = reply(mut m, "account-enable", 200, r#"{"id":"claude-work","disabled":true,"previous_revision":"a","revision":"b"}"#)
+    assert m.accounts[0].disabled && m.toggling.is_empty()
+    let refused = feed(mut m, Event.Dom { kind: "change", verb: "account-enable", subject: "claude-work", value: "true", x: 0.0, y: 0.0 })
+    assert !refused.is_empty()
+    let _ = reply(mut m, "account-enable", 500, r#"{"error":"Could not save"}"#)
+    assert m.accounts[0].disabled && m.error == "Could not save"
+}
+
+test "removing an account asks first" {
+    let m = signed_in()
+    let _ = press(mut m, "tab", "providers")
+    let _ = reply(mut m, "providers", 200, PROVIDERS)
+    let asked = press(mut m, "account-remove", "claude-work")
+    assert asked.any { e => e is .Confirm { message, .. } && message == "Remove work@example.com from proxi?" }
+    assert asked_for(asked.view_of()).is_empty()
+    let sent = feed(mut m, Event.Dom { kind: "confirmed", verb: "account-remove", subject: "claude-work", value: "", x: 0.0, y: 0.0 })
+    assert asked_for(sent.view_of()) == ["DELETE /admin/accounts/claude-work"]
+}
+
+test "the wizard walks an API key through its steps" {
+    let m = signed_in()
+    let _ = press(mut m, "tab", "providers")
+    let _ = press(mut m, "provider-add", "")
+    let opened = reply(mut m, "wizard-open", 200, PROVIDERS)
+    assert opened.any { e => e is .Dialog { open, .. } && open }
+    assert html_of(m, .Wizard).contains("Use an API key")
+    let _ = press(mut m, "wiz-kind", "key")
+    assert wizard_title(m.wizard) == "Add an API key"
+    let _ = press(mut m, "wiz-provider", "openai-api")
+    assert wizard_title(m.wizard) == "OpenAI API key" && m.wizard.history.len() == 2
+    let empty = feed(mut m, Event.Dom { kind: "submit", verb: "wizard", subject: "", value: r#"{"name":"","key":"  "}"#, x: 0.0, y: 0.0 })
+    assert asked_for(empty.view_of()).is_empty() && m.wizard.feedback == "Enter an API key."
+    let _ = feed(mut m, Event.Dom { kind: "input", verb: "wiz", subject: "name", value: " spare ", x: 0.0, y: 0.0 })
+    let sent = feed(mut m, Event.Dom { kind: "submit", verb: "wizard", subject: "", value: r#"{"name":" spare ","key":"sk-1"}"#, x: 0.0, y: 0.0 })
+    let call = last_fetch(sent.view_of())
+    assert call.2 == "/admin/accounts" && call.3 == r#"{"provider":"openai-api","name":"spare","key":"sk-1"}"#
+    assert m.wizard.busy
+    let _ = reply(mut m, "save-account", 200, r#"{"account":{"id":"spare","provider":"openai-api","email":null,"expires_at":null,"shared_with":null},"config":{"added":["spare"],"removed":[],"error":"Reload failed"}}"#)
+    assert m.wizard.step == "done" && wizard_title(m.wizard) == "API key saved"
+    assert html_of(m, .Wizard).contains("Account saved. Reload failed")
+    let closed = feed(mut m, Event.Dom { kind: "submit", verb: "wizard", subject: "", value: "{}", x: 0.0, y: 0.0 })
+    assert closed.any { e => e is .Dialog { open, .. } && !open }
+    let _ = feed(mut m, Event.Dom { kind: "close", verb: "wizard", subject: "", value: "", x: 0.0, y: 0.0 })
+    assert !m.wizard.open
+}
+
+test "a manual sign-in is polled, cancelled on the way back, and never leaves a typed redirect behind" {
+    let m = signed_in()
+    let _ = press(mut m, "provider-add", "")
+    let _ = reply(mut m, "wizard-open", 200, PROVIDERS)
+    let _ = press(mut m, "wiz-kind", "account")
+    let _ = press(mut m, "wiz-provider", "openai-oauth")
+    assert m.wizard.method == "browser"
+    let _ = feed(mut m, Event.Dom { kind: "change", verb: "wiz", subject: "method", value: "manual", x: 0.0, y: 0.0 })
+    let started = feed(mut m, Event.Dom { kind: "submit", verb: "wizard", subject: "", value: "{}", x: 0.0, y: 0.0 })
+    assert last_fetch(started.view_of()).3 == r#"{"provider":"openai-oauth","method":"manual"}"#
+    let polling = reply(mut m, "login-start", 200, r#"{"id":"L1","status":"pending","method":"manual","url":"https://auth.example/authorize","user_code":null}"#)
+    assert polling.any { e => e is .Every { ms, timer } && ms == 1400 && timer == T_LOGIN }
+    assert html_of(m, .Wizard).contains("Open the sign-in page, then paste the full redirect URL.")
+    let none = feed(mut m, Event.Dom { kind: "submit", verb: "wizard", subject: "", value: "{}", x: 0.0, y: 0.0 })
+    assert asked_for(none.view_of()).is_empty() && m.wizard.feedback == "Paste the full redirect URL first."
+    let tick = feed(mut m, Event.Tick(T_LOGIN))
+    assert asked_for(tick.view_of()) == ["GET /admin/logins/L1"]
+    let _ = reply(mut m, "login-poll", 200, r#"{"id":"L1","status":"pending","cancellable":true}"#)
+    let back = press(mut m, "wiz-back", "")
+    assert asked_for(back.view_of()) == ["DELETE /admin/logins/L1"] && m.wizard.busy
+    let _ = reply(mut m, "login-cancel", 200, r#"{"status":"cancelled"}"#)
+    assert m.wizard.step == "name" && m.wizard.login.is_none() && !m.wizard.busy
+    let closing = press(mut m, "wiz-close", "")
+    assert closing.any { e => e is .Dialog { open, .. } && !open }
+}
+
+test "arrow keys move between the wizard's choices and wrap" {
+    let m = signed_in()
+    let _ = press(mut m, "provider-add", "")
+    let _ = reply(mut m, "wizard-open", 200, PROVIDERS)
+    let down = feed(mut m, Event.Dom { kind: "keydown", verb: "wizard", subject: "", value: "ArrowDown\nwiz-kind:account", x: 0.0, y: 0.0 })
+    assert down.any { e => e is .Focus(target) && target == "#wizard-body [data-act=\"wiz-kind:key\"]" }
+    let up = feed(mut m, Event.Dom { kind: "keydown", verb: "wizard", subject: "", value: "ArrowUp\nwiz-kind:account", x: 0.0, y: 0.0 })
+    assert up.any { e => e is .Focus(target) && target == "#wizard-body [data-act=\"wiz-kind:import\"]" }
+    let other = feed(mut m, Event.Dom { kind: "keydown", verb: "wizard", subject: "", value: "Enter\nwiz-kind:account", x: 0.0, y: 0.0 })
+    assert other.is_empty()
+}
+
+test "the requests list loads, follows running requests and opens their details" {
+    let m = signed_in()
+    let opened = press(mut m, "tab", "logs")
+    assert asked_for(opened.view_of()).contains("GET /admin/requests?limit=50")
+    let _ = reply(mut m, "requests", 200, REQUESTS)
+    assert m.requests.rows.len() == 2 && m.requests.older && m.requests.head
+    assert requests_message(m) == "2 loaded · 1 running · live · more below"
+    let rows = html_of(m, .Requests)
+    assert rows != "REFUSED" && rows.contains("data-key=\"r2\"")
+    assert rows.contains("1,200 / 180") && rows.contains("$$0.0042")
+    let tick = feed(mut m, Event.Tick(T_REQUESTS))
+    let call = last_fetch(tick.view_of())
+    assert call.2 == "/admin/requests/updates" && call.3 == "{\"ids\":[\"r2\"]}"
+    let _ = reply(mut m, "request-updates", 200, r#"{"available":true,"requests":[{"id":"r2","cursor":"2:r2","started_at":1798761500000,"status":502,"outcome":"error","duration_ms":9,"attempts":[]}]}"#)
+    assert (m.requests.rows[0].data.outcome ?? "") == "error"
+    let detail = press(mut m, "detail", "r2")
+    assert detail.any { e => e is .Dialog { open, .. } && open }
+    assert asked_for(detail.view_of()) == ["GET /admin/requests/r2"]
+    let _ = reply(mut m, "request-detail", 200, DETAIL)
+    let page = html_of(m, .Detail)
+    assert page != "REFUSED"
+    assert page.contains("Accounts ranked") && page.contains("Use Expiring · codex-main → openai-key · x: Account cooling down · retry in 30 s")
+    assert page.contains("Account skipped") && page.contains("x · some New Reason · HTTP 429")
+    assert page.contains("Server WARN") && page.contains("upstream failed · account=codex-main")
+    assert !page.contains("secret")
+    assert page.contains("Showing the first 500 linked server log entries.")
+    let closed = press(mut m, "detail-close", "")
+    assert closed.any { e => e is .Dialog { open, .. } && !open } && m.detail.id.is_empty()
+}
+
+test "the request filters search after a pause and reset the list" {
+    let m = signed_in()
+    let _ = press(mut m, "tab", "logs")
+    let _ = reply(mut m, "requests", 200, REQUESTS)
+    let typed = feed(mut m, Event.Dom { kind: "input", verb: "requests-search", subject: "", value: " opus 4 ", x: 0.0, y: 0.0 })
+    assert typed.any { e => e is .After { ms, timer } && ms == 300 && timer == T_REQUEST_SEARCH }
+    let searched = feed(mut m, Event.Tick(T_REQUEST_SEARCH))
+    assert last_fetch(searched.view_of()).2 == "/admin/requests?limit=50&search=opus+4"
+    assert m.requests.rows.is_empty()
+    let _ = reply(mut m, "requests", 200, REQUESTS)
+    let failed = feed(mut m, Event.Dom { kind: "change", verb: "requests-status", subject: "", value: "failed", x: 0.0, y: 0.0 })
+    assert last_fetch(failed.view_of()).2 == "/admin/requests?limit=50&search=opus+4&status=failed"
+}
+
+test "the failed count on the dashboard opens the logs filtered to failures" {
+    let m = signed_in()
+    let opened = press(mut m, "failed-link", "")
+    assert m.tab is .Some(tab) && tab == Tab.Logs
+    assert asked_for(opened.view_of()).contains("GET /admin/requests?limit=50&status=failed")
+    assert html_of(m, .Shell).contains("<option value=\"failed\" selected>Failed</option>")
+}
+
+test "the server log loads its newest lines, older ones at the top, and filters" {
+    let m = signed_in()
+    let _ = press(mut m, "tab", "logs")
+    let switched = press(mut m, "log-view", "server")
+    assert last_fetch(switched.view_of()).2 == "/admin/logs?limit=200"
+    let first = reply(mut m, "logs", 200, LOGS)
+    assert first.any { e => e is .Scroll { bottom, .. } && bottom }
+    assert logs_message(m) == "2 loaded · more above · live"
+    let page = html_of(m, .Logs)
+    assert page != "REFUSED"
+    assert page.contains("<span class=\"log-message\">could not read the model list</span><span class=\"log-fields\"> account=claude-work</span>")
+    assert page.contains("<span class=\"log-request\">[r1] </span><span class=\"log-fields\">n={&quot;a&quot;:1}</span>") || page.contains("n={\"a\":1}")
+    m.scrolls = Scrolls { logs_top: 0.0, logs_gap: 900.0 }
+    let older = feed(mut m, Event.Dom { kind: "scroll", verb: "logs", subject: "", value: "", x: 0.0, y: 900.0 })
+    assert last_fetch(older.view_of()).2 == "/admin/logs?limit=200&before=5"
+    let _ = reply(mut m, "logs", 200, r#"{"available":true,"has_more":false,"has_older":false,"lines":[{"id":3,"at":1,"level":"INFO","fields":{}}]}"#)
+    assert m.logs.rows.len() == 3 && m.logs.rows[0].id == 3.0 && !m.logs.older
+    let level = feed(mut m, Event.Dom { kind: "change", verb: "logs-level", subject: "", value: "WARN", x: 0.0, y: 0.0 })
+    assert last_fetch(level.view_of()).2 == "/admin/logs?limit=200&level=WARN"
+}
+
+test "settings draw the form and save what it holds" {
+    let m = signed_in()
+    let _ = press(mut m, "tab", "settings")
+    let _ = reply(mut m, "config", 200, CONFIG)
+    let _ = reply(mut m, "doctor", 200, r#"{"checks":[{"name":"proxy server","label":"http://127.0.0.1:1","lines":["12 models"],"problem":null},{"name":"claude-work","label":"Anthropic","lines":[],"problem":"connection failed"}]}"#)
+    let checks_page = html_of(m, .Checks)
+    assert checks_page.contains("1 of 2 need attention · checked 01/01/2027 05:00")
+    assert checks_page.contains("Needs attention") && checks_page.contains("12 models")
+    let form_page = html_of(m, .Settings)
+    assert form_page != "REFUSED"
+    assert form_page.contains("name=\"routing.avoid_above\"") && form_page.contains("value=\"87.5\"")
+    assert form_page.contains("value=\"10.0.0.1\"") && form_page.contains("aria-label=\"Remove key laptop\"")
+    let _ = feed(mut m, Event.Dom { kind: "input", verb: "config", subject: "", value: "x", x: 0.0, y: 0.0 })
+    assert m.config_dirty
+    let _ = press(mut m, "key-add", "")
+    assert m.key_rows.len() == 2
+    let form = r#"{"routing.strategy":"balanced","routing.avoid_above":"87.5","routing.weekly_pacing":true,"routing.max_attempts":"3","routing.extra_usage":"never","routing.api_keys":"fallback","banked_resets.redeem_if_reset_farther_than":"1d","banked_resets.before_expiry_above":"0","server.listen":"127.0.0.1:18511","server.log":"info","observability.trusted_proxies":"10.0.0.1, 10.0.0.2 ,","observability.retention_days":"30","observability.max_requests":"100000","account.claude-work.weight":"1.5","account.claude-work.order":"","client-key-name":["laptop"," tablet ",""],"client-key-value":["","k2",""]}"#
+    let saved = feed(mut m, Event.Dom { kind: "submit", verb: "config", subject: "", value: form.clone(), x: 0.0, y: 0.0 })
+    let call = last_fetch(saved.view_of())
+    assert call.1 == "PUT" && call.2 == "/admin/config"
+    assert call.3 == r#"{"revision":"abc","routing":{"strategy":"balanced","avoid_above":0.875,"weekly_pacing":true,"extra_usage":"never","api_keys":"fallback","max_attempts":3},"banked_resets":{"when_usage_exhausted":false,"redeem_if_reset_farther_than":"1d","when_reset_expiring":false,"before_expiry_above":0},"accounts":[{"id":"claude-work","weight":1.5,"order":null}],"server":{"listen":"127.0.0.1:18511","log":"info"},"keys":[{"name":"laptop"},{"name":"tablet","key":"k2"}],"observability":{"capture_content":false,"retention_days":30,"max_requests":100000,"trusted_proxies":["10.0.0.1","10.0.0.2"]}}"#
+    let _ = reply(mut m, "save-config", 409, r#"{"error":"stale"}"#)
+    assert m.config_feedback == "Settings changed elsewhere. Reload this page to load the latest revision."
+    let again = feed(mut m, Event.Dom { kind: "submit", verb: "config", subject: "", value: form.clone(), x: 0.0, y: 0.0 })
+    assert !again.is_empty()
+    let body = "{\"restart_required\":[\"server\",\"observability\"],${CONFIG[1..]}"
+    let _ = reply(mut m, "save-config", 200, body)
+    assert m.config_feedback == "Settings saved. Restart required: server, observability." && !m.config_dirty
+}
+
+test "turning on automatic reset spending asks before it saves" {
+    let m = signed_in()
+    let _ = press(mut m, "tab", "settings")
+    let _ = reply(mut m, "config", 200, CONFIG)
+    let form = r#"{"banked_resets.when_usage_exhausted":true,"routing.max_attempts":"3"}"#
+    let asked = feed(mut m, Event.Dom { kind: "submit", verb: "config", subject: "", value: form.clone(), x: 0.0, y: 0.0 })
+    assert asked_for(asked.view_of()).is_empty()
+    assert asked.any { e => e is .Confirm { message, .. } && message == "Automatic banked reset spending is irreversible once used. Save this setting?" }
+    let saved = feed(mut m, Event.Dom { kind: "confirmed", verb: "config", subject: "", value: form.clone(), x: 0.0, y: 0.0 })
+    assert last_fetch(saved.view_of()).3.contains("\"when_usage_exhausted\":true")
+}
+
+test "the theme cycles, is stored, and follows another tab" {
+    let m = signed_in()
+    let first = press(mut m, "theme", "")
+    assert m.theme == "light"
+    assert first.any { e => e is .Store { key, value } && key == "proxi.theme" && value == "light" }
+    let _ = press(mut m, "theme", "")
+    let _ = press(mut m, "theme", "")
+    assert m.theme == "system"
+    assert html_of(m, .Shell).contains("aria-label=\"Theme: System. Switch to Light.\"")
+    let _ = feed(mut m, Event.World { what: "storage", detail: "dark" })
+    assert m.theme == "dark" && m.dark()
+    let _ = feed(mut m, Event.World { what: "storage", detail: "sepia" })
+    assert m.theme == "system"
+}
+
+test "every region of an empty page is accepted by the HTML builder" {
+    let m = Model { screen: desk() }
+    let regions: [Region; 9] = [.Shell, .Dashboard, .Providers, .Wizard, .Requests, .Detail, .Logs, .Checks, .Settings]
+    for r in regions { assert html_of(m, r) != "REFUSED" }
+    let shell_page = html_of(m, .Shell)
+    assert shell_page.contains("<p id=\"signin-feedback\" class=\"feedback\" role=\"status\">Connecting…</p>")
+    assert shell_page.contains("<tbody id=\"requests-rows\" data-region=\"\"></tbody>")
+}
+
+test "what the server sends as text never becomes markup" {
+    let m = signed_in()
+    let _ = press(mut m, "tab", "logs")
+    let _ = reply(mut m, "requests", 200, REQUESTS)
+    let _ = press(mut m, "detail", "r2")
+    let page = html_of(m, .Detail)
+    assert !page.contains("<script>") && page.contains("&lt;script&gt;alert(1)&lt;/script&gt;")
+    m.error = "<img src=x onerror=alert(1)>"
+    assert !html_of(m, .Shell).contains("<img")
+}
+
+priv const HOSTILE_HISTORY: str = r#"{"available":true,"earliest":-1e300,"generated_at":1e300,"from":-1e300,"hours":1e300,"groups":[{"provider":"","label":"","accounts":[{"id":"","name":"","remaining":1e300,"resets_at":-1e300}],"missing_accounts":1e300,"capacity":0,"remaining":-1e300,"burn_per_hour":1e300,"next_reset":1e300,"empty_at":-1e300,"recorded":[{"at":1e300,"remaining":1e300},{"at":-1e300,"remaining":-1e300},{"at":0,"remaining":null}],"projected":[{"at":5e-324,"remaining":0}]},{"provider":"é","label":"é","capacity":1e-300,"recorded":[],"projected":[]}],"ended":[{"account":"claude-work","length_seconds":1e300,"resets_at":1e300,"used":-1e300}]}"#
+
+priv const HOSTILE_REQUESTS: str = r#"{"available":true,"requests":[{"id":"","cursor":"","started_at":1e300,"status":-1e300,"outcome":"é_É","duration_ms":1e300,"first_output_ms":-1e300,"input_tokens":1e300,"output_tokens":-0.5,"estimated_usd":1e300,"attempts":[{"number":1e300,"provider":"é","started_at":-1e300,"first_output_ms":1e300,"duration_ms":-1e300,"prefix_reused":1e300}]},{"id":"x","started_at":-1e300,"attempts":[]}],"has_older":true,"has_more":true}"#
+
+test "numbers no date or count can have do not stop the page" {
+    let m = signed_in()
+    let regions: [Region; 9] = [.Shell, .Dashboard, .Providers, .Wizard, .Requests, .Detail, .Logs, .Checks, .Settings]
+    let _ = press(mut m, "quota-window", "session")
+    let _ = reply(mut m, "quota-history", 200, HOSTILE_HISTORY)
+    let _ = feed(mut m, Event.Dom { kind: "move", verb: "pool", subject: "", value: "", x: 0.5, y: 0.5 })
+    for r in regions { assert !html_of(m, r).is_empty() || r == Region.Requests || r == Region.Detail || r == Region.Logs }
+    let _ = press(mut m, "tab", "providers")
+    let _ = reply(mut m, "providers", 200, PROVIDERS)
+    let _ = reply(mut m, "quota", 200, QUOTA.replace("2027-01-04T00:00:00Z", "9999-12-31T23:59:59Z").replace("604800", "1e300").replace("0.8", "-1e300"))
+    let _ = reply(mut m, "timeline-history", 200, HOSTILE_HISTORY)
+    let _ = press(mut m, "tl-scale", "hours")
+    assert html_of(m, .Providers) != "REFUSED"
+    let _ = press(mut m, "tab", "logs")
+    let _ = reply(mut m, "requests", 200, HOSTILE_REQUESTS)
+    assert html_of(m, .Requests) != "REFUSED"
+    let _ = press(mut m, "detail", "x")
+    let _ = reply(mut m, "request-detail", 200, r#"{"request":{"id":"x","started_at":1e300,"duration_ms":1e300,"attempts":[{"started_at":-1e300,"duration_ms":1e300,"first_output_ms":1e300}]},"events":[{"kind":"","elapsed_ms":1e300,"data":[1,2]},{"kind":"routing","data":{"ranking":"no","skipped":[1],"candidates":{}}}],"logs":[{"id":1e300,"at":"not a time","level":"","fields":[1]}]}"#)
+    assert html_of(m, .Detail) != "REFUSED"
+    let _ = press(mut m, "log-view", "server")
+    let _ = reply(mut m, "logs", 200, r#"{"available":true,"lines":[{"id":-1e300,"at":1e300,"level":"é","fields":{"message":{"a":[1e300]}}},{"id":1e300,"at":"x","fields":"text"}]}"#)
+    assert html_of(m, .Logs) != "REFUSED"
+    // Answers that are not what was asked for are refused as a whole, and the page says so.
+    let _ = press(mut m, "tab", "settings")
+    let _ = reply(mut m, "config", 200, r#"{"revision":7,"routing":"x"}"#)
+    assert !m.error.is_empty() && !m.config_loaded
+    assert span(1e300) != "" && ms(.Some(1e300)) != "" && date(1e300, true, desk()) != "" && compacted(1e300) != ""
+}
+
+test "dates on the far side of a daylight-saving change use that day's offset" {
+    // New York leaves standard time on 14 March 2027: four hours behind UTC from then, five before.
+    let change = 20891.0 * DAY_MS + 7.0 * HOUR_MS
+    let s = Screen { now_ms: 20889.0 * DAY_MS + 15.0 * HOUR_MS, zone_ms: -5.0 * HOUR_MS, zone_from: 20689.0 * DAY_MS, zone_before: -4.0 * HOUR_MS, zone_at: [20763.0 * DAY_MS + 6.0 * HOUR_MS, change, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], zone_to: [-5.0 * HOUR_MS, -4.0 * HOUR_MS, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], zone_changes: 2 }
+    // A date decades away takes the offset of its time of year: winter here, so standard time.
+    assert date_text("2099-01-01T00:00:00Z", false, s) == "31/12/2098 19:00" && date_text("2098-07-01T00:00:00Z", false, s) == "30/06/2098 20:00"
+    // 00:40 UTC on the day of the change is still the evening before, on standard time.
+    assert day_time(20891.0 * DAY_MS + 40.0 * 60000.0, s) == "Sat 13/03 19:40"
+    assert day_time(change, s) == "Sun 14/03 03:00" && day_time(change - 60000.0, s) == "Sun 14/03 01:59"
+    assert day_time(20889.0 * DAY_MS + 15.0 * HOUR_MS, s) == "Fri 12/03 10:00"
+    assert day_time(20892.0 * DAY_MS + 15.0 * HOUR_MS, s) == "Mon 15/03 11:00"
+    // Midnight after the change is four hours after UTC midnight, not five.
+    assert local_midnight(20892, s) == 20892.0 * DAY_MS + 4.0 * HOUR_MS
+    assert local_midnight(20889, s) == 20889.0 * DAY_MS + 5.0 * HOUR_MS
+    assert local(20892.0 * DAY_MS + 4.0 * HOUR_MS, s).hour == 0
+}
+
+test "a dashboard whose first load fails keeps its loading line and names no date range" {
+    let m = Model { screen: desk() }
+    let _ = feed(mut m, Event.Start { path: "/", theme: "" })
+    let _ = reply(mut m, "bootstrap", 200, r#"{"token":"admin-token"}"#)
+    let _ = reply(mut m, "overview", 503, "{}")
+    let _ = reply(mut m, "quota-history", 503, "{}")
+    let page = html_of(m, .Dashboard)
+    assert page.contains("Loading gateway overview…") && !page.contains("01/01")
+    assert !m.error.is_empty()
+}

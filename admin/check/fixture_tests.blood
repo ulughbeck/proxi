@@ -1,0 +1,61 @@
+/// What the ported tests share: a home in a temporary folder and a way to ask `/admin` as a page does.
+namespace admincheck
+
+const PASSWORD: str = "test-dashboard-password"
+
+/// A page's session: its cookie and the token it sends back.
+pub struct Page { pub cookie: str = "", pub token: str = "" }
+
+pub struct Got { pub status: u16, pub headers: wire.Headers, pub text: str }
+
+pub fn Got.json(g: Got) -> json.Value { (try json.parse(g.text)).ok() ?? json.null() }
+
+/// One request from this machine to `localhost`, with more headers when given.
+pub fn ask(method: str, target: str, page: Page, body: str = "", extra: [(str, str)] = []) -> Got needs { admin.Dashboard, std.sys.Clock } {
+    ask_from(method, target, page, body, extra, "localhost:7769", .Some(.V4(std.sys.Ipv4Addr.LOCALHOST)))
+}
+
+pub fn ask_from(method: str, target: str, page: Page, body: str, extra: [(str, str)], host: str, peer: Option<std.sys.IpAddr>) -> Got needs { admin.Dashboard, std.sys.Clock } {
+    let headers = wire.Headers {}
+    headers.append("host", host)
+    headers.append("content-type", "application/json")
+    if !page.cookie.is_empty() { headers.append("cookie", page.cookie) }
+    if !page.token.is_empty() { headers.append("x-proxi-admin", page.token) }
+    for e in extra { headers.append(e.0, e.1) }
+    let mark = target.find("?") ?? target.len()
+    let call = admin.Call { method: method.clone(), path: target[..mark].clone(), query: if mark < target.len() { target[mark + 1..].clone() } else { "" }, headers, body: std.bytes.of_str(body), peer }
+    let r: admin.Reply = match admin.Dashboard.handle(call) { .Reply(r) => r.clone(), .Later(claim) => patient(admin.Dashboard.join(claim)) }
+    Got { status: r.status, headers: r.headers.clone(), text: std.text.from_utf8_lossy(r.body) }
+}
+
+/// Lets the clock run until the ticket's turn is over.
+priv fn patient(ticket: u64) -> admin.Reply needs { admin.Dashboard, std.sys.Clock } {
+    loop {
+        for r in admin.Dashboard.ready() { if r.0 == ticket { return r.1.clone() } }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+pub fn sign_in(password: str) -> Page needs { admin.Dashboard, std.sys.Clock } {
+    let r = ask("POST", "/admin/session", Page {}, json.object().with_str("password", password).encode())
+    Page { cookie: first_part(r.headers.text("set-cookie") ?? ""), token: r.json().at("token").text().to_owned() }
+}
+
+pub fn first_part(cookie: str) -> str { cookie[..cookie.find(";") ?? cookie.len()].clone() }
+
+/// Where nothing listens, so no provider can be reached by mistake.
+pub fn nowhere() -> Vec<provider.Endpoints> { [provider.Endpoints { base: "http://127.0.0.1:9", token: "http://127.0.0.1:9/token", ..providers.endpoints(p) } for p in provider.ALL] }
+
+pub fn page_only() -> admin.Bundle {
+    admin.Bundle { files: [assets.Packed { path: "/", mime: "text/html; charset=utf-8", hash: "", plain: std.enc.base64_str("page", .Standard) }] }
+}
+
+/// A saved account with made-up tokens that expire far from now.
+pub fn saved(id: str, p: provider.Id) -> account.Record {
+    account.Record { id: id.clone(), provider: p.name(), credentials: account.Credentials {
+        access_token: std.Redacted.new("private-$id-token"), refresh_token: .Some(std.Redacted.new("private-$id-refresh"))
+        expires_at: .Some(stamp.seconds(4_000_000_000)), email: .Some("$id@example.test"), account_id: .Some("workspace-$id")
+    } }
+}
+
+pub fn here(port: u16 = 7769) -> px.Gateway { px.Gateway { listening: .Some(config.Listen { port }) } }

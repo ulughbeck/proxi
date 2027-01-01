@@ -1,0 +1,176 @@
+/// Account changes shared by every interface. Successful changes also update the settings file. Ported from
+/// src/accounts.rs and `Store` in src/auth/mod.rs.
+namespace auth
+
+const LARGEST_FILE: u64 = 1_048_576
+
+/// Display details of every saved account.
+pub fn list() -> Vec<account.Record> needs { px.Accounts } fails { failure.Error } { [px.Accounts.read(n)? for n in px.Accounts.names()?] }
+
+pub fn contains(id: str) -> bool needs { px.Accounts } {
+    let names: Result<Vec<str>, failure.Error> = try px.Accounts.names()
+    if names is .Ok(names) { names.contains(id) } else { false }
+}
+
+/// The provider ID, or the first free `<provider>-<n>` after it.
+pub fn available_name(p: provider.Id) -> str needs { px.Accounts } {
+    let names = (try px.Accounts.names()).ok() ?? []
+    let first = p.name()
+    if !names.contains(first) { return first }
+    let n: u64 = 2
+    while names.contains("$first-$n") { n += 1 }
+    "$first-$n"
+}
+
+/// The browser sign-in for an account of this name, or `None` when the provider has none. A saved name renews its account,
+/// so one that cannot be renewed fails here, before the user signs in.
+pub fn sign_in(p: provider.Id, at: [provider.Endpoints], name: Option<str>) -> Option<providers.oauth.Config> needs { px.Accounts, px.Ids } fails { failure.Error } {
+    if name is .Some(n) { if contains(n) { return providers.sign_in(p, endpoints(at, p), .Some(renewable(p, n)?.credentials)) } }
+    providers.sign_in(p, endpoints(at, p), .None)
+}
+
+/// Saves a new login. One signed in to again under its own name replaces the saved credentials.
+pub fn save(p: provider.Id, move c: account.Credentials, name: Option<str>) -> account.Change needs { px.Accounts, home.Sections } fails { failure.Error } {
+    if name is .Some(n) { if c.refresh_token.is_some() && contains(n) { return account.Change { account: renew_saved(p, n, move c)?.summary(), config: sync() } } }
+    refuse_held(p, c, .None)?
+    account.Change { account: insert(p, move c, name, .None)?.summary(), config: sync() }
+}
+
+/// Saves the login in a credential file. A native client's own file stays linked; others are copied.
+pub fn import(p: provider.Id, path: str, name: Option<str>) -> account.Change needs { px.Accounts, px.Ids, home.Sections, std.sys.Fs } fails { failure.Error } {
+    let (value, link) = read_login_file(path)?
+    let c = parse_login(p, value, link)?
+    let id = name.clone() ?? available_name(p)
+    account.validate_name(id)?
+    refuse_held(p, c, link)?
+    account.Change { account: insert(p, move c, .Some(id), link)?.summary(), config: sync() }
+}
+
+pub fn remove(id: str) -> account.ConfigUpdate needs { px.Accounts, home.Sections } fails { failure.Error } {
+    px.Accounts.remove(id)?
+    sync()
+}
+
+/// Brings the account sections of the settings file in step with the saved accounts.
+pub fn sync() -> account.ConfigUpdate needs { px.Accounts, home.Sections } {
+    try {
+        let (added, removed) = home.Sections.sync(px.Accounts.names()?)?
+        account.ConfigUpdate { added, removed }
+    } catch { e => account.ConfigUpdate { error: .Some(e.message()) } }
+}
+
+priv fn insert(p: provider.Id, move c: account.Credentials, name: Option<str>, link: Option<account.Link>) -> account.Record needs { px.Accounts } fails { failure.Error } {
+    c.validate()?
+    let id = name.clone() ?? available_name(p)
+    account.validate_name(id)?
+    let r = account.Record { id, provider: p.name(), credentials: move c, link: link.clone() }
+    px.Accounts.create(r)?
+    r
+}
+
+/// The saved account a sign-in under this name would renew. An API key has no sign-in to renew, and a login shared with a
+/// native client is renewed there.
+pub fn renewable(p: provider.Id, id: str) -> account.Record needs { px.Accounts } fails { failure.Error } {
+    let r = px.Accounts.read(id)?
+    if r.provider != p.name() || r.credentials.refresh_token.is_none() { fail .Invalid("$id is already the name of another account") }
+    if r.link is .Some(link) { fail .Invalid("$id shares its login with ${link.format.client()}; sign in again there") }
+    r
+}
+
+/// Replaces a saved account's credentials after the user signed in to the same account again.
+priv fn renew_saved(p: provider.Id, id: str, move c: account.Credentials) -> account.Record needs { px.Accounts } fails { failure.Error } {
+    c.validate()?
+    // A refresh in flight would otherwise write its older tokens over these.
+    let lock = px.Accounts.lock(id)?
+    let done: Result<account.Record, failure.Error> = try replace_login(p, id, move c)
+    px.Accounts.unlock(lock)
+    done?
+}
+
+priv fn replace_login(p: provider.Id, id: str, move c: account.Credentials) -> account.Record needs { px.Accounts } fails { failure.Error } {
+    let r = renewable(p, id)?
+    if find_holding([r.clone()], p, c, .None).is_none() { fail .Invalid("that sign-in is not the account saved as $id; save it under another name") }
+    // The account keeps presenting the device it always has.
+    if r.credentials.device_id.is_some() { c.device_id = r.credentials.device_id.clone() }
+    r.credentials = move c
+    px.Accounts.replace(r)?
+    r
+}
+
+// ---------------------------------------------------------------- one login, one account
+
+/// Refuses a login some saved account already holds, because two copies of one login would sign each other out and count one
+/// account's limits twice. Imports and sign-ins both check this before saving.
+pub fn refuse_held(p: provider.Id, c: account.Credentials, link: Option<account.Link>) needs { px.Accounts } fails { failure.Error } {
+    if find_holding(list()?, p, c, link) is .Some(id) { fail .Invalid("this login is already saved as $id") }
+}
+
+priv fn same(a: Option<str>, b: Option<str>) -> bool { if a is .Some(x) { !x.is_empty() && a == b } else { false } }
+
+/// The saved account that holds the same login: one sharing the same client file, the same tokens or API key, or the same
+/// account at the same provider. ChatGPT workspace members share an account ID, so a differing email keeps them apart.
+pub fn find_holding(accounts: [account.Record], p: provider.Id, c: account.Credentials, link: Option<account.Link>) -> Option<str> {
+    for a in accounts {
+        let one_file = if link is .Some(l) { if a.link is .Some(theirs) { l.path == theirs.path } else { false } } else { false }
+        let saved = a.credentials
+        let differ = if saved.email is .Some(x) { if c.email is .Some(y) { !std.text.eq_ignore_ascii_case(x, y) } else { false } } else { false }
+        if one_file || same(refresh_text(saved), refresh_text(c)) || same(.Some(saved.access_token.expose().to_owned()), .Some(c.access_token.expose().to_owned()))
+            || (a.provider == p.name() && same(saved.account_id, c.account_id) && !differ) { return .Some(a.id.clone()) }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------- credential files
+
+/// Reads a credential file once, so callers checking several providers need not read it again.
+pub fn read_login_file(path: str) -> (json.Value, Option<account.Link>) needs { std.sys.Fs } fails { failure.Error } {
+    let bytes = std.sys.Fs.read(path) catch { e => fail home.storage(e) }
+    if bytes.len() > LARGEST_FILE { fail .Invalid("credential file exceeds 1 MiB") }
+    let value = parsed(bytes)?
+    let link = detect(path, value)
+    (value, link)
+}
+
+pub fn parse_login(p: provider.Id, value: json.Value, link: Option<account.Link>) -> account.Credentials needs { px.Ids, std.sys.Fs } fails { failure.Error } {
+    let c = providers.import(p, value)?
+    c.validate()?
+    if link is .Some(l) { identify(l, mut c) }
+    c
+}
+
+/// The providers among `candidates` that accept a credential file. Most files fit exactly one, so it need not be named. The
+/// error says why none does, such as the login being saved already.
+pub fn matching_providers(path: str, candidates: [provider.Id]) -> Vec<provider.Id> needs { px.Accounts, px.Ids, std.sys.Fs } fails { failure.Error } {
+    let (value, link) = read_login_file(path) catch { _ => fail .Invalid(NOT_A_LOGIN) }
+    let saved = (try list()).ok() ?? []
+    let fits: Vec<provider.Id> = []
+    for p in candidates {
+        let read: Result<account.Credentials, failure.Error> = try parse_login(p, value, link)
+        let .Ok(c) = read else { continue }
+        if find_holding(saved, p, c, link) is .Some(id) { fail .Invalid("this login is already saved as $id") }
+        fits.push(p)
+    }
+    if fits.is_empty() { fail .Invalid(NOT_A_LOGIN) }
+    fits
+}
+
+/// A login of a client on this machine that no saved account holds yet.
+pub struct NativeLogin { pub client: str, pub path: str, pub provider: provider.Id }
+
+/// The Codex and Claude Code logins that can be imported. Files other tools wrote in the clients' places are left out.
+pub fn native_logins() -> Vec<NativeLogin> needs { px.Accounts, px.Ids, std.sys.Fs, std.sys.Env } {
+    let out: Vec<NativeLogin> = []
+    let formats: Vec<account.Native> = [.Codex, .ClaudeCode]
+    for format in formats {
+        let path = native_path(format) ?? continue
+        let read: Result<(json.Value, Option<account.Link>), failure.Error> = try read_login_file(path)
+        let .Ok((_, link)) = read else { continue }
+        if link.is_none() { continue }
+        let fits: Result<Vec<provider.Id>, failure.Error> = try matching_providers(path, provider.ALL)
+        let .Ok(ids) = fits else { continue }
+        if ids.len() == 1 { out.push(NativeLogin { client: format.client(), path, provider: ids[0] }) }
+    }
+    out
+}
+
+const NOT_A_LOGIN: str = "not a login or API key file proxi can read"

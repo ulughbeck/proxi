@@ -1,0 +1,29 @@
+/// How `doctor` prints. The checks themselves are tested in `auth`, under Rust's names.
+namespace doctor_tests
+
+priv fn row(name: str, problem: Option<str>) -> admin.Check {
+    admin.Check { name: name.clone(), label: "OpenAI [API key]", lines: if problem.is_none() { ["2 models"] } else { [] }, problem: problem.clone() }
+}
+
+test "checks print in order however they finish" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let done = std.sync.Channel.unbounded<(u64, admin.Check)>()
+            defer done.release()
+            let _ = done.send((2, row("c", .None)))
+            let _ = done.send((1, row("b", .Some("no answer"))))
+            let _ = done.send((0, row("a", .None)))
+            let fine = doctor.print(["a", "b", "c"], done)?
+            assert !fine
+            let text = std.sys.Stdio.Capture.stdout_text()?
+            assert text == "[✓] a · OpenAI [API key]\n    • 2 models\n\n[✗] b · OpenAI [API key]\n    ✗ no answer\n\n[✓] c · OpenAI [API key]\n    • 2 models\n\n! 1 problem found.\n"
+        }
+    }
+}
+
+test "colors mark the name, the label and the problem" {
+    let good = admin.Check { name: "a", label: "", lines: [], problem: .None }
+    assert doctor.page(good, true) == "[\u{1b}[32m✓\u{1b}[0m] \u{1b}[1ma\u{1b}[0m\n\n"
+    let bad = row("b", .Some("no"))
+    assert doctor.page(bad, true) == "[\u{1b}[31m✗\u{1b}[0m] \u{1b}[1mb\u{1b}[0m\u{1b}[2m · OpenAI [API key]\u{1b}[0m\n    \u{1b}[31m✗\u{1b}[0m no\n\n"
+}

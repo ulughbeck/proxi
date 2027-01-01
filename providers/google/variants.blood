@@ -1,0 +1,120 @@
+/// Which member of a thinking group or model family serves a request, and the thinking settings that choose it. Ported from
+/// src/providers/google/mod.rs.
+namespace providers.google.variants
+
+/// The variant suffixes a bare Gemini family prefers, most preferred first, when a request names no level it has.
+/// Reference: CLIProxyAPI defaultBareGeminiVariantSuffixes, commit 99df9c6d.
+pub const PRIORITY: [str; 7] = ["high", "medium", "xhigh", "low", "max", "minimal", "tiered"]
+
+const LEVELS: [thinking.Level; 6] = [.Minimal, .Low, .Medium, .High, .XHigh, .Max]
+
+pub fn level(text: view str) -> Option<thinking.Level> {
+    let name = trim.both(text)
+    for l in LEVELS { if std.text.eq_ignore_ascii_case(name, l.name()) { return .Some(l) } }
+    .None
+}
+
+/// Trimmed text as Rust's `i64::from_str` reads it, a leading `+` included.
+pub fn integer(text: view str) -> Option<i64> {
+    let name = trim.both(text)
+    let digits: view str = if name.len() > 1 && name.byte(0) == '+' { name[1..] } else { name }
+    let bare: view str = if digits.starts_with("-") && digits.len() == name.len() { digits[1..] } else { digits }
+    if bare.is_empty() { return .None }
+    for i in 0..bare.len() { if !std.text.is_ascii_digit(bare.byte(i)) { return .None } }
+    try std.num.parse_i64(digits)
+}
+
+/// The level a numeric ProtoJSON `thinkingLevel` stands for. Reference: CLIProxyAPI 34be002e NormalizeThinkingLevelInt.
+pub fn numbered(n: i64) -> Option<thinking.Level> {
+    match n { 1 => .Some(.Low), 2 => .Some(.Medium), 3 => .Some(.High), 4 => .Some(.Minimal), 5 | 7 | 100 => .Some(.XHigh), 6 => .Some(.Max), _ => .None }
+}
+
+priv fn either(v: json.Ref, camel: str, snake: str) -> json.Ref { if v.at(camel).v.is_some() { v.at(camel) } else { v.at(snake) } }
+
+priv fn requested(body: json.Value) -> thinking.Level {
+    let config = either(either(body.ref(), "generationConfig", "generation_config"), "thinkingConfig", "thinking_config")
+    let named = if config.at("thinkingLevel").is_null() { config.at("thinking_level") } else { config.at("thinkingLevel") }
+    let number: Option<i64> = if named.str() is .Some(text) { integer(text) } else { named.i64() }
+    let found: Option<thinking.Level> = if number is .Some(n) { numbered(n) } else { level(named.text()) }
+    if found is .Some(l) { return l }
+    let budget: Option<u64> = if config.at("thinkingBudget").u64() is .Some(b) { .Some(b) } else { config.at("thinking_budget").u64() }
+    if budget is .Some(b) { thinking.level_of(b) } else { .High }
+}
+
+/// The place in `listed` of the variant that serves the request, whose level the body then names. Resolves only catalog
+/// families. A concrete model keeps its ID even if a sibling has a level suffix, and then `listed` is empty.
+/// Reference: CLIProxyAPI selectBareGeminiFamilyVariant, commit 99df9c6d.
+pub fn choose(model: str, mut body: json.Value, listed: [str]) -> Option<u64> {
+    if listed.is_empty() { return .None }
+    let wanted = requested(body).name()
+    let found: Option<u64> = place(model, wanted, listed)
+    let suffix = wanted.clone()
+    for other in PRIORITY {
+        if found.is_some() { break }
+        found = place(model, other, listed)
+        suffix = other.clone()
+    }
+    if found.is_none() || suffix == "tiered" { return found }
+    if body.is_object() {
+        let generation = object_at(mut body, if body.has("generation_config") && !body.has("generationConfig") { "generation_config" } else { "generationConfig" })
+        let snake = body.kids[generation].has("thinking_config") && !body.kids[generation].has("thinkingConfig")
+        let at = object_at(mut body.kids[generation], if snake { "thinking_config" } else { "thinkingConfig" })
+        for key in ["thinkingBudget", "thinking_budget", "thinking_level"] { let _ = body.kids[generation].kids[at].swap_remove(key) }
+        body.kids[generation].kids[at].set("thinkingLevel", json.string(suffix))
+    }
+    found
+}
+
+priv fn place(model: str, suffix: str, listed: [str]) -> Option<u64> {
+    let id = "$model-$suffix"
+    for i in 0..listed.len() { if listed[i] == id { return .Some(i) } }
+    .None
+}
+
+/// Where the object at `key` is, replacing anything else there.
+priv fn object_at(mut parent: json.Value, key: str) -> u64 {
+    let i = parent.ensure(key)
+    if !parent.kids[i].is_object() { parent.kids[i] = json.object() }
+    i
+}
+
+/// Puts snake_case generation and thinking settings under their camelCase names before anything reads them, so that a blank
+/// or null value under one spelling cannot shadow a real one under the other, and flags such as `include_thoughts` survive.
+/// Where both spellings hold a value, camelCase wins. Reference: CLIProxyAPI canonicalizeAICodeThinkingConfigAtDoc and
+/// pruneBlankAICodeThinkingLevelAtDoc (42436825), and 69a29897.
+pub fn merge_aliases(mut body: json.Value) {
+    merge(mut body, "generationConfig", "generation_config")
+    body.edit_if("generationConfig") { generation =>
+        merge(mut generation, "thinkingConfig", "thinking_config")
+        generation.edit_if("thinkingConfig") { thinking =>
+            merge(mut thinking, "thinkingLevel", "thinking_level")
+            merge(mut thinking, "thinkingBudget", "thinking_budget")
+            merge(mut thinking, "includeThoughts", "include_thoughts")
+        }
+    }
+}
+
+priv fn blank(v: json.Ref) -> bool { v.is_null() || (v.str().is_some() && trim.both(v.text()).is_empty()) }
+
+priv fn merge(mut object: json.Value, camel: str, snake: str) {
+    if !object.is_object() { return }
+    if object.has(camel) && blank(object.at(camel)) { let _ = object.swap_remove(camel) }
+    let .Some(alias) = object.swap_remove(snake) else { return }
+    if blank(alias.ref()) { return }
+    let .Some(i) = object.index(camel) else { object.set(camel, move alias); return }
+    if !object.kids[i].is_object() || !alias.is_object() { return }
+    for j in 0..alias.keys.len() {
+        if blank(object.kids[i].at(alias.keys[j])) { object.kids[i].set(alias.keys[j], std.mem.replace(mut alias.kids[j], json.null())) }
+    }
+}
+
+/// The bare family, variant suffix, and the suffix's rank in `PRIORITY` of a suffixed Gemini ID: `gemini-4-neon-high` is
+/// `gemini-4-neon` at `high`. Reference: CLIProxyAPI BareGeminiFamilyID, commit 99df9c6d.
+pub fn bare_family(id: str) -> Option<(str, str, u64)> {
+    let cut = id.rfind("-") ?? return .None
+    let family: str = id[..cut].clone()
+    let suffix: str = id[cut + 1..].clone()
+    if family.len() <= 7 || !family.starts_with("gemini-") || family.ends_with("-tiered") { return .None }
+    for i in 0..PRIORITY.len() { if PRIORITY[i] == suffix { return .Some((family, suffix, i)) } }
+    .None
+}

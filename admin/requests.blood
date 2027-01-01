@@ -1,0 +1,197 @@
+/// The request list, its updates and one request's detail. Ported from src/management/requests.rs.
+namespace admin
+
+priv const DEVICE_TTL_NS: u64 = 60_000_000_000
+priv const DEVICE_LIMIT: u64 = 512
+
+/// The names of the devices behind recent addresses, kept for a minute, misses included.
+pub struct Devices { pub known: Vec<Device> = [] }
+pub struct Device { pub ip: str, pub name: Option<str>, pub expires: u64 }
+
+/// The number of a cursor `<started_at>:<id>`, and its ID in lowercase.
+priv fn cursor(text: str) -> Option<Cursor> {
+    let .Ok(colon) = try text.find(":") else { return .None }
+    let digits: str = text[..colon].clone()
+    if digits.is_empty() { return .None }
+    for i in 0..digits.len() { if !std.text.is_ascii_digit(digits.byte(i)) { return .None } }
+    let .Some(started_at) = whole(digits) else { return .None }
+    // A URN holds colons, which a cursor's ID may not.
+    if text[colon + 1..].contains(":") { return .None }
+    let .Some(id) = uuid(text[colon + 1..]) else { return .None }
+    .Some(Cursor { started_at, id: id.clone() })
+}
+
+/// A UUID in any form Rust's `uuid` reads, in lowercase with hyphens: plain, hyphenated, in braces, or as a URN.
+priv fn uuid(text: str) -> Option<str> {
+    let inner: str = text.clone()
+    let hyphens = false
+    if text.starts_with("{") {
+        if !text.ends_with("}") || text.len() != 38 { return .None }
+        inner = text[1..37].clone()
+        hyphens = true
+    } else if text.starts_with("urn:uuid:") {
+        inner = text[9..].clone()
+        hyphens = true
+    }
+    if !(inner.len() == 36 || (inner.len() == 32 && !hyphens)) { return .None }
+    let out = ""
+    for i in 0..inner.len() {
+        let c = inner.byte(i)
+        if inner.len() == 36 && (i == 8 || i == 13 || i == 18 || i == 23) {
+            if c != '-' { return .None }
+            continue
+        }
+        if hex(c).is_none() { return .None }
+        if out.len() == 8 || out.len() == 13 || out.len() == 18 || out.len() == 23 { out.push("-") }
+        out.push(inner[i..i + 1])
+    }
+    .Some(std.text.ascii_lower_str(out))
+}
+
+/// A search as typed, without the spaces around it. Empty means none.
+priv fn search(q: Query, refused: Refused) -> Option<str> fails { Refused } {
+    let .Some(text) = q.get("search") else { return .None }
+    let wanted: str = trim.both(text).to_owned()
+    if wanted.len() > 256 { fail refused.clone() }
+    if wanted.is_empty() { .None } else { .Some(wanted) }
+}
+
+priv fn request_filter(text: str) -> RequestFilter fails { Refused } {
+    let invalid = bad("Invalid request query")
+    let q = query(text, ["limit", "before", "after", "search", "status"])
+    if q.repeated.is_some() { fail invalid.clone() }
+    let limit: u64 = 50
+    if q.get("limit") is .Some(n) { limit = count(n) ?? fail invalid.clone() }
+    if limit < 1 || limit > 100 || (q.get("before").is_some() && q.get("after").is_some()) { fail invalid.clone() }
+    let before: Option<Cursor> = .None
+    let after: Option<Cursor> = .None
+    if q.get("before") is .Some(c) { before = .Some(cursor(c) ?? fail invalid.clone()) }
+    if q.get("after") is .Some(c) { after = .Some(cursor(c) ?? fail invalid.clone()) }
+    let wanted = search(q, invalid)?
+    let failed = false
+    if q.get("status") is .Some(s) { if s != "failed" { fail invalid.clone() }; failed = true }
+    RequestFilter { before, after, search: wanted, failed, limit }
+}
+
+priv fn list_requests(desk: Shared<Mutex<Desk>>, call: Call) -> Reply needs { px.Reports, std.sys.Clock } fails { Refused } {
+    let filter = request_filter(call.query)?
+    let page = px.Reports.requests(filter) catch { e => fail from_logs(e) }
+    let named = name_devices(desk, move page.requests)
+    ok(RequestList { available: page.available, requests: named, has_older: page.has_older, has_more: page.has_more })
+}
+
+priv fn update_requests(desk: Shared<Mutex<Desk>>, call: Call) -> Reply needs { px.Reports, std.sys.Clock } fails { Refused } {
+    let sent = try { body(call, ["ids"])?.texts("ids")? } catch { _ => fail bad("Invalid request update body") }
+    if sent.len() > 500 { fail bad("Invalid request update IDs") }
+    let ids: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for text in sent {
+        let id = uuid(text) ?? fail bad("Invalid request update IDs")
+        if !seen.insert(id.clone()) { fail bad("Invalid request update IDs") }
+        ids.push(id)
+    }
+    let found = px.Reports.updates(ids) catch { e => fail from_logs(e) }
+    ok(Updates { available: found.available, requests: name_devices(desk, move found.requests) })
+}
+
+priv fn request_detail(desk: Shared<Mutex<Desk>>, text: str) -> Reply needs { px.Reports, std.sys.Clock } fails { Refused } {
+    let id = uuid(text) ?? fail bad("Invalid request ID")
+    let found = px.Reports.detail(id) catch { e => fail from_logs(e) }
+    let detail = found ?? fail refuse(404, "Request not found")
+    let named = name_devices(desk, [detail.request.clone()])
+    detail.request = named[0].clone()
+    ok(detail)
+}
+
+/// Fills in the device behind each request's address. Lookups can take seconds, so they run without the lock.
+priv fn name_devices(desk: Shared<Mutex<Desk>>, move requests: Vec<RequestSummary>) -> Vec<RequestSummary> needs { px.Reports, std.sys.Clock } {
+    let ips: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for r in requests { if r.client_ip is .Some(ip) { if seen.insert(ip.clone()) { ips.push(ip.clone()) } } }
+    if !ips.is_empty() {
+        let now = std.sys.Clock.now()
+        let missing: Vec<str> = Shared.with_mutex(desk) { mut d =>
+            d.devices.known.retain { k => k.expires > now }
+            [ip.clone() for ip in ips if !d.devices.known.any({ k => k.ip == ip })]
+        }
+        if !missing.is_empty() {
+            let resolved = px.Reports.devices(missing)
+            let expires = std.sys.Clock.now().saturating_add(DEVICE_TTL_NS)
+            Shared.with_mutex(desk) { mut d => d.devices.learn(missing, resolved, expires) }
+        }
+    }
+    let names: Vec<(str, Option<str>)> = Shared.with_mutex(desk) { mut d => [(k.ip.clone(), k.name.clone()) for k in d.devices.known if ips.contains(k.ip)] }
+    for r in mut requests {
+        let device: Option<str> = .None
+        if r.client_ip is .Some(ip) { for n in names { if n.0 == ip { device = n.1.clone() } } }
+        r.device = device
+        if r.estimated_usd is .Some(sum) { r.estimated_usd = .Some(as_sqlite_prints(sum)) }
+    }
+    requests
+}
+
+/// A sum as Rust gets it: SQLite writes it into JSON text with 15 significant digits, and serde reads that. SQLite takes the first
+/// 18 or 19 digits, with a last one that may be off by one, and rounds those, so a number just below a half can go up. Reference:
+/// sqlite3.c `sqlite3FpDecode` and `dekkerMul2`, 3.51.
+priv fn as_sqlite_prints(sum: f64) -> f64 {
+    if !(sum > 1e-60 && sum < 9e17) { return sum }
+    // The number is `high + low`.
+    let (high, low) = (sum, 0.0f64)
+    let tens: i64 = 0
+    while high < 9.22337203685477478e17 {
+        let by = if high < 9.223372036854774784e7 { 1e10 } else { 10.0f64 }
+        let (h, l) = times(high, low, by)
+        high = h
+        low = l
+        tens += if by > 10.0 { 10 } else { 1 }
+    }
+    let digits: u64 = if low < 0.0 { high.to_u64() - (-low).to_u64() } else { high.to_u64() + low.to_u64() }
+    // Fifteen of them stay. The next one alone decides.
+    while digits >= 10_000_000_000_000_000 { digits /= 10; tens -= 1 }
+    digits = digits / 10 + (if digits % 10 >= 5 { 1 } else { 0 })
+    std.num.parse_f64("${digits}e${1 - tens}") ?? sum
+}
+
+/// `(high + low) * by`, without losing what rounding takes from the product.
+priv fn times(high: f64, low: f64, by: f64) -> (f64, f64) {
+    let hx = std.f64.from_bits(std.f64.to_bits(high) & 0xffff_ffff_fc00_0000)
+    let hy = std.f64.from_bits(std.f64.to_bits(by) & 0xffff_ffff_fc00_0000)
+    let (tx, ty) = (high - hx, by - hy)
+    let p = hx * hy
+    let q = hx * ty + tx * hy
+    let c = p + q
+    let cc = p - c + q + tx * ty
+    cc = low * by + cc
+    let sum = c + cc
+    (sum, c - sum + cc)
+}
+
+/// Remembers what was found, and drops the oldest past the limit.
+pub fn Devices.learn(mut d: Devices, ips: [str], names: Map<str, str>, expires: u64) {
+    for ip in ips {
+        d.known.retain { k => k.ip != ip }
+        d.known.push(Device { ip: ip.clone(), name: names.lookup(ip), expires })
+    }
+    // New entries expire last, so the front holds the oldest.
+    if d.known.len() > DEVICE_LIMIT { d.known = d.known.slice(d.known.len() - DEVICE_LIMIT, d.known.len()) }
+}
+
+test "costs are rounded as sqlite rounds them" {
+    assert as_sqlite_prints(0.04764029667867923) == 0.0476402966786792
+    assert as_sqlite_prints(0.1189014375897235) == 0.118901437589724
+    // Exactly, this is ...610149953, which is nearer to ...6101.
+    assert as_sqlite_prints(0.09878491132261015) == 0.0987849113226102
+    assert as_sqlite_prints(0.0) == 0.0 && as_sqlite_prints(3.0) == 3.0 && as_sqlite_prints(1e-9) == 1e-9
+}
+
+test "cursors and request IDs are read as Rust reads them" {
+    let id = "550e8400-e29b-41d4-a716-446655440000"
+    for text in [id.clone(), "550E8400-E29B-41D4-A716-446655440000", "550e8400e29b41d4a716446655440000", "{550e8400-e29b-41d4-a716-446655440000}", "urn:uuid:550e8400-e29b-41d4-a716-446655440000"] {
+        assert (uuid(text) ?? "") == id
+    }
+    for text in ["", "bad", "550e8400-e29b-41d4-a716-44665544000", "550e8400-e29b-41d4-a716-44665544000g", "550e8400e-29b-41d4-a716-446655440000", "é50e8400-e29b-41d4-a716-44665544000"] {
+        assert uuid(text).is_none()
+    }
+    assert cursor("5:$id").is_some()
+    for text in ["", ":$id", "-1:$id", "+1:$id", "1:$id:", "99999999999999999999:$id", "1"] { assert cursor(text).is_none() }
+}

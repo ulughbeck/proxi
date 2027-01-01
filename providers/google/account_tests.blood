@@ -1,0 +1,260 @@
+/// Sign-in, refresh, onboarding, quota and catalogs against a scripted Google: tests/gemini.rs, tests/gemini_oauth.rs,
+/// tests/gemini_discovery.rs and tests/antigravity_catalog.rs.
+namespace providers.google.account_tests
+
+priv fn at() -> provider.Endpoints { provider.Endpoints { base: "http://g.test", token: "http://g.test/token", extra: ["http://g.test/userinfo"] } }
+
+priv fn reply(status: u16, body: str) -> Result<wire.Response, wire.Broken> { .Ok(wire.Response { status, body: std.bytes.of_str(body) }) }
+priv fn ok(body: str) -> Result<wire.Response, wire.Broken> { reply(200, body) }
+
+/// What was asked, as `path form-or-body`.
+priv fn asked() -> Vec<str> needs { px.UpstreamLog } {
+    [r.url.replace("http://g.test", "") for r in px.UpstreamLog.asked()]
+}
+
+priv fn sent(i: u64) -> str needs { px.UpstreamLog } { std.text.from_utf8_lossy(px.UpstreamLog.asked()[i].body.view_of()) }
+
+priv fn token(c: account.Credentials) -> str { c.access_token.expose().to_owned() }
+
+const USER: str = r#"{"email":"User@example.test"}"#
+const ASSIGNED: str = r#"{"cloudaicompanionProject":"managed-project","currentTier":{"id":"free-tier"}}"#
+const FREE: str = r#"{"allowedTiers":[{"id":"free-tier","isDefault":true}]}"#
+
+test "exchange discovers project and wraps generation" {
+    provide { px.Upstream.Script([ok(r#"{"access_token":"new-access","refresh_token":"new-refresh","expires_in":3600}"#), ok(r#"{"access_token":"unified-access","expires_in":3600}"#), ok(USER), ok(ASSIGNED)]), px.Ids.Counting, std.sys.Clock.Test, std.Log.Null } {
+        let c = providers.exchange(.GeminiOAuth, at(), "code", .None, "verifier", "state", stamp.seconds(0))?
+        assert c.email == .Some("User@example.test") && c.account_id == .Some("user@example.test") && c.project_id == .Some("managed-project")
+        assert token(c) == "unified-access" && c.client_id == .Some(providers.google.UNIFIED_ID)
+        assert c.refresh_token is .Some(t) && t.eq_str("new-refresh")
+        assert asked() == ["/token", "/token", "/userinfo", "/v1internal:loadCodeAssist"]
+        assert sent(0) == "client_id=884354919052-36trc1jjb3tguiac32ov6cod268c5blh.apps.googleusercontent.com&client_secret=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&code=code&code_verifier=verifier&grant_type=authorization_code&redirect_uri=http%3A%2F%2Flocalhost%3A51121%2Foauth-callback"
+        // Only a Unified refresh names its scopes.
+        assert sent(1).contains("grant_type=refresh_token&refresh_token=new-refresh&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcloud-platform+") && sent(1).contains("auth%2Faicode")
+        assert sent(3) == r#"{"metadata":{"ideType":"ANTIGRAVITY"},"mode":"FULL_ELIGIBILITY_CHECK"}"#
+        let load = px.UpstreamLog.asked()[3].headers.clone()
+        assert [h.name.clone() for h in load.entries] == ["x-aicode-account-track", "authorization", "user-agent", "content-type"]
+        assert load.text("x-aicode-account-track") == .Some("consumer") && load.text("authorization") == .Some("Bearer unified-access")
+    }
+}
+
+test "the sign in page is asked for an offline grant" {
+    provide { px.Ids.Counting } {
+        let .Some(config) = providers.sign_in(.GeminiOAuth, at(), .None) else { assert false; return }
+        assert config.client_id == providers.google.UNIFIED_ID && config.scopes == "https://www.googleapis.com/auth/flexible-api"
+        assert config.redirect_uri == "http://localhost:51121/oauth-callback" && config.extra_authorize == [("access_type", "offline"), ("prompt", "consent")]
+    }
+}
+
+test "unified sign in tracks the free onboarding operation" {
+    let pending = r#"{"name":"operations/onboard-1","done":false}"#
+    // The project comes as a resource name, and the placeholder before it names no project.
+    let done = r#"{"name":"operations/onboard-1","done":true,"response":{"cloudaicompanionProject":{"id":"default-cli-project"},"project":"projects/free-project"}}"#
+    let broad = r#"{"access_token":"a","refresh_token":"r","scope":"https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email","expires_in":3600}"#
+    provide { px.Upstream.Script([ok(broad), ok(USER), ok(FREE), ok(pending), ok(pending), ok(done)]), px.Ids.Counting, std.sys.Clock.Test, std.Log.Null } {
+        let c = providers.exchange(.GeminiOAuth, at(), "code", .None, "verifier", "state", stamp.seconds(0))?
+        assert c.project_id == .Some("free-project")
+        // Posted once, then polled a second apart.
+        assert asked() == ["/token", "/userinfo", "/v1internal:loadCodeAssist", "/v1internal:onboardUser", "/v1internal/operations/onboard-1", "/v1internal/operations/onboard-1"]
+        assert sent(3) == r#"{"tierId":"free-tier","metadata":{"ideType":"ANTIGRAVITY"}}"# && px.UpstreamLog.asked()[4].method == .Get
+        assert std.sys.Clock.now() == 2_000_000_000
+    }
+}
+
+priv fn account_of(refresh: str, name: str) -> account.Credentials needs { px.Ids } fails { failure.Error, json.Bad } {
+    let file = json.parse(r#"{"type":"antigravity","access_token":"old","oauth_client":"unified","project_id":"project","email":"user@example.test"}"#)?
+    providers.import(.GeminiOAuth, file.with_str("refresh_token", refresh).with_str("account_track", name))?
+}
+
+test "a unified refresh drops the aicode scope when policy refuses it" {
+    // Reference: CLIProxyAPI 2ce2c934c. An organization may refuse the `aicode` scope, and a business account never asks.
+    let narrow = r#"{"access_token":"narrow","expires_in":3600}"#
+    let refused = r#"{"error":"admin_policy_enforced"}"#
+    provide { px.Upstream.Script([reply(400, refused), ok(narrow), ok(narrow), reply(400, r#"{"error":"invalid_grant"}"#)]), px.Ids.Counting, std.sys.Clock.Test, std.Log.Null } {
+        let now = stamp.seconds(0)
+        let c = providers.refresh(.GeminiOAuth, at(), account_of("live", "consumer")?, true, now)?
+        assert token(c) == "narrow" && c.account_track.is_none()
+        assert providers.refresh(.GeminiOAuth, at(), account_of("live", "Business")?, true, now)?.account_track == .Some("business")
+        // A refresh token that no longer works is not a refused scope, so it is sent once.
+        let dead = match try providers.refresh(.GeminiOAuth, at(), account_of("dead", "consumer")?, true, now) { .Ok(_) => false, .Err(e) => providers.oauth.is_dead_grant(e) }
+        assert dead && asked().len() == 4
+        for case in [(0u64, true), (1, false), (2, false), (3, true)] { assert sent(case.0).contains("aicode") == case.1 && sent(case.0).contains("cloud-platform+") }
+    }
+}
+
+priv fn old() -> account.Credentials { account.Credentials { access_token: std.Redacted.new("old-access"), refresh_token: .Some(std.Redacted.new("old-refresh")) } }
+
+test "refresh keeps token and project and free onboarding only" {
+    let done = r#"{"name":"operations/o","done":true,"response":{"project":"projects/free-project"}}"#
+    provide { px.Upstream.Script([ok(r#"{"access_token":"refreshed-access","expires_in":3600}"#), ok(USER), ok(FREE), ok(done)]), px.Ids.Counting, std.sys.Clock.Test, std.Log.Null } {
+        let c = providers.refresh(.GeminiOAuth, at(), old(), true, stamp.seconds(0))?
+        assert token(c) == "refreshed-access" && c.project_id == .Some("free-project")
+        assert c.refresh_token is .Some(t) && t.eq_str("old-refresh")
+        // The old grant stays with the client that issued it, which names no scopes and has no track.
+        assert sent(0).starts_with("client_id=1071006060591-") && !sent(0).contains("scope=") && !px.UpstreamLog.asked()[2].headers.has("x-aicode-account-track")
+        assert !providers.needs_credential_update(.GeminiOAuth, c, stamp.seconds(0)) && providers.needs_credential_update(.GeminiOAuth, old(), stamp.seconds(0))
+        // Nothing is missing any more, so nothing is asked.
+        let again = providers.refresh(.GeminiOAuth, at(), c, false, stamp.seconds(0))?
+        assert again.project_id == c.project_id && asked().len() == 4
+    }
+}
+
+test "paid only tier never starts onboarding" {
+    let paid = r#"{"allowedTiers":[{"id":"standard-tier","isDefault":true}]}"#
+    provide { px.Upstream.Script([ok(USER), ok(paid), ok(r#"{"access_token":"refreshed-access","expires_in":3600}"#), ok(USER), ok(paid)]), px.Ids.Counting, std.sys.Clock.Test, std.Log.Null } {
+        let refused = match try providers.refresh(.GeminiOAuth, at(), account.Credentials { access_token: std.Redacted.new("access") }, false, stamp.seconds(0)) { .Ok(_) => "", .Err(e) => e.message() }
+        assert refused.contains("no free Code Assist tier")
+        // A refresh that rotated the token is kept even though the project lookup failed.
+        let c = providers.refresh(.GeminiOAuth, at(), old(), true, stamp.seconds(0))?
+        assert token(c) == "refreshed-access" && c.project_id.is_none()
+        assert !asked().contains("/v1internal:onboardUser")
+    }
+}
+
+test "project lookup errors keep their wait and account refusals" {
+    // Reference: CLIProxyAPI 64e7647d, missingAntigravityProjectIDError.
+    let c = account.Credentials { email: .Some("a@example.test"), ..old() }
+    let slow = r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"slow down","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"120s"}]}}"#
+    let banned = r#"{"error":{"code":403,"message":"suspended, see https://x.test/?plt=secret-token","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION"}]}}"#
+    provide { px.Upstream.Script([reply(429, slow), reply(403, banned)]), px.Ids.Counting, std.sys.Clock.Test, std.Log.Null } {
+        let first = match try providers.refresh(.GeminiOAuth, at(), c, false, stamp.seconds(0)) { .Ok(_) => failure.Error.Invalid(""), .Err(e) => e }
+        assert first.status() == 429 && first.message() == "slow down" && first.retry_after() == .Some(std.time.seconds(120))
+        let second = match try providers.refresh(.GeminiOAuth, at(), c, false, stamp.seconds(0)) { .Ok(_) => failure.Error.Invalid(""), .Err(e) => e }
+        assert second.message() == "Google refuses this account (TOS_VIOLATION): suspended, see https://x.test/?plt=[REDACTED]"
+        assert second is .Authentication(_) && asked() == ["/v1internal:loadCodeAssist", "/v1internal:loadCodeAssist"]
+    }
+}
+
+test "import accepts only antigravity credentials" {
+    provide { px.Ids.Counting } {
+        for other in [r#"{"access_token":"openai","refresh_token":"other"}"#, r#"{"type":"openai-oauth","access_token":"openai"}"#] {
+            let c: Option<account.Credentials> = try providers.import(.GeminiOAuth, json.parse(other)?)
+            assert c.is_none()
+        }
+        let c = providers.import(.GeminiOAuth, json.parse(r#"{"type":"antigravity","access_token":"google","refresh_token":"refresh","project_id":"project","email":"USER@example.test"}"#)?)?
+        // The lowercase address identifies the account, however its file spells it.
+        assert c.project_id == .Some("project") && c.account_id == .Some("user@example.test") && c.client_id.is_none()
+        assert providers.import(.GeminiApi, json.parse(r#"{"GOOGLE_API_KEY":"k"}"#)?)?.access_token.eq_str("k")
+    }
+}
+
+test "quota reads only the gemini group" {
+    let summary = r#"{"groups":[{"displayName":"Claude and GPT Models","buckets":[{"bucketId":"claude-weekly","window":"weekly","remainingFraction":0.0,"resetTime":"2030-01-02T00:00:00Z"}]},{"displayName":"Gemini Models","buckets":[{"bucketId":"gemini-five-hour","window":"5h","remainingFraction":0.75,"resetTime":"2030-01-01T05:00:00Z"},{"bucket_id":"gemini-weekly","window":"weekly","remaining_fraction":"40%"},{"bucketId":"gemini-other","window":"monthly","remainingFraction":0.1}]}]}"#
+    let c = account.Credentials { access_token: std.Redacted.new("fake"), project_id: .Some("project") }
+    let now = stamp.seconds(1_800_000_000)
+    provide { px.Upstream.Script([ok(summary)]), std.Log.Null } {
+        let .Some(u) = providers.read_usage(.GeminiOAuth, at(), c, .None, now)? else { assert false; return }
+        assert u.observed == .Some(now) && u.windows.len() == 2
+        assert u.windows[0].seconds() == 18_000 && u.windows[0].used == 0.25 && u.windows[0].resets_at.text() == "2030-01-01T05:00:00Z"
+        assert u.windows[1].seconds() == 604_800 && std.f64.abs(u.windows[1].used - 0.6) < 1e-9 && u.windows[1].resets_at == now.plus(std.time.seconds(604_800))
+        // The Claude and GPT group is exhausted, but proxi never sends those models to Antigravity.
+        assert !u.exhausted(now)
+        assert sent(0) == r#"{"project":"project"}"# && asked() == ["/v1internal:retrieveUserQuotaSummary"]
+    }
+}
+
+test "later quota hosts are asked when one leaves gemini out and a refusal is kept" {
+    let hosts = provider.Endpoints { extra: ["http://g.test/userinfo", "http://g.test/two", "http://g.test/three"], ..at() }
+    let c = account.Credentials { access_token: std.Redacted.new("fake"), project_id: .Some("project") }
+    let now = stamp.seconds(1_800_000_000)
+    let gemini = r#"{"groups":[{"displayName":"Gemini","buckets":[{"window":"5h","remainingFraction":1}]}]}"#
+    provide { px.Upstream.Script([ok("{}"), ok(gemini)]), std.Log.Null } {
+        assert providers.read_usage(.GeminiOAuth, hosts, c, .None, now)? is .Some(u) && u.windows.len() == 1
+        assert asked() == ["/v1internal:retrieveUserQuotaSummary", "/two/v1internal:retrieveUserQuotaSummary"]
+    }
+    provide { px.Upstream.Script([reply(500, "{}"), reply(403, "{}"), reply(500, "{}")]), std.Log.Null } {
+        let status = match try providers.read_usage(.GeminiOAuth, hosts, c, .None, now) { .Ok(_) => 200, .Err(e) => e.status() }
+        assert status == 403
+    }
+    provide { px.Upstream.Script([reply(500, "{}"), ok("{}"), reply(500, "{}")]), std.Log.Null } {
+        assert providers.read_usage(.GeminiOAuth, hosts, c, .None, now)? is .Some(u) && u.windows.is_empty() && u.observed.is_some()
+    }
+}
+
+test "api key lists paginated generation models only" {
+    let one = r#"{"models":[{"name":"models/gemini-3-flash","displayName":"Gemini 3 Flash","supportedGenerationMethods":["generateContent"],"inputTokenLimit":100000,"outputTokenLimit":16000},{"name":"models/gemini-embedding-001","supportedGenerationMethods":["embedContent"]}],"nextPageToken":"next page"}"#
+    let two = r#"{"models":[{"name":"models/gemini-3-pro","displayName":"Gemini 3 Pro","supportedGenerationMethods":["generateContent"],"inputTokenLimit":200000,"outputTokenLimit":32000}]}"#
+    provide { px.Upstream.Script([ok(one), ok(two)]) } {
+        let .Some(models) = providers.list_models(.GeminiApi, at(), account.api_key("test-key")?, stamp.seconds(0))? else { assert false; return }
+        assert models.len() == 2 && models[0].at("id").is("gemini-3-flash") && models[1].at("id").is("gemini-3-pro") && models[1].at("context_length").u64() == .Some(200_000)
+        assert !models[0].has("client") && asked() == ["/models", "/models?pageToken=next+page"]
+        assert px.UpstreamLog.asked()[0].headers.text("x-goog-api-key") == .Some("test-key")
+    }
+}
+
+test "discovered gemini capabilities reach clients" {
+    for case in [
+        ("gemini-2.5-pro", true, r#"{"min":128,"max":32768,"zero_allowed":false,"dynamic_allowed":true,"levels":[]}"#)
+        ("gemini-3.1-pro-preview", true, r#"{"min":128,"max":32768,"zero_allowed":false,"dynamic_allowed":true,"levels":["low","medium","high"]}"#)
+        ("gemini-3.8-flash", true, r#"{"min":128,"max":65535,"zero_allowed":false,"dynamic_allowed":true,"levels":["low","medium","high"]}"#)
+        ("gemini-3.6-no-thinking", false, "false"), ("gemini-future-thinking", true, "true")
+    ] { assert formats.thinking.gemini_capabilities(case.0, .Some(case.1)).encode() == case.2 }
+}
+
+/// A catalog answer as the gateway keeps it: the entries by ID, and the variants of each family.
+priv struct Read { known: catalog.Catalog, variants: Map<str, Vec<str>> }
+
+priv fn learned(answer: str) -> Read fails { json.Bad } {
+    let models = providers.google.catalog.entries(json.parse(answer)?)
+    let variants = providers.models.take_variants(mut models)
+    let known = catalog.Catalog {}
+    known.learn(models.view_of())
+    Read { known, variants }
+}
+
+/// The model and thinking level Antigravity is sent for a listed family, and the kind of request.
+priv fn routed(plan: Read, model: str, level: str, tools: str) -> str fails { failure.Error, json.Bad } {
+    let entry = plan.known.entry(model)
+    let listed = plan.variants.lookup(model) ?? []
+    let config = if level.is_empty() { "{}" } else if level.starts_with("{") { level.clone() } else { r#"{"thinkingLevel":"LEVEL"}"#.replace("LEVEL", level) }
+    let body = json.parse(r#"{"contents":[{"role":"user","parts":[{"text":"news today"}]}],"generationConfig":{"thinkingConfig":CONFIG},"tools":TOOLS}"#.replace("CONFIG", config).replace("TOOLS", tools))?
+    let r = provider.Prepare { model: model.clone(), headers: wire.Headers {}, body, stream: true, operation: .Generate, session_id: "s", client_session: true, native: true, listed: listed.clone(), listed_search: providers.models.listed_search(plan.known, listed), entry }
+    let now = provider.Now { at: stamp.seconds(0), local_date: "", ids: ir.Fresh { seed: "s" } }
+    let sent = provide { provider.Recall.Own } { providers.prepare(.GeminiOAuth, at(), r, account.Credentials { access_token: std.Redacted.new("t"), project_id: .Some("p") }, mut now)? }.body
+    "${sent.at("model").text()} ${sent.at("request").at("generationConfig").at("thinkingConfig").at("thinkingLevel").text()} ${sent.at("requestType").text()}"
+}
+
+const PLAN: str = r#"{"models":{"gemini-4-neon-disabled":{"displayName":"Gemini 4 Neon","disabled":true},"gemini-4-internal":{"isInternal":true},"gemini-4-unpublished":{"visibility":"PRIVATE"},"gemini-4-withheld":{"available":false},"gemini-3.5-flash-lite":{"displayName":"Gemini 3.5 Flash Lite"},"gemini-3.8-flash-low":{},"gemini-3.8-flash-medium":{},"gemini-3.8-flash-high":{},"gemini-3.8-flash-tiered":{}},"groupedModels":{"gemini-3.8-flash":{"displayName":"Gemini 3.8 Flash","supportedThinkingLevels":[{"thinkingSuffix":"low"},{"thinkingSuffix":"medium"},{"thinkingSuffix":"high"}]}}}"#
+
+test "a model the plan leaves out is not listed" {
+    let plan = learned(PLAN)?
+    for hidden in ["gemini-4-neon", "gemini-4-neon-disabled", "gemini-4-internal", "gemini-4-unpublished", "gemini-4-withheld"] { assert plan.known.entry(hidden).is_null() }
+    assert providers.lists_every_model(.GeminiOAuth) && plan.known.entry("gemini-3.5-flash-lite").at("display_name").is("Gemini 3.5 Flash Lite")
+}
+
+test "a thinking group level reaches the member that serves it" {
+    let plan = learned(PLAN)?
+    assert plan.known.entry("gemini-3.8-flash").at("thinking").at("levels").to_value().encode() == r#"["low","medium","high"]"#
+    // The plan has no `xhigh` member, so the nearest level serves it. Without a level, Gemini's own default.
+    for case in [("LOW", "low LOW"), ("medium", "medium MEDIUM"), ("XHIGH", "high HIGH"), (r#"{"thinkingBudget":1024}"#, "low LOW"), ("", "high HIGH")] {
+        assert routed(plan, "gemini-3.8-flash", case.0, "[]")? == "gemini-3.8-flash-${case.1} agent"
+    }
+}
+
+test "dedicated search goes only to models the catalog names for it" {
+    // Reference: CLIProxyAPI a5f818fb, where thinking variants inherit their group's search support and a variant's own lack of
+    // it stands.
+    let plan = learned(r#"{"models":{"gemini-3.5-flash-lite":{},"gemini-search-yes":{},"gemini-3.7-flash-low":{},"gemini-3.7-flash-high":{},"gemini-3.9-pro-low":{},"gemini-3.9-pro-high":{}},"groupedModels":{"gemini-3.7-flash":{"supportedThinkingLevels":[{"thinkingSuffix":"low"},{"thinkingSuffix":"high"}]},"gemini-3.9-pro":{"supportedThinkingLevels":[{"thinkingSuffix":"low"},{"thinkingSuffix":"high"}]}},"webSearchModelIds":["gemini-search-yes","gemini-3.7-flash","gemini-3.9-pro-high"]}"#)?
+    for case in [
+        ("gemini-search-yes", "", "gemini-search-yes  web_search"), ("gemini-3.5-flash-lite", "", "gemini-3.5-flash-lite  agent"), ("gemini-3.7-flash", "LOW", "gemini-3.7-flash-low LOW web_search")
+        ("gemini-3.9-pro", "HIGH", "gemini-3.9-pro-high HIGH web_search"), ("gemini-3.9-pro", "LOW", "gemini-3.9-pro-low LOW agent")
+    ] { assert routed(plan, case.0, case.1, r#"[{"googleSearch":{}}]"#)? == case.2 }
+}
+
+test "a bare gemini family reaches the variant for its level" {
+    // Reference: CLIProxyAPI 99df9c6d, which lists a family the catalog only names by its suffixed variants and resolves it by
+    // the requested level or its default variant order.
+    let plan = learned(r#"{"models":{"gemini-4-direct":{},"gemini-4-direct-high":{},"gemini-4-neon-low":{"displayName":"Gemini 4 Neon (Low)"},"gemini-4-neon-medium":{"displayName":"Gemini 4 Neon (Medium)"},"gemini-4-neon-high":{"displayName":"Gemini 4 Neon (High)"},"gemini-4-neon-xhigh":{"displayName":"Gemini 4 Neon (XHigh)"},"gemini-3.9-flash-tiered":{"displayName":"Gemini 3.9 Flash (Tiered)"},"gemini-4-ultra-high":{"displayName":"Gemini 4 Ultra (High)","disabled":true},"gemini-3.7-pro":{"disabled":true},"gemini-3.7-pro-high":{},"gemini-3.8-grouped-high":{},"gemini-3.8-grouped-tiered":{},"gemini-3.8-grouped-low":{}},"groupedModels":{"gemini-3.8-grouped":{"supportedThinkingLevels":[{"thinkingSuffix":"high"}]}},"webSearchModelIds":["gemini-4-neon-high"]}"#)?
+    let neon = plan.known.entry("gemini-4-neon")
+    assert neon.at("thinking").at("levels").to_value().encode() == r#"["low","medium","high","xhigh"]"# && neon.at("display_name").is("Gemini 4 Neon") && neon.at("web_search").is_true()
+    assert plan.known.entry("gemini-3.9-flash").at("display_name").is("Gemini 3.9 Flash")
+    // A family whose only variant the plan withholds, one the catalog withholds by name, and a declared group's undeclared
+    // member add nothing.
+    assert plan.known.entry("gemini-4-ultra").is_null() && plan.known.entry("gemini-3.7-pro").is_null()
+    assert plan.known.entry("gemini-3.8-grouped").at("thinking").at("levels").to_value().encode() == r#"["high"]"#
+    let search = r#"[{"googleSearch":{}}]"#
+    for case in [
+        ("gemini-4-neon", "", "[]", "gemini-4-neon-high HIGH agent"), ("gemini-4-neon", "low", "[]", "gemini-4-neon-low LOW agent"), ("gemini-4-neon", "XHIGH", "[]", "gemini-4-neon-xhigh XHIGH agent")
+        ("gemini-4-neon", "MAX", "[]", "gemini-4-neon-high HIGH agent"), ("gemini-4-direct", "HIGH", "[]", "gemini-4-direct HIGH agent"), ("gemini-3.8-grouped", "LOW", "[]", "gemini-3.8-grouped-high HIGH agent")
+        ("gemini-3.9-flash", "medium", "[]", "gemini-3.9-flash-tiered MEDIUM agent"), ("gemini-4-neon", "", search.clone(), "gemini-4-neon-high HIGH web_search"), ("gemini-4-neon", "LOW", search, "gemini-4-neon-low LOW agent")
+    ] { assert routed(plan, case.0, case.1, case.2)? == case.3 }
+}

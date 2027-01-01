@@ -1,0 +1,357 @@
+/// Decode Responses output, including subscription streams that omit items from the final response.
+namespace formats.responses
+
+const MAX_OUTPUT: u64 = 33554432
+
+pub struct OutputItems {
+    indexed: std.BTreeMap<u64, json.Value> = std.BTreeMap.new()
+    unindexed: Vec<json.Value> = []
+    bytes: u64 = 0
+}
+
+priv fn too_large() -> failure.Error {
+    .Upstream { status: 502, message: "upstream completed output exceeds 32 MiB", retry_after: .None }
+}
+
+pub fn OutputItems.normalize(mut o: OutputItems, size: u64, mut v: json.Value) -> bool fails { failure.Error } {
+    let changed = false
+    match v.at("type").text() {
+        "response.created" => o = OutputItems {},
+        "response.output_item.done" => if v.at("item").is_object() {
+            o.bytes = o.bytes.saturating_add(size)
+            if o.bytes > MAX_OUTPUT { fail too_large() }
+            let item = v.at("item").to_value()
+            if v.at("output_index").u64() is .Some(i) { o.indexed.insert(i, move item) }
+            else { o.unindexed.push(move item) }
+        },
+        "response.completed" | "response.incomplete" => if v.at("response").is_object() {
+            if v.at("response").at("output").items().is_empty() {
+                if !o.indexed.is_empty() || !o.unindexed.is_empty() {
+                    let sorted = std.mem.replace(mut o.indexed, std.BTreeMap.new())
+                    let items = sorted.into_values()
+                    items.append_move(std.mem.take(mut o.unindexed))
+                    v.set_in("response", "output", json.array(move items))
+                    changed = true
+                }
+            } else {
+                v.edit_if("response") { response => response.edit_if("output") { items =>
+                    for i in 0..items.kids.len() {
+                        let item = items.kids[i].ref()
+                        let id = item.at("id")
+                        if !item.is_object() || !(id.is_null() || (id.kind() == .String && trim.both(id.text()).is_empty())) { continue }
+                        if o.indexed.get_view(i) is .Some(done) {
+                            let original = done.at("id").text()
+                            if !trim.both(original).is_empty() { items.kids[i].set("id", json.string(original)); changed = true }
+                        }
+                    }
+                } }
+            }
+            o = OutputItems {}
+            let bytes = if changed { formats.history.json_byte_len(v) } else { size }
+            if bytes > MAX_OUTPUT { fail too_large() }
+        },
+        _ => (),
+    }
+    changed
+}
+
+pub struct Parser {
+    started: std.BTreeSet<u64> = std.BTreeSet.new()
+    args: std.BTreeSet<u64> = std.BTreeSet.new()
+    parts: std.BTreeSet<u64> = std.BTreeSet.new()
+    text: std.BTreeSet<u64> = std.BTreeSet.new()
+    reasoning: std.BTreeSet<u64> = std.BTreeSet.new()
+    commentary: std.BTreeSet<u64> = std.BTreeSet.new()
+    visible: Option<u64> = .None
+    output: OutputItems = OutputItems {}
+}
+
+pub fn Parser.normalize(mut p: Parser, size: u64, mut v: json.Value) -> bool fails { failure.Error } {
+    p.output.normalize(size, mut v)?
+}
+
+/// Reference: CLIProxyAPI normalizeCodexWebsocketCompletion.
+pub fn end(v: json.Value) -> Option<ir.End> {
+    match v.at("type").text() {
+        "response.completed" => .Some(.Completed),
+        "response.incomplete" => .Some(.Incomplete),
+        "response.failed" | "error" => .Some(.Failed),
+        "response.done" => match v.at("response").at("status").text() {
+            "incomplete" => .Some(.Incomplete), "failed" => .Some(.Failed), _ => .Some(.Completed),
+        },
+        _ => .None,
+    }
+}
+
+/// An incomplete answer with output is a length stop. Reference: CLIProxyAPI IsCodexTerminalEmptyIncomplete.
+pub fn failed(name: str, v: json.Value) -> bool {
+    if name == "error" { return true }
+    match v.at("type").text() {
+        "error" | "response.failed" => true,
+        "response.incomplete" => v.at("response").at("output").items().is_empty() &&
+            v.at("response").at("usage").at("output_tokens").u64() is .Some(n) && n == 0,
+        _ => false,
+    }
+}
+
+priv fn blank(v: json.Ref) -> bool { v.is_null() || v.is("") }
+priv fn empty_part(part: json.Ref) -> bool {
+    match part.at("type").text() {
+        "output_text" | "summary_text" | "text" | "reasoning_text" => blank(part.at("text")),
+        "refusal" => blank(part.at("refusal")),
+        _ => false,
+    }
+}
+
+priv fn unstarted(item: json.Ref) -> bool {
+    match item.at("type").text() {
+        "message" | "reasoning" => {
+            if item.at("type").is("reasoning") {
+                if !blank(item.at("encrypted_content")) { return false }
+                for part in item.at("summary").items() { if !empty_part(part.ref()) { return false } }
+            }
+            for part in item.at("content").items() { if !empty_part(part.ref()) { return false } }
+            true
+        },
+        "function_call" => blank(item.at("arguments")),
+        "custom_tool_call" => blank(item.at("input")),
+        _ => false,
+    }
+}
+
+pub fn holdable(name: str, v: json.Value) -> bool {
+    match v.at("type").owned() ?? name.clone() {
+        "response.created" | "response.in_progress" | "codex.rate_limits" | "codex.response.metadata" |
+        "response.metadata" | "keepalive" => true,
+        "response.output_item.added" => unstarted(v.at("item")),
+        "response.content_part.added" | "response.reasoning_summary_part.added" => empty_part(v.at("part")),
+        _ => false,
+    }
+}
+
+pub fn final_response(v: json.Value) -> Option<json.Value> {
+    match v.at("type").text() {
+        "response.completed" | "response.incomplete" | "response.done" => .Some(v.at("response").to_value()),
+        _ => .None,
+    }
+}
+
+/// Reference: CLIProxyAPI codexTerminalFailureStatus, requestFaultCodes, 4b6f627d, 1f76e479, 8fb60326 and 9a35fa12.
+priv fn status(e: json.Ref) -> u16 {
+    for key in ["code", "type", "error_type"] {
+        match e.at(key).text() {
+            "rate_limit_exceeded" | "rate_limit_error" | "model_cooldown" | "usage_limit_reached" | "insufficient_quota" |
+            "credit_balance_exhausted" | "quota_exhausted" | "subscription_sharing_usage_limit_exceeded" |
+            "subscription_sharing_v2_usage_limit_exceeded" | "turn_rate_limit_exceeded" | "model_at_capacity" |
+            "model_is_at_capacity" => return 429,
+            "invalid_prompt" | "invalid_request_error" | "invalid_request" | "bad_request_error" | "context_length_exceeded" |
+            "cyber_policy" | "cyber_policy_violation" | "bio_policy" | "misalignment_policy_violation" | "content_policy_violation" |
+            "image_content_policy_violation" | "message_too_big" | "string_above_max_length" | "invalid_value" |
+            "unsupported_value" | "image_generation_user_error" | "previous_response_not_found" => return 400,
+            "server_is_overloaded" | "slow_down" => return 503,
+            "authentication_error" | "invalid_api_key" | "unauthorized" => return 401,
+            "permission_error" | "forbidden" | "permission_denied" => return 403,
+            "not_found_error" | "not_found" | "model_not_found" => return 404,
+            _ => (),
+        }
+    }
+    502
+}
+
+/// Reference: CLIProxyAPI buildCodexWebsocketErrorPayload.
+priv fn error_event(v: json.Value, failure: bool) -> ir.Event {
+    let e = if failure && v.at("response").at("error").is_object() { v.at("response").at("error") }
+        else if v.at("error").is_object() { v.at("error") }
+        else if v.at("body").at("error").is_object() { v.at("body").at("error") }
+        else { v.ref() }
+    let code = if failure { status(e) } else { frame_status(v) ?? status(e) }
+    .Error { status: code, message: e.at("message").owned() ?? (if failure { "response failed" } else { "upstream error" }) }
+}
+
+priv fn terminal(r: json.Ref, mut out: Vec<ir.Event>) {
+    let u = r.at("usage")
+    if u.is_object() {
+        let cached = u.at("input_tokens_details").at("cached_tokens").u64() ?? 0
+        out.push(.Usage(ir.Usage {
+            input: (u.at("input_tokens").u64() ?? 0).saturating_sub(cached), cache_read: cached,
+            output: u.at("output_tokens").u64() ?? 0,
+            reasoning: u.at("output_tokens_details").at("reasoning_tokens").u64() ?? 0,
+        }))
+    }
+    let finish: ir.Finish = match r.at("incomplete_details").at("reason").text() {
+        "max_output_tokens" => .Length,
+        "content_filter" => .Filter,
+        _ => if r.at("end_turn").kind() == .False { .Pause } else { .Stop },
+    }
+    out.push(.Finish(finish))
+}
+
+/// Reference: CLIProxyAPI 93ee0b48, prepareVisibleMessageDelta.
+priv fn visible_text(mut p: Parser, index: u64, text: view str, mut out: Vec<ir.Event>) {
+    if p.visible is .Some(last) && last != index { out.push(.Text("\n\n")) }
+    p.visible = .Some(index)
+    out.push(.Text(text.to_owned()))
+}
+
+priv fn tool_start(item: json.Ref, key: u64) -> ir.Event {
+    .ToolStart { key, id: item.at("call_id").owned() ?? "", name: item.at("name").owned() ?? "" }
+}
+
+pub fn joined(parts: json.Ref) -> str {
+    let text = ""
+    for part in parts.items() {
+        let t = part.at("text").text()
+        if t.is_empty() { continue }
+        if !text.is_empty() { text.push("\n\n") }
+        text.push(t)
+    }
+    text
+}
+
+/// Missing deltas are recovered from the finished item. Whole responses take the same path without tool end markers.
+priv fn done(mut p: Parser, item: json.Ref, key: u64, streaming: bool, mut out: Vec<ir.Event>) {
+    match item.at("type").text() {
+        "reasoning" => {
+            if !p.reasoning.contains(key) {
+                let t = reasoning_text(item)
+                if !t.is_empty() { out.push(.Reasoning(move t)) }
+            }
+            let enc = item.at("encrypted_content").text()
+            if !enc.is_empty() { out.push(.ReasoningSig(sig_from_encrypted(enc))) }
+        },
+        "function_call" | "custom_tool_call" => {
+            let recovered = !p.started.remove(key)
+            if recovered { out.push(tool_start(item, key)) }
+            if item.at("type").is("custom_tool_call") {
+                out.push(.ToolArgs { key, delta: json.object().with_str("input", item.at("input").text()).encode() })
+            } else if recovered || !p.args.contains(key) {
+                out.push(.ToolArgs { key, delta: formats.chat.args_string(item.at("arguments")) })
+            }
+            if streaming { out.push(.ToolEnd { key }) }
+        },
+        "message" => {
+            // GPT-5 narration before the answer is reasoning. Reference: CLIProxyAPI 376015c3.
+            if p.commentary.remove(key) || item.at("phase").is("commentary") {
+                if !p.text.contains(key) {
+                    let text = joined(item.at("content"))
+                    if !text.is_empty() { out.push(.Reasoning(move text)) }
+                }
+                out.push(.ReasoningSig(.Commentary))
+                out.push(.ReasoningEnd)
+            } else if !p.text.contains(key) {
+                for part in item.at("content").items() {
+                    if part.at("type").is("refusal") {
+                        let t = part.at("refusal").text()
+                        if !t.is_empty() { out.push(.Refusal(t.to_owned())) }
+                    } else {
+                        let t = part.at("text").text()
+                        if !t.is_empty() { visible_text(mut p, key, t, mut out) }
+                    }
+                }
+            }
+        },
+        "image_generation_call" => {
+            let data = item.at("result").text()
+            let format = item.at("output_format").owned() ?? "png"
+            if !data.is_empty() { out.push(.Image { mime: "image/$format", data: data.to_owned() }) }
+        },
+        "web_search_call" => out.push(.WebSearch(web_search(item))),
+        _ => (),
+    }
+}
+
+pub fn Parser.feed(mut p: Parser, name: str, v: json.Value, mut out: Vec<ir.Event>) {
+    let kind = v.at("type").owned() ?? name.clone()
+    let key = v.at("output_index").u64() ?? 0
+    let item = v.at("item")
+    let d = v.at("delta").text()
+    match kind {
+        "response.output_item.added" => match item.at("type").text() {
+            "function_call" | "custom_tool_call" => {
+                let _ = p.started.insert(key)
+                out.push(tool_start(item, key))
+                let a = item.at("arguments").text()
+                if !a.is_empty() { let _ = p.args.insert(key); out.push(.ToolArgs { key, delta: a.to_owned() }) }
+            },
+            "message" => if item.at("phase").is("commentary") { let _ = p.commentary.insert(key) },
+            _ => (),
+        },
+        "response.output_text.delta" | "response.refusal.delta" => {
+            let _ = p.text.insert(key)
+            if !d.is_empty() {
+                if kind == "response.refusal.delta" { out.push(.Refusal(d.to_owned())) }
+                else if p.commentary.contains(key) { out.push(.Reasoning(d.to_owned())) }
+                else { visible_text(mut p, key, d, mut out) }
+            }
+        },
+        "response.reasoning_summary_part.added" => if !p.parts.insert(key) { out.push(.Reasoning("\n\n")) },
+        "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => if !d.is_empty() {
+            let _ = p.reasoning.insert(key)
+            out.push(.Reasoning(d.to_owned()))
+        },
+        "response.function_call_arguments.delta" => if !d.is_empty() {
+            let _ = p.args.insert(key)
+            out.push(.ToolArgs { key, delta: d.to_owned() })
+        },
+        "response.output_item.done" => done(mut p, item, key, true, mut out),
+        "response.completed" | "response.incomplete" | "response.done" => terminal(v.at("response"), mut out),
+        "response.failed" | "error" => out.push(error_event(v, kind == "response.failed")),
+        _ => (),
+    }
+}
+
+pub fn full_to_events(v: json.Value) -> Vec<ir.Event> {
+    let r = if v.at("response").is_object() { v.at("response") } else { v.ref() }
+    let out: Vec<ir.Event> = []
+    if r.at("status").is("failed") {
+        let e = r.at("error")
+        out.push(.Error { status: status(e), message: e.at("message").owned() ?? "response failed" })
+    }
+    let p = Parser {}
+    let items = r.at("output").items()
+    for i in 0..items.len() { done(mut p, items[i].ref(), i, false, mut out) }
+    terminal(r, mut out)
+    out
+}
+
+/// Reference: CLIProxyAPI a68c7d8e.
+pub fn reasoning_text(item: json.Ref) -> str {
+    let summary = joined(item.at("summary"))
+    if summary.is_empty() { joined(item.at("content")) } else { summary }
+}
+
+/// Foreign signatures tunnel through encrypted_content so Codex can send them back unchanged.
+pub fn sig_from_encrypted(enc: view str) -> ir.Sig {
+    if enc.starts_with("cpx-chat:") {
+        let val = json.parse(enc[9..]) catch { json.Bad { .. } => json.null() }
+        if val.is_array() { return .Chat(move val.kids) }
+    }
+    if enc.starts_with("cpx-claude:") { return .Claude(enc[11..].clone()) }
+    if enc.starts_with("cpx-gemini:") { return .Gemini(enc[11..].clone()) }
+    .Codex(enc.to_owned())
+}
+
+pub fn sig_to_encrypted(sig: ir.Sig) -> str {
+    match sig {
+        .Chat(details) => "cpx-chat:${json.array(details.clone()).encode()}",
+        .Claude(s) => "cpx-claude:$s",
+        .Gemini(s) => "cpx-gemini:$s",
+        .Codex(s) => s.clone(),
+        .Commentary => "",
+    }
+}
+
+pub fn web_search(item: json.Ref) -> ir.WebSearch {
+    let action = item.at("action")
+    let query = action.at("query").owned()
+    let list = action.at("queries").items()
+    if query.is_none() && !list.is_empty() { query = list[0].ref().owned() }
+    let results: Vec<ir.WebPage> = []
+    for source in action.at("sources").items() {
+        let url = source.at("url").text()
+        if url.is_empty() { continue }
+        let title = source.at("title").text()
+        results.push(ir.WebPage { url: url.to_owned(), title: if title.is_empty() { url.to_owned() } else { title.to_owned() } })
+    }
+    ir.WebSearch { id: item.at("id").owned() ?? "", query: query ?? "", results }
+}

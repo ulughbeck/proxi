@@ -1,0 +1,96 @@
+/// Codex and Sign in with ChatGPT use different grants. Reference: DevKit packages/local/src, CLIProxyAPI siwc_auth.go.
+namespace providers.openai
+
+const REGISTRATION: str = "dynamic_agent_client"
+const PLAN: str = "chatgpt.tokens.use.direct"
+
+pub fn oauth(p: provider.Id, at: provider.Endpoints, saved: Option<account.Credentials>, nonce: str) -> providers.oauth.Config {
+    if p == .OpenAiOAuth {
+        return providers.oauth.Config {
+            authorize_url: "https://auth.openai.com/oauth/authorize", token_url: at.token.clone()
+            client_id: "app_EMoamEEZ73f0CkXaXp7hrann", redirect_uri: "http://localhost:1455/auth/callback"
+            scopes: "openid email profile offline_access", refresh_scope: .Some("openid profile email")
+            extra_authorize: [("id_token_add_organizations", "true"), ("codex_cli_simplified_flow", "true"), ("prompt", "login")]
+        }
+    }
+    // Reference: CLIProxyAPI 518b5cfe. Reuse the client this account was issued.
+    let client: Option<str> = if saved is .Some(c) { c.client_id.clone() } else { .None }
+    let extra: Vec<(str, str)> = []
+    if client.is_none() { extra.push(("agent_name_hint", "proxi")) }
+    extra.push(("nonce", nonce.replace("-", "")))
+    providers.oauth.Config {
+        authorize_url: "https://auth.openai.com/api/accounts/authorize", token_url: at.token.clone()
+        client_id: client ?? REGISTRATION, redirect_uri: "http://127.0.0.1:1455/auth/callback"
+        scopes: "openid profile email offline_access resource.invoke $PLAN"
+        resource: .Some("https://api.openai.com/v1"), extra_authorize: move extra
+    }
+}
+
+priv fn granted(v: json.Value) fails { failure.Error } {
+    if v.at("scope").str() is .Some(s) {
+        if !providers.oauth.scopes(s).contains(PLAN) {
+            fail .Authentication("ChatGPT did not let proxi use this plan; sign in again and allow plan usage")
+        }
+    }
+}
+
+priv fn issued(id: str) -> bool {
+    if id.is_empty() || id.len() > 200 || id == REGISTRATION { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { return false }
+    }
+    true
+}
+
+pub fn exchange(p: provider.Id, at: provider.Endpoints, code: str, client_id: Option<str>, verifier: str, state: str, now: stamp.At) -> account.Credentials needs { px.Upstream } fails { failure.Error } {
+    let config = oauth(p, at, .None, "")
+    if p == .OpenAiSiwc {
+        let id = client_id.clone() ?? ""
+        if !issued(id) { fail .Authentication("ChatGPT did not finish registering proxi; sign in again") }
+        config.client_id = move id
+    }
+    let profile: wire.Profile = if p == .OpenAiOAuth { .Chrome } else { .Standard }
+    let tokens = providers.oauth.exchange_token(profile, config, code, verifier, state, now)?
+    if p == .OpenAiSiwc { granted(tokens)? }
+    let c = providers.oauth.parse_tokens(tokens, .None, now)?
+    if p == .OpenAiSiwc { c.client_id = client_id.clone() }
+    c
+}
+
+pub fn refresh(p: provider.Id, at: provider.Endpoints, c: account.Credentials, now: stamp.At) -> account.Credentials needs { px.Upstream, std.sys.Clock, std.Log } fails { failure.Error } {
+    if p == .OpenAiSiwc {
+        // Reference: CLIProxyAPI 80ee739f. The renewal window also holds for a forced refresh.
+        if c.issued is .Some(i) { if i.earliest_refresh_at is .Some(t) && now.before(t) { return c.clone() } }
+        if c.client_id.is_none() { fail .Authentication("this account has no issued client ID; sign in again") }
+    }
+    let config = oauth(p, at, .Some(c.clone()), "")
+    let profile: wire.Profile = if p == .OpenAiOAuth { .Chrome } else { .Standard }
+    let tokens = providers.oauth.refresh_token(profile, config, c, now)?
+    if p == .OpenAiSiwc { granted(tokens)? }
+    providers.oauth.parse_tokens(tokens, .Some(c.clone()), now)?
+}
+
+pub fn import_codex(v: json.Value) -> account.Credentials fails { failure.Error } {
+    if v.at("type").str() is .Some(s) && s != "codex" && s != "openai-oauth" {
+        fail .Authentication("credential file belongs to another provider")
+    }
+    let tokens = if v.at("tokens").is_object() { v.at("tokens") } else { v.ref() }
+    let access = providers.oauth.string(tokens, "access_token") ?? ""
+    let hints = providers.oauth.claims(access)
+    let identity = if providers.oauth.string(tokens, "id_token") is .Some(t) { providers.oauth.claims(t) } else { hints.clone() }
+    let c = account.Credentials {
+        access_token: std.Redacted.new(move access)
+        refresh_token: if providers.oauth.string(tokens, "refresh_token") is .Some(t) { .Some(std.Redacted.new(t.clone())) } else { .None }
+        account_id: providers.oauth.string(tokens, "account_id")
+        email: providers.oauth.string(v.ref(), "email")
+        expires_at: providers.oauth.timestamp(v.at("expired"))
+        refreshed_at: providers.oauth.timestamp(v.at("last_refresh"))
+    }
+    if c.expires_at.is_none() { c.expires_at = providers.oauth.timestamp(v.at("expires_at")) }
+    if c.expires_at.is_none() { c.expires_at = providers.oauth.timestamp(hints.at("exp")) }
+    if c.account_id.is_none() { c.account_id = providers.oauth.string(identity.at("https://api.openai.com/auth"), "chatgpt_account_id") }
+    if c.email.is_none() { c.email = providers.oauth.string(identity.ref(), "email") }
+    c.validate()?
+    c
+}

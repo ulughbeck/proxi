@@ -1,0 +1,171 @@
+/// The models Google lists for an account. Ported from src/providers/google/mod.rs.
+namespace providers.google.catalog
+
+priv fn texts(items: Vec<str>) -> json.Value { json.array([json.string(item) for item in items]) }
+
+/// Reference: Google Generative Language API models.list and CLIProxyAPI GeminiExecutor API-key transport.
+pub fn list_api(at: provider.Endpoints, c: account.Credentials, now: stamp.At) -> Vec<json.Value> needs { px.Upstream } fails { failure.Error } {
+    let models: Vec<json.Value> = []
+    let next = ""
+    for _ in 0..100 {
+        let url = "${providers.google.base(at.base)}/models"
+        if !next.is_empty() {
+            url.push("?pageToken=")
+            std.url.encode_form(mut url, next)
+        }
+        let headers = wire.Headers {}
+        headers.append("x-goog-api-key", "${c.access_token.expose()}")
+        let value = providers.shared.fetch(wire.Request { method: .Get, url, headers, timeout: .Some(std.time.seconds(20)) }, now)?
+        if !value.at("models").is_array() { fail providers.shared.upstream(502, "Gemini model list has no models array") }
+        for entry in value.at("models").items() { if api_entry(entry) is .Some(model) { models.push(model.clone()) } }
+        next = providers.oauth.string(value.ref(), "nextPageToken") ?? return models
+    }
+    fail providers.shared.upstream(502, "Gemini model list has too many pages")
+}
+
+priv fn api_entry(entry: json.Value) -> Option<json.Value> {
+    let name = entry.at("name").text()
+    if !name.starts_with("models/") { return .None }
+    let id: str = name[7..].clone()
+    let generates = entry.at("supportedGenerationMethods").items().any { method => method.is("generateContent") }
+    if !providers.google.is_gemini(id) || !generates { return .None }
+    let family = entry.at("baseModelId").owned() ?? id.clone()
+    .Some(json.object().with_str("id", id).with("display_name", entry.at("displayName").to_value()).with("context_length", entry.at("inputTokenLimit").to_value())
+        .with("max_completion_tokens", entry.at("outputTokenLimit").to_value()).with("thinking", formats.thinking.gemini_capabilities(family, entry.at("thinking").bool())))
+}
+
+/// Reference: CLIProxyAPI Service.probeAntigravityModelCapabilityHints, commit 9717e325.
+pub fn list_private(at: provider.Endpoints, c: account.Credentials, now: stamp.At) -> Vec<json.Value> needs { px.Upstream } fails { failure.Error } {
+    let project = c.project_id ?? fail .Authentication("Google Code Assist account has no project ID")
+    let value = providers.shared.fetch(providers.google.account.request(at.base, "fetchAvailableModels", c, json.object().with_str("project", project)), now)?
+    if !value.at("models").is_object() { fail providers.shared.upstream(502, "Google Code Assist returned no model catalog") }
+    entries(value)
+}
+
+/// Whether a catalog entry is one the account may use. Google marks internal and unpublished models in several ways.
+/// Reference: CLIProxyAPI unavailableAntigravityCatalogModel, commit bdf40d52.
+priv fn available(model: json.Value) -> bool {
+    for key in ["disabled", "isInternal", "is_internal", "internal", "internalOnly", "internal_only"] {
+        if !model.at(key).is_null() && model.at(key).kind() != .False { return false }
+    }
+    for key in ["authorized", "available", "enabled", "isEnabled", "is_enabled", "public", "isPublic", "is_public"] {
+        if !model.at(key).is_null() && !model.at(key).is_true() { return false }
+    }
+    match providers.google.words.upper(model.at("visibility").text()) { "" | "PUBLIC" | "AUTHORIZED" => true, _ => false }
+}
+
+/// The models that serve dedicated search requests, when the catalog names them. Without that list, search support stays
+/// unknown.
+priv struct Searches { named: bool, ids: std.BTreeMap<str, ()> = std.BTreeMap.new() }
+
+/// The model entries of a `fetchAvailableModels` answer.
+pub fn entries(value: json.Value) -> Vec<json.Value> {
+    let searches = Searches { named: value.at("webSearchModelIds").is_array() }
+    for id in value.at("webSearchModelIds").items() { if id.kind == .String { searches.ids.insert(trim.both(id.text).to_owned(), ()) } }
+    let usable: std.BTreeMap<str, ()> = std.BTreeMap.new()
+    let known: std.BTreeMap<str, ()> = std.BTreeMap.new()
+    let ids: Vec<str> = []
+    let groups: Vec<str> = if value.find("groupedModels") is .Some(g) { g.keys.clone() } else { [] }
+    let listed: Vec<json.Value> = []
+    if value.find("models") is .Some(models) {
+        for i in 0..models.keys.len() {
+            let id: str = models.keys[i].clone()
+            known.insert(id.clone(), ())
+            if !available(models.kids[i]) { continue }
+            usable.insert(id.clone(), ())
+            if !providers.google.is_gemini(id) { continue }
+            listed.push(json.object().with_str("id", id).with("display_name", models.kids[i].at("displayName").to_value()).with("web_search", search(searches, groups, id))
+                .with("thinking", formats.thinking.gemini_capabilities(id, models.kids[i].at("thinking").bool())))
+            ids.push(move id)
+        }
+    }
+    if value.find("groupedModels") is .Some(grouped) {
+        for i in 0..grouped.keys.len() {
+            if known.contains(grouped.keys[i]) { continue }
+            if group_entry(grouped.keys[i], grouped.kids[i], searches, usable) is .Some(entry) { listed.push(entry.clone()) }
+        }
+    }
+    families(mut listed, ids, known, groups, usable)
+    listed
+}
+
+/// A thinking group's member supports search when the catalog names it or its group. Reference: CLIProxyAPI
+/// parseAntigravityModelCapabilityHints and antigravityThinkingWebSearch, a5f818fb.
+priv fn search(s: Searches, groups: Vec<str>, id: str) -> json.Value {
+    if !s.named { return json.null() }
+    if s.ids.contains(id) { return json.bool(true) }
+    for group in groups {
+        if id.len() <= group.len() + 1 || !id.starts_with(group) || id.byte(group.len()) != '-' { continue }
+        if providers.google.variants.level(id[group.len() + 1..]).is_some() { return json.bool(s.ids.contains(group)) }
+    }
+    json.bool(false)
+}
+
+/// A thinking group, such as `gemini-3.8-flash`, serves each level as its own member, `gemini-3.8-flash-high`. The group is
+/// listed as one model with its members' levels, and `prepare` picks the member. Reference: CLIProxyAPI
+/// parseAntigravityThinkingGroups.
+priv fn group_entry(group: str, entry: json.Value, s: Searches, usable: std.BTreeMap<str, ()>) -> Option<json.Value> {
+    if !providers.google.is_gemini(group) { return .None }
+    let found: Vec<thinking.Level> = []
+    for item in entry.at("supportedThinkingLevels").items() {
+        let level = providers.google.variants.level(item.at("thinkingSuffix").text())
+        if level is .Some(l) { if usable.contains("$group-${l.name()}") && !found.contains(l) { found.push(l) } }
+    }
+    found.sort()
+    if found.is_empty() { return .None }
+    let thinks = formats.thinking.gemini_capabilities(group, .Some(true))
+    if !thinks.is_object() { thinks = json.object() }
+    thinks.set("levels", texts([l.name() for l in found]))
+    let members = ["$group-${l.name()}" for l in found]
+    let web = if s.named { json.bool(s.ids.contains(group) || members.any({ id => s.ids.contains(id) })) } else { json.null() }
+    .Some(json.object().with_str("id", group).with("display_name", entry.at("displayName").to_value()).with("thinking", move thinks).with("variants", texts(members)).with("web_search", web))
+}
+
+/// A bare family as its variants describe it: the most preferred one, and the levels they serve.
+priv struct Family { rank: u64, base: str, levels: Vec<thinking.Level> = [] }
+
+/// Gemini clients that strip effort suffixes send the bare family, such as `gemini-4-neon` for `gemini-4-neon-high`, or
+/// `gemini-3.8-flash` for `gemini-3.8-flash-tiered`, so a family the catalog only lists as suffixed variants is listed too.
+/// It takes its fields from its preferred variant and its levels from its level variants, and `prepare` picks the variant. A
+/// declared thinking group already decides which of its members serve it. Reference: CLIProxyAPI
+/// synthesizeAntigravityBareGeminiFamilyModels, commit 99df9c6d.
+priv fn families(mut listed: Vec<json.Value>, ids: Vec<str>, known: std.BTreeMap<str, ()>, groups: Vec<str>, usable: std.BTreeMap<str, ()>) {
+    let found: std.BTreeMap<str, Family> = std.BTreeMap.new()
+    for id in ids {
+        let .Some(parts) = providers.google.variants.bare_family(id) else { continue }
+        if known.contains(parts.0) || groups.contains(parts.0) { continue }
+        let f = found.remove(parts.0) ?? Family { rank: parts.2, base: id.clone() }
+        if parts.2 < f.rank { f.rank = parts.2; f.base = id.clone() }
+        if providers.google.variants.level(parts.1) is .Some(l) { f.levels.push(l) }
+        found.insert(parts.0.clone(), move f)
+    }
+    for (family, f) in found.entries_cloned() {
+        let .Some(at) = listed.find_index({ entry => entry.at("id").is(f.base) }) else { continue }
+        let entry = listed[at].clone()
+        let steps = f.levels.clone()
+        steps.sort()
+        if !steps.is_empty() && entry.at("thinking").is_object() { entry.set_in("thinking", "levels", texts([l.name() for l in steps])) }
+        let shown = if entry.at("display_name").owned() is .Some(name) { json.take(family_name(name, family, f.base)) } else { json.null() }
+        let variants: Vec<str> = []
+        for suffix in providers.google.variants.PRIORITY { if usable.contains("$family-$suffix") { variants.push("$family-$suffix") } }
+        entry.set("variants", texts(variants))
+        entry.set("id", json.string(family))
+        entry.set("display_name", move shown)
+        listed.push(move entry)
+    }
+}
+
+/// A variant's display name without its level. Reference: CLIProxyAPI antigravityVariantDisplaySuffixes.
+priv fn family_name(shown: str, family: str, base: str) -> str {
+    let name: str = trim.both(shown).to_owned()
+    let bare: str = name.clone()
+    for label in [" (Minimal)", " (Low)", " (Medium)", " (High)", " (XHigh)", " (Extra High)", " (Max)", " (Tiered)"] {
+        if name.len() < label.len() { continue }
+        let start = name.len() - label.len()
+        if name.is_char_boundary(start) && std.text.eq_ignore_ascii_case(name[start..], label) {
+            bare = trim.end(name[..start]).to_owned()
+            break
+        }
+    }
+    if bare.is_empty() || std.text.eq_ignore_ascii_case(name, base) { family.clone() } else { bare }
+}

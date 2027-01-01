@@ -1,0 +1,62 @@
+/// What requests that are prepared side by side share. Another request can get in whenever the lock is free, so each lookup and
+/// what it notes down have to happen under one hold of it.
+namespace gateway
+
+pub shareable service Holds { fn count() -> u64; }
+
+priv struct Book { memory: provider.Memory = provider.Memory {}, holds: u64 = 0 }
+priv fn book() -> Shared<Mutex<Book>> { Shared.new_mutex<Book>(Book {}) }
+
+/// Counts how often the lock is taken.
+layer Recall.Counted: provider.Recall, Holds {
+    let cell: Shared<Mutex<Book>> = book()
+    fn memory(f: (mut provider.Memory) -> ()) {
+        Shared.with_mutex(cell) { mut b =>
+            b.holds += 1
+            f(mut b.memory)
+        }
+    }
+    fn count() -> u64 { Shared.with_mutex(cell) { mut b => b.holds } }
+}
+
+const PERSISTENT: str = r#"{"client":{"supported_reasoning_levels":[{"effort":"persistent"}],"model_messages":{"persistent_instructions":"Go on.","persistent_turn_budget":{"budget_seconds":86400,"instructions":"Mind the time","deadline_template":"Due {{ deadline }}."}}}}"#
+const TURN_BODY: str = r#"{"model":"m","reasoning":{"experimental":{"persistent":{"deadline":"24h"}}},"tools":[{"type":"clock"}],"input":[{"role":"user","content":"go"}]}"#
+
+/// Prepares a request at `second` and returns its body.
+priv fn made(p: provider.Id, body: str, entry: str, native: bool, second: i64, date: str) -> str needs { provider.Recall } fails { failure.Error, json.Bad } {
+    let ask = provider.Prepare {
+        model: "m", headers: wire.Headers {}, body: json.parse(body)?, stream: true, operation: .Generate, session_id: "s", client_session: true, native
+        listed: [], listed_search: [], entry: json.parse(entry)?, image_generation: .Auto
+    }
+    let now = provider.Now { at: stamp.seconds(second), local_date: date.clone(), ids: ir.Fresh { seed: "s" } }
+    let c = account.Credentials { access_token: std.Redacted.new("t"), account_id: .Some("a"), device_id: .Some("d") }
+    providers.prepare(p, provider.Endpoints { base: "http://u", token: "" }, move ask, c, mut now)?.body.encode()
+}
+
+/// The line that says when the turn is due.
+priv fn due(body: str) -> str fails { std.NotFound } {
+    let at = body.find("Due ")?
+    let rest = body[at..]
+    rest[..rest.find(".")?].clone()
+}
+
+test "a Persistent turn's start is looked up and kept in one hold of the lock" {
+    provide { Recall.Counted } {
+        let first = due(made(.OpenAiOAuth, TURN_BODY, PERSISTENT, true, 1_800_000_000, "2027-01-15")?)?
+        assert Holds.count() == 1
+        // Later, and even by a clock behind the first one's, the turn keeps its deadline.
+        for second in [1_800_000_500i64, 1_799_999_990] { assert due(made(.OpenAiOAuth, TURN_BODY, PERSISTENT, true, second, "2027-01-15")?)? == first }
+        assert Holds.count() == 3
+    }
+}
+
+test "a Claude session's date is looked up and kept in one hold of the lock" {
+    let body = r#"{"model":"claude-sonnet-4-6","max_tokens":9,"messages":[{"role":"user","content":"go"}]}"#
+    provide { Recall.Counted } {
+        let first = made(.AnthropicOAuth, body, "null", true, 1_800_000_000, "2027-01-15")?
+        assert first.contains("2027-01-15") && Holds.count() == 1
+        // Two requests around midnight send the same first message.
+        assert made(.AnthropicOAuth, body, "null", true, 1_800_000_100, "2027-01-16")?.contains("2027-01-15")
+        assert Holds.count() == 2
+    }
+}

@@ -1,0 +1,133 @@
+namespace net
+
+priv fn engine_new(cfg: Config) -> std.sync.Mutex<Engine> from {} {
+    std.sync.Mutex.new<Engine>(Engine { cfg })
+}
+
+priv fn engine_close(move cell: std.sync.Mutex<Engine>) needs { Boring, Codecs, std.sys.Net } {
+    let engine = cell.into_inner()
+    engine.destroy()
+}
+
+/// A worker owns its poller while a request runs. Only a quiet connection can change hands.
+priv service Lease {
+    fn borrow(mut idle: Engine, req: Request, mut poll: std.sys.Poller);
+    fn save(mut idle: Engine, mut poll: std.sys.Poller);
+}
+
+/// One per ingress reactor. The owner closes this layer before closing its poller.
+pub layer Transport.Live(cfg: Config): Transport, Lease
+    needs { Boring, Codecs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock }
+{
+    let cell: std.sync.Mutex<Engine> = engine_new(cfg)
+    defer engine_close(move cell)
+    fn borrow(mut idle: Engine, req: Request, mut poll: std.sys.Poller) {
+        cell.with { mut e => idle.lend(mut e, req, std.sys.Clock.now(), mut poll) }
+    }
+    fn save(mut idle: Engine, mut poll: std.sys.Poller) {
+        cell.with { mut e => idle.keep(mut e, mut poll) }
+    }
+    fn open(mut poll: std.sys.Poller, id: Ticket, move req: Request, now_ns: u64) fails { wire.Broken } {
+        let slot = Option.Some(move req)
+        let result = cell.with { mut e =>
+            let .Some(r) = std.mem.replace<Option<Request>>(mut slot, .None) else { return Result<(), wire.Broken>.Err(connect_error()) }
+            try e.open(mut poll, id, move r, now_ns)
+        }
+        if result is .Err(err) { fail err }
+    }
+    fn step(mut poll: std.sys.Poller, ready: [std.sys.PollEvent], now_ns: u64, mut out: Vec<Delivery>) -> bool {
+        cell.with { mut e => e.step(mut poll, ready, now_ns, mut out) }
+    }
+    fn refill(mut poll: std.sys.Poller, id: Ticket) fails { wire.Broken } {
+        let result = cell.with { mut e => try e.resume(mut poll, id, std.sys.Clock.now()) }
+        if result is .Err(err) { fail err }
+    }
+    fn cancel(mut poll: std.sys.Poller, id: Ticket) { cell.with { mut e => e.cancel(mut poll, id) } }
+    fn next_deadline_ns() -> Option<u64> { cell.with { e => e.deadline() } }
+    fn close(mut poll: std.sys.Poller) { cell.with { mut e => e.close(mut poll) } }
+    fn send(id: Ticket, move frames: Vec<u8>) fails { wire.Broken } {
+        let result = cell.with { mut e => try e.send(id, std.mem.take(mut frames)) }
+        if result is .Err(err) { fail err }
+    }
+}
+
+priv fn close_poll(mut poll: std.sys.Poller) needs { std.sys.Poll } {
+    std.sys.Poll.close(mut poll) ?? return
+}
+
+/// Drive the same transport from a worker. This is also useful with Transport.Scripted.
+pub fn collect(move request: Request, limit: u64) -> wire.Response
+    needs { Transport, std.sys.Poll, std.sys.Clock } fails { wire.Broken }
+{
+    let poll = std.sys.Poll.open() ?? fail connect_error()
+    defer close_poll(mut poll)
+    defer Transport.close(mut poll)
+    receive(move request, limit, mut poll)?
+}
+
+priv fn receive(move request: Request, limit: u64, mut poll: std.sys.Poller) -> wire.Response
+    needs { Transport, std.sys.Poll, std.sys.Clock } fails { wire.Broken }
+{
+    let id = Ticket { request: 1, attempt: 0 }
+    let result = wire.Response { status: 0 }
+    Transport.open(mut poll, id, move request, std.sys.Clock.now())?
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(64)
+    loop {
+        let events: Vec<Delivery> = []
+        let again = Transport.step(mut poll, ready.view_of(), std.sys.Clock.now(), mut events)
+        ready.clear()
+        for d in move events {
+            if d.id != id { fail invalid() }
+            match move d.event {
+                .Head(status, headers) => {
+                    if status == 101 { fail ws_error() }
+                    result.status = status
+                    result.headers = move headers
+                },
+                .Data(bytes) => {
+                    if result.body.len() > limit || bytes.len() > limit - result.body.len() {
+                        fail broken(.TooLarge, "response body too large")
+                    }
+                    result.body.push_bytes(bytes.view_of())
+                },
+                .End => return move result,
+                .Fault(err) => fail err,
+            }
+            Transport.refill(mut poll, id)?
+        }
+        if again { continue }
+        let .Some(at) = Transport.next_deadline_ns() else { fail invalid() }
+        let now = std.sys.Clock.now()
+        if at <= now { continue }
+        // The request may be out by now. Called a failed connection, it would be sent again, and a refresh token works once.
+        let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(at - now)) ?? fail broken(.Sent, "upstream connection interrupted")
+    }
+}
+
+/// Reference: src/transport.rs. Buffered GETs borrow an idle connection. In particular a refresh or
+/// a banked reset never touches the pool, since its token or grant works only once.
+priv fn fetch(move req: wire.Request, proxies: Proxies, pool: view std.sync.Mutex<Engine>) -> wire.Response
+    needs { Boring, Codecs, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock }
+    fails { wire.Broken }
+{
+    let limit = req.limit
+    let request = prepare(move req, proxies, std.sys.Clock.now())?
+    provide { Transport.Live(Config { max_connections: 1 }) } {
+        if request.method != "GET" || request.websocket || request.unpooled { return collect(move request, limit)? }
+        let poll = std.sys.Poll.open() ?? fail connect_error()
+        defer close_poll(mut poll)
+        defer Transport.close(mut poll)
+        pool.with { mut idle => Lease.borrow(mut idle, request, mut poll) }
+        let result = receive(move request, limit, mut poll)?
+        pool.with { mut idle => Lease.save(mut idle, mut poll) }
+        move result
+    }
+}
+
+pub layer Upstream.Live(proxies: Proxies): px.Upstream
+    needs { Boring, Codecs, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock }
+{
+    let pool: std.sync.Mutex<Engine> = engine_new(Config { max_idle: 128 })
+    defer engine_close(move pool)
+    fn call(req: wire.Request) -> wire.Response fails { wire.Broken } { fetch(req.clone(), proxies, pool)? }
+}

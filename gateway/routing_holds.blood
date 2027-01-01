@@ -1,0 +1,202 @@
+/// Results are ordered by dispatch, even when requests finish out of order.
+namespace gateway
+
+const SECOND: u64 = 1_000_000_000
+const MAX_COOLDOWN: u64 = 604_800_000_000_000
+
+pub fn transient(status: u16) -> bool {
+    match status { 500 | 502 | 503 | 504 | 529 => true, _ => false }
+}
+
+/// Reference: CLIProxyAPI MarkResult at 905e70c4.
+priv fn default_cooldown(status: u16, strikes: u32) -> u64 {
+    if status >= 401 && status <= 403 { return 1800 * SECOND }
+    if status == 429 {
+        let shift = std.num.min<u32>(11, strikes.saturating_sub(1))
+        return std.num.min<u64>(1800, 1 << shift.to_u64()) * SECOND
+    }
+    if transient(status) { 10 * SECOND } else { 60 * SECOND }
+}
+
+priv fn delay_ns(f: failure.Failure, strikes: u32, credentials: bool) -> u64 {
+    let .Some(delay) = f.retry_after else { return default_cooldown(f.status, strikes) }
+    let floor: u64 = if f.status == 429 && !credentials { 10 * SECOND } else { 0 }
+    std.num.clamp<u64>(std.num.max<i64>(delay.ns, 0).to_u64(), floor, MAX_COOLDOWN)
+}
+
+/// Reference: CLIProxyAPI 811425bc. An older failure cannot reinstate a limit after expiry.
+priv fn stale(h: routing.Cooldown, d: routing.Dispatch, now: u64) -> bool {
+    if d.started < (h.recovered ?? 0) { return true }
+    let until = h.until ?? 0
+    d.started < until && until <= now
+}
+
+/// Reference: CLIProxyAPI 35af74f9. Attempts started after expiry can disagree.
+priv fn recover(mut h: routing.Cooldown, d: routing.Dispatch, now: u64) {
+    if h.until is .Some(until) {
+        if d.sequence > h.after && !stale(h, d, now) {
+            h = routing.Cooldown { recovered: .Some(std.num.min<u64>(until, d.started)) }
+        }
+    }
+}
+
+pub fn renewed(mut s: routing.State, a: account.Loaded, now: u64) {
+    if s.logins.lookup(a.id) != .Some(a.login) { s.logins.insert(a.id.clone(), a.login) }
+    if (s.suspended.lookup(a.id) ?? a.login) != a.login { let _ = s.suspended.remove(a.id) }
+    if (s.unauthorized.lookup(a.id) ?? a.login) != a.login {
+        let _ = s.unauthorized.remove(a.id)
+        let _ = s.renewals.remove(a.id)
+    }
+    let .Some(h) = s.cooldowns.get_view(a.id) else { return }
+    if (h.account.credentials ?? a.generation) != a.generation {
+        let i = s.cooldowns.ensure_str(a.id, routing.Cooldowns {})
+        s.cooldowns.with_value_mut(i) { mut holds => holds.account = routing.Cooldown { recovered: .Some(now) } }
+        let _ = s.renewals.remove(a.id)
+    }
+}
+
+pub fn credentials_failed(s: routing.State, id: str, now: u64) -> bool {
+    if s.suspended.contains(id) || s.unauthorized.contains(id) { return true }
+    let .Some(h) = s.cooldowns.get_view(id) else { return false }
+    h.account.credentials.is_some() && (h.account.until ?? 0) > now
+}
+
+/// Reference: CLIProxyAPI c163bae4. In-flight successes cannot undo a rejected login.
+pub fn reject_login(mut s: routing.State, id: str, login: u64) {
+    if (s.logins.lookup(id) ?? login) != login { return }
+    s.unauthorized.insert(id.clone(), login)
+    let _ = s.cooldowns.remove(id)
+}
+
+/// A credential change may only end a cooldown that has no other cause.
+priv fn unavailable_login(mut s: routing.State, a: account.Loaded, f: failure.Failure, now: u64) {
+    let i = s.cooldowns.ensure_str(a.id, routing.Cooldowns {})
+    let after = s.dispatches
+    s.cooldowns.with_value_mut(i) { mut holds =>
+        holds.probed = .Some(now)
+        let h = holds.account.clone()
+        let current = h.until ?? 0
+        if current <= now { h.strikes = h.strikes.saturating_add(1) }
+        h.after = after
+        let until = now.saturating_add(delay_ns(f, h.strikes, true))
+        if until >= current {
+            h.until = .Some(until)
+            h.status = f.status
+            if current <= now || h.credentials.is_some() {
+                h.credentials = .Some(a.generation)
+                h.plan_limit = []
+            }
+        }
+        holds.account = move h
+    }
+}
+
+pub fn forget(mut s: routing.State, id: str) {
+    s.retired.insert(id.clone(), s.dispatches)
+    let _ = s.logins.remove(id)
+    let _ = s.listed.remove(id)
+    let _ = s.readings.remove(id)
+    let _ = s.cooldowns.remove(id)
+    let _ = s.unauthorized.remove(id)
+    let _ = s.suspended.remove(id)
+    let _ = s.renewals.remove(id)
+    let _ = s.reminded.remove(id)
+    let _ = s.reset_checked.remove(id)
+    let _ = s.claims.remove(id)
+    let _ = s.busy.remove(id)
+    s.bindings.retain { _, b => b.account != id }
+    s.threads.retain { _, b => b.account != id }
+    s.compactions.retain { _, b => b.account != id }
+}
+
+/// Client-chosen models have a bounded history. Expired holds go first.
+priv fn make_room(mut holds: routing.Cooldowns, model: str, now: u64) {
+    if holds.models.len() < 64 || holds.models.contains(model) { return }
+    holds.models.retain { _, h => (h.until ?? 0) > now }
+    if holds.models.len() < 64 { return }
+    let first = std.u64.MAX
+    let evict = ""
+    holds.models.for_each { key, h =>
+        let until = h.until ?? 0
+        if until <= first { first = until; evict = key.clone() }
+    }
+    let _ = holds.models.remove(evict)
+}
+
+/// Concurrent failures share a strike. Reference: CLIProxyAPI quotaCooldownAfterFailure.
+priv fn strike(mut h: routing.Cooldown, d: routing.Dispatch, f: failure.Failure, after: u64, now: u64) -> bool {
+    if f.status != 401 && stale(h, d, now) { return false }
+    let current = h.until ?? 0
+    if current <= now {
+        if current > (h.recovered ?? 0) { h.recovered = h.until }
+        h.strikes = h.strikes.saturating_add(1)
+    }
+    h.after = after
+    h.credentials = .None
+    let until = now.saturating_add(delay_ns(f, h.strikes, false))
+    if until >= current {
+        h.until = .Some(until)
+        h.status = f.status
+        h.plan_limit = if f.scope == .Account { f.plan_limit.clone() } else { [] }
+    }
+    true
+}
+
+priv fn rest_lease(mut s: routing.State, lease: routing.Lease, f: failure.Failure, now: u64) {
+    if !f.retryable || f.scope == .Request { return }
+    if f.scope == .Credentials {
+        s.suspended.insert(lease.account.id.clone(), lease.dispatch.login)
+        return
+    }
+    let after = s.dispatches
+    let d = lease.dispatch
+    let i = s.cooldowns.ensure_str(lease.account.id, routing.Cooldowns {})
+    s.cooldowns.with_value_mut(i) { mut holds =>
+        if f.status == 401 || d.started >= (holds.reset ?? 0) {
+            let changed = false
+            if f.scope == .Account {
+                changed = strike(mut holds.account, d, f, after, now)
+            } else {
+                make_room(mut holds, lease.model, now)
+                let m = holds.models.ensure_str(lease.model, routing.Cooldown {})
+                holds.models.with_value_mut(m) { mut h => changed = strike(mut h, d, f, after, now) }
+            }
+            if changed { holds.probed = .Some(now) }
+        }
+    }
+}
+
+priv fn accept_lease(mut s: routing.State, lease: routing.Lease, now: u64) {
+    let d = lease.dispatch
+    let id = lease.account.id.clone()
+    if s.cooldowns.get_view(id) is .Some(holds) {
+        if d.started < (holds.reset ?? 0) || stale(holds.account, d, now) { return }
+        if holds.models.get_view(lease.model) is .Some(h) { if stale(h, d, now) { return } }
+        let i = s.cooldowns.ensure_str(id, routing.Cooldowns {})
+        s.cooldowns.with_value_mut(i) { mut hs =>
+            recover(mut hs.account, d, now)
+            if hs.models.contains(lease.model) {
+                let m = hs.models.ensure_str(lease.model, routing.Cooldown {})
+                hs.models.with_value_mut(m) { mut h => recover(mut h, d, now) }
+            }
+        }
+    }
+    let .Some(key) = lease.binding else { return }
+    let .Some(b) = s.bindings.get_view(key) else { return }
+    if b.account != id { return }
+    pin(mut s.bindings, key, id, now)
+    if (try key.rfind(":")) is .Ok(colon) { pin(mut s.threads, key[colon + 1..].clone(), id, now) }
+}
+
+/// Retired accounts have their own counts. A replaced login keeps its count but discards its result.
+pub fn settle(mut s: routing.State, lease: routing.Lease, result: routing.Result, now: u64) {
+    let id = lease.account.id.clone()
+    if s.retired.lookup(id) is .Some(last) { if lease.dispatch.sequence <= last { return } }
+    idle(mut s, id)
+    if lease.dispatch.login != (s.logins.lookup(id) ?? lease.account.login) { return }
+    match result {
+        .Succeeded => accept_lease(mut s, lease, now),
+        .Failed(f) => rest_lease(mut s, lease, f, now),
+        .TokenRejected | .Released => (),
+    }
+}

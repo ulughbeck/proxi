@@ -1,0 +1,108 @@
+/// How streams share an HTTP/2 connection, and what they are told when it ends.
+namespace net
+
+priv fn told(out: Vec<Delivery>, id: u64) -> str {
+    let s = ""
+    for d in out { if d.id.request == id { match d.event { .Head(n, _) => s.push(" head$n"), .Data(b) => s.push(" ${b.len()}"), .End => s.push(" end"), .Fault(b) => s.push(" ${b.detail} sent=${b.sent()}") } } }
+    s
+}
+
+/// A connection with `n` requests, whose upstream allows `limit` at once.
+priv fn shared(n: u64, limit: u8) -> Protocol needs { std.sys.Random } fails { wire.Broken } {
+    let p = Protocol {}
+    p.enable_h2()
+    let none: [u8; 0] = []
+    push_frame(mut p.rx, 4, 0, 0, [0, 3, 0, 0, 0, limit], 6)
+    push_frame(mut p.rx, 4, 1, 0, none, 0)
+    let _ = p.process(0)?
+    for i in 0..n { p.submit(Ticket { request: i + 1, attempt: 1 }, exchange_of(0), 0)? }
+    let _ = p.process(0)?
+    p
+}
+
+/// Lets every stream take what there is for it.
+priv fn drain(mut p: Protocol, mut out: Vec<Delivery>) needs { Codecs } fails { wire.Broken } {
+    for _ in 0..200 {
+        for i in 0..p.streams.len() { p.streams[i].credit = true }
+        let _ = p.deliver(1, mut out)?
+    }
+}
+
+/// The credit given back to the whole connection among the frames in `b`.
+priv fn refunded(b: [u8]) -> u64 {
+    let at: u64 = 0
+    let sum: u64 = 0
+    while at + 13 <= b.len() {
+        let n = (b[at].to_u64() << 16) | (b[at + 1].to_u64() << 8) | b[at + 2].to_u64()
+        if b[at + 3] == 8 && std.bytes.load_u32_be(b, at + 5) == 0 { sum += std.bytes.load_u32_be(b, at + 9).to_u64() }
+        at += 9 + n
+    }
+    sum
+}
+
+test "requests that leave, or whose clients are slow, do not use up the connection's credit" {
+    provide { Codecs, std.sys.Random.Live } {
+        for leaves in [true, false] {
+            let p = shared(12, 100)?
+            let credit: u64 = 5_242_880
+            let piece = Vec.filled<u8>(16_000, 97)
+            p.tx.clear()
+            for i in 0..12 {
+                let number = (2 * i + 1).to_u32()
+                push_frame(mut p.rx, 1, 4, number, [0x88], 1)
+                for _ in 0..100 { push_frame(mut p.rx, 0, 0, number, piece.view_of(), 16_000) }
+                let _ = p.process(1)?
+                credit += refunded(p.tx.view_of())
+                p.tx.clear()
+                // An upstream sends no more than it may.
+                assert credit >= 1_600_000
+                credit -= 1_600_000
+                if !leaves { continue }
+                let .Some(h) = std.mem.replace<Option<http.H2Conn>>(mut p.h2, .None) else { assert false; return }
+                h.cancel(number, mut p.tx)
+                p.h2 = .Some(move h)
+            }
+        }
+    }
+}
+
+test "what was whole before a GOAWAY that leaves it out is an answer" {
+    provide { Codecs, std.sys.Random.Live } {
+        let p = shared(2, 100)?
+        push_frame(mut p.rx, 1, 4, 1, [0x88], 1)
+        push_frame(mut p.rx, 0, 1, 1, Vec.filled<u8>(30, 97).view_of(), 30)
+        push_frame(mut p.rx, 7, 0, 0, [0, 0, 0, 0, 0, 0, 0, 0], 8)
+        let _ = p.process(1)?
+        let out: Vec<Delivery> = []
+        drain(mut p, mut out)?
+        assert told(out, 1) == " head200 30 end"
+        assert told(out, 2) == " HTTP/2 GOAWAY sent=true"
+    }
+}
+
+test "a request that still waited when its connection ended was not sent" {
+    provide { Codecs, std.sys.Random.Live } {
+        // By the upstream's close, a GOAWAY, and an error.
+        for how in ["eof", "goaway", "broken"] {
+            let p = shared(3, 1)?
+            assert p.streams[0].waiting.is_none() && p.streams[1].waiting.is_some() && p.streams[2].waiting.is_some()
+            if how == "eof" { p.eof = true }
+            if how == "goaway" { push_frame(mut p.rx, 7, 0, 0, [0, 0, 0, 1, 0, 0, 0, 0], 8) }
+            if how == "broken" { p.break_off(broken(.Sent, "socket read failed")) } else { let _ = p.process(1)? }
+            let out: Vec<Delivery> = []
+            drain(mut p, mut out)?
+            assert told(out, 2).ends_with("sent=false") && told(out, 3).ends_with("sent=false")
+            assert !told(out, 1).ends_with("sent=false")
+        }
+    }
+}
+
+test "a proxy whose answer fills the buffer without an end is refused, not waited for" {
+    let proxy = Hop { scheme: .Https, host: "proxy.invalid", port: 443 }
+    let dest = Hop { scheme: .Https, host: "example.invalid", port: 443 }
+    for (size, refused) in [(65_535u64, false), (65_536, true)] {
+        let io = Duplex {}
+        io.rx.push_bytes(Vec.filled<u8>(size, 97).view_of())
+        assert (try negotiate(proxy, dest, .Connect, mut io)).is_err() == refused
+    }
+}

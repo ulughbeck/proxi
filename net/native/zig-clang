@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+args=()
+link=yes
+for arg in "$@"; do
+    case "$arg" in
+        -Wl,-z,nopack-relative-relocs|-Wl,--push-state|-Wl,--pop-state|-Wl,--as-needed|--|--target=*|-target|--no-default-config) continue ;;
+        x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu) continue ;;
+        -c|-E|-S|-v|--version) link=no ;;
+    esac
+    args+=("$arg")
+done
+if [[ $link == yes ]]; then args+=(-lc++); else exec zig clang --target="$ZIG_ARCH-unknown-linux-gnu" "${args[@]}"; fi
+exec zig cc -target "${ZIG_ARCH:?}-linux-gnu.2.31" "${args[@]}"

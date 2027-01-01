@@ -1,0 +1,269 @@
+/// Responses SDK Persistent mode. Reference: CLIProxyAPI 0545bd09, f43c96fd and 56eaf797.
+namespace providers.openai.persistent
+
+const DAY: i64 = 86_400_000_000_000
+const FULL: str = "persistent reasoning requires full conversation input"
+
+priv fn setting(v: json.Value) -> bool { v.at("reasoning").at("experimental").at("persistent").v.is_some() }
+
+priv fn update(mut v: json.Value, compact: bool, mut active: bool) fails { failure.Error } {
+    if !setting(v) {
+        if !trim.both(v.at("reasoning").at("effort").text()).is_empty() { active = false }
+        return
+    }
+    if !compact {
+        if !v.at("reasoning").at("experimental").at("persistent").at("deadline").is("24h") {
+            fail .Invalid("reasoning.experimental.persistent.deadline must be 24h")
+        }
+        if !v.at("reasoning").at("effort").is_null() { fail .Invalid("omit reasoning.effort when enabling persistent reasoning") }
+        v.set_in("reasoning", "effort", json.string("disabled"))
+        active = true
+    }
+    v.edit("reasoning") { mut r =>
+        r.edit("experimental") { mut x => let _ = x.swap_remove("persistent") }
+        if r.at("experimental").v is .Some(x) && x.kids.is_empty() { let _ = r.swap_remove("experimental") }
+    }
+}
+
+priv fn strip_clock(mut v: json.Value) -> bool {
+    let n = v.at("tools").items().len()
+    if n == 0 { return false }
+    v.edit("tools") { mut tools => tools.kids.retain { t => !t.at("type").is("clock") } }
+    v.at("tools").items().len() != n
+}
+
+priv fn final_answer(item: json.Value) -> bool { item.at("role").is("assistant") && !item.at("phase").is("commentary") }
+
+priv fn call_id(items: [json.Value]) -> Option<str> {
+    for item in items {
+        match item.at("type").text() {
+            "function_call" | "custom_tool_call" | "computer_call" | "shell_call" | "apply_patch_call" => {
+                if !item.at("call_id").text().is_empty() { return item.at("call_id").owned() }
+            },
+            _ => (),
+        }
+    }
+    .None
+}
+
+priv fn single_text(item: json.Value) -> Option<view str> {
+    let content = item.at("content")
+    if content.str().is_some() { return content.str() }
+    let parts = content.items()
+    if parts.len() == 1 && parts[0].at("type").is("input_text") { return parts[0].at("text").str() }
+    .None
+}
+
+priv fn reminder(item: json.Value) -> bool {
+    if !item.at("role").is("developer") { return false }
+    let .Some(text) = single_text(item) else { return false }
+    let prefix = "<current_time_reminder>It is "
+    let suffix = " UTC.</current_time_reminder>"
+    if !text.starts_with(prefix) || !text.ends_with(suffix) || text.len() != prefix.len() + 19 + suffix.len() { return false }
+    let time = text[prefix.len()..text.len() - suffix.len()]
+    if time.byte(10) != ' ' { return false }
+    (try stamp.parse("${time.clone().replace(" ", "T")}Z")).is_ok()
+}
+
+priv fn formatted(at: stamp.At) -> str {
+    let s = at.text()
+    if s.len() < 19 { return "" }
+    "${s[0..10]} ${s[11..19]} UTC"
+}
+
+priv fn start(mut memory: provider.Memory, move key: str, now: stamp.At) -> stamp.At {
+    if memory.persistent.lookup(key) is .Some(t) && now.since(t).ns < 2 * DAY { return t }
+    if memory.persistent.len() >= 4096 {
+        let oldest = ""
+        let earliest = stamp.seconds(std.i64.MAX)
+        memory.persistent.for_each { k, t => if !earliest.before(t) { earliest = t; oldest = k.clone() } }
+        let _ = memory.persistent.remove(oldest)
+    }
+    memory.persistent.insert(move key, now)
+    now
+}
+
+/// Retain only a digest of the caller and model, even while waiting for the first tool call.
+priv fn call_key(caller: str, id: str) -> str { std.enc.hex_str(std.crypto.sha256("${caller}call$id")) }
+
+pub fn remember(mut memory: provider.Memory, observer: provider.Remember, event: json.Value) {
+    let nested = event.at("response").at("output")
+    let output = if nested.is_array() { nested } else { event.at("output") }
+    if call_id(output.items()) is .Some(id) { let _ = start(mut memory, call_key(observer.caller, id), observer.start) }
+}
+
+/// The start kept under `key`, or `now`, kept from here on.
+priv fn began(key: str, now: stamp.At) -> stamp.At needs { provider.Recall } {
+    let at = now
+    provider.Recall.memory { mut m => at = start(mut m, key.clone(), now) }
+    at
+}
+
+priv fn turn(h: wire.Headers, model: str, session: Option<str>, items: [json.Value], user: u64, now: stamp.At) -> (stamp.At, Option<provider.Remember>) needs { provider.Recall } {
+    let bearer = h.text("authorization") ?? ""
+    let caller = if bearer.starts_with("Bearer ") { bearer[7..].clone() } else { h.text("x-api-key") ?? h.text("x-goog-api-key") ?? "" }
+    let hash = std.crypto.Sha256.new()
+    hash.update(caller)
+    hash.update(b"\0")
+    hash.update(model)
+    hash.update(b"\0")
+    if session is .Some(s) {
+        hash.update("session")
+        hash.update(s)
+        for i in 0..items.len() {
+            if i > user { break }
+            let item = items[i]
+            if !item.at("role").is("user") { continue }
+            hash.update(b"\0")
+            if single_text(item) is .Some(text) { hash.update(text) }
+            else { hash.update(item.at("content").to_value().encode()) }
+        }
+        return (began(std.enc.hex_str(hash.finish()), now), .None)
+    }
+    if !caller.is_empty() {
+        let key = std.enc.hex_str(hash.finish())
+        if user < items.len() && call_id(items[user + 1..]) is .Some(id) {
+            return (began(call_key(key, id), now), .None)
+        }
+        return (now, .Some(provider.Remember { caller: key, start: now }))
+    }
+    (now, .None)
+}
+
+@derive(Copy)
+priv struct Timeline {
+    prefix: u64 = 0, user: Option<u64> = .None, mode: bool = false, pending: bool = false, supplied: bool = false,
+    new_turn: bool = true, has_time: bool = false
+}
+
+priv fn Timeline.inspect(mut t: Timeline, s: view str, marker: str, after: str) {
+    let text = trim.both(s)
+    if text.starts_with("<persistent_mode>") && text.ends_with("</persistent_mode>") { t.mode = true }
+    if text.starts_with("<developer_instructions>") && text.contains(marker) && text.ends_with(after) {
+        if t.new_turn { t.pending = true } else { t.supplied = true }
+    }
+    if text.starts_with("<current_time_reminder>") && text.ends_with("</current_time_reminder>") { t.has_time = true }
+}
+
+priv fn scan(items: Vec<json.Value>, marker: str, after: str) -> Timeline {
+    let t = Timeline {}
+    for i in 0..items.len() {
+        let item = items[i]
+        let role = item.at("role")
+        if t.prefix == i && (role.is("system") || role.is("developer")) { t.prefix += 1 }
+        t.has_time = false
+        if final_answer(item) { t.new_turn = true }
+        if role.is("user") && t.new_turn {
+            t.user = .Some(i)
+            t.supplied = t.pending
+            t.pending = false
+            t.new_turn = false
+        }
+        if !role.is("developer") { continue }
+        let content = item.at("content")
+        t.inspect(content.text(), marker, after)
+        for part in content.items() { t.inspect(part.at("text").text(), marker, after) }
+    }
+    t
+}
+
+priv fn has(body: json.Value, name: str) -> bool { body.at("tools").items().any { tool => tool.at("name").is(name) } }
+
+priv fn instructions(body: json.Value, messages: json.Ref) -> str {
+    let channel = if has(body, "send_message_to_user_async") { "`send_message_to_user_async`" } else { "the client's progress channel" }
+    let text = messages.at("persistent_instructions").text().to_owned().replace("{{ approval_request_channel }}", "")
+        .replace("{{ async_message_tool }}", channel).replace("`functions.send_message_to_user_async`", channel)
+    let up_next = has(body, "update_up_next")
+    let paragraphs: Vec<str> = []
+    for p in text.split("\n\n") {
+        if !up_next && p.contains("update_up_next") { continue }
+        if p.starts_with("The system-provided deadline refreshes") {
+            paragraphs.push("The current turn has a fixed 24-hour deadline, including time spent waiting for tools. Mid-turn instructions keep the same deadline.")
+        } else { paragraphs.push(p.clone()) }
+    }
+    std.text.join(paragraphs, "\n\n")
+}
+
+priv fn deadline_at(value: json.Value) -> stamp.At fails { failure.Error } {
+    let s = value.ref().text()
+    if s.ends_with("Z") || s.ends_with("z") || s.ends_with("+00:00") || s.ends_with("-00:00") {
+        if (try stamp.parse(s)).ok() is .Some(at) { return at }
+    }
+    fail .Invalid("reasoning_deadline.deadline must be a UTC RFC 3339 timestamp")
+}
+
+pub fn apply(mut body: json.Value, model: str, op: provider.Operation, h: wire.Headers, session: Option<str>, entry: json.Value,
+    now: stamp.At) -> Option<provider.Remember> needs { provider.Recall } fails { failure.Error } {
+    let compact = op == .Compact || formats.compaction.triggered(body)
+    if !compact && !setting(body) && !body.at("input").items().any({ i =>
+        i.at("type").is("reasoning_deadline") || (i.at("type").is("configuration_update") && setting(i))
+    }) { return .None }
+    let active = false
+    update(mut body, compact, mut active)?
+    let deadline: Option<json.Value> = .None
+    let input = body.ensure("input")
+    if body.kids[input].is_array() {
+        for item in mut body.kids[input].kids {
+            match item.at("type").text() {
+                "configuration_update" => update(mut item, compact, mut active)?,
+                "reasoning_deadline" => deadline = .Some(item.at("deadline").to_value()),
+                _ => if final_answer(item) { deadline = .None },
+            }
+        }
+        body.kids[input].kids.retain { i =>
+            !i.at("type").is("clock_call") && !i.at("type").is("clock_call_output") && !i.at("type").is("reasoning_deadline")
+        }
+    }
+    let clock = strip_clock(mut body)
+    let choice = body.at("tool_choice")
+    let remove = choice.at("type").is("clock") || (choice.is("required") && body.at("tools").is_array() && body.at("tools").items().is_empty())
+    if choice.at("type").is("allowed_tools") {
+        let i = body.ensure("tool_choice")
+        remove = strip_clock(mut body.kids[i]) && body.kids[i].at("tools").items().is_empty()
+    }
+    if remove { let _ = body.swap_remove("tool_choice") }
+    if !active { return .None }
+    if !clock { fail .Invalid("persistent reasoning requires a clock tool") }
+    let client = entry.at("client")
+    let messages = client.at("model_messages")
+    let budget = messages.at("persistent_turn_budget")
+    let template = budget.at("deadline_template").text()
+    let marker = "{{ deadline }}"
+    if !client.at("supported_reasoning_levels").items().any({ l => l.at("effort").is("persistent") }) ||
+        trim.both(messages.at("persistent_instructions").text()).is_empty() || trim.both(budget.at("instructions").text()).is_empty() ||
+        !template.contains(marker) { fail .Invalid("$model has no complete Codex Persistent template") }
+    if body.at("generate").bool() is .Some(false) { return .None }
+    if !body.at("previous_response_id").is_null() { fail .Invalid(FULL) }
+    let cut = template.find(marker) ?? fail .Invalid("$model has no complete Codex Persistent template")
+    let before = "</developer_instructions>\n\n${template[0..cut]}"
+    let after = template[cut + marker.len()..].clone()
+    let mode = instructions(body, messages)
+    let guidance = budget.at("instructions").text().to_owned()
+    if !has(body, "clock.curr_time") { guidance = guidance.replace("clock.curr_time", "the latest UTC time reminder") }
+    providers.openai.input_items(mut body)
+    if !body.at("input").is_array() { fail .Invalid(FULL) }
+    let i = body.ensure("input")
+    body.kids[i].kids.retain { item => !reminder(item) }
+    let t = scan(body.kids[i].kids, before, after)
+    let explicit: Option<stamp.At> = if deadline is .Some(d) { .Some(deadline_at(d)?) } else { .None }
+    let observer: Option<provider.Remember> = .None
+    if !t.supplied && !t.pending {
+        let cutoff = explicit ?? now.plus(std.time.seconds(86400))
+        if explicit.is_none() && op != .CountTokens && t.user is .Some(user) {
+            let (since, save) = turn(h, model, session, body.kids[i].kids, user, now)
+            cutoff = since.plus(std.time.seconds(86400))
+            observer = move save
+        }
+        let line = template.to_owned().replace(marker, formatted(cutoff))
+        let note = formats.history.message("developer", "<developer_instructions>$guidance</developer_instructions>\n\n$line")
+        body.kids[i].kids.insert(t.user ?? t.prefix, move note) ?? fail .Invalid(FULL)
+    }
+    if !t.mode {
+        let note = formats.history.message("developer", "<persistent_mode>\n$mode\n</persistent_mode>")
+        body.kids[i].kids.insert(t.prefix, move note) ?? fail .Invalid(FULL)
+    }
+    if !t.has_time {
+        body.kids[i].push(formats.history.message("developer", "<current_time_reminder>It is ${formatted(now)}.</current_time_reminder>"))
+    }
+    observer
+}

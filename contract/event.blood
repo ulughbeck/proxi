@@ -1,0 +1,185 @@
+/// What a provider's stream says, whichever format it came in.
+namespace ir
+
+@derive(Copy, Eq, Show)
+pub enum Finish {
+    Stop
+    Length
+    ToolCalls
+    /// A content filter or safety classifier stopped the answer.
+    Filter
+    /// Anthropic paused a long server-tool turn; the client continues it by sending the turn back.
+    Pause
+    /// The conversation filled the model's context window.
+    ContextExceeded
+}
+
+/// The finish to report for a turn: one that called tools but reported a stop, a pause, or nothing finished for the
+/// tool calls. Reference: CLIProxyAPI mapCodexStopReasonToClaude.
+pub fn settle(reported: Option<Finish>, called_tools: bool) -> Finish {
+    let finish: Finish = reported ?? .Stop
+    if called_tools && (finish == .Stop || finish == .Pause) { .ToolCalls } else { finish }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Usage {
+    pub input: u64 = 0
+    pub output: u64 = 0
+    pub cache_read: u64 = 0
+    pub cache_write: u64 = 0
+    pub reasoning: u64 = 0
+}
+
+pub fn Usage.merge(mut u: Usage, o: Usage) {
+    u.input = std.num.max<u64>(u.input, o.input)
+    u.output = std.num.max<u64>(u.output, o.output)
+    u.cache_read = std.num.max<u64>(u.cache_read, o.cache_read)
+    u.cache_write = std.num.max<u64>(u.cache_write, o.cache_write)
+    u.reasoning = std.num.max<u64>(u.reasoning, o.reasoning)
+}
+
+/// Prompt tokens including cached ones (OpenAI semantics). Counts come from upstreams; Rust's release build wraps absurd ones.
+pub fn Usage.prompt_total(u: Usage) -> u64 { u.input.wrapping_add(u.cache_read).wrapping_add(u.cache_write) }
+
+pub enum Event {
+    Text(str)
+    Refusal(str)
+    Reasoning(str)
+    ReasoningSig(Sig)
+    /// The reasoning so far ends without a signature, so later reasoning starts a new block.
+    ReasoningEnd
+    RedactedReasoning(str)
+    ToolStart { key: u64, id: str, name: str }
+    ToolArgs { key: u64, delta: str }
+    /// The upstream finished this call's arguments. A call without one stays open until the stream finishes.
+    ToolEnd { key: u64 }
+    /// A finished hosted web search.
+    WebSearch(WebSearch)
+    Image { mime: str, data: str }
+    Usage(Usage)
+    Finish(Finish)
+    Error { status: u16, message: str }
+}
+
+/// How an upstream event ends its stream.
+@derive(Copy, Eq, Show)
+pub enum End { Completed, Incomplete, Failed }
+
+/// One server-sent event, as decoded from an upstream.
+pub struct Sse { pub event: Option<str> = .None, pub data: str = "" }
+
+/// One event for a client, before it is framed for SSE or a WebSocket.
+pub struct Frame { pub event: Option<str> = .None, pub data: str }
+
+/// A complete assistant turn.
+pub struct Answer {
+    pub parts: Vec<Part> = []
+    pub usage: Usage = Usage {}
+    pub finish: Option<Finish> = .None
+}
+
+/// Collects a stream's events into an `Answer`. Growing text lives in `Piece.text`, because an enum's payload can't be
+/// appended to in place and copying it on every delta would be quadratic.
+pub struct Aggregate {
+    priv pieces: Vec<Piece> = []
+    pub usage: Usage = Usage {}
+    pub finish: Option<Finish> = .None
+    /// The last piece is reasoning that `ReasoningEnd` closed.
+    priv reasoning_ended: bool = false
+}
+
+pub fn aggregate() -> Aggregate { Aggregate {} }
+
+@derive(Copy, Eq)
+priv enum Growing { Text, Refusal, Reasoning, Call, Fixed }
+
+priv struct Piece {
+    kind: Growing
+    text: str = ""
+    sig: Option<Sig> = .None
+    key: u64 = 0
+    id: str = ""
+    name: str = ""
+    part: Option<Part> = .None
+}
+
+/// The last piece, when it is of this kind.
+priv fn last(a: Aggregate, kind: Growing) -> Option<u64> {
+    let n = a.pieces.len()
+    if n > 0 && a.pieces[n - 1].kind == kind { .Some(n - 1) } else { .None }
+}
+
+priv fn grow(mut a: Aggregate, kind: Growing, t: str) {
+    if last(a, kind) is .Some(i) { a.pieces[i].text.push(t) } else { a.pieces.push(Piece { kind, text: t.clone() }) }
+}
+
+priv fn fixed(mut a: Aggregate, move part: Part) { a.pieces.push(Piece { kind: .Fixed, part: .Some(move part) }) }
+
+pub fn Aggregate.push(mut a: Aggregate, e: Event) {
+    let ended = a.reasoning_ended
+    a.reasoning_ended = false
+    match e {
+        .Text(t) => grow(mut a, .Text, t),
+        .Refusal(t) => grow(mut a, .Refusal, t),
+        .Reasoning(t) => {
+            let open = if last(a, .Reasoning) is .Some(i) { !ended && a.pieces[i].sig.is_none() } else { false }
+            if open { grow(mut a, .Reasoning, t) } else { a.pieces.push(Piece { kind: .Reasoning, text: t.clone() }) }
+        },
+        .ReasoningSig(sig) => {
+            if last(a, .Reasoning) is .Some(i) {
+                if !ended && a.pieces[i].sig.is_none() { a.pieces[i].sig = .Some(sig.clone()); return }
+            }
+            a.pieces.push(Piece { kind: .Reasoning, sig: .Some(sig.clone()) })
+        },
+        .ReasoningEnd => a.reasoning_ended = last(a, .Reasoning).is_some(),
+        .RedactedReasoning(d) => fixed(mut a, .RedactedReasoning(d.clone())),
+        .ToolStart { key, id, name } => a.pieces.push(Piece { kind: .Call, key, id: id.clone(), name: name.clone() }),
+        .ToolArgs { key, delta } => {
+            let i = a.pieces.len()
+            while i > 0 {
+                i -= 1
+                if a.pieces[i].kind == .Call && a.pieces[i].key == key { a.pieces[i].text.push(delta); break }
+            }
+        },
+        .Image { mime, data } => fixed(mut a, .Image(.Base64 { mime: mime.clone(), data: data.clone() })),
+        .WebSearch(search) => fixed(mut a, .WebSearch(search.clone())),
+        .Usage(u) => a.usage.merge(u),
+        .Finish(f) => a.finish = .Some(f),
+        .ToolEnd { .. } | .Error { .. } => (),
+    }
+}
+
+pub fn Aggregate.answer(a: Aggregate) -> Answer {
+    let parts: Vec<Part> = Vec.with_capacity(a.pieces.len())
+    for p in a.pieces {
+        match p.kind {
+            .Text => parts.push(.Text(p.text.clone())),
+            .Refusal => parts.push(.Refusal(p.text.clone())),
+            .Reasoning => parts.push(.Reasoning { text: p.text.clone(), sig: p.sig.clone() }),
+            .Call => parts.push(.ToolCall { id: p.id.clone(), name: p.name.clone(), args: p.text.clone() }),
+            .Fixed => if p.part is .Some(part) { parts.push(part.clone()) },
+        }
+    }
+    Answer { parts, usage: a.usage, finish: a.finish }
+}
+
+pub fn Answer.calls_tools(a: Answer) -> bool { a.parts.any({ p => p is .ToolCall { .. } }) }
+pub fn Answer.finish_reason(a: Answer) -> Finish { settle(a.finish, a.calls_tools()) }
+
+pub fn Answer.text(a: Answer) -> str {
+    let out = ""
+    for p in a.parts { if p is .Text(t) { out.push(t) } }
+    out
+}
+
+pub fn Answer.refusal_text(a: Answer) -> str {
+    let out = ""
+    for p in a.parts { if p is .Refusal(t) { out.push(t) } }
+    out
+}
+
+pub fn Answer.reasoning_text(a: Answer) -> str {
+    let out = ""
+    for p in a.parts { if p is .Reasoning { text, .. } { out.push(text) } }
+    out
+}

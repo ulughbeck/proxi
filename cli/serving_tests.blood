@@ -1,0 +1,351 @@
+/// A few whole turns for each thing proxi promises, over real sockets, from the client's bytes to the provider's and back.
+/// The names are those of the Rust tests in tests/, which ran the gateway the same way.
+namespace serving_tests
+
+const ASK: str = r#"{"model":"gpt-5.4","input":"question"}"#
+const ASK_STREAM: str = r#"{"model":"gpt-5.4","input":"question","stream":true}"#
+const CHAT: str = r#"{"model":"MODEL","messages":[{"role":"user","content":"question"}]}"#
+const MESSAGE: str = r#"{"model":"MODEL","max_tokens":100,"messages":[{"role":"user","content":"question"}]}"#
+const INPUT: str = r#"{"model":"MODEL","input":"question"}"#
+
+priv fn on(body: str, model: str) -> str { body.replace("MODEL", model) }
+priv fn streamed(body: str) -> str { body.replace("{\"model\"", "{\"stream\":true,\"model\"") }
+
+/// One question from each kind of client, whole and as a stream.
+priv fn every_client(port: u16, model: str) -> Vec<stage_tests.Answer> needs { std.sys.Net, std.sys.Poll } {
+    let out: Vec<stage_tests.Answer> = []
+    for (path, body) in [("/v1/chat/completions", CHAT), ("/v1/responses", INPUT), ("/v1/messages", MESSAGE)] {
+        out.push(stage_tests.post(port, path, on(body, model)))
+        out.push(stage_tests.post(port, path, streamed(on(body, model))))
+    }
+    out
+}
+
+/// Checks what `every_client` got when the provider said "hello" for 10 tokens of input and 5 of output.
+priv fn all_heard_hello(answers: [stage_tests.Answer]) {
+    assert [a.status for a in answers] == [200u64, 200, 200, 200, 200, 200]
+    for a in answers { assert a.body.contains("hello") }
+    assert answers[0].json().at("choices").items()[0].at("message").at("content").is("hello")
+    assert answers[0].json().at("usage").at("prompt_tokens").u64() == .Some(10) && answers[0].json().at("usage").at("completion_tokens").u64() == .Some(5)
+    assert answers[1].body.ends_with("data: [DONE]\n\n")
+    assert answers[2].json().at("output").items()[0].at("content").items()[0].at("text").is("hello")
+    assert answers[2].json().at("usage").at("output_tokens").u64() == .Some(5)
+    let types = answers[3].types()
+    assert types.get_cloned(0) == .Some("response.created") && types.get_cloned(types.len() - 1) == .Some("response.completed")
+    assert answers[4].json().at("content").items()[0].at("text").is("hello") && answers[4].json().at("stop_reason").is("end_turn")
+    let types = answers[5].types()
+    assert types.get_cloned(0) == .Some("message_start") && types.get_cloned(types.len() - 1) == .Some("message_stop")
+}
+
+// ---------------------------------------------------------------- clients and providers
+
+test "native_responses_preserve_fields_and_never_forward_the_client_key" {
+    provide { stage_tests.Machine } {
+        let settings = "[keys]\nprimary = \"${stage_tests.KEY}\"\n"
+        let p = stage_tests.play([stage_tests.codex("ready")], settings, [stage_tests.codex_says("", "hello")]) { port =>
+            [stage_tests.post(port, "/v1/responses", r#"{"model":"gpt-5.4","input":"question","temperature":0.2,"custom_request_field":{"keep":true}}"#)
+                stage_tests.ask(port, "POST", "/v1/responses", ASK, [("authorization", "Bearer wrong")])]
+        }?
+        assert p.statuses() == [200, 401]
+        assert p.answers[0].json().at("native_extension").is_true() && p.answers[0].json().at("usage").at("input_tokens").u64() == .Some(10)
+        assert p.went_to("/responses") == ["ready"]
+        let sent = p.at("/responses")[0].json()
+        assert sent.at("custom_request_field").at("keep").is_true() && !sent.has("temperature") && sent.at("stream").is_true()
+        assert !p.at("/responses")[0].headers.entries.any({ h => h.value.contains(stage_tests.KEY) })
+    }
+}
+
+test "all_client_formats_generate_with_gemini_and_keep_usage" {
+    provide { stage_tests.Machine } {
+        let gemini = stage_tests.Reply { path: "/models/gemini-test:", body: stage_tests.sse([stage_tests.GEMINI_HELLO]), always: true }
+        let p = stage_tests.play([stage_tests.api("key-a", .GeminiApi)], "", [gemini]) { port => every_client(port, "gemini-test") }?
+        all_heard_hello(p.answers)
+        for a in p.asked { assert a.line.starts_with("POST /models/gemini-test:streamGenerateContent?alt=sse") && a.token == "key-a" }
+        assert p.asked.len() == 6
+    }
+}
+
+test "antigravity_oauth_streams_are_unwrapped_for_every_client" {
+    provide { stage_tests.Machine } {
+        let wrapped = stage_tests.Reply { path: "/v1internal:stream", body: stage_tests.sse(["{\"response\":${stage_tests.GEMINI_HELLO}}"]), always: true }
+        let p = stage_tests.play([stage_tests.api("a", .GeminiOAuth)], "", [wrapped]) { port => every_client(port, "gemini-test") }?
+        all_heard_hello(p.answers)
+        let sent = p.at("/v1internal:stream")
+        assert sent.len() == 6
+        for a in sent { assert a.json().at("project").is("project") && a.json().at("request").at("contents").is_array() }
+    }
+}
+
+test "all_client_formats_translate_streaming_and_buffered_replies_with_late_usage" {
+    provide { stage_tests.Machine } {
+        let events = [r#"{"id":"chatcmpl-test","choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":null}]}"#, r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#
+            r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#, "[DONE]"]
+        let p = stage_tests.play([stage_tests.api("key", .OpenRouter)], "", [stage_tests.Reply { path: "/chat/completions", body: stage_tests.sse(events), always: true }]) { port => every_client(port, "google/gemini-test") }?
+        all_heard_hello(p.answers)
+        assert p.went_to("/chat/completions").len() == 6
+    }
+}
+
+test "chat_and_messages_map_to_chatgpt_with_tool_history" {
+    provide { stage_tests.Machine } {
+        let chat = r#"{"model":"gpt-5.4","messages":[{"role":"user","content":"question"},{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"look","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_1","content":"found"}]}"#
+        let message = r#"{"model":"gpt-5.4","max_tokens":9,"messages":[{"role":"user","content":"question"},{"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"look","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"found"}]}]}"#
+        let p = stage_tests.play([stage_tests.codex("a")], "", [stage_tests.codex_says("", "hello"), stage_tests.codex_says("", "hello")]) { port =>
+            [stage_tests.post(port, "/v1/chat/completions", chat), stage_tests.post(port, "/v1/messages", message)]
+        }?
+        assert p.answers[0].json().at("choices").items()[0].at("message").at("content").is("hello")
+        assert p.answers[1].json().at("content").items()[0].at("text").is("hello")
+        for a in p.at("/responses") {
+            let input = a.json().at("input").to_value()
+            assert [i.at("type").text().to_owned() for i in input.items()] == ["message", "function_call", "function_call_output"]
+            assert input.items()[1].at("call_id").is("call_1") && input.items()[2].at("output").to_value().encode().contains("found")
+        }
+    }
+}
+
+test "codex_tools_reach_a_claude_subscription_as_mcp_tools_and_come_back_by_their_names" {
+    provide { stage_tests.Machine } {
+        let question = r#"{"model":"claude-sonnet-4-6","input":"list files","tools":[{"type":"function","name":"shell","parameters":{"type":"object","properties":{"command":{"type":"string"}}}}]}"#
+        let first = stage_tests.play([stage_tests.claude("a")], "", [stage_tests.claude_says("", "hello")]) { port => [stage_tests.post(port, "/v1/responses", question)] }?
+        assert first.statuses() == [200]
+        let name: str = first.at("/v1/messages")[0].json().at("tools").items()[0].at("name").text().to_owned()
+        assert name.starts_with("mcp__") && name != "shell"
+        // Claude calls the tool by the name it was given, and the client hears its own.
+        let call = stage_tests.claude_events("{\"type\":\"tool_use\",\"id\":\"call_1\",\"name\":\"$name\",\"input\":{}}", r#"{"type":"input_json_delta","partial_json":"{\"command\":\"ls\"}"}"#, "tool_use")
+        let second = stage_tests.play([stage_tests.claude("a")], "", [stage_tests.Reply { path: "/v1/messages?", body: stage_tests.sse(call) }]) { port => [stage_tests.post(port, "/v1/responses", question)] }?
+        let output = second.answers[0].json().at("output").to_value()
+        assert output.items()[0].at("type").is("function_call") && output.items()[0].at("name").is("shell")
+        assert output.items()[0].at("arguments").is(r#"{"command":"ls"}"#)
+    }
+}
+
+test "a_gemini_client_reaches_gemini_with_its_request_and_reply_unchanged" {
+    provide { stage_tests.Machine } {
+        let question = r#"{"contents":[{"role":"user","parts":[{"text":"question"}]}],"systemInstruction":{"parts":[{"text":"be brief"}]}}"#
+        let p = stage_tests.play([stage_tests.api("key-a", .GeminiApi)], "", [stage_tests.Reply { path: "/models/gemini-test:generateContent", body: stage_tests.GEMINI_HELLO }]) { port =>
+            [stage_tests.post(port, "/v1beta/models/gemini-test:generateContent", question), stage_tests.ask(port, "GET", "/v1beta/models")]
+        }?
+        assert p.statuses() == [200, 200]
+        assert json.same(p.answers[0].json(), json.parse(stage_tests.GEMINI_HELLO)?)
+        assert p.answers[1].json().at("models").items()[0].at("name").is("models/gemini-test")
+        let sent = p.asked[0].json()
+        let given = json.parse(question)?
+        for key in ["contents", "systemInstruction"] { assert json.same(sent.at(key).to_value(), given.at(key).to_value()) }
+    }
+}
+
+test "native_claude_preserves_extended_blocks_and_token_counts_are_exact" {
+    provide { stage_tests.Machine } {
+        // Claude subscriptions get a cache mark beside it.
+        let source = r#"{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"fake"}"#
+        let question = "{\"model\":\"claude-sonnet-4-6\",\"max_tokens\":100,\"messages\":[{\"role\":\"user\",\"content\":[$source}]}]}"
+        let whole = r#"{"id":"msg-1","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"hello"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":1},"native_extension":true}"#
+        let p = stage_tests.play([stage_tests.claude("a")], "", [stage_tests.Reply { path: "/v1/messages/count_tokens", body: r#"{"input_tokens":42}"# }, stage_tests.Reply { path: "/v1/messages?", body: whole }]) { port =>
+            [stage_tests.post(port, "/v1/messages", question), stage_tests.post(port, "/v1/messages/count_tokens", question)]
+        }?
+        assert p.answers[0].json().at("native_extension").is_true() && p.answers[1].body == r#"{"input_tokens":42}"#
+        for a in p.at("/v1/messages") { assert a.body.contains(source) && a.token == "a" }
+    }
+}
+
+test "model_lists_use_client_shapes_and_include_metadata" {
+    provide { stage_tests.Machine } {
+        let p = stage_tests.play([stage_tests.codex("a")], "", []) { port =>
+            [stage_tests.ask(port, "GET", path) for path in ["/v1/models", "/v1/models?client_version=0.154.0", "/v1/models/gpt-5.4", "/v1/models/none"]]
+        }?
+        assert p.statuses() == [200, 200, 200, 404]
+        assert p.answers[0].json().at("data").items()[0].at("display_name").is("GPT-5.4") && p.answers[0].json().at("object").is("list")
+        // Codex reads its own catalog's shape.
+        assert p.answers[1].json().at("models").items()[0].at("slug").is("gpt-5.4")
+        assert p.answers[2].json().at("owned_by").is("openai")
+    }
+}
+
+// ---------------------------------------------------------------- moving between accounts
+
+/// Asks until the answer has `text` in it, or for half a minute, and gives the last answer.
+priv fn hears(port: u16, text: str) -> stage_tests.Answer needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let _ = stage_tests.until({ => stage_tests.post(port, "/v1/responses", ASK).body.contains(text) })
+    stage_tests.post(port, "/v1/responses", ASK)
+}
+
+const PAIR: str = stage_tests.FILL_FIRST
+priv fn pair() -> Vec<stage_tests.Login> { [stage_tests.codex("a"), stage_tests.codex("b")] }
+const LIMITED: str = r#"{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","resets_in_seconds":7200}}"#
+
+test "rate_limits_fail_over_and_the_session_stays_on_the_replacement" {
+    provide { stage_tests.Machine } {
+        let limited = stage_tests.Reply { headers: [("retry-after", "60")], ..stage_tests.refuses("/responses", "a", 429, r#"{"error":{"message":"limited"}}"#) }
+        let question = r#"{"model":"gpt-5.4","input":"question","prompt_cache_key":"session-1"}"#
+        let p = stage_tests.play(pair(), PAIR, [limited, stage_tests.codex_says("b", "hello"), stage_tests.codex_says("b", "again")]) { port =>
+            [stage_tests.post(port, "/v1/responses", question), stage_tests.post(port, "/v1/responses", question)]
+        }?
+        assert p.statuses() == [200, 200] && p.went_to("/responses") == ["a", "b", "b"]
+        assert p.answers[1].body.contains("again")
+    }
+}
+
+test "a_wait_of_hours_tells_clients_not_to_retry" {
+    provide { stage_tests.Machine } {
+        let p = stage_tests.play([stage_tests.codex("a")], "", [stage_tests.refuses("/responses", "a", 429, LIMITED)]) { port =>
+            [stage_tests.post(port, "/v1/responses", ASK), stage_tests.post(port, "/v1/responses", ASK), stage_tests.post(port, "/v1/messages", on(MESSAGE, "gpt-5.4"))]
+        }?
+        assert p.statuses() == [429, 429, 429]
+        assert p.answers[0].error() == "The usage limit has been reached (resets in 2h00m)"
+        assert p.answers[1].error() == "all accounts for gpt-5.4 are cooling down (resets in 2h00m)"
+        for a in p.answers { assert a.headers.get("x-should-retry") == .Some("false") && a.headers.has("retry-after") }
+        // While the account rests, the provider is not asked.
+        assert p.went_to("/responses") == ["a"]
+    }
+}
+
+test "api_keys_are_used_only_after_subscriptions_fail" {
+    provide { stage_tests.Machine } {
+        let logins: Vec<stage_tests.Login> = [stage_tests.api("a-key", .OpenAiApi), stage_tests.codex("plan")]
+        let p = stage_tests.play(logins, PAIR, [stage_tests.codex_says("plan", "from the plan"), stage_tests.refuses("/responses", "plan", 429, LIMITED), stage_tests.codex_says("a-key", "from the key")]) { port =>
+            [stage_tests.post(port, "/v1/responses", ASK), stage_tests.post(port, "/v1/responses", ASK)]
+        }?
+        assert p.statuses() == [200, 200] && p.went_to("/responses") == ["plan", "plan", "a-key"]
+        assert p.answers[0].body.contains("from the plan") && p.answers[1].body.contains("from the key")
+    }
+}
+
+test "a_policy_block_is_a_request_fault_no_other_account_retries" {
+    provide { stage_tests.Machine } {
+        let blocked = stage_tests.sse([r#"{"type":"response.created","response":{"id":"resp-0","status":"in_progress"}}"#, r#"{"type":"response.failed","response":{"id":"resp-0","status":"failed","error":{"code":"bio_policy","message":"Blocked."}}}"#])
+        let p = stage_tests.play(pair(), PAIR, [stage_tests.Reply { path: "/responses", token: "a", body: blocked }, stage_tests.codex_says("a", "hello")]) { port =>
+            [stage_tests.post(port, "/v1/responses", ASK_STREAM), stage_tests.post(port, "/v1/responses", ASK_STREAM)]
+        }?
+        assert p.statuses() == [400, 200] && p.answers[0].error() == "Blocked."
+        assert p.went_to("/responses") == ["a", "a"]
+    }
+}
+
+test "stream_errors_retry_only_before_output_starts" {
+    provide { stage_tests.Machine } {
+        let overloaded = r#"{"type":"error","error":{"type":"server_error","code":"server_is_overloaded","message":"overloaded"}}"#
+        let said = stage_tests.codex_events("partial")
+        let early = stage_tests.sse([said[0].clone(), overloaded.clone()])
+        let late = stage_tests.sse([said[0].clone(), said[1].clone(), overloaded])
+        let moved = stage_tests.play(pair(), PAIR, [stage_tests.Reply { path: "/responses", token: "a", body: early }, stage_tests.codex_says("b", "hello")]) { port => [stage_tests.post(port, "/v1/responses", ASK_STREAM)] }?
+        assert moved.went_to("/responses") == ["a", "b"] && moved.answers[0].body.contains("hello") && !moved.answers[0].body.contains("overloaded")
+        let kept = stage_tests.play(pair(), PAIR, [stage_tests.Reply { path: "/responses", token: "a", body: late }]) { port => [stage_tests.post(port, "/v1/responses", ASK_STREAM)] }?
+        assert kept.went_to("/responses") == ["a"] && kept.answers[0].status == 200
+        assert kept.answers[0].body.contains("partial") && kept.answers[0].body.contains("overloaded")
+    }
+}
+
+test "truncated_and_failed_streams_never_become_successful_responses" {
+    provide { stage_tests.Machine } {
+        let cut = stage_tests.Reply { path: "/responses", body: stage_tests.sse(stage_tests.codex_events("hello").view_of()[..2]), always: true }
+        let p = stage_tests.play([stage_tests.codex("a")], "", [cut]) { port => every_client(port, "gpt-5.4") }?
+        assert p.statuses() == [502, 200, 502, 200, 502, 200]
+        for i in [1u64, 3, 5] {
+            assert p.answers[i].body.contains("upstream stream ended without a terminal event")
+            assert !p.answers[i].body.contains("[DONE]") && !p.answers[i].body.contains("response.completed") && !p.answers[i].body.contains("message_stop")
+        }
+    }
+}
+
+test "the_only_account_is_retried_once_and_not_cooled_after_a_server_error" {
+    provide { stage_tests.Machine } {
+        let down = stage_tests.refuses("/responses", "a", 503, r#"{"error":{"message":"upstream connect error"}}"#)
+        let p = stage_tests.play([stage_tests.codex("a")], "", [down.clone(), stage_tests.codex_says("a", "one"), down, stage_tests.codex_says("a", "two")]) { port =>
+            [stage_tests.post(port, "/v1/responses", ASK), stage_tests.post(port, "/v1/responses", ASK)]
+        }?
+        assert p.statuses() == [200, 200] && p.went_to("/responses").len() == 4
+    }
+}
+
+test "max_attempts_bounds_each_tier" {
+    provide { stage_tests.Machine } {
+        let logins: Vec<stage_tests.Login> = [stage_tests.codex("a"), stage_tests.codex("b"), stage_tests.api("sk-key", .OpenAiApi)]
+        let p = stage_tests.play(logins, "${PAIR}max-attempts = 1\n", [stage_tests.refuses("/responses", "a", 429, LIMITED), stage_tests.codex_says("b", "not asked"), stage_tests.codex_says("sk-key", "from the key")]) { port =>
+            [stage_tests.post(port, "/v1/responses", ASK)]
+        }?
+        assert p.went_to("/responses") == ["a", "sk-key"] && p.answers[0].body.contains("from the key")
+    }
+}
+
+test "a_restarted_gateway_still_sends_a_compaction_to_the_account_that_wrote_it" {
+    provide { stage_tests.Machine } {
+        let dir = std.r#test.TempDir.with_prefix("proxi-stage")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        stage_tests.save(dir.path(), pair())?
+        let compact = r#"{"model":"gpt-5.4","prompt_cache_key":"thread-1","stream":true,"input":[{"role":"user","content":"history"},{"type":"compaction_trigger"}]}"#
+        let on_it = r#"{"model":"gpt-5.4","prompt_cache_key":"thread-1","input":[{"type":"compaction","encrypted_content":"sealed"},{"role":"user","content":"go on"}]}"#
+        let sealed = stage_tests.sse([r#"{"type":"response.created","response":{"id":"resp-1"}}"#, r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"compaction","encrypted_content":"sealed"}}"#
+            r#"{"type":"response.completed","response":{"id":"resp-1","object":"response","status":"completed","output":[{"type":"compaction","encrypted_content":"sealed"}]}}"#])
+        let first = stage_tests.play_in(dir.path(), pair(), PAIR, [stage_tests.refuses("/responses", "a", 429, r#"{"error":{"message":"limited"}}"#), stage_tests.Reply { path: "/responses", token: "b", body: sealed }, stage_tests.codex_says("b", "hello")]) { port =>
+            [stage_tests.post(port, "/v1/responses", compact), stage_tests.post(port, "/v1/responses", on_it)]
+        }?
+        assert first.statuses() == [200, 200] && first.went_to("/responses") == ["a", "b", "b"]
+        // `a` is free again and comes first, but only `b` can read what it sealed.
+        let second = stage_tests.play_in(dir.path(), pair(), PAIR, [stage_tests.codex_says("b", "hello"), stage_tests.codex_says("a", "hello")]) { port =>
+            [stage_tests.post(port, "/v1/responses", on_it), stage_tests.post(port, "/v1/responses", ASK)]
+        }?
+        assert second.statuses() == [200, 200] && second.went_to("/responses") == ["b", "a"]
+    }
+}
+
+test "reasoning_from_another_account_is_dropped_and_the_turn_retried" {
+    provide { stage_tests.Machine } {
+        let question = r#"{"model":"gpt-5.4","input":[{"role":"user","content":"question"},{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"foreign"},{"role":"user","content":"go on"}]}"#
+        let p = stage_tests.play([stage_tests.codex("a")], "", [stage_tests.refuses("/responses", "a", 400, r#"{"error":{"message":"The encrypted content for item rs_1 could not be verified.","code":"invalid_encrypted_content"}}"#), stage_tests.codex_says("a", "hello")]) { port =>
+            [stage_tests.post(port, "/v1/responses", question)]
+        }?
+        assert p.statuses() == [200] && p.at("/responses").len() == 2
+        assert p.at("/responses")[0].body.contains("foreign") && !p.at("/responses")[1].body.contains("foreign")
+    }
+}
+
+test "a_terms_violation_on_the_last_account_is_a_final_403_with_a_redacted_appeal_link" {
+    provide { stage_tests.Machine } {
+        let gone = r#"{"error":{"code":403,"status":"PERMISSION_DENIED","message":"This account is suspended. Appeal at https://support.google.com/appeal?plt=plt-secret&hl=en","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION","metadata":{"appeal_url":"https://support.google.com/appeal?plt=plt-secret&hl=en"}}]}}"#
+        let p = stage_tests.play([stage_tests.api("a", .GeminiOAuth)], "", [stage_tests.refuses("/v1internal:stream", "a", 403, gone)]) { port =>
+            [stage_tests.post(port, "/v1/responses", on(INPUT, "gemini-test")), stage_tests.post(port, "/v1/messages", on(MESSAGE, "gemini-test"))]
+        }?
+        assert p.statuses() == [403, 403] && p.at("/v1internal:stream").len() == 1
+        let error = p.answers[0].json().at("error").to_value()
+        assert error.at("code").is("tos_violation") && error.at("appeal_url").is("https://support.google.com/appeal?plt=[REDACTED]&hl=en")
+        for a in p.answers { assert !a.body.contains("plt-secret") }
+        assert p.answers[1].error().contains("suspended by their provider")
+    }
+}
+
+/// The gateway looks at its settings and accounts every two seconds.
+test "switching_an_account_changes_the_next_request_without_a_restart" {
+    provide { stage_tests.Machine } {
+        let dir = std.r#test.TempDir.with_prefix("proxi-stage")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let logins: Vec<stage_tests.Login> = [stage_tests.api("sk-a", .OpenAiApi), stage_tests.api("sk-b", .OpenAiApi)]
+        stage_tests.save(dir.path(), logins)?
+        let replies: Vec<stage_tests.Reply> = [always("sk-a"), always("sk-b")]
+        let p = stage_tests.play_in(dir.path(), logins, PAIR, replies) { port =>
+            let first = hears(port, "sk-a")
+            std.sys.write_text("${dir.path()}/config.toml", "$PAIR[accounts.sk-a]\ndisabled = true\n") ?? ()
+            [first, hears(port, "sk-b")]
+        }?
+        assert p.answers[0].body.contains("sk-a") && p.answers[1].body.contains("sk-b")
+    }
+}
+
+test "accounts_added_or_removed_while_serving_are_used_without_a_restart" {
+    provide { stage_tests.Machine } {
+        let dir = std.r#test.TempDir.with_prefix("proxi-stage")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let logins: Vec<stage_tests.Login> = [stage_tests.api("sk-a", .OpenAiApi)]
+        stage_tests.save(dir.path(), logins)?
+        let replies: Vec<stage_tests.Reply> = [always("sk-a"), always("sk-b")]
+        let p = stage_tests.play_in(dir.path(), logins, PAIR, replies) { port =>
+            let first = hears(port, "sk-a")
+            let _: Option<()> = try stage_tests.save(dir.path(), [stage_tests.api("sk-b", .OpenAiApi)])
+            std.sys.Fs.remove("${dir.path()}/auth/sk-a.json") ?? ()
+            [first, hears(port, "sk-b")]
+        }?
+        assert p.answers[0].body.contains("sk-a") && p.answers[1].body.contains("sk-b")
+    }
+}
+
+/// An account that says its name to every request.
+priv fn always(name: str) -> stage_tests.Reply { stage_tests.Reply { always: true, ..stage_tests.codex_says(name, name) } }

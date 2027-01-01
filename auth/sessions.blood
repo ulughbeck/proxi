@@ -1,0 +1,51 @@
+/// The saved accounts the gateway has loaded, with their tokens. Ported from `Account` in src/auth/mod.rs and the account
+/// part of src/gateway/{mod,upkeep}.rs.
+namespace auth
+
+/// Calls wait for files, locks and the network, except `loaded`, so they belong on a worker.
+pub shareable service Sessions {
+    /// Every account in the order it was loaded, as it is now.
+    fn loaded() -> Vec<account.Loaded>;
+    /// Loads accounts added to the store and drops the ones gone from it. The others keep their state.
+    fn reload() -> Reloaded fails { failure.Error };
+    /// Credentials that can be sent now, refreshed first when they must be. `rejected` is an access token the upstream has
+    /// just refused. `request` is the ID of the request that needs them, for the log.
+    fn credentials(id: str, rejected: Option<str>, request: Option<str>) -> account.Credentials fails { failure.Error };
+    /// Marks the token in use as refused, so the next request refreshes it first. False when nothing can refresh it, as
+    /// with an API key.
+    fn reject_current(id: str) -> bool;
+    /// Takes credentials that changed on disk, as when the user signed in again in the linked client.
+    fn sync(id: str) fails { failure.Error };
+    /// Refreshes a token that is due under `lead`, so requests rarely wait for one. Returns whether it refreshed.
+    fn renew(id: str, lead: std.time.Duration) -> bool fails { failure.Error };
+    /// Whether the token is due under `lead` and its refresh token may still be sent.
+    fn needs_renewal(id: str, lead: std.time.Duration) -> bool;
+    /// Whether the refresh token was refused for good, or may have been spent without an answer.
+    fn is_spent(id: str) -> bool;
+}
+
+/// What a reload changed.
+pub struct Reloaded { pub added: Vec<account.Loaded> = [], pub removed: Vec<str> = [] }
+
+/// Where the release sends each provider's requests, for `Sessions.Live`.
+pub fn release() -> Vec<provider.Endpoints> { [providers.endpoints(p) for p in provider.ALL] }
+
+/// Accounts that never change, for tests. `tokens` holds access tokens by account; a `rejected` one is answered with the
+/// same token and `-2` after it, as a refresh would.
+pub layer Sessions.Fixed(move accounts: Vec<account.Loaded>, move tokens: Map<str, str>): Sessions {
+    fn loaded() -> Vec<account.Loaded> { accounts.clone() }
+    fn reload() -> Reloaded fails { failure.Error } { Reloaded {} }
+    fn credentials(id: str, rejected: Option<str>, _request: Option<str>) -> account.Credentials fails { failure.Error } {
+        let token = tokens.lookup(id) ?? "token-$id"
+        if rejected is .Some(old) { if old == token { token.push("-2") } }
+        let known = accounts.find { a => a.id == id }
+        let c = account.Credentials { access_token: std.Redacted.new(token) }
+        if known is .Some(a) { c.account_id = a.account_id.clone(); c.email = a.email.clone() }
+        c
+    }
+    fn reject_current(id: str) -> bool { tokens.contains(id) }
+    fn sync(_id: str) fails { failure.Error } {}
+    fn renew(_id: str, _lead: std.time.Duration) -> bool fails { failure.Error } { false }
+    fn needs_renewal(_id: str, _lead: std.time.Duration) -> bool { false }
+    fn is_spent(_id: str) -> bool { false }
+}

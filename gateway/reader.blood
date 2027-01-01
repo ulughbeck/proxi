@@ -1,0 +1,220 @@
+/// One upstream SSE response, decoded into IR events. A streaming client and a collected response read it through the
+/// same `Reader`, so the rule that decides when an upstream error can still go to another account exists once. Ported
+/// from src/gateway/stream.rs.
+namespace gateway
+
+/// The upstream failed before any output, so another account can still take the request.
+pub struct Refusal {
+    pub status: u16
+    pub message: str
+    /// The error event, shaped as an error response body, for the provider's classification.
+    pub body: json.Value = json.Value {}
+    /// The headers the event carries for the response it stands for, such as the time to wait.
+    pub headers: wire.Headers = wire.Headers {}
+}
+
+pub fn disconnected(message: str) -> Refusal { Refusal { status: 502, message: message.clone() } }
+
+pub fn stalled() -> Refusal {
+    let seconds = turn.STALL_WAIT.ns / 1_000_000_000
+    Refusal { status: 504, message: "upstream sent nothing for $seconds seconds after accepting the request" }
+}
+
+pub fn bad_gateway(message: str) -> failure.Error { .Upstream { status: 502, message: message.clone(), retry_after: .None } }
+
+/// Why an upstream stream ended before its final event.
+pub enum Break {
+    Disconnected(wire.Broken)
+    Oversized
+    Invalid(failure.Error)
+    Unterminated
+}
+
+pub fn Break.message(b: Break) -> str {
+    match b {
+        .Disconnected(_) => "upstream stream disconnected",
+        .Oversized => "upstream stream frame exceeds 32 MiB",
+        .Invalid(e) => e.message(),
+        .Unterminated => "upstream stream ended without a terminal event",
+    }
+}
+
+/// An upstream event as the client may get it, and the IR events it carries.
+pub struct Read {
+    /// With the client's names. A changed `value` is in `text` too.
+    pub item: formats.Item
+    pub events: Vec<ir.Event> = []
+    pub end: Option<ir.End> = .None
+    /// An error reported after the commit, when the client may already have output, so the request is not tried elsewhere.
+    pub error: Option<Refusal> = .None
+}
+
+/// What one upstream event, or the stream's end, means for the attempt.
+pub enum Step {
+    Event(Read)
+    /// The upstream reported an error before the commit. The stream ends, and another account can take the request.
+    Refused(Refusal)
+    /// The stream ended before its final event.
+    Broken(Break)
+}
+
+/// Which events' IR events are needed.
+@derive(Copy, Eq, Show)
+pub enum Decode {
+    Every
+    /// Events after the commit are relayed as they came, and only the final one is decoded, since it may be an error
+    /// that routing should know about.
+    UntilCommitted
+}
+
+/// Who waits for the stream.
+@derive(Copy, Eq, Show)
+pub enum Reads {
+    /// A streaming client, so held events are released past the bootstrap bounds even when all of them are harmless.
+    Held
+    /// proxi, to answer with the whole. Its attempt ends later, because the provider can still refuse the answer.
+    Whole
+}
+
+pub struct Reader {
+    pub parser: formats.Parser
+    priv decoder: formats.Decoder
+    priv decode: Decode
+    priv reads: Reads
+    /// The upstream has produced output, or done work such as a server-side tool call that another account would
+    /// repeat. Before this, an upstream error can still become an HTTP error or fail over.
+    pub committed: bool = false
+    priv held_events: u64 = 0
+    priv held_bytes: u64 = 0
+    /// Any of the body has arrived.
+    pub received: bool = false
+    /// Gives each event back the names the client knows, after the provider renamed them in the request.
+    priv restore: provider.Restore
+    /// An event reported an error, so the attempt failed even if a normal final event follows.
+    priv errored: bool = false
+    pub done: bool = false
+    /// The attempt's index in the trace.
+    pub at: u64
+    /// The outcome a collected response ends with, unless the provider then refuses it.
+    pub outcome: record.Outcome = .Completed
+}
+
+pub fn reader(target: ir.Upstream, request: ir.Request, move ids: ir.Fresh, decode: Decode, reads: Reads, move restore: provider.Restore, at: u64) -> Reader {
+    Reader { parser: formats.parser(target, request, move ids), decoder: formats.decoder(), decode, reads, restore, at }
+}
+
+/// How much is held back, for the bootstrap's byte bound.
+pub fn Reader.waiting(r: Reader) -> u64 { r.held_bytes + r.decoder.pending() }
+/// How long the event being received is so far.
+pub fn Reader.pending(r: Reader) -> u64 { r.decoder.pending() }
+
+/// Applies a provider's `Restore`. Only Codex's needs what earlier requests left, so only that takes the lock.
+pub fn restored(r: provider.Restore, mut value: json.Value, now: stamp.At) -> bool needs { Hub } {
+    match r {
+        .None => false,
+        .ClaudeTools(_) => {
+            let none = provider.Memory {}
+            providers.restore(r, mut value, mut none, now)
+        },
+        .Codex { .. } => {
+            let changed = false
+            Hub.memory { mut m => changed = providers.restore(r, mut value, mut m, now) }
+            changed
+        },
+    }
+}
+
+/// Decodes a piece of the upstream body.
+pub fn Reader.push(mut r: Reader, chunk: [u8], mut t: Trace, now: Now, mut out: Vec<Step>) needs { Hub, px.Journal } {
+    if !chunk.is_empty() { r.received = true }
+    let events: Vec<ir.Sse> = []
+    r.decoder.push(chunk, mut events)
+    let large = r.decoder.pending() > turn.MAX_FRAME
+    for e in events { if e.data.len() > turn.MAX_FRAME { large = true } }
+    if large { r.broken(.Oversized, mut t, now, mut out); return }
+    for e in move events { r.event(move e, mut t, now, mut out) }
+}
+
+/// The body ended without an error.
+pub fn Reader.eof(mut r: Reader, mut t: Trace, now: Now, mut out: Vec<Step>) needs { Hub, px.Journal } {
+    let events: Vec<ir.Sse> = []
+    r.decoder.finish(mut events)
+    for e in move events { r.event(move e, mut t, now, mut out) }
+    if !r.done {
+        if r.parser.eof() is .Some(end) {
+            r.committed = true
+            r.terminal(end, mut t, now)
+            // No event of its own ends this stream.
+            out.push(.Event(Read { item: formats.item(ir.Sse {}), end: .Some(end) }))
+            return
+        }
+    }
+    r.broken(.Unterminated, mut t, now, mut out)
+}
+
+pub fn Reader.broken(mut r: Reader, move cause: Break, mut t: Trace, now: Now, mut out: Vec<Step>) {
+    if r.done { return }
+    r.done = true
+    t.error(r.at, cause.message())
+    t.terminal(r.at, .UpstreamError, now)
+    out.push(.Broken(move cause))
+}
+
+/// The refusal for a break before the commit. A stream that closed after only empty events carries the parser's
+/// error body, so the provider can tell an empty answer from a dropped connection.
+pub fn Reader.refusal(r: Reader, cause: Break) -> Refusal {
+    let refusal = disconnected(cause.message())
+    if cause is .Unterminated { if r.parser.empty_eof() is .Some(body) { refusal.body = body.clone() } }
+    refusal
+}
+
+priv fn Reader.terminal(mut r: Reader, end: ir.End, mut t: Trace, now: Now) {
+    r.done = true
+    r.outcome = if r.errored { .UpstreamError } else { match end { .Failed => .UpstreamError, .Incomplete => .Incomplete, .Completed => .Completed } }
+    if r.reads == .Held { t.terminal(r.at, r.outcome, now) }
+}
+
+priv fn Reader.event(mut r: Reader, move raw: ir.Sse, mut t: Trace, now: Now, mut out: Vec<Step>) needs { Hub, px.Journal } {
+    if r.done { return }
+    let i = formats.item(move raw)
+    let changed = r.parser.normalize(mut i) catch { e => { r.broken(.Invalid(e.clone()), mut t, now, mut out); return } }
+    // Both the relayed event and what is decoded from it name tools as the client does.
+    if !(r.restore is .None) && i.value.is_some() {
+        let value = std.mem.replace<Option<json.Value>>(mut i.value, .None) ?? json.null()
+        if restored(r.restore, mut value, now.wall) { changed = true }
+        i.value = .Some(move value)
+    }
+    if changed { if i.value is .Some(v) { i.text = v.encode() } }
+    let end = r.parser.end(i)
+    let events: Vec<ir.Event> = []
+    if r.decode == .Every || !r.committed || end.is_some() { r.parser.feed(i, mut events) }
+    t.events(r.at, events, now)
+    // After the commit, only usage and the final event still change the attempt's record.
+    if !r.committed || end.is_some() || i.text.contains("\"usage\"") { if i.value is .Some(v) { t.value(r.at, r.parser.upstream, v) } }
+    let error: Option<Refusal> = .None
+    for e in events {
+        if e is .Error { status, message } {
+            let refusal = Refusal { status, message: message.clone() }
+            if i.value is .Some(v) { refusal.body = event_error_value(v); refusal.headers = event_headers(v) }
+            t.error(r.at, message)
+            r.errored = true
+            error = .Some(move refusal)
+            break
+        }
+    }
+    if !r.parser.notes.is_empty() { write_notes(std.mem.take(mut r.parser.notes), t.request.id, now.wall) }
+    if !r.committed {
+        if move std.mem.replace<Option<Refusal>>(mut error, .None) is .Some(refusal) {
+            r.done = true
+            t.finish(r.at, .Refused, now)
+            out.push(.Refused(move refusal))
+            return
+        }
+        r.held_events += 1
+        r.held_bytes += i.text.len()
+        r.committed = end.is_some() || !r.parser.holdable(i)
+            || (r.reads == .Held && (r.held_events > turn.BOOTSTRAP_EVENTS || r.held_bytes > turn.BOOTSTRAP_BYTES))
+    }
+    if end is .Some(e) { r.terminal(e, mut t, now) }
+    out.push(.Event(Read { item: move i, events: move events, end, error: move error }))
+}

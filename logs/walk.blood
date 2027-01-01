@@ -1,0 +1,90 @@
+/// Finds requests along the time index. With a condition besides the time, bsqlite reads and sorts every request the time allows
+/// before it gives one. So it is asked for a short stretch of time, then for a longer one, and only then for all the rest.
+namespace logs
+
+priv struct Wanted {
+    /// The window, both ends included.
+    low: i64 = std.i64.MIN
+    high: i64 = std.i64.MAX
+    /// Oldest first.
+    forward: bool = false
+    /// The request the last page ended with.
+    past: Option<admin.Cursor> = .None
+    search: Option<str> = .None
+    failed: bool = false
+    client: Option<str> = .None
+    ip: Option<str> = .None
+    model: Option<str> = .None
+}
+
+/// Requests in the first stretch and in the second. To find where a longer one ends would take as long as to read it.
+const STRETCH: u64 = 1024
+const LONG_STRETCH: u64 = 8192
+
+/// The IDs of at most `most` requests, in the order of the index: by time and then by ID.
+priv fn walk(mut db: bsqlite.Database, w: Wanted, most: u64) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<str> = []
+    let order = if w.forward { "ASC" } else { "DESC" }
+    let (sql, args) = w.conditions()
+    let low = w.low
+    let high = w.high
+    if w.past is .Some(c) { if w.forward { low = std.num.max<i64>(low, c.started_at) } else { high = std.num.min<i64>(high, c.started_at) } }
+    // Without a condition each request in a stretch counts.
+    let any = w.search.is_none() && !w.failed && w.client.is_none() && w.ip.is_none() && w.model.is_none()
+    let count = if any { most } else { STRETCH }
+    while out.len() < most {
+        let end: Option<i64> = if count > LONG_STRETCH { .None } else {
+            num(db.query_params("SELECT started_at FROM requests WHERE started_at>=?1 AND started_at<=?2 ORDER BY started_at $order,id $order LIMIT 1 OFFSET ?3", [.Int(low), .Int(high), .Int(count.to_i64())])?, 0, 0)
+        }
+        args[0] = .Int(if w.forward { low } else { end ?? low })
+        args[1] = .Int(if w.forward { end ?? high } else { high })
+        let rows = db.query_params("SELECT id FROM requests WHERE $sql ORDER BY started_at $order,id $order LIMIT ${most - out.len()}", args)?
+        for i in 0..rows.len() { out.push(col(rows, i, 0) ?? "") }
+        let .Some(at) = end else { break }
+        // Everything at the edge itself was looked at.
+        if w.forward { low = at.saturating_add(1) } else { high = at.saturating_sub(1) }
+        count = if count < LONG_STRETCH { LONG_STRETCH } else { std.u64.MAX }
+    }
+    out
+}
+
+/// The `WHERE` of a stretch, whose ends are the first two parameters. SQLite's `lower` only knows ASCII letters.
+priv fn Wanted.conditions(w: Wanted) -> (str, Vec<bsqlite.OwnedVal>) {
+    let sql = "started_at>=?1 AND started_at<=?2"
+    let args: Vec<bsqlite.OwnedVal> = [.Null, .Null]
+    if w.past is .Some(c) {
+        let sign = if w.forward { ">" } else { "<" }
+        sql.push(" AND (started_at$sign?3 OR (started_at=?3 AND id$sign?4))")
+        args.push(.Int(c.started_at))
+        args.push(text(c.id))
+    }
+    if w.search is .Some(s) {
+        args.push(text(std.text.ascii_lower_str(s)))
+        let tests = [("instr(lower($c),?${args.len()})>0") for c in ["id", "client", "COALESCE(client_ip,'')", "COALESCE(user_agent,'')", "COALESCE(model,'')", "path"]]
+        sql.push(" AND (${std.text.join(tests, " OR ")})")
+    }
+    if w.failed { sql.push(" AND outcome IN ('error','upstream_error','transport_error','connect_error','refused','rejected')") }
+    for (column, value) in [("client", w.client.clone()), ("client_ip", w.ip.clone()), ("model", w.model.clone())] {
+        if value is .Some(v) { args.push(text(v)); sql.push(" AND $column=?${args.len()}") }
+    }
+    (move sql, move args)
+}
+
+/// Rows by ID: which result and which row in it, in the order the IDs were given.
+priv struct Rows { sets: Vec<bsqlite.RowSet> = [], at: Vec<(u64, u64)> = [] }
+
+/// Runs `sql`, which ends in `IN (`, for these IDs. Column 0 is the ID.
+priv fn by_ids(mut db: bsqlite.Database, sql: str, ids: [str]) -> Rows needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out = Rows {}
+    let from: u64 = 0
+    while from < ids.len() {
+        let some = ids[from..std.num.min<u64>(from + 100, ids.len())]
+        let rows = db.query_params("$sql${std.text.join(["?" for _ in some], ",")})", [text(id) for id in some])?
+        let at = Map.new<str, u64>()
+        for i in 0..rows.len() { at.insert(col(rows, i, 0) ?? "", i) }
+        for id in some { if at.get_cloned(id) is .Some(i) { out.at.push((out.sets.len(), i)) } }
+        out.sets.push(move rows)
+        from += some.len()
+    }
+    out
+}

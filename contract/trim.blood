@@ -1,0 +1,35 @@
+/// Trimming as Rust's `str::trim` does it, by Unicode White_Space. `std.text.trim` drops only ASCII spaces.
+namespace trim
+
+pub fn end(s: str) -> view str {
+    let b: [u8] = s
+    let n = b.len()
+    while n > 0 {
+        let at = n - 1
+        while at > 0 && (b[at] & 0xC0) == 0x80 { at -= 1 }
+        if !std.text.is_whitespace(std.text.decode_char(s, at).c) { break }
+        n = at
+    }
+    s[0..n]
+}
+
+pub fn start(s: str) -> view str {
+    let at: u64 = 0
+    while at < s.len() {
+        let c = std.text.decode_char(s, at)
+        if !std.text.is_whitespace(c.c) { break }
+        at += c.len
+    }
+    s[at..]
+}
+
+pub fn both(s: str) -> view str {
+    let tail = end(s)
+    let at: u64 = 0
+    while at < tail.len() {
+        let c = std.text.decode_char(tail, at)
+        if !std.text.is_whitespace(c.c) { break }
+        at += c.len
+    }
+    s[at..std.num.max<u64>(at, tail.len())]
+}

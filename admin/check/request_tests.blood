@@ -1,0 +1,258 @@
+/// Ported from tests/management_requests.rs and the log pages of tests/management.rs, under their names, over a database
+/// that the real writer fills on the real clock, since its waits for the disk would pass at once on a virtual one. What an upstream answer turns into is the gateway's black-box scenario.
+namespace admincheck
+
+const FIRST: str = "11111111-1111-4111-8111-111111111111"
+const SECOND: str = "22222222-2222-4222-8222-222222222222"
+const THIRD: str = "33333333-3333-4333-8333-333333333333"
+const STARTED: i64 = 123_456_789
+
+priv fn request(id: str, client: str, path: str, outcome: record.Outcome) -> record.Snapshot {
+    let r = record.Request { id: id.clone(), started_at: STARTED, caller: record.Caller { client: client.clone() }, path: path.clone() }
+    r.operation = .Some("Generate")
+    r.requested_model = .Some("summary-model")
+    r.stream = true
+    r.outcome = outcome
+    r.input = .Some(json.object().with_str("text", "private prompt"))
+    record.Snapshot { request: r }
+}
+
+priv fn line(level: str, message: str, request_id: Option<str> = .None) -> record.Line {
+    record.Line { at: STARTED, level: level.clone(), target: "proxi::gateway", request_id: request_id.clone(), fields: json.object().with_str("message", message) }
+}
+
+priv fn password_settings() -> config.Config { config.Config { dashboard: config.Dashboard { password: .Some(std.Redacted.new(PASSWORD.clone())) } } }
+
+/// Retention would drop rows this old.
+priv fn keep_all() -> config.Observability { config.Observability { retention_days: 100_000 } }
+
+priv fn ids_of(page: json.Value) -> Vec<str> { [r.at("id").text().to_owned() for r in page.at("requests").items()] }
+
+test "request pages use keyset cursors and literal immutable search" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("proxi-admin")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/logs.sqlite"
+        provide { px.Ids.Counting, logs.Live(path, keep_all(), true), logs.ReadOnly(path), px.Accounts.Memory([]), px.Settings.Fixed(password_settings()), Sections.Unused, Upstream.Plain, std.Log.Null, auth.Sessions.Fixed([], Map.new()), auth.Interfaces.Fixed([]), px.Control.Fixed(here()), admin.Dashboard.Live(page_only(), nowhere(), admin.Places {}) } {
+            scope {
+                let writer = fork { logs.Writer.run() }
+                defer { logs.Writer.stop(); writer.join_ok() }
+                logs.Writer.ready()?
+                px.Journal.record(request(FIRST, "cli", "/v1/older", .InProgress))
+                px.Journal.record(request(SECOND, "client_%", "/v1/100%_literal", .InProgress))
+                px.Journal.record(request(THIRD, "cli", "/v1/newest", .Completed))
+                px.Journal.flush()?
+                let page = sign_in(PASSWORD)
+                let tail = ask("GET", "/admin/requests?limit=2", page)
+                assert tail.status == 200 && !tail.text.contains("private prompt")
+                assert tail.json().at("available").is_true()
+                assert ids_of(tail.json()) == [THIRD.clone(), SECOND.clone()]
+                assert tail.json().at("has_older").is_true() && tail.json().at("has_more").kind() == .False
+                let older = ask("GET", "/admin/requests?limit=2&before=${tail.json().at("requests").items()[1].at("cursor").text()}", page).json()
+                assert ids_of(older) == [FIRST.clone()] && older.at("has_older").kind() == .False
+                let newer = ask("GET", "/admin/requests?limit=1&after=${older.at("requests").items()[0].at("cursor").text()}", page).json()
+                assert newer.at("requests").items().len() == 1
+                assert newer.at("has_more").is_true() && newer.at("has_older").kind() == .False
+                assert ids_of(ask("GET", "/admin/requests?search=%25_", page).json()) == [SECOND.clone()]
+                // A state that changes is not searched.
+                assert ids_of(ask("GET", "/admin/requests?search=completed", page).json()).is_empty()
+            }
+        }
+    }
+}
+
+test "requests can be limited to failures" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("proxi-admin")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/logs.sqlite"
+        provide { px.Ids.Counting, logs.Live(path, keep_all(), true), logs.ReadOnly(path), px.Accounts.Memory([]), px.Settings.Fixed(password_settings()), Sections.Unused, Upstream.Plain, std.Log.Null, auth.Sessions.Fixed([], Map.new()), auth.Interfaces.Fixed([]), px.Control.Fixed(here()), admin.Dashboard.Live(page_only(), nowhere(), admin.Places {}) } {
+            scope {
+                let writer = fork { logs.Writer.run() }
+                defer { logs.Writer.stop(); writer.join_ok() }
+                logs.Writer.ready()?
+                // Someone who hangs up did not see a failure.
+                let outcomes: [record.Outcome; 5] = [.Completed, .InProgress, .UpstreamError, .Refused, .ClientDisconnected]
+                for i in 0..5 { px.Journal.record(request("${i + 1}1111111-1111-4111-8111-111111111111", "cli", "/v1/x", outcomes[i])) }
+                px.Journal.flush()?
+                let page = sign_in(PASSWORD)
+                assert ids_of(ask("GET", "/admin/requests?status=failed", page).json()) == ["41111111-1111-4111-8111-111111111111", "31111111-1111-4111-8111-111111111111"]
+            }
+        }
+    }
+}
+
+test "request updates find loaded rows by id and exclude captured content" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("proxi-admin")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/logs.sqlite"
+        provide { px.Ids.Counting, logs.Live(path, keep_all(), true), logs.ReadOnly(path), px.Accounts.Memory([]), px.Settings.Fixed(password_settings()), Sections.Unused, Upstream.Plain, std.Log.Null, auth.Sessions.Fixed([], Map.new()), auth.Interfaces.Fixed([]), px.Control.Fixed(here()), admin.Dashboard.Live(page_only(), nowhere(), admin.Places {}) } {
+            scope {
+                let writer = fork { logs.Writer.run() }
+                defer { logs.Writer.stop(); writer.join_ok() }
+                logs.Writer.ready()?
+                let page = sign_in(PASSWORD)
+                for (outcome, name) in [(record.Outcome.InProgress, "in_progress"), (record.Outcome.Completed, "completed")] {
+                    px.Journal.record(request(FIRST, "cli", "/v1/running", outcome))
+                    px.Journal.flush()?
+                    let r = ask("POST", "/admin/requests/updates", page, "{\"ids\":[\"$FIRST\"]}")
+                    assert r.status == 200 && !r.text.contains("private prompt")
+                    assert ids_of(r.json()) == [FIRST.clone()] && r.json().at("requests").items()[0].at("outcome").is(name)
+                }
+            }
+        }
+    }
+}
+
+test "request details update live and bound linked diagnostics" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("proxi-admin")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/logs.sqlite"
+        provide { px.Ids.Counting, logs.Live(path, keep_all(), true), logs.ReadOnly(path), px.Accounts.Memory([]), px.Settings.Fixed(password_settings()), Sections.Unused, Upstream.Plain, std.Log.Null, auth.Sessions.Fixed([], Map.new()), auth.Interfaces.Fixed([]), px.Control.Fixed(here()), admin.Dashboard.Live(page_only(), nowhere(), admin.Places {}) } {
+            scope {
+                let writer = fork { logs.Writer.run() }
+                defer { logs.Writer.stop(); writer.join_ok() }
+                logs.Writer.ready()?
+                let page = sign_in(PASSWORD)
+                let running = request(FIRST, "cli", "/v1/responses", .InProgress)
+                running.request.caller.client_ip = .Some("127.0.0.1")
+                running.request.events = [json.object().with_str("kind", "retry").with("elapsed_ms", json.uint(5)).with("data", json.object().with_str("reason", "server_error"))]
+                px.Journal.record(running.clone())
+                px.Journal.flush()?
+                let first = ask("GET", "/admin/requests/$FIRST", page)
+                assert first.status == 200 && !first.text.contains("private prompt")
+                assert first.json().at("request").at("outcome").is("in_progress") && first.json().at("request").at("device").is("this machine")
+                assert first.json().at("events").items()[0].at("data").at("reason").is("server_error")
+                for i in 0..502 { px.Journal.line(line("INFO", "linked $i", .Some(FIRST.clone()))) }
+                px.Journal.line(line("WARN", "unrelated server message"))
+                running.request.outcome = .Completed
+                px.Journal.record(running)
+                px.Journal.flush()?
+                let done = ask("GET", "/admin/requests/$FIRST", page)
+                assert done.json().at("request").at("outcome").is("completed")
+                let linked = done.json()
+                assert linked.at("logs").items().len() == 500 && linked.at("logs_truncated").is_true()
+                assert linked.at("logs").items()[0].at("fields").at("message").is("linked 0")
+                assert linked.at("logs").items()[499].at("fields").at("message").is("linked 499")
+                assert !done.text.contains("unrelated server message")
+            }
+        }
+    }
+}
+
+test "requests reject invalid params require admin and report unavailable logs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Clock.Test, Journal.Switch(false), px.Ids.Counting, px.Reports.Closed, px.Accounts.Memory([]), px.Settings.Fixed(password_settings()), Sections.Unused, Upstream.Plain, std.Log.Null, auth.Sessions.Fixed([], Map.new()), auth.Interfaces.Fixed([]), px.Control.Fixed(here()), admin.Dashboard.Live(page_only(), nowhere(), admin.Places {}) } {
+            let page = sign_in(PASSWORD)
+            let bare = Page { cookie: page.cookie.clone() }
+            let missing = "/admin/requests/550e8400-e29b-41d4-a716-446655440000"
+            assert ask("GET", "/admin/requests", bare).status == 403 && ask("GET", missing, bare).status == 403
+            assert ask("GET", missing, page).status == 404
+            assert ask("GET", "/admin/requests/bad", page).status == 400
+            for ids in [r#"["bad"]"#, r#"["550e8400-e29b-41d4-a716-446655440000","550E8400-E29B-41D4-A716-446655440000"]"#] { assert ask("POST", "/admin/requests/updates", page, "{\"ids\":$ids}").status == 400 }
+            let long = "x"
+            for _ in 0..256 { long.push("x") }
+            for q in ["limit=0", "limit=101", "status=other", "before=0:not-a-uuid", "before=1:550e8400-e29b-41d4-a716-446655440000&after=1:550e8400-e29b-41d4-a716-446655440000", "search=$long"] { assert ask("GET", "/admin/requests?$q", page).status == 400 }
+            assert ask("POST", "/admin/requests/updates", page, r#"{"ids":[]}"#).text == r#"{"available":false,"requests":[]}"#
+            assert ask("GET", "/admin/requests", page).text == r#"{"available":false,"requests":[],"has_older":false,"has_more":false}"#
+        }
+    }
+}
+
+test "an empty dashboard is honest and does not make provider requests" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Clock.Test, Journal.Switch(false), px.Ids.Counting, px.Reports.Closed, px.Accounts.Memory([]), px.Settings.Fixed(password_settings()), Sections.Unused, px.Upstream.Script([]), std.Log.Null, auth.Sessions.Fixed([], Map.new()), auth.Interfaces.Fixed([]), px.Control.Fixed(here()), admin.Dashboard.Live(page_only(), nowhere(), admin.Places {}) } {
+            let page = sign_in(PASSWORD)
+            assert ask("GET", "/admin/overview", page).text == r#"{"uptime_seconds":0,"listen":"127.0.0.1:7769","account_count":0,"enabled_count":0,"signed_out":[],"stats":{"groups":[]}}"#
+            let providers = ask("GET", "/admin/providers", page).json()
+            assert providers.at("providers").items().len() == 8 && providers.at("accounts").items().is_empty()
+            let long = "x"
+            for _ in 0..256 { long.push("x") }
+            for target in ["overview?since=invalid", "logs?limit=0", "logs?after=-1", "logs?before=0", "logs?after=1&before=2", "logs?level=verbose", "logs?search=$long"] { assert ask("GET", "/admin/$target", page).status == 400 }
+            assert ask("GET", "/admin/logs?before=12", page).text == r#"{"available":false,"lines":[],"has_more":false,"has_older":false}"#
+            assert px.UpstreamLog.asked().is_empty()
+        }
+    }
+}
+
+priv fn messages(page: json.Value) -> Vec<str> { [l.at("fields").at("message").text().to_owned() for l in page.at("lines").items()] }
+
+test "dashboard log pages filter the stored history and have exact boundaries" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("proxi-admin")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/logs.sqlite"
+        provide { px.Ids.Counting, logs.Live(path, keep_all(), true), logs.ReadOnly(path), px.Accounts.Memory([]), px.Settings.Fixed(password_settings()), Sections.Unused, Upstream.Plain, std.Log.Null, auth.Sessions.Fixed([], Map.new()), auth.Interfaces.Fixed([]), px.Control.Fixed(here()), admin.Dashboard.Live(page_only(), nowhere(), admin.Places {}) } {
+            scope {
+                let writer = fork { logs.Writer.run() }
+                defer { logs.Writer.stop(); writer.join_ok() }
+                logs.Writer.ready()?
+                px.Journal.line(line("INFO", "request marker", .Some("req_search_token")))
+                px.Journal.line(line("INFO", "old zero"))
+                px.Journal.line(line("WARN", "old one"))
+                let tagged = line("INFO", "middle two")
+                tagged.fields.set("tag", json.string("alpha_beta"))
+                px.Journal.line(tagged)
+                px.Journal.line(line("ERROR", "middle three"))
+                px.Journal.line(line("WARN", "newest % marker"))
+                px.Journal.line(line("INFO", "newest five"))
+                px.Journal.flush()?
+                let page = sign_in(PASSWORD)
+                let tail = ask("GET", "/admin/logs?limit=2", page).json()
+                assert messages(tail) == ["newest % marker", "newest five"] && tail.at("has_older").is_true() && tail.at("has_more").kind() == .False
+                let first = tail.at("lines").items()[0].at("id").u64() ?? 0
+                let middle = ask("GET", "/admin/logs?before=$first&limit=2", page).json()
+                assert messages(middle) == ["middle two", "middle three"] && middle.at("has_older").is_true()
+                let oldest = ask("GET", "/admin/logs?before=${first - 2}&limit=2", page).json()
+                assert messages(oldest) == ["old zero", "old one"] && oldest.at("has_older").is_true()
+                let start = ask("GET", "/admin/logs?before=${first - 4}&limit=2", page).json()
+                assert start.at("lines").items().len() == 1 && start.at("lines").items()[0].at("request_id").is("req_search_token") && start.at("has_older").kind() == .False
+                assert messages(ask("GET", "/admin/logs?after=${first + 1}&limit=2", page).json()).is_empty()
+                let forward = ask("GET", "/admin/logs?after=${first - 3}&limit=2", page).json()
+                assert messages(forward) == ["middle two", "middle three"] && forward.at("has_more").is_true()
+                assert ask("GET", "/admin/logs?after=${first - 1}&limit=2", page).json().at("has_more").kind() == .False
+                let warning = ask("GET", "/admin/logs?level=wArN&limit=1", page).json()
+                assert messages(warning) == ["newest % marker"] && warning.at("has_older").is_true()
+                assert messages(ask("GET", "/admin/logs?search=%25&limit=10", page).json()) == ["newest % marker"]
+                assert messages(ask("GET", "/admin/logs?search=_&limit=10", page).json()) == ["request marker", "middle two"]
+                assert messages(ask("GET", "/admin/logs?search=req_search_token&limit=1", page).json()) == ["request marker"]
+            }
+        }
+    }
+}
+
+test "dashboard_stats_and_log_cursors_use_the_existing_request_log" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("proxi-admin")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/logs.sqlite"
+        provide { px.Ids.Counting, logs.Live(path, keep_all(), true), logs.ReadOnly(path), px.Accounts.Memory([]), px.Settings.Fixed(password_settings()), Sections.Unused, Upstream.Plain, std.Log.Null, auth.Sessions.Fixed([], Map.new()), auth.Interfaces.Fixed([]), px.Control.Fixed(here()), admin.Dashboard.Live(page_only(), nowhere(), admin.Places {}) } {
+            scope {
+                let writer = fork { logs.Writer.run() }
+                defer { logs.Writer.stop(); writer.join_ok() }
+                logs.Writer.ready()?
+                let one = request(FIRST, "cli", "/v1/responses", .Completed)
+                // The overview counts the last day.
+                one.request.started_at = std.sys.Clock.wall().ns / 1_000_000
+                px.Journal.record(one)
+                px.Journal.line(line("INFO", "First test line"))
+                px.Journal.line(line("WARN", "Second test line"))
+                px.Journal.flush()?
+                let page = sign_in(PASSWORD)
+                let overview = ask("GET", "/admin/overview", page)
+                assert overview.status == 200 && overview.json().at("stats").at("groups").items()[0].at("requests").u64() == .Some(1)
+                let first = ask("GET", "/admin/logs?after=0&limit=1", page).json()
+                assert messages(first) == ["First test line"] && first.at("has_more").is_true()
+                let cursor = first.at("lines").items()[0].at("id").u64() ?? 0
+                let next = ask("GET", "/admin/logs?after=$cursor&limit=10", page).json()
+                assert messages(next) == ["Second test line"] && next.at("has_more").kind() == .False
+                assert (next.at("lines").items()[0].at("id").u64() ?? 0) > cursor
+                // Reading added nothing to the log.
+                px.Journal.flush()?
+                assert ids_of(ask("GET", "/admin/requests", page).json()) == [FIRST.clone()]
+            }
+        }
+    }
+}

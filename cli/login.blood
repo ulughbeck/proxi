@@ -1,0 +1,327 @@
+/// The menus of `proxi login` and `proxi logout`. Each appears inline and replaces the one before. Esc goes back one
+/// menu; Ctrl-C stops. Ported from src/cli/interactive.rs.
+namespace login
+
+const CANCEL: str = "↑↓ to move, enter to select, esc to cancel"
+const BACK: str = "↑↓ to move, enter to select, esc to go back"
+const FILTER: str = "↑↓ to move, enter to select, type to filter, esc to go back"
+
+/// Rows a long list shows at once.
+const PAGE: u64 = 8
+
+/// Flags from `proxi login`.
+pub struct Options { pub name: Option<str> = .None, pub manual: bool = false, pub device: bool = false }
+
+/// The menu entry that led to a sign-in.
+@derive(Copy, Eq)
+pub enum How { Account, ApiKey, Import }
+
+@derive(Copy, Eq)
+pub enum Method { Browser, Manual, Device }
+
+const HOWS: [str; 3] = ["Sign in with an account", "Sign in with an API key", "Import an existing login"]
+const METHODS: [str; 3] = ["Browser on this machine", "Paste the redirect URL (browser on another machine)", "Device code (sign in on another device)"]
+
+/// Whether the terminal can show a menu.
+pub fn terminal() -> bool needs { std.sys.Stdio } { std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(2) }
+
+priv fn require_terminal() needs { std.sys.Stdio } fails { stop.Stop } {
+    if !terminal() { fail stop.of("interactive menus need a terminal; name the provider or account in the command") }
+}
+
+/// Finds a provider by ID. An unknown name lists the valid IDs.
+pub fn provider_named(name: str) -> provider.Id fails { stop.Stop } {
+    provider.find(name) ?? fail stop.of("unknown provider $name; use one of: ${std.text.join([p.name() for p in provider.ALL], ", ")}")
+}
+
+/// Whether a provider signs in to accounts through a browser, and with a device code.
+priv fn has_oauth(p: provider.Id) -> bool needs { px.Ids } { providers.sign_in(p, providers.endpoints(p), .None).is_some() }
+priv fn has_device(p: provider.Id) -> bool { providers.device(p, providers.endpoints(p)).is_some() }
+
+priv fn tag(p: provider.Id) -> str { if providers.kind(p) == .ApiKey { " [API key]" } else { "" } }
+
+/// Lets the user pick one of `choices`. `tagged` marks the sign-in kind when both kinds share the list.
+priv fn choose(saved: Vec<account.Record>, move choices: Vec<provider.Id>, tagged: bool, help: str) -> ask.Step<provider.Id>
+    needs { console.Console, std.sys.Env } fails { stop.Stop }
+{
+    choices.sort_by { a, b =>
+        let tier = providers.kind(a).tier().cmp(providers.kind(b).tier())
+        if tier == .Equal { a.label().cmp(b.label()) } else { tier }
+    }
+    let rows: Vec<str> = []
+    for p in choices {
+        let row = p.label()
+        if tagged { row.push(if providers.kind(p) == .ApiKey { " [API key]" } else { " [account]" }) }
+        let count: u64 = 0
+        for r in saved { if r.provider == p.name() { count += 1 } }
+        if count > 0 { row.push("  ✓ $count saved") }
+        rows.push(row)
+    }
+    match ask.list("Select a provider:", help, move rows, true, PAGE)? { .Done(i) => .Done(choices[i]), .Back => .Back }
+}
+
+/// `proxi login [provider]`. Without a provider, a terminal asks how to sign in, then the provider.
+pub fn sign_in(named: Option<str>, options: Options)
+    needs { console.Console, home.Sections, px.Accounts, px.Ids, px.Upstream, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Stdio } fails { stop.Stop }
+{
+    if options.name is .Some(name) { account.validate_name(name) catch { e => fail stop.from(e) } }
+    if named is .Some(name) {
+        let _ = with(provider_named(name)?, options, .None)?
+        return
+    }
+    require_terminal()?
+    let saved = auth.list() catch { e => fail stop.from(e) }
+    loop {
+        let .Done(picked) = ask.list("Select authentication method:", CANCEL, [h.clone() for h in HOWS], false, 7)? else { return }
+        if picked == 2 {
+            if from_menu(.None, options.name)? { return }
+            continue
+        }
+        let how: How = if picked == 0 { .Account } else { .ApiKey }
+        let fits: Vec<provider.Id> = [p for p in provider.ALL if if how == .ApiKey { providers.kind(p) == .ApiKey } else { has_oauth(p) || has_device(p) }]
+        loop {
+            let .Done(p) = choose(saved, fits.clone(), false, FILTER)? else { break }
+            // Esc inside the sign-in returns to the provider list.
+            if with(p, options, .Some(how))? { return }
+        }
+    }
+}
+
+/// Signs in to one provider and gives whether it finished. A menu selection also asks for the account name and the
+/// sign-in method.
+priv fn with(p: provider.Id, options: Options, picked: Option<How>) -> bool
+    needs { console.Console, home.Sections, px.Accounts, px.Ids, px.Upstream, std.Log, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Stdio } fails { stop.Stop }
+{
+    let guided = picked.is_some()
+    let unasked = !terminal() && !options.manual && !options.device
+    let by_key = picked == .Some(.ApiKey) || (!guided && providers.kind(p) == .ApiKey && (!has_oauth(p) || unasked))
+    let name: str = if options.name is .Some(name) {
+        name.clone()
+    } else if guided {
+        match ask_name(p)? { .Done(name) => name.clone(), .Back => return false }
+    } else {
+        auth.available_name(p)
+    }
+    if by_key {
+        if options.manual || options.device { fail stop.of("--manual and --device apply to account sign-in") }
+        let .Done(key) = ask_key(p)? else { return false }
+        let change = store_key(p, key, name) catch { e => fail stop.from(e) }
+        say.line("Saved API key: ${change.account.id} (${change.account.provider})")?
+        report(change.config)
+        return true
+    }
+    let at = auth.release()
+    let oauth = auth.sign_in(p, at, .Some(name.clone())) catch { e => fail stop.from(e) }
+    let .Some(oauth) = oauth else { fail stop.of("${p.name()} does not support account sign-in") }
+    let method: Method = .Browser
+    if options.device {
+        method = .Device
+    } else if options.manual {
+        method = .Manual
+    } else if guided {
+        let methods: Vec<str> = [METHODS[i].clone() for i in 0..METHODS.len() if i < 2 || has_device(p)]
+        let .Done(i) = ask.list("Select sign-in method:", BACK, move methods, false, 7)? else { return false }
+        method = if i == 0 { .Browser } else if i == 1 { .Manual } else { .Device }
+    }
+    let change = try {
+        let credentials = authorize(p, oauth, at, method)?
+        auth.save(p, move credentials, .Some(name))?
+    } catch { e => fail stop.from(e) }
+    say.line("Signed in: ${change.account.id} (${change.account.provider})")?
+    report(change.config)
+    true
+}
+
+/// Shows where to sign in, waits for the user, and trades the answer for credentials. Ported from src/cli/sign_in.rs.
+priv fn authorize(p: provider.Id, oauth: providers.oauth.Config, at: [provider.Endpoints], method: Method) -> account.Credentials
+    needs { px.Ids, px.Upstream, std.Log, std.sys.Clock, std.sys.Net, std.sys.Stdio } fails { failure.Error }
+{
+    match method {
+        .Browser => {
+            let browser = auth.start_browser(oauth)?
+            std.sys.Stdio.eprintln("Open this URL:\n${browser.url()}\n\nWaiting for the browser callback...")
+            auth.finish_browser(move browser, p, at, { => false })?
+        }
+        .Manual => {
+            let started = auth.login(oauth)
+            std.sys.Stdio.eprintln("Open this URL:\n${started.url}\n\nPaste the full redirect URL or code#state:")
+            let answer = started.from_redirect(typed_line()?)?
+            auth.exchange(p, at, started, answer)?
+        }
+        .Device => {
+            let device = providers.device(p, providers.endpoints(p)) ?? fail .Invalid("this provider has no device login")
+            let challenge = auth.start_device(p, oauth, device)?
+            std.sys.Stdio.eprintln("Open this URL:\n${challenge.verification_url}\n\nEnter this code: ${challenge.user_code}")
+            auth.finish_device(p, oauth, device, challenge, { => false })?
+        }
+    }
+}
+
+/// One line from standard input, or what is there when it ends without one.
+priv fn typed_line() -> str needs { std.sys.Stdio } fails { failure.Error } {
+    let line = std.bytes.Bytes.new()
+    loop {
+        // One byte at a time, so nothing after the line is taken from whoever reads next.
+        let n = std.sys.Stdio.read_in_max(mut line, 1) catch { e => fail .Storage(failure.os_error(e.kind)) }
+        if n == 0 || line.view_of()[line.len() - 1] == '\n' { break }
+    }
+    line.to_str() catch { std.Malformed { .. } => fail .Storage("stream did not contain valid UTF-8") }
+}
+
+priv fn store_key(p: provider.Id, key: str, name: str) -> account.Change needs { home.Sections, px.Accounts, px.Ids } fails { failure.Error } {
+    auth.save(p, providers.import(p, json.object().with_str("api_key", trim.both(key)))?, .Some(name.clone()))?
+}
+
+/// Reads the key from a masked prompt, or from standard input without a terminal.
+priv fn ask_key(p: provider.Id) -> ask.Step<str> needs { console.Console, std.sys.Env, std.sys.Stdio } fails { stop.Stop } {
+    if terminal() {
+        return ask.secret("${p.label()} API key:", "saved only in the proxi credential store, esc to go back") { key =>
+            if trim.both(key).is_empty() { .Some("enter a key") } else { .None }
+        }?
+    }
+    let input = std.sys.Stdio.read_all_bytes(std.u64.MAX) catch { std.sys.IoError { kind, .. } => fail stop.of(failure.os_error(kind)) }
+    let key = input.to_str() catch { std.Malformed { .. } => fail stop.of("stream did not contain valid UTF-8") }
+    if trim.both(key).is_empty() {
+        fail stop.of("pipe the API key on standard input, for example: printf %s \"$$KEY\" | proxi login <provider>")
+    }
+    .Done(key)
+}
+
+priv fn ask_name(p: provider.Id) -> ask.Step<str> needs { console.Console, px.Accounts, std.sys.Env } fails { stop.Stop } {
+    ask.text("Account name:", "letters, numbers, hyphens, or underscores, esc to go back", auth.available_name(p)) { name =>
+        let bad: Option<str> = try { account.validate_name(name)?; .None } catch { e => .Some(e.message()) }
+        if bad.is_some() { bad } else if auth.contains(name) { .Some("an account with this name already exists") } else { .None }
+    }?
+}
+
+/// `proxi login --import [file]`. Without a file, a terminal shows the logins found on this machine.
+pub fn bring(file: Option<str>, named: Option<str>, name: Option<str>)
+    needs { console.Console, home.Sections, px.Accounts, px.Ids, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { stop.Stop }
+{
+    if name is .Some(n) { account.validate_name(n) catch { e => fail stop.from(e) } }
+    let given: Option<provider.Id> = if named is .Some(n) { .Some(provider_named(n)?) } else { .None }
+    let .Some(path) = file else {
+        if !terminal() { fail stop.of("the list of logins needs a terminal; give the file, as in `proxi login --import <file>`") }
+        let _ = from_menu(given, name)?
+        return
+    }
+    if given is .Some(p) { return store(p, path, name)? }
+    let fits = auth.matching_providers(path, provider.ALL) catch { e => fail stop.of("$path: ${e.message()}") }
+    if fits.len() == 1 { return store(fits[0], path, name)? }
+    if !terminal() {
+        let ids = [p.name() for p in fits]
+        fail stop.of("$path fits ${std.text.join(ids, " and ")}; name the provider, as in `proxi login ${ids[0]} --import <file>`")
+    }
+    let saved = auth.list() catch { e => fail stop.from(e) }
+    let .Done(p) = choose(saved, move fits, true, CANCEL)? else { return }
+    store(p, path, name)?
+}
+
+/// The Codex and Claude Code logins on this machine that no saved account holds yet.
+priv fn native_logins() -> Vec<(str, str, provider.Id)> needs { px.Accounts, px.Ids, std.sys.Env, std.sys.Fs } {
+    let out: Vec<(str, str, provider.Id)> = []
+    for format in NATIVE {
+        let path = auth.native_path(format) ?? continue
+        let bytes = (try std.sys.Fs.read(path)).ok() ?? continue
+        let value = (try json.parse_bytes(bytes)).ok() ?? continue
+        if auth.detect(path, value).is_none() { continue }
+        let fits = (try auth.matching_providers(path, provider.ALL)).ok() ?? continue
+        if fits.len() == 1 { out.push((format.client(), path, fits[0])) }
+    }
+    out
+}
+
+const NATIVE: [account.Native; 2] = [.Codex, .ClaudeCode]
+
+/// Lets the user pick a login to import, then its account name, and gives whether one was imported. `given` and `name`
+/// skip those questions.
+priv fn from_menu(given: Option<provider.Id>, name: Option<str>) -> bool
+    needs { console.Console, home.Sections, px.Accounts, px.Ids, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { stop.Stop }
+{
+    let found = native_logins()
+    if given is .Some(p) { found.retain { f => f.2 == p } }
+    let candidates: Vec<provider.Id> = if given is .Some(p) { [p] } else { provider.ALL.to_vec() }
+    loop {
+        let rows: Vec<str> = [("${f.0}  ${f.1}") for f in found]
+        rows.push("Another credential file")
+        let .Done(i) = ask.list("Select a login to import:", BACK, move rows, false, 7)? else { return false }
+        let path = ""
+        let p: provider.Id = .AnthropicApi
+        if found.get_view(i) is .Some(f) {
+            path = f.1.clone()
+            p = f.2
+        } else {
+            let step = ask.text("Credential file:", "a path, esc to go back", "") { typed =>
+                let path = home.expand(typed)
+                let is_file = try { std.sys.Fs.stat(path)?.kind is .File } catch { std.sys.IoError { .. } => false }
+                if !is_file { return .Some("no file at this path") }
+                try { let _ = auth.matching_providers(path, candidates)?; .None } catch { e => .Some(e.message()) }
+            }?
+            let .Done(typed) = step else { continue }
+            path = home.expand(typed)
+            let fits = auth.matching_providers(path, candidates) catch { e => fail stop.from(e) }
+            if fits.len() == 1 {
+                p = fits[0]
+            } else {
+                let saved = auth.list() catch { e => fail stop.from(e) }
+                let .Done(chosen) = choose(saved, move fits, true, BACK)? else { continue }
+                p = chosen
+            }
+        }
+        let called: str = if name is .Some(n) { n.clone() } else {
+            match ask_name(p)? { .Done(n) => n.clone(), .Back => continue }
+        }
+        store(p, path, .Some(called))?
+        return true
+    }
+}
+
+priv fn store(p: provider.Id, path: str, name: Option<str>) needs { home.Sections, px.Accounts, px.Ids, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { stop.Stop } {
+    let change = auth.import(p, path, name) catch { e => fail stop.from(e) }
+    let who = "${change.account.id} (${change.account.provider})"
+    if change.account.shared_with is .Some(client) { say.line("Imported $who, shared with $client")? } else { say.line("Imported $who")? }
+    report(change.config)
+}
+
+/// Says what an account change did to the settings file, after the change itself is done.
+pub fn report(update: account.ConfigUpdate) needs { std.sys.Env, std.sys.Stdio } {
+    let path = paths.config()
+    for name in update.added { std.sys.Stdio.eprintln("Added [accounts.$name] to $path with the default settings.") }
+    for name in update.removed { std.sys.Stdio.eprintln("Removed [accounts.$name] from $path.") }
+    if update.error is .Some(e) { std.sys.Stdio.eprintln("Could not update the accounts in $path: $e") }
+}
+
+/// `proxi logout [name]`. Without a name, a terminal shows the saved accounts.
+pub fn sign_out(named: Option<str>)
+    needs { console.Console, home.Sections, px.Accounts, std.sys.Env, std.sys.Stdio } fails { stop.Stop }
+{
+    let name: str = if named is .Some(name) {
+        let names = px.Accounts.names() catch { e => fail stop.from(e) }
+        if !names.contains(name) { fail stop.of("no account named $name; the accounts are: ${std.text.join(names, ", ")}") }
+        name.clone()
+    } else {
+        require_terminal()?
+        let saved = auth.list() catch { e => fail stop.from(e) }
+        if saved.is_empty() { say.line("No saved accounts.")?; return }
+        match pick_to_remove(saved)? { .Done(name) => name.clone(), .Back => return }
+    }
+    let update = auth.remove(name) catch { e => fail stop.from(e) }
+    say.line("Signed out of $name")?
+    report(update)
+}
+
+priv fn pick_to_remove(saved: Vec<account.Record>) -> ask.Step<str> needs { console.Console, std.sys.Env } fails { stop.Stop } {
+    let rows: Vec<str> = []
+    for r in saved {
+        let label: str = if provider.find(r.provider) is .Some(p) { "${p.label()}${tag(p)}" } else { r.provider.clone() }
+        let shared = if r.link is .Some(l) { "  ✓ shared with ${l.format.client()}" } else { "" }
+        rows.push("${r.id}  $label$shared")
+    }
+    loop {
+        let help = "↑↓ to move, enter to select, type to filter, esc to cancel"
+        let .Done(i) = ask.list("Select an account to sign out of:", help, rows.clone(), true, PAGE)? else { return .Back }
+        let r = saved[i]
+        let title = if r.link is .Some(l) { "Sign out of ${r.id}? ${l.format.client()} stays signed in." } else { "Sign out of ${r.id}? This deletes its saved credentials." }
+        if ask.confirm(title, "y to sign out, n or esc to go back")? is .Done(yes) { if yes { return .Done(r.id.clone()) } }
+    }
+}

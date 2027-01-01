@@ -1,0 +1,68 @@
+namespace web.view
+
+// The Logs tab, Server view. `rows` is a window of at most LOG_MAX consecutive log lines.
+// Scrolling near the top loads older pages and near the bottom loads newer ones.
+
+pub const LOG_PAGE: u64 = 200
+pub const LOG_MAX: u64 = 1000
+pub const LOG_EDGE: f64 = 80.0
+pub const LOG_BURST: u64 = 5
+
+pub fn logs_message(m: Model) -> str {
+    let l: view LogsState = m.logs
+    if !l.error.is_empty() { return l.error.clone() }
+    if !l.loaded { return "Loading server log…" }
+    if !l.available { return "Server log is not available." }
+    if l.rows.is_empty() { return "No matching log lines." }
+    "${l.rows.len()} loaded${if l.older { " · more above" } else { "" }}${if l.tail { " · live" } else { " · more below" }}"
+}
+
+pub fn logs_live(m: Model) -> bool {
+    m.logs.loaded && m.logs.available && m.logs.error.is_empty() && m.logs.tail
+}
+
+/// A field as the log shows it: text as it is, anything else as JSON.
+priv fn shown(v: std.json.Value) -> str {
+    if v.as_str() is .Some(text) { text } else { v.encode() }
+}
+
+/// When a line was written, in milliseconds.
+pub fn log_time(line: LogLine) -> f64 {
+    if line.at.as_f64() is .Some(at) { return at }
+    time_of(line.at.as_str())
+}
+
+priv fn log_row(mut b: html.Buffer, line: LogLine, s: Screen) {
+    let level = line.level ?? "info"
+    let upper = std.text.ascii_upper_str(if level.is_empty() { "info" } else { level })
+    b.open("div", [("class", "log-line"), at("data-level", std.text.ascii_lower_str(upper)), at("data-key", plain(line.id))])
+    let stamp = if line.at.is_null() { "" } else { date(log_time(line), true, s) }
+    leaf(mut b, "span", "log-time", "$stamp ")
+    leaf(mut b, "span", "level", upper)
+    b.text(" ")
+    b.open("span", [("class", "log-body")])
+    if line.request_id is .Some(id) && !id.is_empty() { leaf(mut b, "span", "log-request", "[$id] ") }
+    // The message leads; the other fields follow as key=value pairs.
+    let message: Option<str> = .None
+    let fields = ""
+    if line.fields is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key: view str = keys.get(i)
+            if key == "message" {
+                if !values.get(i).is_null() { message = .Some(shown(values.get(i))) }
+                continue
+            }
+            if !fields.is_empty() { fields.push(" ") }
+            fields.push("$key=${shown(values.get(i))}")
+        }
+    }
+    if message is .Some(text) { leaf(mut b, "span", "log-message", text) }
+    if !fields.is_empty() { leaf(mut b, "span", "log-fields", if message.is_some() { " $fields" } else { fields }) }
+    b.close("span")
+    b.close("div")
+}
+
+/// The loaded log lines, oldest first.
+pub fn log_lines(mut b: html.Buffer, m: Model) {
+    for line in m.logs.rows { log_row(mut b, line, m.screen) }
+}

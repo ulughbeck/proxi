@@ -1,0 +1,2 @@
+/// tiktoken-compatible counts for o200k_base and cl100k_base.
+Package { name: "tokens", caps: [], deps: [Dep { name: "contract" }, Dep { name: "regex", source: .Blood }] }

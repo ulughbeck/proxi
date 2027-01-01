@@ -1,0 +1,124 @@
+/// Gzip request bodies, as Claude Code sends them. Anthropic accepts only gzip: it answers zstd with 400 and br with 415.
+/// Ported from src/providers/anthropic/compression.rs. Reference: CLIProxyAPI 57bf1812, `helps/claude_request_gzip.go`.
+namespace providers.anthropic.compression
+
+/// Claude Code compresses bodies from this size on.
+const MIN_BYTES: u64 = 4096
+
+/// The body gzipped, or `None` when it is too small or does not shrink.
+pub fn gzip(body: [u8]) -> Option<Vec<u8>> {
+    if body.len() < MIN_BYTES { return .None }
+    let out = std.compress.gzip.compress(body)
+    if out.len() < body.len() { .Some(out) } else { .None }
+}
+
+/// Both providers only reach api.anthropic.com, so unlike CLIProxyAPI, which leaves custom base URLs such as Kimi
+/// uncompressed, proxi needs no host check.
+pub fn compress(c: config.Config, body: [u8]) -> Option<(str, Vec<u8>)> {
+    if !c.claude.compress_requests { return .None }
+    let out = gzip(body) ?? return .None
+    .Some(("gzip", out))
+}
+
+/// Whether an error answer refuses the request body's encoding. A 415 always does. A 400 does only when its error type,
+/// code, or message names the encoding, so an ordinary invalid request is not uploaded twice. Reference: CLIProxyAPI
+/// 57bf1812, `claudeRejectedRequestEncoding` and `isClaudeEncodingRejectionBody`.
+pub fn refused(status: u16, error: json.Value) -> bool {
+    match status {
+        415 => true,
+        400 => if error.str() is .Some(text) { refused_message(std.text.lower(text)) } else { refused_body(error) },
+        _ => false,
+    }
+}
+
+priv fn field(v: json.Ref) -> str { std.text.lower(trim.both(v.text())) }
+
+priv fn refused_body(body: json.Value) -> bool {
+    let error = body.at("error")
+    let kind = field(error.at("type"))
+    if kind.is_empty() {
+        kind = field(body.at("type"))
+        if kind == "error" { kind = "" }
+    }
+    let code = field(error.at("code"))
+    if code.is_empty() { code = field(body.at("code")) }
+    let message = field(error.at("message"))
+    if message.is_empty() { message = field(body.at("message")) }
+    kind.starts_with("request_body_encoding_") || code.starts_with("request_body_encoding_")
+        || (!message.is_empty() && refused_message(message))
+}
+
+const PHRASES: [str; 24] = [
+    "unsupported", "not supported", "not accepted", "not allowed", "unrecognized", "unknown content-encoding",
+    "unknown content encoding", "unknown encoding", "invalid content-encoding", "invalid content encoding", "invalid encoding",
+    "invalid header", "bad content-encoding", "bad content encoding", "disallowed content-encoding",
+    "disallowed content encoding", "failed to decode", "failed to decompress", "cannot decode", "cannot decompress",
+    "decompression", "corrupt", "malformed", "rejected",
+]
+
+/// `message` is lowercase.
+priv fn refused_message(message: str) -> bool {
+    for code in ["request_body_encoding_unsupported", "request_body_encoding_invalid", "request_body_encoding_malformed"] {
+        if standalone(message, code, 0).is_some() { return true }
+    }
+    if !names_header(message) { return false }
+    for phrase in PHRASES { if message.contains(phrase) { return true } }
+    false
+}
+
+priv fn ident(b: u8) -> bool { std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '_' || b == '-' || b == '/' }
+priv fn quote(b: u8) -> bool { b == '\'' || b == '"' || b == '`' }
+
+/// The next place at or after `from` where `token` stands alone in `message`, not as part of a longer name or a dotted
+/// path.
+priv fn standalone(message: str, token: str, from: u64) -> Option<u64> {
+    let at = from
+    loop {
+        let start = message.find_from(token, at) ?? return .None
+        let end = start + token.len()
+        let left = start == 0 || (!ident(message.byte(start - 1)) && message.byte(start - 1) != '.')
+        let right = end == message.len() || (!ident(message.byte(end))
+            && !(message.byte(end) == '.' && end + 1 < message.len() && ident(message.byte(end + 1))))
+        if left && right { return .Some(start) }
+        at = end
+    }
+}
+
+/// Whether `message` names the HTTP Content-Encoding header itself, rather than a tool parameter or schema property of
+/// that name.
+priv fn names_header(message: str) -> bool {
+    for needle in ["content-encoding", "content encoding"] {
+        let from: u64 = 0
+        while standalone(message, needle, from) is .Some(start) {
+            let end = start + needle.len()
+            let quoted = (start > 0 && quote(message.byte(start - 1))) || (end < message.len() && quote(message.byte(end)))
+            if !after_other_noun(message, start) && (!quoted || beside_header(message, start, end)) { return true }
+            from = end
+        }
+    }
+    false
+}
+
+priv fn gap(b: u8) -> bool { b == ' ' || b == '\t' || b == '\'' || b == '"' || b == ':' }
+
+priv fn beside_header(message: str, start: u64, end: u64) -> bool {
+    let before = start
+    while before > 0 && gap(message.byte(before - 1)) { before -= 1 }
+    let after = end
+    while after < message.len() && gap(message.byte(after)) { after += 1 }
+    message[0..before].ends_with("header") || message[after..].starts_with("header")
+}
+
+const NOUNS: [str; 14] = [
+    "parameter", "param", "property", "field", "argument", "arg", "attribute", "key", "column", "tool", "tools", "schema",
+    "input", "name",
+]
+
+/// Whether the text before `end` finishes in a word that makes what follows something other than the header.
+priv fn after_other_noun(message: str, end: u64) -> bool {
+    let to = end
+    while to > 0 && (gap(message.byte(to - 1)) || message.byte(to - 1) == '(' || message.byte(to - 1) == '[') { to -= 1 }
+    let text: view str = message[0..to]
+    for noun in NOUNS { if text.ends_with(noun) && (text.len() == noun.len() || !ident(text.byte(text.len() - noun.len() - 1))) { return true } }
+    false
+}

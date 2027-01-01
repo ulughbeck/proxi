@@ -1,0 +1,511 @@
+/// The live accounts: tokens in memory, renewed under a lock, and saved before anything else happens to them.
+///
+/// A refresh token works once. So one task at a time refreshes an account, across this process and others: the lock on
+/// `auth/<id>.lock` is taken on a descriptor of its own by each task. Whoever gets it reads the account file again before
+/// deciding, since another process may have refreshed meanwhile. Ported from `Account` in src/auth/mod.rs.
+namespace auth
+
+const AUTH: str = "proxi::auth"
+const LOOKUP_AGAIN: u64 = 600_000_000_000
+
+/// A refresh token that is not sent again.
+struct Spent {
+    token: str
+    /// The token endpoint rejected it, as opposed to a refresh whose outcome is unknown.
+    rejected: bool
+}
+
+struct Held {
+    /// The account file as last read or written. Requests use its credentials, so a refresh does not hold up requests
+    /// while the old token still works.
+    record: account.Record
+    provider: provider.Id
+    /// Until this time, a working token that still lacks details such as account identity is used as it is, so a failed
+    /// lookup is not repeated for every request.
+    lookup_retry: Option<u64> = .None
+    /// An access token the upstream rejected where no refresh could follow, as after output began. The next request
+    /// refreshes it.
+    rejected: Option<str> = .None
+    /// The refresh token the token endpoint rejected for good, or one a refresh may have spent without a usable answer.
+    /// Nothing sends it again; credentials with another refresh token, from a new sign-in or a linked client's refresh, are
+    /// tried as usual. It is kept in memory only, so a restart tries the token once more: a rejected token is only rejected
+    /// again, and one with an unknown outcome may still work.
+    dead: Option<Spent> = .None
+    /// Counts the access tokens the account has used, so routing can tell when it has new credentials.
+    generation: u64 = 0
+    /// Counts the logins the account has held: it changes when the refresh token or key changes outside proxi's own
+    /// refresh, as when the user signs in again or a linked client does.
+    login: u64 = 0
+}
+
+struct State {
+    accounts: Vec<Held> = []
+    /// Account files that could not be loaded, so each is reported once.
+    unloadable: Set<str> = Set.new()
+    /// Whether the first load has happened. It says nothing in the log.
+    started: bool = false
+    /// Accounts a helper refreshes now, how many tasks are at it or wait for it, and what they were given.
+    away: Set<str> = Set.new()
+    waiting: u64 = 0
+    given: Vec<(str, account.Credentials)> = []
+}
+
+/// What an account's token is needed for.
+enum Need {
+    /// For a request, which may have had this access token refused.
+    Working(Option<str>)
+    /// To last this much longer.
+    Early(std.time.Duration)
+}
+
+/// Credentials to use now, and whether a refresh gave them.
+struct Renewed { credentials: account.Credentials, fresh: bool = false }
+
+priv fn fresh() -> Shared<Mutex<State>> { Shared.new_mutex<State>(State {}) }
+priv fn gate() -> Shared<Mutex<u64>> { Shared.new_mutex<u64>(0) }
+
+/// What the linked client's file showed when the account read it.
+enum Linked {
+    /// The account has no link, or the file holds no login of this account's. It is left alone.
+    Apart
+    /// The file could not be read, so what it holds is unknown.
+    Unreadable
+    /// The client had refreshed, and the account took its tokens.
+    Adopted
+    /// The file holds this login, with this refresh token. Tokens proxi refreshes replace it there.
+    Together(str)
+}
+
+/// `at` says where each provider's requests go, in `provider.ALL` order. Nothing is loaded before the first `reload`, which
+/// fails when the store cannot be listed.
+pub layer Sessions.Live(move at: Vec<provider.Endpoints>): Sessions
+    needs { Apart, px.Accounts, px.Upstream, px.Ids, px.Journal, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } {
+    let state: Shared<Mutex<State>> = fresh()
+    /// Held for a whole reload. The upkeep and the dashboard both reload, and two at once would load a new account twice.
+    let reloading: Shared<Mutex<u64>> = gate()
+    fn loaded() -> Vec<account.Loaded> {
+        let now = wall()
+        Shared.with_mutex(state) { mut s => [show(h, now) for h in s.accounts] }
+    }
+    fn reload() -> Reloaded fails { failure.Error } { Shared.with_mutex(reloading) { mut _g => reload_all(state)? } }
+    fn credentials(id: str, rejected: Option<str>, request: Option<str>) -> account.Credentials fails { failure.Error } {
+        let h = held(state, id) ?? fail gone()
+        let refused = if rejected.is_some() { rejected.clone() } else { h.rejected.clone() }
+        if usable(h, refused, wall(), std.sys.Clock.now()) { return h.record.credentials.clone() }
+        to_the_end() { => try bring_up(state, at, id, .Working(refused.clone()), request) }?.credentials
+    }
+    fn reject_current(id: str) -> bool {
+        Shared.with_mutex(state) { mut s =>
+            for h in mut s.accounts {
+                if h.record.id == id && h.record.credentials.refresh_token.is_some() {
+                    h.rejected = .Some(h.record.credentials.access_token.expose().to_owned())
+                    return true
+                }
+            }
+            false
+        }
+    }
+    fn sync(id: str) fails { failure.Error } {
+        let h = held(state, id) ?? fail gone()
+        // Not between a helper's save and its answer: the helper's tokens would count as an outside login.
+        let _ = to_the_end() { => try alone(state, id) { => locked(id) { => current(state, h.provider, id, .None)? }? } }?
+    }
+    fn renew(id: str, lead: std.time.Duration) -> bool fails { failure.Error } {
+        let h = held(state, id) ?? fail gone()
+        if !h.record.credentials.due(lead, wall()) { return false }
+        to_the_end() { => try bring_up(state, at, id, .Early(lead), .None) }?.fresh
+    }
+    fn needs_renewal(id: str, lead: std.time.Duration) -> bool {
+        let now = wall()
+        if held(state, id) is .Some(h) { h.record.credentials.due(lead, now) && spent(h).is_none() } else { false }
+    }
+    fn is_spent(id: str) -> bool { if held(state, id) is .Some(h) { spent(h).is_some() } else { false } }
+}
+
+/// Runs `work` with the account's lock held.
+priv fn locked<T>(id: str, work: () -> T from { work } fails E) -> T needs { px.Accounts } fails { failure.Error, E } {
+    let lock = px.Accounts.lock(id)?
+    defer px.Accounts.unlock(lock)
+    work()?
+}
+
+/// Runs `work` while nothing else here works on the account's file, a helper included.
+priv fn alone<T>(state: Shared<Mutex<State>>, id: str, work: () -> T from { work } fails E) -> T needs { std.sys.Clock } fails { E } {
+    while !go_away(state, id) { std.time.sleep(std.time.millis(5)) }
+    defer { Shared.with_mutex(state) { mut s => let _ = s.away.remove(id) } }
+    work()?
+}
+
+priv fn go_away(state: Shared<Mutex<State>>, id: str) -> bool { Shared.with_mutex(state) { mut s => s.away.insert(id.clone()) } }
+
+/// Runs `work` even when the task is cancelled meanwhile, as when proxi stops or a client leaves. Between the moment the
+/// server rotates a refresh token and the moment the new one is saved, a cut would lose the login. Blood does not
+/// interrupt what waits inside `defer`. Every wait in there ends by itself: requests and client locks have their limits.
+priv fn to_the_end<T>(work: () -> Result<T, failure.Error> from { work }) -> T fails { failure.Error } {
+    // Always replaced: the inner block ends by running its `defer`.
+    let out: Result<T, failure.Error> = .Err(.Configuration("the account was not read"))
+    { defer { out = work() } }
+    out?
+}
+
+fn wall() -> stamp.At needs { std.sys.Clock } { stamp.wall(std.sys.Clock.wall()) }
+
+/// For an account that was removed while a request held its name.
+priv fn gone() -> failure.Error { .Storage(failure.os_error(.NotFound)) }
+
+priv fn held(state: Shared<Mutex<State>>, id: str) -> Option<Held> { Shared.with_mutex(state) { mut s => s.accounts.find { h => h.record.id == id } } }
+
+/// Why the account's refresh token must not be sent again, when it is the latched one.
+priv fn spent(h: Held) -> Option<failure.Error> {
+    let .Some(dead) = h.dead else { return .None }
+    if refresh_text(h.record.credentials) != .Some(dead.token.clone()) { return .None }
+    .Some(if dead.rejected { providers.oauth.dead_grant() } else { providers.oauth.unknown_outcome() })
+}
+
+priv fn show(h: Held, now: stamp.At) -> account.Loaded {
+    let c = h.record.credentials
+    // Requests will fail until someone signs in again: the token stopped working and nothing can renew it.
+    let needs_sign_in = !c.works(now) && (c.refresh_token.is_none() || spent(h).is_some())
+    account.Loaded { id: h.record.id.clone(), provider: h.provider, email: c.email.clone(), account_id: c.account_id.clone(), generation: h.generation, login: h.login, needs_sign_in }
+}
+
+priv fn usable(h: Held, rejected: Option<str>, now: stamp.At, mono: u64) -> bool {
+    let c = h.record.credentials
+    if rejected is .Some(token) { if c.access_token.eq_str(token) { return false } }
+    if !providers.needs_credential_update(h.provider, c, now) { return true }
+    !c.needs_refresh(now) && (h.lookup_retry ?? 0) > mono
+}
+
+/// Makes `record` the one requests use. `own` is set for tokens proxi just got from a refresh.
+priv fn publish(state: Shared<Mutex<State>>, record: account.Record, own: bool) {
+    Shared.with_mutex(state) { mut s =>
+        for h in mut s.accounts {
+            if h.record.id != record.id { continue }
+            let changed = !h.record.credentials.access_token.eq_str(record.credentials.access_token.expose())
+            let moved = login_secret(h.record.credentials) != login_secret(record.credentials)
+            if changed { h.generation += 1 }
+            if !own && moved { h.login += 1 }
+            h.record = record.clone()
+        }
+    }
+}
+
+priv fn login_secret(c: account.Credentials) -> str { refresh_text(c) ?? c.access_token.expose().to_owned() }
+
+priv fn say(level: str, id: str, message: str, request: Option<str>) needs { px.Journal, std.sys.Clock } {
+    home.log(level, AUTH, message, json.object().with_str("account", id), request)
+}
+
+/// Reads the account file and the linked client's, and makes what they hold current. The caller holds the account's lock.
+priv fn current(state: Shared<Mutex<State>>, p: provider.Id, id: str, request: Option<str>) -> account.Record
+    needs { px.Accounts, px.Ids, px.Journal, std.sys.Fs, std.sys.Clock } fails { failure.Error } {
+    let record = px.Accounts.read(id)?
+    let _ = follow_link(mut record, p, request)
+    publish(state, record, false)
+    record
+}
+
+/// Gives the account a token that meets `need`, with a helper's work where there are helpers.
+priv fn bring_up(state: Shared<Mutex<State>>, at: [provider.Endpoints], id: str, need: Need, request: Option<str>) -> Renewed
+    needs { Apart, px.Accounts, px.Upstream, px.Ids, px.Journal, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } fails { failure.Error } {
+    if !Apart.used() { return locked(id) { => renewed(state, at, id, need, request)? }? }
+    Shared.with_mutex(state) { mut s => s.waiting += 1 }
+    defer { Shared.with_mutex(state) { mut s => s.waiting -= 1; if s.waiting == 0 { s.given.clear() } } }
+    // One helper at a time for each account: whoever waited finds the new token, also when the account was removed meanwhile.
+    alone(state, id) { =>
+        let .Some(h) = held(state, id) else {
+            let (_, credentials) = Shared.with_mutex(state) { mut s => s.given.find { g => g.0 == id } } ?? fail gone()
+            return Renewed { credentials }
+        }
+        if met(h, need) { return Renewed { credentials: h.record.credentials.clone() } }
+        // Nothing is sent for a latched token, so no helper is needed to find out whether the file holds a newer one.
+        if spent(h).is_some() { return locked(id) { => renewed(state, at, id, need, request)? }? }
+        match Apart.run(task(id, need, request)) {
+            .Said(answer) => learned(state, id, answer)?,
+            .Unable(why) => {
+                say("WARN", id, "the process for the refresh sent nothing ($why); refreshing in this one", request)
+                locked(id) { => renewed(state, at, id, need, request)? }?
+            },
+            .Silent(sent) => {
+                let before = if sent is .Some(v) { home.read_record(std.bytes.of_str(v.encode()), id) ?? h.record } else { h.record }
+                locked(id) { => after_silence(state, before, request)? }?
+            },
+        }
+    }?
+}
+
+priv fn met(h: Held, need: Need) -> bool needs { std.sys.Clock } {
+    match need { .Working(rejected) => usable(h, rejected, wall(), std.sys.Clock.now()), .Early(lead) => !h.record.credentials.due(lead, wall()) }
+}
+
+/// Renews the account's token unless the files hold one that meets `need`. The caller holds the account's lock.
+priv fn renewed(state: Shared<Mutex<State>>, at: [provider.Endpoints], id: str, need: Need, request: Option<str>) -> Renewed
+    needs { Apart, px.Accounts, px.Upstream, px.Ids, px.Journal, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } fails { failure.Error } {
+    // Another request may have refreshed while this one waited.
+    let h = held(state, id) ?? fail gone()
+    if need is .Working(_) { if met(h, need) { return Renewed { credentials: h.record.credentials.clone() } } }
+    let record = current(state, h.provider, id, request)?
+    let now = held(state, id) ?? fail gone()
+    if met(now, need) { return Renewed { credentials: record.credentials.clone() } }
+    let force = match need { .Working(rejected) => if rejected is .Some(token) { record.credentials.access_token.eq_str(token) } else { false }, .Early(_) => true }
+    let out: Result<account.Credentials, failure.Error> = try refresh(state, at, mut record, h.provider, force, request)
+    if out is .Err(e) {
+        // A dead refresh token cannot renew the access token, but one that has not expired still works. Reference:
+        // CLIProxyAPI 514d09f7, which keeps a valid access token available for inference.
+        if !force && providers.oauth.is_spent(e) && record.credentials.works(wall()) { return Renewed { credentials: record.credentials.clone() } }
+    }
+    Renewed { credentials: out?, fresh: true }
+}
+
+// ---------------------------------------------------------------- with a helper
+
+priv fn task(id: str, need: Need, request: Option<str>) -> json.Value {
+    let t = json.object().with_str("account", id)
+    match need { .Working(.Some(token)) => t.set("rejected", json.string(token)), .Working(.None) => (), .Early(lead) => t.set("lead", json.int(lead.ns)) }
+    if request is .Some(r) { t.set("request", json.string(r)) }
+    t
+}
+
+/// A task as the helper does it, and the account as it is then.
+fn perform(at: [provider.Endpoints], task: json.Value) -> json.Value
+    needs { Apart, px.Accounts, px.Upstream, px.Ids, px.Journal, px.JournalLog, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } {
+    let id: str = task.at("account").text().to_owned()
+    let need: Need = if task.at("lead").i64() is .Some(ns) { .Early(std.time.Duration { ns }) } else { .Working(task.at("rejected").owned()) }
+    let state = fresh()
+    let answer = json.object()
+    let out: Result<Renewed, failure.Error> = try {
+        let h = open(id)?
+        answer.set("opened", h.record.encode())
+        Shared.with_mutex(state) { mut s => s.accounts.push(h.clone()) }
+        locked(id) { => renewed(state, at, id, need, task.at("request").owned())? }?
+    }
+    answer.set("log", json.array([told_line(l) for l in px.JournalLog.lines()]))
+    match out { .Ok(r) => answer.set("fresh", json.bool(r.fresh)), .Err(e) => answer.set("error", told(e)) }
+    if held(state, id) is .Some(h) {
+        answer.set("record", h.record.encode())
+        answer.set("adopted", json.bool(h.login > 0))
+        answer.set("lookup_retry", json.bool(h.lookup_retry.is_some()))
+        if h.dead is .Some(d) { answer.set("rejected", json.bool(d.rejected)) }
+    }
+    Shared.release_mutex(move state)
+    answer
+}
+
+/// Takes over what the helper found and did, as if it had happened here.
+priv fn learned(state: Shared<Mutex<State>>, id: str, answer: json.Value) -> Renewed needs { px.Journal, std.sys.Clock } fails { failure.Error } {
+    for l in answer.at("log").items() { px.Journal.line(heard_line(l.ref())) }
+    let .Some(saved) = answer.find("record") else { fail heard(answer.at("error")) }
+    let record = home.read_record(std.bytes.of_str(saved.encode()), id)?
+    // Another process may have changed the login before the helper read it.
+    if answer.find("opened") is .Some(was) { publish(state, home.read_record(std.bytes.of_str(was.encode()), id)?, false) }
+    publish(state, record, !answer.at("adopted").is_true())
+    Shared.with_mutex(state) { mut s => s.given.retain { g => g.0 != id }; s.given.push((id.clone(), record.credentials.clone())) }
+    let token = refresh_text(record.credentials)
+    let again = std.sys.Clock.now().saturating_add(LOOKUP_AGAIN)
+    Shared.with_mutex(state) { mut s => for h in mut s.accounts {
+        if h.record.id != id { continue }
+        if answer.at("lookup_retry").is_true() { h.lookup_retry = .Some(again) }
+        if answer.at("rejected").bool() is .Some(rejected) { h.dead = .Some(Spent { token: token.clone() ?? "", rejected }) }
+    } }
+    if answer.at("error").is_object() { fail heard(answer.at("error")) }
+    Renewed { credentials: record.credentials.clone(), fresh: answer.at("fresh").is_true() }
+}
+
+/// The helper died after it sent the token in `before`. It may have saved what it got; otherwise that refresh token counts as
+/// spent, because sending it again could sign out the client that shares it. The caller holds the account's lock.
+priv fn after_silence(state: Shared<Mutex<State>>, before: account.Record, request: Option<str>) -> Renewed needs { px.Accounts, px.Journal, std.sys.Clock } fails { failure.Error } {
+    let record = px.Accounts.read(before.id)?
+    publish(state, before, false)
+    // A refresh always gives a new access token, and not always a new refresh token.
+    if !record.credentials.access_token.eq_str(before.credentials.access_token.expose()) || refresh_text(record.credentials) != refresh_text(before.credentials) {
+        publish(state, record, true)
+        return Renewed { credentials: record.credentials.clone(), fresh: true }
+    }
+    let e = failure.Error.Authentication("the process that refreshed it ended without an answer; ${providers.oauth.OUTCOME_UNKNOWN}")
+    refused(state, record, e, request)
+    fail e
+}
+
+/// Takes the tokens in the linked client's file when the client refreshed them, and its granted scopes for the next refresh.
+/// A file that cannot be read leaves the record as it is. Once the client signs in to another account, the two no longer
+/// share a login, so the account drops the link and keeps its own tokens.
+priv fn follow_link(mut record: account.Record, p: provider.Id, request: Option<str>) -> Linked
+    needs { px.Accounts, px.Ids, px.Journal, std.sys.Fs, std.sys.Clock } {
+    let .Some(link) = record.link.clone() else { return .Apart }
+    let id: str = record.id.clone()
+    let reading: Result<Reading, failure.Error> = try read_link(link, p, record.credentials)
+    match reading {
+        .Ok(.Newer(c)) => {
+            say("INFO", id, "using the tokens ${link.format.client()} refreshed", request)
+            record.credentials = c.clone()
+            px.Accounts.replace(record) catch { e => say("WARN", id, "could not save the adopted tokens: ${e.message()}", request) }
+            .Adopted
+        },
+        .Ok(.Same(c)) => {
+            record.credentials.issued = c.issued.clone()
+            if refresh_text(c) is .Some(token) { .Together(token) } else { .Apart }
+        },
+        .Ok(.OtherAccount) => {
+            say("WARN", id, "${link.path} now holds another account; this one keeps its own login", request)
+            record.link = .None
+            px.Accounts.replace(record) catch { e => say("WARN", id, "could not save the account without its link: ${e.message()}", request) }
+            .Apart
+        },
+        .Ok(.Missing) => .Apart,
+        .Err(e) => { say("WARN", id, "could not read ${link.path}: ${e.message()}", request); .Unreadable },
+    }
+}
+
+/// Renews the tokens of `record`. The caller holds the account's lock. A linked account refreshes under its client's lock,
+/// and only when the client has not just refreshed.
+priv fn refresh(state: Shared<Mutex<State>>, at: [provider.Endpoints], mut record: account.Record, p: provider.Id, force: bool, request: Option<str>) -> account.Credentials
+    needs { Apart, px.Accounts, px.Upstream, px.Ids, px.Journal, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.Log } fails { failure.Error } {
+    let .Some(link) = record.link.clone() else { return spend(state, at, mut record, p, .None, force, request)? }
+    let locks = lock_client(link)?
+    match follow_link(mut record, p, request) {
+        .Adopted => {
+            unlock_client(locks)
+            publish(state, record, false)
+            record.credentials.clone()
+        },
+        .Together(token) => {
+            let out: Result<account.Credentials, failure.Error> = holding(move locks) { => try spend(state, at, mut record, p, .Some(token.clone()), force, request) }
+            out?
+        },
+        .Apart => {
+            unlock_client(locks)
+            spend(state, at, mut record, p, .None, force, request)?
+        },
+        // The file may hold tokens the client has just refreshed, and it could not take new ones from proxi. Spending the
+        // shared refresh token now could sign the client out, so the refresh waits until the file can be read. This is
+        // proxi's own rule: CLIProxyAPI keeps copies and has no shared file.
+        .Unreadable => {
+            unlock_client(locks)
+            fail .Configuration("${link.path} cannot be read, so the login shared with ${link.format.client()} is not refreshed")
+        },
+    }
+}
+
+/// Spends the refresh token, saves the result, and then writes the tokens to the client's file while that still holds
+/// `shared`, the refresh token both had.
+priv fn spend(state: Shared<Mutex<State>>, at: [provider.Endpoints], mut record: account.Record, p: provider.Id, shared: Option<str>, force: bool, request: Option<str>) -> account.Credentials
+    needs { Apart, px.Accounts, px.Upstream, px.Ids, px.Journal, std.sys.Fs, std.sys.Clock, std.Log } fails { failure.Error } {
+    let id: str = record.id.clone()
+    let latched = held(state, id) ?? fail gone()
+    if latched.dead is .Some(d) { if refresh_text(record.credentials) == .Some(d.token.clone()) { fail if d.rejected { providers.oauth.dead_grant() } else { providers.oauth.unknown_outcome() } } }
+    Apart.sending(record)
+    let answer: Result<account.Credentials, failure.Error> = try providers.refresh(p, endpoints(at, p), record.credentials, force, wall())
+    let new = match answer {
+        .Ok(c) => c.clone(),
+        .Err(e) => {
+            // Codex has no lock, so it may have spent the same token a moment earlier. Its new tokens are then in the file.
+            if follow_link(mut record, p, request) is .Adopted {
+                publish(state, record, false)
+                return record.credentials.clone()
+            }
+            refused(state, record, e, request)
+            fail e.clone()
+        },
+    }
+    new.validate()?
+    if providers.needs_credential_update(p, new, wall()) && !new.needs_refresh(wall()) {
+        let again = std.sys.Clock.now().saturating_add(LOOKUP_AGAIN)
+        Shared.with_mutex(state) { mut s => for h in mut s.accounts { if h.record.id == id { h.lookup_retry = .Some(again) } } }
+    }
+    if same_file(record.credentials, new) { return record.credentials.clone() }
+    say("INFO", id, "token refreshed", request)
+    let rotated = !new.access_token.eq_str(record.credentials.access_token.expose())
+    record.credentials = move new
+    publish(state, record, true)
+    // The old refresh token is spent now. A failed save must not keep the new one from the linked client, whose file would
+    // be left with a token that signs it out.
+    let saved: Result<(), failure.Error> = try px.Accounts.replace(record)
+    if record.link is .Some(link) { if shared is .Some(token) { if rotated { give_back(link, record, token, request) } } }
+    saved?
+    record.credentials.clone()
+}
+
+priv fn give_back(link: account.Link, record: account.Record, spent: str, request: Option<str>) needs { px.Journal, std.sys.Fs, std.sys.Clock } {
+    let client = link.format.client()
+    let wrote: Result<bool, failure.Error> = try write_link(link, record.credentials, spent, wall())
+    match wrote {
+        .Ok(true) => (),
+        // Codex has no lock, so it may have refreshed meanwhile. Its own login stays.
+        .Ok(false) => say("WARN", record.id, "$client changed its login meanwhile; leaving it alone", request),
+        // The client's own copy now holds a spent refresh token, so it will ask to sign in again.
+        .Err(e) => say("WARN", record.id, "could not give $client the new tokens: ${e.message()}", request),
+    }
+}
+
+/// Notes a failed refresh, and latches a token that must not be sent again.
+priv fn refused(state: Shared<Mutex<State>>, record: account.Record, e: failure.Error, request: Option<str>) needs { px.Journal, std.sys.Clock } {
+    let id = record.id
+    let why = e.message()
+    let token = refresh_text(record.credentials)
+    if !providers.oauth.is_spent(e) || token.is_none() { say("WARN", id, "token refresh failed: $why", request); return }
+    let rejected = providers.oauth.is_dead_grant(e)
+    Shared.with_mutex(state) { mut s => for h in mut s.accounts { if h.record.id == id { h.dead = .Some(Spent { token: token.clone() ?? "", rejected }) } } }
+    // Said once: until new credentials arrive, every later refresh is skipped without a message.
+    say("WARN", id, if providers.oauth.is_on_hold(e) {
+        "Anthropic has put this account on hold ($why); proxi sends no more refreshes for it until new credentials arrive"
+    } else if rejected {
+        "the refresh token was rejected for good ($why); sign in again with `proxi login`, or in the client this account is linked to. Until then proxi sends no more refreshes for it"
+    } else {
+        "a refresh may have spent the refresh token without a usable answer ($why); proxi sends it no more. A newer token in the linked client's file is picked up; otherwise sign in again with `proxi login`"
+    }, request)
+}
+
+/// Whether two credentials hold identical persisted fields, so an unchanged refresh skips disk writes.
+priv fn same_file(a: account.Credentials, b: account.Credentials) -> bool {
+    a.access_token.eq_str(b.access_token.expose()) && refresh_text(a) == refresh_text(b) && a.expires_at == b.expires_at && a.account_id == b.account_id
+        && a.project_id == b.project_id && a.email == b.email && a.device_id == b.device_id && a.client_id == b.client_id && a.refreshed_at == b.refreshed_at
+        && earliest(a) == earliest(b)
+}
+
+priv fn earliest(c: account.Credentials) -> Option<stamp.At> { if c.issued is .Some(i) { i.earliest_refresh_at } else { .None } }
+
+fn endpoints(at: [provider.Endpoints], p: provider.Id) -> provider.Endpoints {
+    for i in 0..provider.ALL.len() { if provider.ALL[i] == p && i < at.len() { return at[i].clone() } }
+    providers.endpoints(p)
+}
+
+// ---------------------------------------------------------------- loading
+
+priv fn reload_all(state: Shared<Mutex<State>>) -> Reloaded needs { px.Accounts, px.Journal, std.sys.Clock } fails { failure.Error } {
+    let names = px.Accounts.names()?
+    let known = Shared.with_mutex(state) { mut s =>
+        s.unloadable.retain { n => names.contains(n) }
+        [h.record.id.clone() for h in s.accounts]
+    }
+    let added: Vec<Held> = []
+    for n in names {
+        if known.contains(n) { continue }
+        let opened: Result<Held, failure.Error> = try open(n)
+        match opened {
+            .Ok(h) => { Shared.with_mutex(state) { mut s => let _ = s.unloadable.remove(n) }; added.push(h.clone()) },
+            .Err(e) => {
+                let first = Shared.with_mutex(state) { mut s => s.unloadable.insert(n.clone()) }
+                if first { home.log("WARN", "proxi::gateway", "account not loaded: ${e.message()}", json.object().with_str("account", n)) }
+            },
+        }
+    }
+    let now = wall()
+    let out = Reloaded { added: [show(h, now) for h in added], removed: [k.clone() for k in known if !names.contains(k)] }
+    let quiet = Shared.with_mutex(state) { mut s =>
+        s.accounts.retain { h => names.contains(h.record.id) }
+        for h in added { s.accounts.push(h.clone()) }
+        !std.mem.replace(mut s.started, true)
+    }
+    if quiet { return out }
+    for id in out.removed { home.log("INFO", UPKEEP, "account removed", json.object().with_str("account", id)) }
+    for a in out.added { home.log("INFO", UPKEEP, "account added", json.object().with_str("account", a.id).with_str("provider", a.provider.name())) }
+    out
+}
+
+const UPKEEP: str = "proxi::gateway::upkeep"
+
+priv fn open(id: str) -> Held needs { px.Accounts } fails { failure.Error } {
+    let record = px.Accounts.read(id)?
+    let p = provider.find(record.provider) ?? fail .Configuration("unknown provider ${record.provider}")
+    Held { record, provider: p }
+}

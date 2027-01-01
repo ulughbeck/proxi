@@ -1,0 +1,25 @@
+namespace record
+
+/// Only hashes survive an attempt. Insertion order gives the least recently seen session.
+pub struct Prefixes { priv recent: std.BTreeMap<str, Vec<u64>> = std.BTreeMap.new(), priv keys: Vec<str> = [] }
+
+pub fn Prefixes.compare(mut p: Prefixes, key: str, segments: Vec<(str, u64)>) -> Option<Prefix> {
+    let old = p.recent.remove(key)
+    if old.is_some() {
+        p.keys.retain { k => k != key }
+    } else if p.keys.len() >= 512 {
+        p.recent.remove(p.keys[0])
+        p.keys.remove(0) ?? ""
+    }
+    p.keys.push(key.clone())
+    let hashes: Vec<u64> = []
+    for (_, hash) in segments { hashes.push(hash) }
+    p.recent.insert(key.clone(), move hashes)
+    let .Some(previous) = old else { return .None }
+    let n: u64 = 0
+    while n < previous.len() && n < segments.len() && previous[n] == segments[n].1 { n += 1 }
+    let changed: Option<str> = if n >= previous.len() { .None } else if n < segments.len() { .Some(segments[n].0.clone()) } else { .Some("truncated") }
+    .Some(Prefix { segments: segments.len(), previous: previous.len(), reused: n, changed })
+}
+
+pub fn Prefixes.new() -> Prefixes { Prefixes {} }

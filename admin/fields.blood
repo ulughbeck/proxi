@@ -1,0 +1,185 @@
+/// JSON bodies read the way serde reads a derived struct, so the same bodies are accepted and refused: a field may come
+/// once, unknown ones are ignored unless the struct denies them, and an array of all fields in order also counts.
+/// Everything here runs on text that `json.valid` accepted.
+namespace admin
+
+pub struct Fields {
+    /// The whole document, for the structs inside.
+    text: str
+    names: Vec<str>
+    /// Where each field's value starts and ends in `text`. `None` was not sent.
+    spans: Vec<Option<(u64, u64)>>
+    /// It came as an array, where leaving out a field is an error even when it is optional.
+    listed: bool
+    /// It held a name the struct does not know.
+    unknown: bool
+}
+
+/// Reads the struct that starts at or after `at`.
+priv fn fields(text: str, at: u64, names: [str]) -> Fields fails { Unread } {
+    let start = std.json.skip_ws(text, at)
+    let out = Fields { text: text.clone(), names: names.to_vec(), spans: Vec.filled(names.len(), .None), listed: false, unknown: false }
+    let b: [u8] = text
+    if start >= b.len() || !(b[start] == '{' || b[start] == '[') { fail .Malformed }
+    out.listed = b[start] == '['
+    let place: u64 = 0
+    for part in parts(text, start) {
+        let index = names.len()
+        if out.listed { index = place } else {
+            let key = (json.parse(text[part.0..part.1]) catch { json.Bad { .. } => fail .Malformed }).text
+            for i in 0..names.len() { if names[i] == key { index = i } }
+        }
+        place += 1
+        if index >= names.len() {
+            if out.listed { fail .Malformed }
+            out.unknown = true
+            continue
+        }
+        if out.spans[index].is_some() { fail .Malformed }
+        out.spans[index] = .Some((part.2, part.3))
+    }
+    out
+}
+
+/// The members of the object or array at `at`: where each key starts and ends, and where its value does.
+priv fn parts(text: str, at: u64) -> Vec<(u64, u64, u64, u64)> {
+    let b: [u8] = text
+    let out: Vec<(u64, u64, u64, u64)> = []
+    if at >= b.len() { return out }
+    let keyed = b[at] == '{'
+    let i = std.json.skip_ws(text, at + 1)
+    while i < b.len() && b[i] != '}' && b[i] != ']' {
+        let key = (i, i)
+        if keyed {
+            key = (i, skip(text, i))
+            i = std.json.skip_ws(text, std.json.skip_ws(text, key.1) + 1)
+        }
+        let end = skip(text, i)
+        out.push((key.0, key.1, i, end))
+        i = std.json.skip_ws(text, end)
+        if i < b.len() && b[i] == ',' { i = std.json.skip_ws(text, i + 1) }
+    }
+    out
+}
+
+/// Where the value at `at` ends.
+priv fn skip(text: str, at: u64) -> u64 {
+    let b: [u8] = text
+    let depth: u64 = 0
+    let i = at
+    while i < b.len() {
+        let c = b[i]
+        if c == '"' {
+            i += 1
+            while i < b.len() && b[i] != '"' { i += if b[i] == '\\' { 2 } else { 1 } }
+            i += 1
+            if depth == 0 { return std.num.min<u64>(i, b.len()) }
+            continue
+        }
+        if c == '{' || c == '[' { depth += 1; i += 1; continue }
+        if c == '}' || c == ']' {
+            if depth == 0 { return i }
+            i += 1
+            depth -= 1
+            if depth == 0 { return i }
+            continue
+        }
+        if depth == 0 && (c == ',' || c <= 32) { return i }
+        i += 1
+    }
+    b.len()
+}
+
+pub fn Fields.span(f: Fields, name: str) -> Option<(u64, u64)> {
+    for i in 0..f.names.len() { if f.names[i] == name { return f.spans[i] } }
+    .None
+}
+
+/// The value of an optional field, where null means none. `lenient` marks one with `#[serde(default)]`, which an array
+/// may leave out.
+pub fn Fields.optional(f: Fields, name: str, lenient: bool = false) -> Option<json.Value> fails { Unread } {
+    let .Some(span) = f.span(name) else { if f.listed && !lenient { fail .Malformed }; return .None }
+    let value = json.parse(f.text[span.0..span.1]) catch { json.Bad { .. } => fail .Malformed }
+    if value.is_null() { .None } else { .Some(move value) }
+}
+
+pub fn Fields.value(f: Fields, name: str) -> json.Value fails { Unread } { f.optional(name)? ?? fail .Malformed }
+
+pub fn Fields.maybe_text(f: Fields, name: str, lenient: bool = false) -> Option<str> fails { Unread } {
+    let .Some(v) = f.optional(name, lenient)? else { return .None }
+    if v.str().is_none() { fail .Malformed }
+    .Some(v.text.clone())
+}
+
+pub fn Fields.text(f: Fields, name: str) -> str fails { Unread } { f.maybe_text(name)? ?? fail .Malformed }
+
+pub fn Fields.flag(f: Fields, name: str) -> bool fails { Unread } { f.value(name)?.ref().bool() ?? fail .Malformed }
+
+pub fn Fields.number(f: Fields, name: str) -> f64 fails { Unread } { f.value(name)?.ref().f64() ?? fail .Malformed }
+
+pub fn Fields.unsigned(f: Fields, name: str, most: u64 = std.u64.MAX) -> u64 fails { Unread } {
+    let n = f.value(name)?.ref().u64() ?? fail .Malformed
+    if n > most { fail .Malformed }
+    n
+}
+
+pub fn Fields.maybe_int(f: Fields, name: str) -> Option<i64> fails { Unread } {
+    let .Some(v) = f.optional(name)? else { return .None }
+    .Some(v.ref().i64() ?? fail .Malformed)
+}
+
+pub fn Fields.texts(f: Fields, name: str) -> Vec<str> fails { Unread } {
+    let v = f.value(name)?
+    if !v.is_array() { fail .Malformed }
+    let out: Vec<str> = []
+    for item in v.kids { if item.str().is_none() { fail .Malformed }; out.push(item.text.clone()) }
+    out
+}
+
+/// Whether an object field holds nothing but text, repeated names included.
+pub fn Fields.only_texts(f: Fields, name: str) -> bool {
+    let .Some(span) = f.span(name) else { return true }
+    if f.text.byte(span.0) != '{' { return false }
+    for part in parts(f.text, span.0) {
+        let key = try json.parse(f.text[part.0..part.1])
+        let value = try json.parse(f.text[part.2..part.3])
+        if key.is_err() || !(if value is .Ok(v) { v.str().is_some() } else { false }) { return false }
+    }
+    true
+}
+
+/// A struct inside this one.
+pub fn Fields.inner(f: Fields, name: str, names: [str]) -> Fields fails { Unread } {
+    let span = f.span(name) ?? fail .Malformed
+    fields(f.text, span.0, names)?
+}
+
+/// A list of structs.
+pub fn Fields.rows(f: Fields, name: str, names: [str]) -> Vec<Fields> fails { Unread } {
+    let span = f.span(name) ?? fail .Malformed
+    if f.text.byte(span.0) != '[' { fail .Malformed }
+    let out: Vec<Fields> = []
+    for part in parts(f.text, span.0) { out.push(fields(f.text, part.2, names)?) }
+    out
+}
+
+test "bodies are read as serde reads structs" {
+    let f = fields(r#" { "x": [{"a":"}"}], "b" : null, "\u0061" : "o\"k" } "#, 0, ["a", "b"])?
+    assert f.text("a")? == "o\"k" && f.unknown
+    assert f.maybe_text("b")?.is_none()
+    assert (try fields(r#"{"a":1,"a":2}"#, 0, ["a"])).is_err()
+    assert (try fields(r#"{"x":1,"x":2}"#, 0, ["a"])).is_ok()
+    let listed = fields(r#"["v", null]"#, 0, ["a", "b"])?
+    assert listed.text("a")? == "v" && listed.maybe_text("b")?.is_none()
+    let short = fields(r#"["v"]"#, 0, ["a", "b"])?
+    assert (try short.maybe_text("b")).is_err()
+    assert short.maybe_text("b", true)?.is_none()
+    assert (try fields(r#"[1,2,3]"#, 0, ["a", "b"])).is_err()
+    assert json.valid(r#"{"x":"\ud800","y":1e999}"#)
+    assert fields(r#"{"x":{"a":"\ud800"},"b":"v"}"#, 0, ["a", "b"])?.text("b")? == "v"
+    assert (try fields(r#"{"b":"\ud800"}"#, 0, ["a", "b"])?.text("b")).is_err()
+    assert !fields(r#"{"a":{"k":1,"k":"v"}}"#, 0, ["a"])?.only_texts("a")
+    let rows = fields(r#"{"a":[{"b":1.0},[2]]}"#, 0, ["a"])?.rows("a", ["b"])?
+    assert rows.len() == 2 && rows[1].unsigned("b")? == 2
+    assert (try rows[0].unsigned("b")).is_err()
+}

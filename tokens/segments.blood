@@ -1,0 +1,51 @@
+/// The Codex counter joins only the fields that contribute prompt tokens. Reference: CLIProxyAPI's Codex token counter.
+namespace tokens
+
+pub fn family(model: str) -> Family {
+    for prefix in ["gpt-5", "gpt-6", "gpt-4o", "gpt-4.1", "o3"] {
+        if model.starts_with(prefix) { return .O200k }
+    }
+    if model == "o4-mini" { .O200k } else { .Cl100k }
+}
+
+priv fn segment(mut text: str, part: json.Ref) {
+    let .Some(v) = part.v else { return }
+    if v.is_null() { return }
+    if v.str() is .Some(s) {
+        let t = trim.both(s)
+        if t.is_empty() { return }
+        if !text.is_empty() { text.push("\n") }
+        text.push(t)
+    } else {
+        if !text.is_empty() { text.push("\n") }
+        text.push(v.encode())
+    }
+}
+
+pub fn segments(body: json.Value) -> str {
+    let text = ""
+    segment(mut text, body.at("instructions"))
+    let input = body.at("input")
+    if input.kind() == .String { segment(mut text, input) }
+    for item in input.items() {
+        match item.at("type").owned() ?? "message" {
+            "message" => {
+                let content = item.at("content")
+                if content.kind() == .String { segment(mut text, content) }
+                for part in content.items() { segment(mut text, part.at("text")) }
+            },
+            "function_call" | "custom_tool_call" => {
+                for field in ["name", "arguments", "input"] { segment(mut text, item.at(field)) }
+            },
+            "function_call_output" | "custom_tool_call_output" => segment(mut text, item.at("output")),
+            _ => segment(mut text, item.at("text")),
+        }
+    }
+    for tool in body.at("tools").items() {
+        for field in ["name", "description", "parameters"] { segment(mut text, tool.at(field)) }
+    }
+    for field in ["name", "schema"] { segment(mut text, body.at("text").at("format").at(field)) }
+    text
+}
+
+pub fn Vocab.count_body(v: Vocab, body: json.Value) -> u64 { v.count(segments(body)) }

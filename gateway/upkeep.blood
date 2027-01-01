@@ -1,0 +1,141 @@
+/// The jobs beside the listener. Ported from src/gateway/upkeep.rs.
+namespace gateway
+
+const UPKEEP: str = "proxi::gateway::upkeep"
+
+priv fn retire(mut c: Core, id: str) {
+    let last = c.jobs.revision.lookup(id) ?? 0
+    c.jobs.revision.insert(id.clone(), last.saturating_add(1))
+    forget(mut c.state, id)
+    c.rests.forget(id)
+}
+
+/// The dashboard and the periodic reload must see account changes in the same order.
+pub fn reload() needs { Hub, auth.Sessions, px.Accounts, home.Sections, px.Journal, std.sys.Clock, std.sys.Fs } fails { failure.Error } {
+    let gate = Hub.gate("reload")
+    defer Shared.release_mutex(move gate)
+    Shared.with_mutex(gate) { mut _one =>
+        let changed = auth.Sessions.reload()?
+        if changed.added.is_empty() && changed.removed.is_empty() { return }
+        Hub.core { mut c =>
+            for id in changed.removed { retire(mut c, id) }
+            for a in changed.added { retire(mut c, a.id) }
+        }
+        if auth.sync().error is .Some(why) { job_line(.Warn, UPKEEP, "", "could not update the accounts in ${home.Sections.path()}: $why") }
+        save_models()
+        if !changed.added.is_empty() { Hub.wake_models() }
+    }
+}
+
+priv fn fully_awake(systemstate: str) -> bool {
+    let prefix = "Current System Capabilities are:"
+    for line in systemstate.split("\n") {
+        let text = std.text.trim(line)
+        if !text.starts_with(prefix) { continue }
+        let fields = std.text.split_whitespace(text[prefix.len()..])
+        return fields.contains("Graphics") && fields.contains("Network")
+    }
+    false
+}
+
+/// Power Nap may lose the network after the refresh token was spent. Gate every provider, including
+/// non-Codex logins. Reference: CLIProxyAPI codexRefreshReadiness, commits 8c6d8b18 and 1f5bf2a5.
+priv fn interactive_wake() -> bool needs { std.sys.Process } {
+    if !std.os.macos() { return true }
+    let cmd = std.sys.Command { args: ["-g", "systemstate"], timeout_ns: 2 * SECOND, ..std.sys.command("/usr/bin/pmset") }
+    let output: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let .Some(result) = output else { return false }
+    result.status is .Code(0) && fully_awake(result.stdout)
+}
+
+priv struct Renewal { account: account.Loaded, lead: std.time.Duration, revision: u64 }
+
+priv fn renew_tokens() needs { Hub, auth.Sessions, px.Settings, px.Journal, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let now = std.sys.Clock.now()
+    let cfg = px.Settings.current()
+    let accounts = auth.Sessions.loaded()
+    let eligible: Vec<Renewal> = []
+    for a in accounts {
+        if cfg.account(a.id).disabled { continue }
+        let failed = false
+        let retry: u64 = 0
+        let revision: u64 = 0
+        Hub.core { mut c =>
+            failed = credentials_failed(c.state, a.id, now)
+            retry = c.state.renewals.lookup(a.id) ?? 0
+            revision = c.jobs.revision.lookup(a.id) ?? 0
+        }
+        if failed || auth.Sessions.is_spent(a.id) {
+            auth.Sessions.sync(a.id) catch { e => job_line(.Debug, UPKEEP, a.id, "could not read the credentials again: ${e.message()}") }
+        }
+        let .Some(lead) = providers.refresh_lead(a.provider) else { continue }
+        if retry <= now && auth.Sessions.needs_renewal(a.id, lead) { eligible.push(Renewal { account: a.clone(), lead, revision }) }
+    }
+    if eligible.is_empty() { return }
+    if !interactive_wake() { job_line(.Debug, UPKEEP, "", "token renewal deferred until the Mac wakes fully"); return }
+    let _ = std.tasks.par_map(eligible) { r =>
+        let id = r.account.id
+        if present(r.account, r.revision) && (try auth.Sessions.renew(id, r.lead)).is_err() {
+            let retry = std.sys.Clock.now().saturating_add(300 * SECOND)
+            Hub.core { mut c => if (c.jobs.revision.lookup(id) ?? 0) == r.revision { c.state.renewals.insert(id.clone(), retry) } }
+        }
+    }
+}
+
+/// A delayed tick runs once on wake. Never cancel the scope: jobs may be saving rotated tokens.
+pub fn every(seconds: u64, immediate: bool, stop: std.sync.WaitFlag, job: () -> ()) needs { std.sys.Clock } {
+    let period = seconds.saturating_mul(SECOND)
+    let next = std.sys.Clock.now()
+    if !immediate { next = next.saturating_add(period) }
+    while !stop.is_set() {
+        let left = next.saturating_sub(std.sys.Clock.now())
+        if left > 0 && stop.wait_timeout(left) { return }
+        if stop.is_set() { return }
+        next = std.sys.Clock.now().saturating_add(period)
+        job()
+    }
+}
+
+priv fn model_job(stop: std.sync.WaitFlag) needs { Hub, auth.Sessions, px.Upstream, px.Journal, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let next = std.sys.Clock.now().saturating_add(3600 * SECOND)
+    while !stop.is_set() {
+        let left = next.saturating_sub(std.sys.Clock.now())
+        let all = left == 0 || !Hub.wait_models(left)
+        if stop.is_set() { return }
+        if all { next = std.sys.Clock.now().saturating_add(3600 * SECOND) }
+        refresh_models(all)
+    }
+}
+
+/// Model lists, usage and banked resets once, in that order, beside the listener. Whoever calls it does not wait for it at the
+/// end: nothing here needs to be finished.
+pub fn first_readings(stop: std.sync.WaitFlag)
+    needs { Hub, auth.Sessions, px.Settings, px.Ids, px.Upstream, px.Journal, std.Log, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    if !stop.is_set() { refresh_models(false) }
+    if !stop.is_set() { read_usage(std.time.seconds(0)) }
+    if !stop.is_set() { tend_resets() }
+}
+
+/// The jobs that repeat, until `stop`. Each ends after the run it is in.
+pub fn start_upkeep(stop: std.sync.WaitFlag)
+    needs { Hub, auth.Sessions, home.Sections, px.Accounts, px.Settings, px.Ids, px.Upstream, px.Journal, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    scope {
+        let settings = fork {
+            every(2, true, stop) { =>
+                reload() catch { e => job_line(.Warn, UPKEEP, "", "could not reload accounts: ${e.message()}") }
+                let _ = px.Settings.current()
+            }
+        }
+        let renew = fork { every(60, true, stop) { => renew_tokens() } }
+        let usage = fork { every(600, false, stop) { => read_usage(std.time.seconds(540)) } }
+        let resets = fork { every(60, false, stop) { => tend_resets() } }
+        let models = fork { model_job(stop) }
+        let _ = stop.wait_cancel(.None)
+        Hub.wake_models()
+        settings.join_ok()
+        renew.join_ok()
+        usage.join_ok()
+        resets.join_ok()
+        models.join_ok()
+    }
+}

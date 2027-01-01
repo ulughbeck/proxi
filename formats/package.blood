@@ -1,0 +1,2 @@
+/// Wire formats to and from the IR. Pure.
+Package { name: "formats", caps: [], deps: [Dep { name: "contract" }] }

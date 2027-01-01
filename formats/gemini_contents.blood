@@ -1,0 +1,205 @@
+/// Gemini requires one ordered group of responses for each parallel batch of function calls.
+namespace formats.gemini
+
+const SKIP_SIGNATURE: str = "skip_thought_signature_validator"
+
+pub fn validate_request(req: ir.Request) fails { failure.Error } {
+    for m in req.messages { for part in m.parts { validate_part(part)? } }
+    if req.web_search is .Some(search) && search.blocked_domains.is_some() {
+        fail .Invalid("Gemini web search cannot use blocked domains")
+    }
+}
+
+priv fn validate_part(part: ir.Part) fails { failure.Error } {
+    let remote = match part {
+        .Image(.Url(_)) => true,
+        .Document(doc) => doc.source is .Url(_),
+        .RedactedReasoning(_) => fail .Invalid("Gemini cannot replay redacted reasoning"),
+        .ToolResult { content, .. } => { for p in content { validate_part(p)? }; false },
+        _ => false,
+    }
+    if remote { fail .Invalid("Gemini requires inline image and document data") }
+}
+
+priv fn media(part: ir.Part) -> Option<json.Value> {
+    match part {
+        .Image(.Base64 { mime, data }) => return .Some(inline_data(mime, data)),
+        .Document(doc) => if doc.source is .Base64 { mime, data } { return .Some(inline_data(mime, data)) },
+        _ => (),
+    }
+    .None
+}
+
+priv fn signature(mut pending: Option<str>, move part: json.Value) -> json.Value {
+    if std.mem.replace(mut pending, .None) is .Some(s) { part.set("thoughtSignature", json.string(s)) }
+    part
+}
+
+priv fn result(id: str, name: str, content: Vec<ir.Part>, is_error: bool) -> json.Value {
+    // Tool output stays a string, including JSON. Reference: CLIProxyAPI 9d0a60bf, 81de4b9c, 068fe153.
+    let response = json.object().with(if is_error { "error" } else { "result" }, json.take(ir.parts_text(content)))
+    let value = json.object().with_str("id", id).with_str("name", name).with("response", move response)
+    // Media rides inside the result. Reference: CLIProxyAPI be864305, 728ea8b8 and 4e26182d.
+    let parts: Vec<json.Value> = []
+    for item in content { if media(item) is .Some(v) { parts.push(v.clone()) } }
+    if !parts.is_empty() { value.set("parts", json.array(move parts)) }
+    json.object().with("functionResponse", move value)
+}
+
+priv struct Turn {
+    role: ir.Role
+    parts: Vec<json.Value> = []
+    results: Vec<json.Value> = []
+    pending: Option<str> = .None
+}
+
+priv fn add(mut t: Turn, part: ir.Part, names: std.BTreeMap<str, str>) {
+    match part {
+        .Text(text) => {
+            if t.role == .System { t.parts.push(text_part("<system-reminder>\n$text\n</system-reminder>")) }
+            else if !text.is_empty() {
+                let v = text_part(text)
+                if t.role == .Assistant { v = signature(mut t.pending, move v) }
+                t.parts.push(move v)
+            }
+        },
+        .Refusal(text) => if !text.is_empty() { t.parts.push(text_part(text)) },
+        .WebSearch(search) => t.parts.push(text_part(search.text())),
+        .Reasoning { text, sig } => if t.role == .Assistant {
+            if sig is .Some(.Commentary) {
+                if !text.is_empty() { t.parts.push(text_part(text)) }
+            } else if sig is .Some(.Gemini(s)) {
+                if text.is_empty() {
+                    if t.pending.is_some() { t.parts.push(signature(mut t.pending, text_part(""))) }
+                    t.pending = .Some(s.clone())
+                } else { t.parts.push(text_part(text).with("thought", json.bool(true)).with_str("thoughtSignature", s)) }
+            } else if !text.is_empty() { t.parts.push(text_part(text).with("thought", json.bool(true))) }
+        },
+        .ToolCall { id, name, args } => t.parts.push(signature(mut t.pending, function_call(id, name, args))),
+        .ToolResult { id, content, is_error } => {
+            let value = result(id, names.get_cloned(id) ?? id.clone(), content, is_error)
+            if t.role == .Assistant { t.parts.push(move value) } else { t.results.push(move value) }
+        },
+        _ => if media(part) is .Some(v) { t.parts.push(v.clone()) },
+    }
+}
+
+/// Only the first call of a batch needs the fallback signature. Thoughts leave the batch open.
+/// Reference: CLIProxyAPI SanitizeGeminiRequestThoughtSignatures, 9717e325.
+priv fn signatures(mut parts: Vec<json.Value>) {
+    let seen = false
+    for part in mut parts {
+        let call = part.at("functionCall").is_object()
+        if part.at("thoughtSignature").is(SKIP_SIGNATURE) && (!call || seen) { let _ = part.swap_remove("thoughtSignature") }
+        if call && !seen && part.at("thoughtSignature").text().is_empty() { part.set("thoughtSignature", json.string(SKIP_SIGNATURE)) }
+        if call || !part.at("thought").is_true() { seen = call }
+    }
+}
+
+priv fn emit(move t: Turn, mut out: Vec<json.Value>) {
+    if t.pending.is_some() { t.parts.push(signature(mut t.pending, text_part(""))) }
+    if t.parts.is_empty() && t.results.is_empty() { return }
+    let role = if t.role == .Assistant { "model" } else { "user" }
+    if t.role == .Assistant { signatures(mut t.parts) }
+    if t.role != .Assistant && t.results.is_empty() && !out.is_empty() {
+        let i = out.len() - 1
+        let merge = out[i].at("role").is("user")
+        for p in out[i].at("parts").items() { if p.at("functionResponse").is_object() { merge = false } }
+        if merge {
+            let index = out[i].ensure("parts")
+            out[i].kids[index].kids.append_move(move t.parts)
+            return
+        }
+    }
+    // User follow-ups precede the results. Reference: CLIProxyAPI ReorderGeminiUserParts and 7fa52365.
+    t.parts.append_move(move t.results)
+    out.push(json.object().with_str("role", role).with("parts", json.array(move t.parts)))
+}
+
+priv fn turn(message: ir.Message, start: u64, names: std.BTreeMap<str, str>, mut out: Vec<json.Value>) {
+    let t = Turn { role: message.role }
+    for i in start..message.parts.len() { add(mut t, message.parts[i], names) }
+    emit(move t, mut out)
+}
+
+@derive(Copy)
+priv struct ResultPosition { message: u64, part: u64, rank: u64, order: u64 }
+
+/// Reorder indices so grouping never copies media. Reference: CLIProxyAPI 3ac38498 and orderOpenAIResponsesFunctionCallOutputs.
+priv fn group(messages: Vec<ir.Message>, start: u64, names: std.BTreeMap<str, str>, mut out: Vec<json.Value>) -> u64 {
+    let calls: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let open: u64 = 0
+    let at = start
+    while at < messages.len() && messages[at].role == .Assistant {
+        for part in messages[at].parts {
+            if part is .ToolCall { id, .. } {
+                if !calls.contains(id) { calls.insert(id.clone(), open) }
+                open = open.saturating_add(1)
+            }
+        }
+        turn(messages[at], 0, names, mut out)
+        at += 1
+    }
+    let end = at
+    let results: Vec<ResultPosition> = []
+    let notices: Vec<u64> = []
+    let rest: u64 = 0
+    while end < messages.len() {
+        let message = messages[end]
+        if message.role == .System && open > 0 { notices.push(end); end += 1; continue }
+        if message.role != .User { break }
+        let leading: u64 = 0
+        for part in message.parts {
+            let .ToolResult { id, .. } = part else { break }
+            let rank = calls.get_cloned(id) ?? std.u64.MAX
+            let order = results.len()
+            results.push(ResultPosition { message: end, part: leading, rank, order })
+            leading += 1
+        }
+        if leading == 0 { break }
+        open = open.saturating_sub(leading)
+        end += 1
+        if leading < message.parts.len() { rest = leading; break }
+    }
+    if results.is_empty() { return at }
+    results.sort_by { a, b =>
+        if a.rank < b.rank { .Less } else if a.rank > b.rank { .Greater }
+        else if a.order < b.order { .Less } else if a.order > b.order { .Greater } else { .Equal }
+    }
+    let t = Turn { role: .User }
+    for pos in results { add(mut t, messages[pos.message].parts[pos.part], names) }
+    if notices.is_empty() && rest > 0 && end > 0 {
+        for i in rest..messages[end - 1].parts.len() { add(mut t, messages[end - 1].parts[i], names) }
+        rest = 0
+    }
+    emit(move t, mut out)
+    for i in notices { turn(messages[i], 0, names, mut out) }
+    if rest > 0 && end > 0 { turn(messages[end - 1], rest, names, mut out) }
+    end
+}
+
+priv fn prefill(content: json.Value) -> bool {
+    if !content.at("role").is("model") { return false }
+    for part in content.at("parts").items() {
+        if part.at("text").kind() != .String || part.at("thought").is_true() || !part.at("thoughtSignature").is_null() { return false }
+    }
+    true
+}
+
+pub fn contents(messages: Vec<ir.Message>) -> json.Value {
+    let names: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for m in messages {
+        if m.role == .Assistant {
+            for p in m.parts { if p is .ToolCall { id, name, .. } { names.insert(id.clone(), name.clone()) } }
+        }
+    }
+    let out: Vec<json.Value> = []
+    let i: u64 = 0
+    while i < messages.len() {
+        if messages[i].role == .Assistant { i = group(messages, i, names, mut out) }
+        else { turn(messages[i], 0, names, mut out); i += 1 }
+    }
+    // Reference: CLIProxyAPI stripTrailingOpenAIResponsesModelPrefill.
+    if !out.is_empty() && prefill(out[out.len() - 1]) { let _ = out.try_pop() }
+    json.array(move out)
+}

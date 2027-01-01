@@ -1,0 +1,299 @@
+/// Google Gemini through the public API or the Antigravity Code Assist subscription: how a request is sent. Ported from
+/// src/providers/google/mod.rs.
+namespace providers.google
+
+pub const UNIFIED_ID: str = "884354919052-36trc1jjb3tguiac32ov6cod268c5blh.apps.googleusercontent.com"
+pub const BUSINESS: str = "business"
+const TRACK: str = "x-aicode-account-track"
+
+// The Antigravity release proxi presents as, and that release's changelist. Each release has its own changelist, so they
+// change together. Reference: CLIProxyAPI antigravityFallbackVersion and its changelist map, commit 1db26aa9.
+pub const VERSION: str = "2.43.1+1051944599"
+pub const USER_AGENT: str = "antigravity/hub/2.43.1 (aidev_client; os_type=darwin; arch=arm64; cl=1051944599)"
+
+/// The account track a Unified grant's requests name. Reference: CLIProxyAPI 2ce2c934c, AccountTrackForMetadata.
+pub fn track(c: account.Credentials) -> Option<str> {
+    if !(c.client_id is .Some(id) && id == UNIFIED_ID) { return .None }
+    .Some(if c.account_track is .Some(t) && t == BUSINESS { BUSINESS } else { "consumer" })
+}
+
+/// Adds the track header when the grant has one.
+pub fn tracked(mut h: wire.Headers, c: account.Credentials) { if track(c) is .Some(name) { h.append(TRACK, name) } }
+
+pub fn is_gemini(model: str) -> bool {
+    if !model.starts_with("gemini-") { return false }
+    for i in 0..model.len() { let b = model.byte(i); if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' { return false } }
+    true
+}
+
+/// A base URL without the slashes at its end.
+pub fn base(url: str) -> view str {
+    let end = url.len()
+    while end > 0 && url.byte(end - 1) == '/' { end -= 1 }
+    url[0..end]
+}
+
+/// Whether text may be a header value: no control bytes but the tab.
+priv fn sendable(text: view str) -> bool {
+    for i in 0..text.len() { let b = text.byte(i); if (b < 32 && b != '\t') || b == 127 { return false } }
+    true
+}
+
+priv fn action(r: provider.Prepare) -> str fails { failure.Error } {
+    match r.operation {
+        .Generate => if r.stream { "streamGenerateContent?alt=sse" } else { "generateContent" },
+        .CountTokens => "countTokens",
+        .WebSocket | .Search | .Compact => fail .Invalid("Gemini does not support this operation"),
+    }
+}
+
+priv fn accept(r: provider.Prepare) -> str { if r.stream { "text/event-stream" } else { "application/json" } }
+
+pub fn prepare(p: provider.Id, at: provider.Endpoints, move r: provider.Prepare, c: account.Credentials, mut now: provider.Now) -> provider.Prepared fails { failure.Error } {
+    if !is_gemini(r.model) { fail .Invalid("invalid Gemini model ID") }
+    if p == .GeminiApi { prepare_api(at, move r, c)? } else { prepare_private(at, move r, c, mut now)? }
+}
+
+/// Reference: CLIProxyAPI GeminiExecutor.Execute and CountTokens, commit 9717e325.
+priv fn prepare_api(at: provider.Endpoints, move r: provider.Prepare, c: account.Credentials) -> provider.Prepared fails { failure.Error } {
+    let verb = action(r)?
+    let headers = wire.Headers {}
+    if !sendable(c.access_token.expose()) { fail .Authentication("invalid Gemini API key") }
+    headers.append("x-goog-api-key", "${c.access_token.expose()}")
+    headers.append("content-type", "application/json")
+    headers.append("accept", accept(r))
+    let inner = std.mem.replace(mut r.body, json.null())
+    if r.native { providers.google.contents.group_responses(mut inner) }
+    providers.google.contents.boundaries(mut inner, r.operation == .Generate)
+    // A request for more output than the model can write is refused, so it asks for the model's limit instead.
+    // Reference: CLIProxyAPI capGeminiMaxOutputTokensDoc, c1040cc0, and ba4ca1c2.
+    if r.entry.at("max_completion_tokens").u64() is .Some(limit) {
+        for config_key in ["generationConfig", "generation_config"] {
+            inner.edit_if(config_key) { config =>
+                for token_key in ["maxOutputTokens", "max_output_tokens"] {
+                    if config.at(token_key).u64() is .Some(tokens) { if tokens > limit { config.set(token_key, json.uint(limit)) } }
+                }
+            }
+        }
+    }
+    let body = if r.operation == .CountTokens {
+        // The public API counts system instructions and tools only through generateContentRequest.
+        // Reference: Google Generative Language API models.countTokens request contract.
+        inner.set("model", json.string("models/${r.model}"))
+        json.object().with("generateContentRequest", move inner)
+    } else { move inner }
+    provider.Prepared { request: wire.Request { url: "${base(at.base)}/models/${r.model}:$verb", headers, body: std.bytes.of_str(body.encode()) }, body }
+}
+
+/// Reference: CLIProxyAPI geminiToAntigravity and AntigravityExecutor.CountTokens, commit 9717e325.
+priv fn prepare_private(at: provider.Endpoints, move r: provider.Prepare, c: account.Credentials, mut now: provider.Now) -> provider.Prepared fails { failure.Error } {
+    let project = c.project_id ?? ""
+    if trim.both(project).is_empty() { fail .Authentication("Google Code Assist account has no project ID; refresh or sign in again") }
+    let verb = action(r)?
+    let headers = wire.Headers {}
+    if !sendable(c.access_token.expose()) { fail .Invalid("invalid authorization header") }
+    headers.append("authorization", "Bearer ${c.access_token.expose()}")
+    headers.append("content-type", "application/json")
+    headers.append("user-agent", USER_AGENT)
+    tracked(mut headers, c)
+    headers.append("accept", accept(r))
+    let inner = std.mem.replace(mut r.body, json.null())
+    providers.google.variants.merge_aliases(mut inner)
+    let variant = providers.google.variants.choose(r.model, mut inner, r.listed)
+    let model = if variant is .Some(i) { r.listed[i].clone() } else { r.model.clone() }
+    if r.native { providers.google.contents.group_responses(mut inner) }
+    providers.google.contents.boundaries(mut inner, r.operation == .Generate)
+    providers.google.schema.private_request(mut inner, model)?
+    name_level(mut inner)
+    let body = if r.operation == .CountTokens { count_envelope(move inner, model) } else {
+        let own: Option<bool> = if variant is .Some(i) { r.listed_search.get_cloned(i) ?? .None } else { .None }
+        // Whether the model serves dedicated search requests, by its catalog entry's `web_search`, or else its thinking
+        // group's when it is a group member the catalog does not describe. A model no catalog has described keeps the
+        // dedicated route. `list_models` gives members their group's support, as CLIProxyAPI gives thinking variants their
+        // static group's, and an entry's own `false` is a veto. Reference: CLIProxyAPI
+        // AntigravityStaticThinkingVariantSupportsWebSearch and TranslationModelInfo, commit a5f818fb.
+        let searches = own ?? (r.entry.at("web_search").bool() ?? true)
+        let client: Option<str> = if r.client_session { .Some(r.session_id.clone()) } else { .None }
+        generate_envelope(move inner, model, project, searches, client, c.account_id ?? "", mut now)
+    }
+    provider.Prepared { request: wire.Request { url: "${base(at.base)}/v1internal:$verb", headers, body: std.bytes.of_str(body.encode()), profile: .Http1 }, body }
+}
+
+/// Antigravity takes the protobuf enum names, or their numbers, whether it generates or counts. Reference: CLIProxyAPI
+/// 127c50bc, 07dea1d0, and normalizeAntigravityV1InternalThinkingLevelDoc in 0d88003c.
+priv fn name_level(mut inner: json.Value) {
+    inner.edit_if("generationConfig") { config =>
+        config.edit_if("thinkingConfig") { thinking =>
+            thinking.edit_if("thinkingLevel") { level =>
+                if level.kind == .String {
+                    let number = providers.google.variants.integer(level.text)
+                    level = if number is .Some(n) { json.int(n) } else { json.take(providers.google.words.upper(level.text)) }
+                }
+            }
+        }
+    }
+}
+
+priv fn count_envelope(move inner: json.Value, model: str) -> json.Value {
+    // Reference: CLIProxyAPI AntigravityExecutor.CountTokens, commit f5d017af.
+    for key in ["safetySettings", "safety_settings", "toolConfig", "tool_config", "labels", "sessionId", "session_id", "stream"] { let _ = inner.swap_remove(key) }
+    providers.google.contents.normalize(mut inner)
+    // Reference: CLIProxyAPI fb989e5f.
+    inner.set("model", json.string("models/$model"))
+    json.object().with("request", move inner)
+}
+
+/// Removes members from a config object, and the whole object once it is empty.
+priv fn strip(mut body: json.Value, config_key: str, camel: str, snake: str) {
+    let empty = false
+    body.edit_if(config_key) { config =>
+        if config.is_object() {
+            let _ = config.swap_remove(camel)
+            let _ = config.swap_remove(snake)
+            empty = config.kids.is_empty()
+        }
+    }
+    if empty { let _ = body.swap_remove(config_key) }
+}
+
+priv fn generate_envelope(move inner: json.Value, model: str, project: str, searches: bool, client: Option<str>, owner: str, mut now: provider.Now) -> json.Value {
+    let _ = inner.swap_remove("safetySettings")
+    let _ = inner.swap_remove("safety_settings")
+    // Reference: CLIProxyAPI ba4ca1c2.
+    inner.edit_if("generationConfig") { config =>
+        let _ = config.swap_remove("maxOutputTokens")
+        let _ = config.swap_remove("max_output_tokens")
+    }
+    // Reference: CLIProxyAPI stripAntigravityServerSideToolInvocations (9717e325) and ba4ca1c2.
+    for key in ["toolConfig", "tool_config"] { strip(mut inner, key, "includeServerSideToolInvocations", "include_server_side_tool_invocations") }
+    let image = model.contains("image")
+    let search = !image && search_only(mut inner) && searches
+    if search { web_search(mut inner) } else { drop_search(mut inner) }
+    providers.google.contents.normalize(mut inner)
+    let given = if inner.at("sessionId").str().is_some() { inner.at("sessionId") } else { inner.at("session_id") }
+    let incoming: str = trim.both(given.text()).to_owned()
+    let _ = inner.swap_remove("session_id")
+    // Image and search requests carry a session only when the client sent one. Reference: CLIProxyAPI
+    // geminiToAntigravityDocForAuth, commit 14e12fb5.
+    if !(image || search) || !incoming.is_empty() {
+        let id = session_id(inner, client, incoming, owner, mut now)
+        inner.set("sessionId", json.take(move id))
+    }
+    let kind = if image { "image_gen" } else if search { "web_search" } else { "agent" }
+    let body = json.object().with_str("model", model).with_str("project", project).with_str("userAgent", "antigravity").with_str("requestType", kind).with("request", move inner)
+    if image { body.set("requestId", json.take("image_gen/${now.at.ms()}/${providers.shared.uuid(mut now.ids)}/12")) }
+    else if !search { body.set("requestId", json.take("agent-${providers.shared.uuid(mut now.ids)}")) }
+    body
+}
+
+/// Antigravity's own session ID, a signed 64-bit decimal like the Hub sends, scoped to the account so a conversation that
+/// moves to another account arrives there as a new session. A `sessionId` the client sent is scoped the same way, and without
+/// either, the first user text keeps it stable across turns. CLIProxyAPI hashes with FNV-1a and puts the variable text first
+/// so the sign bit varies; SHA-256 already varies it, so proxi keeps SHA-256.
+/// Reference: CLIProxyAPI AntigravitySessionIDForAuth, ScopeAntigravitySessionIDForAuth, and
+/// generateStableSessionIDFromContentsForAuth, commits 3a24d03c, 18a03e40, 14e12fb5, and 55e5a7ea.
+priv fn session_id(body: json.Value, client: Option<str>, incoming: str, owner: str, mut now: provider.Now) -> str {
+    let (kind, value) = if client is .Some(id) { ("session", id.clone()) }
+        else if !incoming.is_empty() { ("explicit-session", incoming.clone()) }
+        else { ("content", first_text(body)) }
+    // Only the content can be missing; then nothing names the conversation, and the ID is fresh.
+    let seed = if kind == "content" && value.is_empty() { now.ids.next("") } else { "proxi\u{0}antigravity\u{0}$kind\u{0}$owner\u{0}$value" }
+    let digest = std.crypto.sha256(seed)
+    let bits: u64 = 0
+    for i in 0..8 { bits = (bits << 8) | digest[i].to_u64() }
+    "${bits.to_i64()}"
+}
+
+/// The first text the user wrote. A content without a role, or with a null or blank one, is the user's, and a thought is no
+/// text of theirs. Reference: CLIProxyAPI isAntigravityUserTurnRole (42436825), isGeminiUserRole (957ac8f3), and 6c779d14.
+priv fn first_text(body: json.Value) -> str {
+    for content in body.at("contents").items() {
+        let role = content.at("role")
+        let name = trim.both(role.text())
+        let user = role.is_null() || (role.str().is_some() && (name.is_empty() || std.text.eq_ignore_ascii_case(name, "user")))
+        if !content.is_object() || !user { continue }
+        for part in content.at("parts").items() {
+            let text = part.at("text").text()
+            if !part.at("thought").is_true() && !text.is_empty() { return text.to_owned() }
+        }
+    }
+    ""
+}
+
+/// Whether Google Search is the request's only tool, which Antigravity serves as a dedicated search request. A
+/// function-calling mode of NONE, in any spelling or as its ProtoJSON number 3, turns tools off, and is written back as
+/// `NONE`. Reference: CLIProxyAPI shouldBuildAntigravityOpenAIWebSearchRequest (28134004) and
+/// antigravityToolChoiceModeIsNoneDoc (42436825).
+priv fn search_only(mut body: json.Value) -> bool {
+    let none = false
+    for config_key in ["toolConfig", "tool_config"] {
+        for calling_key in ["functionCallingConfig", "function_calling_config"] {
+            body.edit_if(config_key) { config => config.edit_if(calling_key) { calling => calling.edit_if("mode") { mode =>
+                let name = trim.both(mode.text)
+                let off = if mode.kind == .String { std.text.eq_ignore_ascii_case(name, "NONE") || name == "3" } else { mode.ref().i64() is .Some(3) }
+                if off { mode = json.string("NONE"); none = true }
+            } } }
+        }
+    }
+    let tools = body.at("tools").items()
+    tools.len() == 1 && tools[0].kids.len() == 1 && (tools[0].has("googleSearch") || tools[0].has("google_search")) && !none
+}
+
+const SEARCH_BOT: str = "You are a search engine bot. You will be given a query from a user. Your task is to search the web for relevant information that will help the user. You MUST perform a web search. Do not respond or interact with the user, please respond as if they typed the query into a search bar."
+
+/// Reference: CLIProxyAPI buildAntigravityOpenAIWebSearchRequest, commit 28134004.
+priv fn web_search(mut body: json.Value) {
+    let search = json.object().with("enhancedContent", json.object().with("imageSearch", json.object().with("maxResultCount", json.uint(5))))
+    for tool in body.at("tools").items() {
+        if tool.find(if tool.has("googleSearch") { "googleSearch" } else { "google_search" }) is .Some(fields) {
+            if fields.is_object() { for i in 0..fields.keys.len() { search.set(fields.keys[i], fields.kids[i].clone()) } }
+        }
+    }
+    body.set("tools", json.array([json.object().with("googleSearch", move search)]))
+    body.set_in("generationConfig", "candidateCount", json.uint(1))
+    body.edit("systemInstruction") { system =>
+        if !system.at("parts").is_array() { system = json.object().with_str("role", "user").with("parts", json.array([])) }
+        system.edit("parts") { parts => parts.push(json.object().with_str("text", SEARCH_BOT)) }
+    }
+    for key in ["toolConfig", "tool_config"] { strip(mut body, key, "functionCallingConfig", "function_calling_config") }
+}
+
+/// Antigravity refuses Google Search beside other tools, so an ordinary request goes without it.
+/// Reference: CLIProxyAPI convertOpenAIRequestToAntigravityChat, commit 28134004.
+pub fn drop_search(mut body: json.Value) {
+    let .Some(i) = body.index("tools") else { return }
+    if !body.kids[i].is_array() { return }
+    for tool in mut body.kids[i].kids {
+        let _ = tool.swap_remove("googleSearch")
+        let _ = tool.swap_remove("google_search")
+    }
+    body.kids[i].kids.retain { tool => !tool.is_object() || !tool.kids.is_empty() }
+    if body.kids[i].kids.is_empty() { let _ = body.swap_remove("tools") }
+}
+
+// ---------------------------------------------------------------- answers
+
+pub fn output(p: provider.Id, op: provider.Operation, move value: json.Value) -> json.Value fails { failure.Error } {
+    match op {
+        .CountTokens => count_output(value)?,
+        // Antigravity wraps the answer.
+        .Generate => if p == .GeminiOAuth && value.has("response") { value.swap_remove("response") ?? json.null() } else { value },
+        .WebSocket | .Search | .Compact => value,
+    }
+}
+
+priv fn bad_gateway(message: str) -> failure.Error { .Upstream { status: 502, message: message.clone(), retry_after: .None } }
+
+/// Validates a `countTokens` JSON response, rejecting non-objects, in-band errors, and missing or non-integer `totalTokens`
+/// instead of returning a bogus `200` with `null`. Reference: CLIProxyAPI 9bce4825.
+priv fn count_output(value: json.Value) -> json.Value fails { failure.Error } {
+    if !value.is_object() { fail bad_gateway("Gemini countTokens response is not a JSON object") }
+    let error = value.at("error")
+    if !error.is_null() {
+        let code = error.at("code").u64() ?? 502
+        let status: u16 = if code >= 400 && code <= 599 { code.to_u16() } else { 502 }
+        fail .Upstream { status, message: error.at("message").owned() ?? "Gemini countTokens request failed", retry_after: .None }
+    }
+    let .Some(count) = value.at("totalTokens").u64() else { fail bad_gateway("Gemini countTokens response is missing numeric totalTokens") }
+    json.object().with("input_tokens", json.uint(count))
+}

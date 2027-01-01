@@ -1,0 +1,121 @@
+/// A native client's own credential file: Codex's `auth.json` or Claude Code's `.credentials.json`.
+///
+/// Refresh tokens are single use, so two copies of one login sign each other out: whichever refreshes first leaves the
+/// other with a spent token. Both clients already share their file between their own processes. Before refreshing they read
+/// it again and adopt tokens another process wrote, and Claude Code also takes a lock (see claude_lock.blood). An account
+/// imported from such a file stays linked to it and takes part the same way: proxi adopts tokens the client refreshed,
+/// refreshes under the client's lock, and writes what it gets back into the file. Ported from src/auth/native.rs.
+namespace auth
+
+/// How a linked file relates to the tokens proxi holds.
+pub enum Reading {
+    /// The file no longer holds a login, such as after the client signed out.
+    Missing
+    /// The file holds the same login proxi has, or an older one.
+    Same(account.Credentials)
+    /// The client refreshed: the file holds newer tokens.
+    Newer(account.Credentials)
+    /// The file now holds a different account's login.
+    OtherAccount
+}
+
+pub fn expand(path: str) -> str needs { std.sys.Env } { home.expand(path) }
+
+/// Where a client keeps its login on this machine.
+pub fn native_path(format: account.Native) -> Option<str> needs { std.sys.Env } {
+    let (variable, folder, file) = match format { .Codex => ("CODEX_HOME", ".codex", "auth.json"), .ClaudeCode => ("CLAUDE_CONFIG_DIR", ".claude", ".credentials.json") }
+    if std.sys.Env.var_non_empty(variable) is .Some(dir) { return .Some(std.path.join(dir, file)) }
+    if home.user_home() is .Some(dir) { .Some(std.path.join(std.path.join(dir, folder), file)) } else { .None }
+}
+
+/// The link for an imported file in a native client's format. Other files, such as CLIProxyAPI's, are copies.
+pub fn detect(path: str, value: json.Value) -> Option<account.Link> needs { std.sys.Fs } {
+    let format: account.Native = if value.at("claudeAiOauth").is_object() { .ClaudeCode } else if value.at("tokens").is_object() { .Codex } else { return .None }
+    let real: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(path)
+    if real is .Ok(p) { .Some(account.Link { path: p.clone(), format }) } else { .None }
+}
+
+priv fn folder_of(path: str) -> str { std.path.parent_in(std.path.host_flavor(), path) ?? "" }
+
+/// Fills in the account a Claude Code login belongs to, which Claude Code keeps in `.claude.json` rather than beside the
+/// tokens: in the configuration directory when `CLAUDE_CONFIG_DIR` moves it, otherwise in the home directory next to
+/// `.claude`.
+pub fn identify(link: account.Link, mut c: account.Credentials) needs { std.sys.Fs } {
+    if link.format != .ClaudeCode || c.account_id.is_some() { return }
+    let dir = folder_of(link.path)
+    let places: Vec<str> = [std.path.join(dir, ".claude.json")]
+    if dir.ends_with("/.claude") { places.push(std.path.join(folder_of(dir), ".claude.json")) }
+    for place in places {
+        let read: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(place)
+        let .Ok(bytes) = read else { continue }
+        let parsed: Result<json.Value, json.Bad> = try json.parse_bytes(bytes)
+        let .Ok(value) = parsed else { continue }
+        let owner = value.at("oauthAccount")
+        if owner.at("accountUuid").str().is_none() { continue }
+        c.account_id = owner.at("accountUuid").owned()
+        if c.email.is_none() { c.email = owner.at("emailAddress").owned() }
+        return
+    }
+}
+
+fn parsed(bytes: [u8]) -> json.Value fails { failure.Error } { json.parse_bytes(bytes) catch { json.Bad { .. } => fail .Json(home.reader.problem(bytes)) } }
+
+priv fn held_token(format: account.Native, value: json.Value) -> Option<str> {
+    match format { .Codex => value.at("tokens").at("refresh_token").owned(), .ClaudeCode => value.at("claudeAiOauth").at("refreshToken").owned() }
+}
+
+fn refresh_text(c: account.Credentials) -> Option<str> { if c.refresh_token is .Some(t) { .Some(t.expose().to_owned()) } else { .None } }
+
+/// Compares the file's tokens with `known`, the tokens proxi holds. Details proxi learned that the file lacks, such as the
+/// account's email, are kept. The file's scopes are carried for the next refresh.
+pub fn read_link(link: account.Link, p: provider.Id, known: account.Credentials) -> Reading needs { std.sys.Fs, px.Ids } fails { failure.Error } {
+    let bytes = std.sys.Fs.read(link.path) catch { e => { if e.kind is .NotFound { return .Missing }; fail home.storage(e) } }
+    let value = parsed(bytes)?
+    if held_token(link.format, value).is_none() { return .Missing }
+    let native = providers.import(p, value)?
+    identify(link, mut native)
+    if native.account_id.is_some() && known.account_id.is_some() && native.account_id != known.account_id { return .OtherAccount }
+    if native.account_id.is_none() { native.account_id = known.account_id.clone() }
+    if native.email.is_none() { native.email = known.email.clone() }
+    if known.device_id.is_some() { native.device_id = known.device_id.clone() }
+    if link.format == .ClaudeCode {
+        let list = value.at("claudeAiOauth").at("scopes")
+        let scopes: Option<Vec<str>> = if list.is_array() { .Some([s.text.clone() for s in list.items() if s.kind == .String]) } else { .None }
+        native.issued = .Some(account.Issued { scopes })
+    }
+    let same = refresh_text(native) == refresh_text(known) && native.access_token.expose() == known.access_token.expose()
+    // Claude Code keeps expiry in milliseconds, so compare at that precision: the client's tokens issued in the same
+    // millisecond as proxi's are not older.
+    let older = false
+    if native.expires_at is .Some(theirs) { if known.expires_at is .Some(ours) { older = theirs.ms() < ours.ms() } }
+    if same || older { .Same(native) } else { .Newer(native) }
+}
+
+/// Writes refreshed tokens into the file in the client's own format, keeping everything else in it. The file is replaced
+/// only while it still holds `spent`, the refresh token it held when proxi read it before refreshing. Otherwise the client
+/// wrote a login of its own since, perhaps another account's, and the file is left alone. Returns whether it wrote.
+pub fn write_link(link: account.Link, c: account.Credentials, spent: str, now: stamp.At) -> bool needs { std.sys.Fs } fails { failure.Error } {
+    let value = parsed(std.sys.Fs.read(link.path) catch { e => fail home.storage(e) })?
+    if held_token(link.format, value) != .Some(spent.clone()) { return false }
+    let issued = c.issued.clone() ?? account.Issued {}
+    match link.format {
+        .Codex => {
+            value.edit("tokens") { mut tokens =>
+                tokens.set("access_token", json.string(c.access_token.expose()))
+                if c.refresh_token is .Some(t) { tokens.set("refresh_token", json.string(t.expose())) }
+                if issued.id_token is .Some(t) { tokens.set("id_token", json.string(t.expose())) }
+            }
+            // Codex refreshes on its own once this is eight days old.
+            value.set("last_refresh", json.take(now.text()))
+        },
+        .ClaudeCode => value.edit("claudeAiOauth") { mut tokens =>
+            tokens.set("accessToken", json.string(c.access_token.expose()))
+            if c.refresh_token is .Some(t) { tokens.set("refreshToken", json.string(t.expose())) }
+            if c.expires_at is .Some(at) { tokens.set("expiresAt", json.int(at.ms())) }
+            if issued.refresh_expires_at is .Some(at) { tokens.set("refreshTokenExpiresAt", json.int(at.ms())) }
+            if issued.scopes is .Some(scopes) { if !scopes.is_empty() { tokens.set("scopes", json.array([json.string(s) for s in scopes])) } }
+        },
+    }
+    home.write_file(link.path, value.pretty(), .File) catch { e => fail home.storage(e) }
+    true
+}

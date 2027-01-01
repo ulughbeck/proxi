@@ -1,0 +1,233 @@
+namespace net
+
+@derive(Copy)
+pub struct Config { pub max_connections: u64 = 4096, pub max_idle: u64 = 128 }
+priv struct Engine {
+    cfg: Config, contexts: Contexts = Contexts {},
+    slots: Vec<Option<Connection>> = Vec.new_linear<Option<Connection>>(),
+    routes: Map<Ticket,u64> = Map.new(),
+    gen: u64 = 0, buf: Vec<u8> = Vec.filled(16_384, 0),
+}
+
+pub fn Connection.dispose(move c: Connection, mut poll: std.sys.Poller)
+    needs { Boring, Codecs, std.sys.Poll, std.sys.Net }
+{
+    let Connection { socket, other, session, .. } = move c
+    stop_socket(move socket, mut poll)
+    stop_socket(move other, mut poll)
+    session.close()
+}
+
+pub fn Engine.take(mut e: Engine, i: u64) -> Option<Connection> from {} {
+    if i >= e.slots.len_linear() { return .None }
+    std.mem.replace<Option<Connection>>(mut e.slots[i], .None)
+}
+
+pub fn Engine.put(mut e: Engine, i: u64, move c: Connection, mut poll: std.sys.Poller)
+    needs { Boring, Codecs, std.sys.Poll, std.sys.Net }
+{
+    if i == e.slots.len_linear() { e.slots.push_linear(.Some(move c)); return }
+    if i > e.slots.len_linear() { c.dispose(mut poll); return }
+    let old = std.mem.replace<Option<Connection>>(mut e.slots[i], .Some(move c))
+    if move old is .Some(prev) { prev.dispose(mut poll) }
+}
+
+pub fn Engine.close(mut e: Engine, mut poll: std.sys.Poller) needs { Boring, Codecs, std.sys.Poll, std.sys.Net } {
+    for i in 0..e.slots.len_linear() {
+        if move e.take(i) is .Some(c) { c.dispose(mut poll) }
+    }
+    e.routes.clear()
+    e.contexts.release()
+}
+
+pub fn Engine.destroy(move e: Engine) needs { Boring, Codecs, std.sys.Net } {
+    let Engine { contexts, slots, .. } = move e
+    for entry in move slots {
+        if move entry is .Some(c) {
+            let Connection { socket, other, session, .. } = move c
+            if move socket is .Some(s) { s.close() }
+            if move other is .Some(s) { s.close() }
+            session.close()
+        }
+    }
+    contexts.release()
+}
+
+pub fn Engine.open(mut e: Engine, mut poll: std.sys.Poller, id: Ticket, move req: Request, now: u64)
+    needs { Boring, Codecs, std.sys.Poll, std.sys.Net, std.sys.Random } fails { wire.Broken }
+{
+    if req.hops.is_empty() || req.hops.len() > 2 || req.hops[0].addrs.is_empty() { fail broken(.Resolve, "missing route") }
+    if e.routes.contains(id) { fail broken(.Connect, "duplicate transport ticket") }
+    let free = e.slots.len_linear()
+    let oldest = std.u64.MAX
+    let victim = free
+    for i in 0..e.slots.len_linear() {
+        let .Some(conn) = e.slots[i] else { free = i; continue }
+        if conn.idle < oldest { oldest = conn.idle; victim = i }
+        if conn.idle <= now || !conn.session.matches(req) { continue }
+        let .Some(c) = e.take(i) else { fail connect_error() }
+        if c.session.protocol.h2.is_none() && !c.fresh() {
+            c.dispose(mut poll)
+            free = i
+            continue
+        }
+        let result = try c.session.protocol.submit(id, move req, now)
+        if result is .Ok(_) {
+            e.routes.insert(id, i)
+            c.run = true
+            c.idle = std.u64.MAX
+            c.deadline = 0
+        }
+        e.put(i, move c, mut poll)
+        if result is .Err(err) { fail err }
+        return
+    }
+    if free >= e.cfg.max_connections {
+        if oldest == std.u64.MAX { fail broken(.Connect, "connection pool full") }
+        free = victim
+    }
+    if free > 0x7fffffff { fail connect_error() }
+    let first = req.hops[0]
+    let dest = req.hops[req.hops.len() - 1].clone()
+    let proxy: Option<Hop> = if req.hops.len() == 2 { .Some(first.clone()) } else { .None }
+    let primary: Vec<std.sys.SocketAddr> = []
+    let secondary: Vec<std.sys.SocketAddr> = []
+    for addr in first.addrs {
+        if first.addrs.is_empty() { fail connect_error() }
+        if addr.family() == first.addrs[0].family() { primary.push(addr) } else { secondary.push(addr) }
+    }
+    primary.reverse()
+    secondary.reverse()
+    let limit = std.num.min(req.deadline_ns, std.u64.saturating_add(now, 20_000_000_000))
+    let race = if secondary.is_empty() { std.u64.MAX } else { std.u64.saturating_add(now, 300_000_000) }
+    let session = Session { id, profile: req.profile, authority: req.authority.clone(), dest: move dest,
+        proxy, private: req.unpooled, websocket: req.websocket, first: .Some(move req) }
+    // pkg/http/server/reactor.blood reserves bit 63 for egress. Avoid the timer, signal and wake tags.
+    e.gen = if e.gen >= 0x7fff_fffd { 1 } else { e.gen + 1 }
+    let token = 0x8000000000000000u64 | (e.gen << 32) | free
+    let c = Connection { token, session, primary, secondary, limit, deadline: now, race }
+    e.routes.insert(id, free)
+    e.put(free, move c, mut poll)
+}
+
+pub fn Engine.find(e: Engine, id: Ticket) -> Option<(u64,u64)> {
+    let .Some(i) = e.routes.lookup(id) else { return .None }
+    if i < e.slots.len_linear() {
+        if e.slots[i] is .Some(c) {
+            if c.session.first.is_some() && c.session.id == id { return .Some((i, std.u64.MAX)) }
+            for j in 0..c.session.protocol.streams.len() {
+                if c.session.protocol.streams[j].id == id { return .Some((i,j)) }
+            }
+        }
+    }
+    .None
+}
+
+pub fn Engine.cancel(mut e: Engine, mut poll: std.sys.Poller, id: Ticket)
+    needs { Boring, Codecs, std.sys.Poll, std.sys.Net }
+{
+    let .Some((i,j)) = e.find(id) else { return }
+    let .Some(c) = e.take(i) else { return }
+    let _ = e.routes.remove(id)
+    // The others on an HTTP/2 connection that broke still have what arrived for them.
+    if j < c.session.protocol.streams.len() && (c.session.protocol.h2.is_some() || c.session.protocol.streams.len() > 1) {
+        let stream = c.session.protocol.streams.swap_remove(j) ?? { c.dispose(mut poll); return }
+        if std.mem.replace<Option<http.H2Conn>>(mut c.session.protocol.h2, .None) is .Some(h) {
+            if stream.waiting.is_none() { h.cancel(stream.number, mut c.session.protocol.tx) }
+            c.session.protocol.h2 = .Some(move h)
+        }
+        stream.decoder.clear()
+        c.run = true
+        e.put(i, move c, mut poll)
+    } else { c.dispose(mut poll) }
+}
+
+pub fn Engine.resume(mut e: Engine, mut poll: std.sys.Poller, id: Ticket, now: u64)
+    needs { Boring, Codecs, std.sys.Poll, std.sys.Net } fails { wire.Broken }
+{
+    let .Some((i,j)) = e.find(id) else { fail invalid() }
+    let .Some(c) = e.take(i) else { fail invalid() }
+    if j >= c.session.protocol.streams.len() { e.put(i, move c, mut poll); fail invalid() }
+    if !c.session.protocol.streams[j].credit {
+        c.session.protocol.streams[j].credit = true
+        c.session.protocol.streams[j].idle = idle(now)
+        c.run = true
+    }
+    e.put(i, move c, mut poll)
+}
+
+pub fn Engine.send(mut e: Engine, id: Ticket, move frames: Vec<u8>) needs { Boring, Codecs, std.sys.Net } fails { wire.Broken } {
+    let .Some((i,j)) = e.find(id) else { fail invalid() }
+    let .Some(c) = e.take(i) else { fail invalid() }
+    let size = c.session.protocol.tx.len()
+    let ok = j < c.session.protocol.streams.len() && c.session.protocol.streams[j].upgraded &&
+             size <= BODY_LIMIT + 14 && frames.len() <= BODY_LIMIT + 14 - size
+    if ok { c.session.protocol.tx.push_bytes(frames.view_of()); c.run = true }
+    let old = std.mem.replace<Option<Connection>>(mut e.slots[i], .Some(move c))
+    if move old is .Some(prev) {
+        let Connection { socket, other, session, .. } = move prev
+        if move socket is .Some(s) { s.close() }
+        if move other is .Some(s) { s.close() }
+        session.close()
+    }
+    if !ok { fail ws_error() }
+}
+
+pub fn Engine.deadline(e: Engine) -> Option<u64> {
+    let at = std.u64.MAX
+    for i in 0..e.slots.len_linear() {
+        if e.slots[i] is .Some(c) {
+            if c.run { return .Some(0) }
+            at = std.num.min(at, c.deadline)
+        }
+    }
+    if at == std.u64.MAX { .None } else { .Some(at) }
+}
+
+pub fn Engine.drive(mut e: Engine, mut poll: std.sys.Poller, i: u64, token: u64, now: u64, mut out: Vec<Delivery>)
+    needs { Boring, Codecs, std.sys.Poll, std.sys.Net, std.sys.Random }
+{
+    let .Some(c) = e.take(i) else { return }
+    if token != 0 && (token != c.token && (c.connected || token != (c.token | 0x80000000))) {
+        e.put(i, move c, mut poll)
+        return
+    }
+    let opening = c.session.first.is_some()
+    let result = try c.advance(mut poll, mut e.contexts, mut e.buf.items.slice_mut(0, SLICE), now, token, mut out)
+    if result is .Ok(true) { e.put(i, move c, mut poll); return }
+    if result is .Err(err) {
+        if opening && c.session.protocol.streams.is_empty() { out.push(Delivery { id: c.session.id, event: .Fault(err.clone()) }) }
+        for s in c.session.protocol.streams {
+            let cause = if !err.sent() { broken(.Sent, "upstream connection interrupted") } else { err.clone() }
+            out.push(Delivery { id: s.id, event: .Fault(move cause) })
+        }
+    }
+    c.dispose(mut poll)
+}
+
+pub fn Engine.step(mut e: Engine, mut poll: std.sys.Poller, ready: [std.sys.PollEvent], now: u64, mut out: Vec<Delivery>) -> bool
+    needs { Boring, Codecs, std.sys.Poll, std.sys.Net, std.sys.Random }
+{
+    let start = out.len()
+    for ev in ready {
+        let token = ev.token.raw
+        if token >> 63 == 1 { e.drive(mut poll, token & 0x7fffffff, token, now, mut out) }
+    }
+    let idle_count: u64 = 0
+    for i in 0..e.slots.len_linear() {
+        if e.slots[i] is .Some(c) {
+            if c.idle != std.u64.MAX {
+                if idle_count >= e.cfg.max_idle {
+                    if move e.take(i) is .Some(old) { old.dispose(mut poll) }
+                    continue
+                }
+                idle_count += 1
+            }
+            if c.run || c.deadline <= now { e.drive(mut poll, i, 0, now, mut out) }
+        }
+    }
+    for i in start..out.len() {
+        if out[i].event is .End | .Fault(_) { let _ = e.routes.remove(out[i].id) }
+    }
+    e.deadline() == .Some(0)
+}

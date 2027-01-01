@@ -1,0 +1,30 @@
+/// Which price list each provider's models are looked up in. Ported from tests/{openrouter_gateway,gemini_gateway}.rs.
+namespace logs
+
+priv fn listed(text: str) -> std.BTreeMap<str, catalog.Price> fails { json.Bad } { evidence.prices(json.parse(text)?, 123) }
+
+test "openrouter_prices_use_the_openrouter_catalog" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        provide { std.tasks.PoolTasks, Live("${home.path()}/logs.sqlite", config.Observability {}, true) } {
+            px.Journal.set_prices(listed(r#"{"openrouter":{"models":{"anthropic/claude-test":{"cost":{"input":3,"output":15}}}}}"#)?)
+            let .Some(price) = px.Journal.price("openrouter", "anthropic/claude-test") else { assert false; return }
+            assert price.cost.at("output").u64() == .Some(15)
+        }
+    }
+}
+
+test "gemini_prices_use_the_google_catalog" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        provide { std.tasks.PoolTasks, Live("${home.path()}/logs.sqlite", config.Observability {}, true) } {
+            px.Journal.set_prices(listed(r#"{"google":{"models":{"gemini-test":{"cost":{"input":1,"output":2,"cache_read":0.1}}}}}"#)?)
+            for provider in ["gemini-api", "gemini-oauth"] {
+                let .Some(price) = px.Journal.price(provider, "gemini-test") else { assert false; return }
+                assert price.provider == "google" && price.cost.at("input").u64() == .Some(1)
+            }
+        }
+    }
+}

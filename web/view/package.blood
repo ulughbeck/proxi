@@ -1,0 +1,2 @@
+/// Dashboard pages as pure functions from state to HTML.
+Package { name: "web.view", caps: [], deps: [Dep { name: "contract" }, Dep { name: "html", source: .Blood }] }

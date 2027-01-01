@@ -1,0 +1,148 @@
+namespace net
+
+test "scripted transport grants one event per credit and drops cancelled work" {
+    let scripts: Vec<Script> = [Script { events: [.Head(200, wire.Headers {}), .Data([1,2]), .End] }]
+    provide { std.sys.Poll.Live, Transport.Scripted(scripts) } {
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let id = Ticket { request: 1, attempt: 0 }
+        let req = Request { authority: "localhost", method: "GET", target: "/", headers: wire.Headers {},
+            profile: .Standard, hops: [], deadline_ns: 100, body: [] }
+        Transport.open(mut poll, id, move req, 1)?
+        let out: Vec<Delivery> = []
+        let empty: Vec<std.sys.PollEvent> = []
+        assert !Transport.step(mut poll, empty.view_of(), 2, mut out)
+        assert out.len() == 1 && out[0].event is .Head(200, _)
+        assert Transport.next_deadline_ns().is_none()
+        Transport.refill(mut poll, id)?
+        assert !Transport.step(mut poll, empty.view_of(), 3, mut out)
+        assert out.len() == 2 && out[1].event is .Data(_)
+        Transport.cancel(mut poll, id)
+        assert !Transport.step(mut poll, empty.view_of(), 4, mut out)
+        assert out.len() == 2
+        Transport.close(mut poll)
+    }
+}
+
+test "proxy bypass honors DNS label boundaries and IPv4 and IPv6 masks" {
+    assert bypass("x.example.com", ".example.com")
+    assert !bypass("otherexample.com", ".example.com")
+    assert bypass("10.4.1.1", "10.0.0.0/8")
+    assert bypass("2001:db8::1", "2001:db8::/32")
+    assert !bypass("2001:db9::1", "2001:db8::/32")
+}
+
+test "websocket fragmented text with interleaved ping" {
+    let ws = WebSocket { server: false }
+    ws.feed(b"\x01\x01a\x89\x01x\x80\x01b")?
+    assert ws.next()? is .Some(.Ping(_))
+    assert ws.next()? is .Some(.Text("ab"))
+    ws.feed(b"\x88\x02\x03\xed")?
+    assert (try ws.next()) is .Err(_)
+}
+
+test "a websocket handshake follows the provider's headers in wreq's order" {
+    let headers = wire.Headers {}
+    headers.append("connection", "Keep-Alive")
+    headers.append("openai-beta", "responses_websockets=2026-02-06")
+    let req = Request { authority: "localhost", method: "GET", target: "/", headers: move headers, profile: .Standard,
+        hops: [Hop { scheme: .Https, host: "localhost", port: 443 }], deadline_ns: 100, body: [], websocket: true }
+    let s = Stream { id: Ticket { request: 1, attempt: 0 }, deadline: 100, idle: 100 }
+    provide { std.sys.Random.Live } { req.fields(false, mut s)? }
+    let names: Vec<str> = []
+    for e in req.headers.entries { names.push(e.name.clone()) }
+    assert std.text.join(names, " ") == "openai-beta sec-websocket-version upgrade connection sec-websocket-key accept-encoding host"
+    assert req.headers.get("connection") is .Some("upgrade")
+}
+
+/// A poller whose wait breaks.
+priv layer BrokenWait: std.sys.Poll needs { std.sys.Poll } {
+    fn wait(mut _p: std.sys.Poller, mut _out: Vec<std.sys.PollEvent>, _timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Other { code: 12 }, path: "" }
+    }
+    ..
+}
+
+/// A transport that took the request and says nothing more.
+priv layer Silent: Transport {
+    fn open(mut _poll: std.sys.Poller, _id: Ticket, move _req: Request, _now_ns: u64) fails { wire.Broken } {}
+    fn step(mut _poll: std.sys.Poller, _ready: [std.sys.PollEvent], _now_ns: u64, mut _out: Vec<Delivery>) -> bool { false }
+    fn refill(mut _poll: std.sys.Poller, _id: Ticket) fails { wire.Broken } {}
+    fn cancel(mut _poll: std.sys.Poller, _id: Ticket) {}
+    fn next_deadline_ns() -> Option<u64> { .Some(std.u64.MAX) }
+    fn close(mut _poll: std.sys.Poller) {}
+    fn send(_id: Ticket, move _frames: Vec<u8>) fails { wire.Broken } {}
+}
+
+// A caller sends a request again when it never left. A refresh token works once, so a doubt counts as sent.
+test "a wait that breaks after the request went out does not look like a failed connection" {
+    provide { std.sys.Poll.Live, BrokenWait, Silent, std.sys.Clock.Live } {
+        let req = Request { authority: "localhost", method: "POST", target: "/", headers: wire.Headers {}, profile: .Standard, hops: [], deadline_ns: 100, body: [] }
+        let got = try collect(move req, 100)
+        assert got is .Err(b) && b.sent()
+    }
+}
+
+/// An idle connection to localhost that was opened for a WebSocket or for a plain request.
+priv fn idle_to(scheme: Scheme, websocket: bool) -> Session {
+    let dest = Hop { host: "localhost", port: 80, scheme }
+    Session { first: .None, id: Ticket { request: 1, attempt: 1 }, profile: .Standard, authority: "localhost", dest, private: false, websocket }
+}
+
+priv fn asks(scheme: Scheme, websocket: bool) -> Request {
+    Request { authority: "localhost", method: "GET", target: "/", headers: wire.Headers {}, profile: .Standard, hops: [Hop { host: "localhost", port: 80, scheme }], deadline_ns: 100, body: [], websocket }
+}
+
+test "a connection whose WebSocket handshake was refused is used again" {
+    for scheme in [Scheme.Http, .Https] {
+        assert idle_to(scheme, true).matches(asks(scheme, true)) && idle_to(scheme, false).matches(asks(scheme, true)) && idle_to(scheme, false).matches(asks(scheme, false))
+    }
+    // Over TLS it speaks HTTP/1.1 only, which a plain request must not be held to.
+    assert idle_to(.Http, true).matches(asks(.Http, false)) && !idle_to(.Https, true).matches(asks(.Https, false))
+    // A WebSocket that opened ends with its connection.
+    let open = idle_to(.Http, true)
+    open.protocol.reusable = false
+    assert !open.matches(asks(.Http, true))
+}
+
+priv fn plain_post(size: u64) -> Session {
+    let body: Vec<u8> = []
+    for _ in 0..size { body.push('x') }
+    let s = idle_to(.Http, false)
+    let req = asks(.Http, false)
+    req.method = "POST"
+    req.body = move body
+    s.first = .Some(move req)
+    s
+}
+
+test "a request leaves with its body, and one pass reads its whole answer" {
+    provide { std.sys.Random.Live, Codecs } {
+        let buf: Vec<u8> = []
+        for _ in 0..SLICE { buf.push(0) }
+        let contexts = Contexts {}
+        let out: Vec<Delivery> = []
+        let s = plain_post(100)
+        provide { Boring } {
+            assert !s.drive(mut contexts, mut buf.slice_mut(0, SLICE), 1, mut out)?
+            assert std.bytes.to_str(s.raw.tx.view_of())?.ends_with("\r\n\r\n${"x".repeat(100)}")
+            // A body longer than the socket's share goes out piece by piece.
+            let long = plain_post(200_000)
+            let sent: u64 = 0
+            for _ in 0..8 {
+                let _ = long.drive(mut contexts, mut buf.slice_mut(0, SLICE), 1, mut out)?
+                sent += long.raw.tx.len()
+                long.raw.tx.clear()
+            }
+            assert sent > 200_000 && long.protocol.tx.is_empty() && long.protocol.streams[0].upload.is_empty()
+            // The server closes right after its answer.
+            s.raw.rx.push_str("HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+            s.raw.eof = true
+            while !s.protocol.streams.is_empty() {
+                s.protocol.streams[0].credit = true
+                let _ = s.drive(mut contexts, mut buf.slice_mut(0, SLICE), 1, mut out)?
+            }
+        }
+        assert out.len() == 3 && out[0].event is .Head(200, _) && out[1].event is .Data(_) && out[2].event is .End
+    }
+}

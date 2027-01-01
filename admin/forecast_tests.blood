@@ -1,0 +1,127 @@
+/// Ported from the tests in src/quota.rs, under their names.
+namespace admin
+
+const NOW: i64 = 1_800_000_000_000
+
+priv fn week(id: str, at: i64, used: f64, reset: i64) -> usage.Sample {
+    usage.Sample { account: id.clone(), provider: "claude", at, windows: [usage.SampleWindow { used, length_seconds: 604_800, resets_at: reset }] }
+}
+
+priv fn pooled(id: str, weight: f64, used: f64, reset: i64) -> Pooled {
+    Pooled { id: id.clone(), name: id.clone(), provider: "claude", label: "Claude", weight, current: .Some(week(id, NOW, used, reset)) }
+}
+
+priv fn near(a: Option<f64>, b: f64) -> bool { if a is .Some(x) { std.f64.abs(x - b) < 0.000_01 } else { false } }
+
+priv fn at(points: [Point], time: i64) -> Option<f64> {
+    for p in points { if p.at == time { return p.remaining } }
+    .None
+}
+
+test "weighted pool projects consumption and only the reported resets" {
+    let accounts = [pooled("one", 1.0, 0.5, NOW + 3 * HOUR), pooled("two", 2.0, 0.75, NOW + 6 * HOUR)]
+    let samples = [week("one", NOW - HOUR, 0.4, NOW + 3 * HOUR), week("two", NOW - HOUR, 0.65, NOW + 6 * HOUR)]
+    let report = history(accounts, samples, .Week, 3, NOW - HISTORY, NOW)
+    let group = report.groups[0]
+    assert group.capacity == 300.0
+    assert (group.remaining ?? -1.0) == 100.0
+    assert near(group.burn_per_hour, 30.0)
+    assert group.next_reset is .Some(1_800_010_800_000)
+    let empty = group.empty_at ?? 0
+    assert empty - (NOW + 13 * HOUR) <= 1 && empty - (NOW + 13 * HOUR) >= -1
+    let before = at(group.projected, NOW + 3 * HOUR - 1) ?? 0.0
+    assert near(at(group.projected, NOW + 3 * HOUR), before + 90.0)
+    assert near(group.projected[group.projected.len() - 1].remaining, 0.0)
+    for p in group.projected { let l = p.remaining ?? -1.0; assert l >= 0.0 && l <= 300.0 }
+}
+
+test "new or stale readings do not invent history or burn rates" {
+    let accounts = [pooled("one", 1.0, 0.5, NOW + HOUR)]
+    let fresh = history(accounts, [], .Week, 3, NOW - HISTORY, NOW)
+    assert (fresh.groups[0].remaining ?? -1.0) == 50.0
+    assert fresh.groups[0].recorded.len() == 1
+    assert fresh.groups[0].burn_per_hour.is_none()
+    assert fresh.groups[0].projected.is_empty()
+    let old = [Pooled { current: .Some(week("one", NOW - MAX_AGE - 1, 0.5, NOW + HOUR)), ..pooled("one", 1.0, 0.5, NOW + HOUR) }]
+    let stale = history(old, [], .Week, 3, NOW - HISTORY, NOW)
+    assert stale.groups[0].remaining.is_none()
+    assert stale.groups[0].missing_accounts == 1
+    assert stale.groups[0].projected.is_empty()
+}
+
+test "a reset or refund is not counted as consumption" {
+    let accounts = [pooled("one", 1.0, 0.3, NOW + 3 * HOUR)]
+    let samples = [week("one", NOW - 2 * HOUR, 0.6, NOW + 3 * HOUR), week("one", NOW - HOUR, 0.2, NOW + 3 * HOUR)]
+    assert near(history(accounts, samples, .Week, 3, NOW - HISTORY, NOW).groups[0].burn_per_hour, 10.0)
+    // A reset time computed from the time left moves by a little between readings of one window.
+    let drifting = [week("one", NOW - HOUR, 0.2, NOW + 3 * HOUR + 900)]
+    assert near(history(accounts, drifting, .Week, 3, NOW - HISTORY, NOW).groups[0].burn_per_hour, 10.0)
+}
+
+test "burn rates average over resets instead of starting again after them" {
+    let accounts = [pooled("one", 1.0, 0.02, NOW + 7 * 24 * HOUR)]
+    // Ten hours used 40%, then a new window opened and used 2% in its first minutes.
+    let samples = [
+        week("one", NOW - 10 * HOUR, 0.5, NOW - HOUR / 2),
+        week("one", NOW - HOUR, 0.88, NOW - HOUR / 2),
+        week("one", NOW - HOUR / 12, 0.01, NOW + 7 * 24 * HOUR),
+    ]
+    assert near(history(accounts, samples, .Week, 24, NOW - HISTORY, NOW).groups[0].burn_per_hour, 4.0)
+    // The last hour alone saw the 2% of the new window.
+    let hour = history(accounts, samples, .Week, 1, NOW - HISTORY, NOW)
+    assert near(hour.groups[0].burn_per_hour, 2.0)
+    let member = hour.groups[0].accounts[0]
+    assert (member.remaining ?? -1.0) == 98.0
+    assert (member.resets_at ?? 0) == NOW + 7 * 24 * HOUR
+}
+
+test "missing windows and accounts are unknown and recording gaps break the curve" {
+    let accounts = [pooled("one", 1.0, 0.3, NOW + 3 * HOUR)]
+    let samples = [week("one", NOW - 2 * HOUR, 0.1, NOW + 3 * HOUR)]
+    let gaps = history(accounts, samples, .Week, 3, NOW - HISTORY, NOW)
+    assert gaps.groups[0].recorded.any({ p => p.remaining.is_none() })
+    let session = history(accounts, samples, .Session, 3, NOW - HISTORY, NOW)
+    assert session.groups[0].missing_accounts == 1
+    assert session.groups[0].remaining.is_none()
+    let both = [pooled("one", 1.0, 0.3, NOW + 3 * HOUR), Pooled { current: .None, ..pooled("two", 2.0, 0.2, NOW + HOUR) }]
+    let partial = history(both, samples, .Week, 3, NOW - HISTORY, NOW)
+    assert partial.groups[0].capacity == 300.0
+    assert partial.groups[0].remaining.is_none()
+    assert partial.groups[0].recorded.all({ p => p.remaining.is_none() })
+}
+
+test "ended windows keep the last reading and skip windows outside the range" {
+    let first = NOW - 2 * 24 * HOUR
+    let second = NOW - 9 * 24 * HOUR
+    let samples = [
+        week("one", second - HOUR, 0.4, second),
+        week("one", first - 3 * HOUR, 0.5, first),
+        week("one", first - HOUR, 0.7, first + 30_000),
+        week("one", NOW - HOUR, 0.1, NOW + 5 * 24 * HOUR),
+    ]
+    let short = history([], samples, .Week, 3, NOW - HISTORY, NOW).ended
+    assert short.len() == 1
+    assert short[0].account == "one"
+    assert short[0].resets_at == first + 30_000
+    assert short[0].used == 0.7
+    let long = history([], samples, .Week, 3, second - HOUR, NOW).ended
+    assert [w.resets_at for w in long] == [second, first + 30_000]
+}
+
+test "ended windows keep the latest sample when reset drifts backwards" {
+    let reset = NOW - 2 * 24 * HOUR
+    // Chained drifts exceeding RESET_DRIFT end-to-end stay merged, keeping the newest reading.
+    let samples = [
+        week("one", reset - 4 * HOUR, 0.1, reset + 12 * 60_000),
+        week("one", reset - 3 * HOUR, 0.2, reset + 6 * 60_000),
+        week("one", reset - HOUR, 0.85, reset),
+        // A window whose newer reading pushed its reset past `now` has not ended yet.
+        week("two", NOW - 2 * HOUR, 0.4, NOW - 60_000),
+        week("two", NOW - HOUR, 0.6, NOW + 60_000),
+    ]
+    let report = history([], samples, .Week, 3, NOW - HISTORY, NOW)
+    assert report.ended.len() == 1
+    assert report.ended[0].account == "one"
+    assert report.ended[0].used == 0.85
+    assert report.ended[0].resets_at == reset
+}

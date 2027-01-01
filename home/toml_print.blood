@@ -1,0 +1,240 @@
+/// Prints a document as toml_edit 0.25.17 does. Reference: toml_edit encode.rs, table.rs `append_values`, toml_writer
+/// 1.1.3 string.rs and value.rs.
+namespace tomledit
+
+struct Printer { out: std.bytes.Bytes, first: bool = true }
+
+/// A section to print: where it goes, its node, and the keys that lead to it, as (table, entry) pairs.
+struct Section { at: u64, id: u64, path: Vec<(u64, u64)>, many: bool }
+
+/// A `key = value` line of a section, or an entry of an inline table.
+struct Line { path: Vec<(u64, u64)>, id: u64 }
+
+pub fn Document.print(d: Document) -> str {
+    let p = Printer { out: std.bytes.Bytes.with_capacity(d.src.len() + 256) }
+    let sections: Vec<Section> = []
+    let path: Vec<(u64, u64)> = []
+    let last: u64 = 0
+    collect(d, ROOT, mut path, false, mut last, mut sections)
+    // Sections keep their place; one without a place follows the section before it. The sort is stable.
+    std.sort.sort_by_key(mut sections, { s => if s.path.is_empty() { (false, s.at) } else { (true, s.at) } })
+    for s in sections { print_section(d, s, mut p) }
+    push_space(d, d.trailing, "", mut p.out)
+    std.bytes.Bytes.into_str(move p.out) ?? ""
+}
+
+priv fn collect(d: Document, id: u64, mut path: Vec<(u64, u64)>, many: bool, mut last: u64, mut out: Vec<Section>) {
+    if !d.nodes[id].dotted {
+        if d.nodes[id].position is .Some(p) { last = p }
+        out.push(Section { at: last, id, path: path.clone(), many })
+    }
+    for i in 0..d.nodes[id].kids.len() {
+        let kid = d.nodes[id].kids[i]
+        let shape = d.nodes[kid].shape
+        if shape == .Table {
+            path.push((id, i))
+            collect(d, kid, mut path, false, mut last, mut out)
+            path.truncate(path.len() - 1)
+        } else if shape == .Tables {
+            for t in d.nodes[kid].kids {
+                path.push((id, i))
+                collect(d, t, mut path, true, mut last, mut out)
+                path.truncate(path.len() - 1)
+            }
+        }
+    }
+}
+
+/// The lines written in table `id` itself, those of dotted keys among them.
+priv fn lines_of(d: Document, id: u64, mut path: Vec<(u64, u64)>, mut out: Vec<Line>) {
+    for i in 0..d.nodes[id].kids.len() {
+        let kid = d.nodes[id].kids[i]
+        let shape = d.nodes[kid].shape
+        path.push((id, i))
+        if (shape == .Table || shape == .Inline) && d.nodes[kid].dotted { lines_of(d, kid, mut path, mut out) }
+        else if shape != .Table && shape != .Tables { out.push(Line { path: path.clone(), id: kid }) }
+        path.truncate(path.len() - 1)
+    }
+}
+
+priv fn all_lines(d: Document, id: u64) -> Vec<Line> {
+    let path: Vec<(u64, u64)> = []
+    let out: Vec<Line> = []
+    lines_of(d, id, mut path, mut out)
+    out
+}
+
+priv fn print_section(d: Document, s: Section, mut p: Printer) {
+    let lines = all_lines(d, s.id)
+    if s.path.is_empty() {
+        if !lines.is_empty() { p.first = false }
+    } else if s.many || !(d.nodes[s.id].implicit && lines.is_empty()) {
+        let gap = if p.first { "" } else { "\n" }
+        p.first = false
+        push_space(d, d.nodes[s.id].before, gap, mut p.out)
+        p.out.push_str(if s.many { "[[" } else { "[" })
+        print_path(d, s.path, "", "", mut p.out)
+        p.out.push_str(if s.many { "]]" } else { "]" })
+        push_space(d, d.nodes[s.id].after, "", mut p.out)
+        p.out.push_byte('\n')
+    }
+    for line in lines {
+        print_path(d, line.path, "", " ", mut p.out)
+        p.out.push_byte('=')
+        print_value(d, line.id, " ", "", mut p.out)
+        p.out.push_byte('\n')
+    }
+}
+
+/// Space and comments. toml_edit drops every carriage return in them, but keeps those inside values.
+priv fn push_space(d: Document, r: Raw, default: str, mut out: std.bytes.Bytes) {
+    match r {
+        .Unset => out.push_str(default),
+        .Text(s) => { let b: [u8] = s; push_without_returns(b, mut out) },
+        .Span { from, to } => push_without_returns(d.src[from..to], mut out),
+    }
+}
+
+priv fn push_without_returns(b: [u8], mut out: std.bytes.Bytes) { for c in b { if c != '\r' { out.push_byte(c) } } }
+
+priv fn print_path(d: Document, path: [(u64, u64)], before: str, after: str, mut out: std.bytes.Bytes) {
+    let last = path.len() - 1
+    for i in 0..path.len() {
+        let (table, entry) = path[i]
+        if i == 0 { push_space(d, d.nodes[path[last].0].keys[path[last].1].before, before, mut out) }
+        else { out.push_byte('.'); push_space(d, d.nodes[table].keys[entry].dot_before, "", mut out) }
+        match d.nodes[table].keys[entry].repr {
+            .Span { from, to } => out.push_bytes(d.src[from..to]),
+            _ => out.push_str(key_text(d.nodes[table].keys[entry].name)),
+        }
+        if i == last { push_space(d, d.nodes[table].keys[entry].after, after, mut out) }
+        else { push_space(d, d.nodes[table].keys[entry].dot_after, "", mut out) }
+    }
+}
+
+priv fn print_value(d: Document, id: u64, before: str, after: str, mut out: std.bytes.Bytes) {
+    push_space(d, d.nodes[id].before, before, mut out)
+    match d.nodes[id].shape {
+        .Array => {
+            out.push_byte('[')
+            for i in 0..d.nodes[id].kids.len() {
+                if i > 0 { out.push_byte(',') }
+                print_value(d, d.nodes[id].kids[i], if i == 0 { "" } else { " " }, "", mut out)
+            }
+            if d.nodes[id].comma && !d.nodes[id].kids.is_empty() { out.push_byte(',') }
+            push_space(d, d.nodes[id].trailing, "", mut out)
+            out.push_byte(']')
+        },
+        .Inline => {
+            out.push_byte('{')
+            let lines = all_lines(d, id)
+            for i in 0..lines.len() {
+                if i > 0 { out.push_byte(',') }
+                print_path(d, lines[i].path, " ", " ", mut out)
+                out.push_byte('=')
+                print_value(d, lines[i].id, " ", if i + 1 == lines.len() { " " } else { "" }, mut out)
+            }
+            if d.nodes[id].comma && !d.nodes[id].kids.is_empty() { out.push_byte(',') }
+            push_space(d, d.nodes[id].trailing, "", mut out)
+            out.push_byte('}')
+        },
+        _ => match d.nodes[id].repr {
+            .Span { from, to } => out.push_bytes(d.src[from..to]),
+            _ => print_new(d.nodes[id], mut out),
+        },
+    }
+    push_space(d, d.nodes[id].after, after, mut out)
+}
+
+/// A value an edit made, in toml_writer's default form.
+priv fn print_new(n: Node, mut out: std.bytes.Bytes) {
+    match n.shape {
+        .Text => out.push_str(string_text(n.text)),
+        .Int => out.push_i64(n.int),
+        .Float => out.push_str(float_text(n.float)),
+        .Bool => out.push_str(if n.flag { "true" } else { "false" }),
+        _ => out.push_str(n.text),
+    }
+}
+
+/// A float as Rust's `Display` writes it, never with an exponent, and with `.0` when it is whole.
+fn float_text(f: f64) -> str {
+    if std.f64.is_nan(f) { return if (std.f64.to_bits(f) >> 63) == 1 { "-nan" } else { "nan" } }
+    let sign = if (std.f64.to_bits(f) >> 63) == 1 { "-" } else { "" }
+    if std.f64.is_infinite(f) { return "${sign}inf" }
+    // The shortest digits that read back as the same number, then the exponent moved into them.
+    let short = std.json.encode(std.f64.abs(f))
+    let mark = short.find("e") ?? short.find("E") ?? short.len()
+    let power: str = if mark < short.len() { short[mark + 1..].clone() } else { "0" }
+    let exponent = std.num.parse_i64(power.replace("+", "")) ?? 0
+    let mantissa: str = short[0..mark].clone()
+    let dot = mantissa.find(".") ?? mantissa.len()
+    let digits = "${mantissa[0..dot]}${if dot < mantissa.len() { mantissa[dot + 1..].clone() } else { "" }}"
+    let point = dot.to_i64() + exponent
+    while digits.len() > 1 && digits.ends_with("0") && digits.len().to_i64() > point { digits = digits[0..digits.len() - 1].clone() }
+    if point <= 0 { return if digits == "0" { "${sign}0.0" } else { "${sign}0.${std.text.repeat("0", (0 - point).to_u64())}$digits" } }
+    let whole = point.to_u64()
+    if whole >= digits.len() { return "$sign$digits${std.text.repeat("0", whole - digits.len())}.0" }
+    "$sign${digits[0..whole]}.${digits[whole..]}"
+}
+
+/// How many quotes of one kind stand in a row, at most, and what else decides between the ways to write a string.
+@derive(Copy)
+struct Metrics { single: u64 = 0, double: u64 = 0, codes: bool = false, escape: bool = false, newline: bool = false }
+
+priv fn measure(s: str) -> Metrics {
+    let m = Metrics {}
+    let single: u64 = 0
+    let double: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        single = if b == '\'' { single + 1 } else { 0 }
+        double = if b == '"' { double + 1 } else { 0 }
+        m.single = std.num.max<u64>(m.single, single)
+        m.double = std.num.max<u64>(m.double, double)
+        if b == '\\' { m.escape = true } else if b == '\n' { m.newline = true } else if (b < 32 && b != '\t') || b == 127 { m.codes = true }
+    }
+    m
+}
+
+fn string_text(s: str) -> str {
+    let m = measure(s)
+    let line = if m.newline { "\n" } else { "" }
+    if !m.codes && !m.escape && m.double == 0 && !m.newline { return "\"${escaped(s, false)}\"" }
+    if !m.codes && m.single == 0 && !m.newline { return "'$s'" }
+    if !m.codes && !m.escape && m.double <= 2 { return "\"\"\"$line${escaped(s, true)}\"\"\"" }
+    if !m.codes && m.single <= 2 { return "'''$line$s'''" }
+    if m.newline { "\"\"\"$line${escaped(s, true)}\"\"\"" } else { "\"${escaped(s, false)}\"" }
+}
+
+fn key_text(s: str) -> str {
+    let bare = !s.is_empty()
+    for i in 0..s.len() { if !is_bare(s.byte(i)) { bare = false } }
+    if bare { return s.clone() }
+    let m = measure(s)
+    let codes = m.codes || m.newline
+    if !codes && !m.escape && m.double == 0 { return "\"${escaped(s, false)}\"" }
+    if !codes && m.single == 0 { return "'$s'" }
+    "\"${escaped(s, false)}\""
+}
+
+priv fn escaped(s: str, long: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    let most: u64 = if long { 2 } else { 0 }
+    let quotes: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        quotes = if b == '"' { quotes + 1 } else { 0 }
+        match b {
+            '"' => if quotes > most { out.push_str("\\\""); quotes = 0 } else { out.push_byte(b) },
+            8 => out.push_str("\\b"),
+            9 => out.push_str("\\t"),
+            10 => if long { out.push_byte(b) } else { out.push_str("\\n") },
+            12 => out.push_str("\\f"),
+            13 => out.push_str("\\r"),
+            92 => out.push_str("\\\\"),
+            _ => if b < 32 || b == 127 { out.push_str("\\u00${std.enc.hex_str_in([b], .Upper)}") } else { out.push_byte(b) },
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}

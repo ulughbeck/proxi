@@ -1,0 +1,202 @@
+/// Requests and answers as values, so the server that mounts `/admin` can be any: `gateway`'s port, or a test's. The
+/// answers to malformed input are axum's, which Rust's dashboard and scripts have seen.
+namespace admin
+
+/// One buffered request.
+pub struct Call {
+    /// Uppercase, as on the wire.
+    pub method: str
+    /// As on the wire, still percent-encoded, without the query.
+    pub path: str
+    /// What follows `?`.
+    pub query: str = ""
+    /// A value that is not visible ASCII must come as an empty one: some rules ask whether a header is there at all.
+    pub headers: wire.Headers = wire.Headers {}
+    /// May be cut one byte past `body_limit(path)`.
+    pub body: Vec<u8> = []
+    /// Who connected.
+    pub peer: Option<std.sys.IpAddr> = .None
+}
+
+/// Headers in the order Rust sends them. The server adds `content-length` and `date` after them, and leaves the body out
+/// when the request was a HEAD. A 204, and the 404 that answers a HEAD, have no `content-length`.
+pub struct Reply { pub status: u16, pub headers: wire.Headers = wire.Headers {}, pub body: Vec<u8> = [] }
+
+pub enum Answer {
+    Reply(Reply)
+    /// A sign-in that has to wait for its turn. Whoever holds the client's connection calls `join` for it.
+    Later(Claim)
+}
+
+priv const ADMIN_BODY: u64 = 262_144
+priv const HUB_BODY: u64 = 16_384
+
+/// The most a request body may hold. Longer ones are answered, not cut off.
+pub fn body_limit(path: str) -> u64 { if path.starts_with("/v0/") { HUB_BODY } else { ADMIN_BODY } }
+
+priv fn typed_reply(status: u16, mime: str, move body: str) -> Reply {
+    Reply { status, headers: wire.Headers { entries: [wire.Header { name: "content-type", value: mime.clone() }] }, body: std.bytes.of_str(body) }
+}
+
+priv fn json_reply(status: u16, move body: str) -> Reply { typed_reply(status, "application/json", move body) }
+
+priv fn ok<T: std.Json>(value: T) -> Reply { json_reply(200, std.json.encode(value)) }
+
+priv fn error_reply(r: Refused) -> Reply { json_reply(r.status, json.object().with_str("error", r.message).encode()) }
+
+priv fn refuse(status: u16, message: str) -> Refused { Refused { status, message: message.clone() } }
+priv fn bad(message: str) -> Refused { refuse(400, message) }
+priv fn conflict(message: str) -> Refused { refuse(409, message) }
+
+/// A failure of the lanes below as the dashboard sees it. Nothing of a storage or upstream error leaves the process.
+priv fn from_error(e: failure.Error) -> Refused {
+    match e {
+        .Invalid(m) => bad(m),
+        .Authentication(m) => bad(m),
+        .Configuration(m) => bad(m),
+        .Storage(_) => refuse(500, "Could not access local data"),
+        .Json(_) => bad("Invalid JSON data"),
+        _ => refuse(502, "The provider request failed"),
+    }
+}
+
+/// A failure while reading the log database, which Rust reports without its reason.
+priv fn from_logs(_e: failure.Error) -> Refused { refuse(500, "Could not read local data") }
+
+// ---------------------------------------------------------------- query strings
+
+/// The fields of a query as serde reads a struct from one: names a handler does not know are ignored, one it knows may
+/// come once.
+pub struct Query { fields: Vec<(str, str)>, repeated: Option<str> }
+
+priv fn query(text: str, known: [str]) -> Query {
+    let fields: Vec<(str, str)> = []
+    let repeated: Option<str> = .None
+    for part in text.split("&") {
+        if part.is_empty() { continue }
+        let equals = part.find("=") ?? part.len()
+        let key = form_text(part[..equals])
+        let wanted = false
+        for name in known { if name == key { wanted = true } }
+        if !wanted { continue }
+        if fields.any({ f => f.0 == key }) { if repeated.is_none() { repeated = .Some(key.clone()) }; continue }
+        fields.push((key.clone(), if equals < part.len() { form_text(part[equals + 1..]) } else { "" }))
+    }
+    Query { fields, repeated }
+}
+
+pub fn Query.get(q: Query, name: str) -> Option<str> {
+    for f in q.fields { if f.0 == name { return .Some(f.1.clone()) } }
+    .None
+}
+
+/// Text of a form field: `+` is a space, a broken escape stays, and bytes that are not UTF-8 become U+FFFD.
+priv fn form_text(text: str) -> str { std.text.from_utf8_lossy(unescape(text.replace("+", " "))) }
+
+/// Percent escapes decoded; a broken one stays as it is.
+priv fn unescape(text: str) -> Vec<u8> {
+    let b: [u8] = text
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        let high: Option<u8> = if b[i] == '%' && i + 2 < b.len() { hex(b[i + 1]) } else { .None }
+        let low: Option<u8> = if high.is_some() { hex(b[i + 2]) } else { .None }
+        if low is .Some(l) { out.push((high ?? 0) * 16 + l); i += 3 } else { out.push(b[i]); i += 1 }
+    }
+    out
+}
+
+/// A whole number as Rust's `parse` reads one: an optional sign, then digits.
+priv fn whole(text: str) -> Option<i64> {
+    let minus = text.starts_with("-")
+    let digits: str = if minus || text.starts_with("+") { text[1..].clone() } else { text.clone() }
+    if digits.is_empty() { return .None }
+    // Counted down, because the smallest number has no positive counterpart.
+    let n: i64 = 0
+    for i in 0..digits.len() {
+        if !std.text.is_ascii_digit(digits.byte(i)) { return .None }
+        let digit = (digits.byte(i) - '0').to_i64()
+        if n < (std.i64.MIN + digit) / 10 { return .None }
+        n = n * 10 - digit
+    }
+    if minus { .Some(n) } else if n == std.i64.MIN { .None } else { .Some(-n) }
+}
+
+/// The same for a number that cannot be negative. The limits here all lie far below 2^63.
+priv fn count(text: str) -> Option<u64> {
+    if text.starts_with("-") { return .None }
+    if whole(text) is .Some(n) { .Some(n.to_u64()) } else { .None }
+}
+
+// ---------------------------------------------------------------- JSON bodies
+
+/// Whether axum's `Json` would read a body of this type: `application/json`, or another application type in JSON. The
+/// syntax is that of Rust's `mime` crate, which allows no space before a semicolon and takes an empty value at the end.
+priv fn is_json(headers: wire.Headers) -> bool {
+    let .Some(value) = headers.get("content-type") else { return false }
+    let whole = value.to_owned()
+    let end = whole.find(";") ?? whole.len()
+    let head: str = whole[..end].clone()
+    let kind = std.text.ascii_lower_str(head)
+    if !kind.starts_with("application/") || !parameters(whole, end) { return false }
+    let subtype: str = kind[12..].clone()
+    if subtype.is_empty() { return false }
+    let plus: Option<u64> = .None
+    for i in 0..subtype.len() {
+        if !token(subtype.byte(i)) { return false }
+        if subtype.byte(i) == '+' && i > 0 { plus = .Some(i) }
+    }
+    if plus is .Some(i) { subtype[i + 1..] == "json" || subtype[..i] == "json" } else { subtype == "json" }
+}
+
+/// `; name=value` any number of times, from the first semicolon on.
+priv fn parameters(text: str, semicolon: u64) -> bool {
+    let b: [u8] = text
+    let i = semicolon + 1
+    while i < b.len() {
+        if b[i] == ' ' { i += 1; continue }
+        let name = i
+        while i < b.len() && token(b[i]) { i += 1 }
+        if i == name || i == b.len() || b[i] != '=' { return false }
+        i += 1
+        if i < b.len() && b[i] == '"' {
+            i += 1
+            let value = i
+            while i < b.len() && (b[i] != '"' || i == value) { if b[i] < 32 || b[i] == 127 { return false }; i += 1 }
+            if i >= b.len() { return false }
+            i += 1
+            while i < b.len() && b[i] == ' ' { i += 1 }
+        } else {
+            let value = i
+            while i < b.len() && token(b[i]) { i += 1 }
+            if i < b.len() && i == value { return false }
+        }
+        if i < b.len() && b[i] != ';' { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn token(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || match b {
+        '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~' => true,
+        _ => false,
+    }
+}
+
+/// What is wrong with a body. Handlers turn it into their own message.
+@derive(Copy, Eq)
+pub enum Unread { TooLong, Malformed }
+
+/// The body as a struct with these fields, in the order Rust declares them.
+priv fn body(call: Call, names: [str]) -> Fields fails { Unread } {
+    if !is_json(call.headers) { fail .Malformed }
+    if call.body.len() > body_limit(call.path) { fail .TooLong }
+    let .Ok(text) = try std.text.from_utf8_slice(call.body) else { fail .Malformed }
+    // What an unknown field holds is skipped, not decoded, so it may hold what a known one may not.
+    if !json.valid(text) { fail .Malformed }
+    fields(text, 0, names)?
+}
+
+/// The usual message for a body that cannot be read.
+priv fn unread(e: Unread) -> Refused { bad(if e == .TooLong { "Could not read the request body" } else { "Invalid request body" }) }

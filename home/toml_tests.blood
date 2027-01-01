@@ -1,0 +1,24 @@
+namespace tomledit_tests
+
+priv fn same(text: str) -> bool { (try tomledit.parse(text)).ok() is .Some(d) && d.print() == text }
+
+test "an unchanged document prints as it was" {
+    assert same("# top\n[a] # x\nb   = 'c'  # d\n\n\n[ b . 'q r' ]\nlist = [ 1, # one\n  2, ]\nt = { x = 1, y.z = \"w\" }\n[[n]]\nk.v = 0x1F\n[[n]]\n# end\n")
+    assert same("") && same("# only\n") && same("a.b.c = 1979-05-27 07:32:00.50-07:00\n")
+}
+
+priv fn at(s: str) -> Option<u64> { match try tomledit.parse(s) { .Ok(_) => .None, .Err(e) => e.at } }
+
+test "errors stand where toml_edit puts them" {
+    assert at("a = 1\nb = \n") == .Some(10)
+    assert at("[a\nb = 1") == .Some(2)
+    assert at("a = 1\na = 2") == .Some(6)
+    assert at("a = \"x\ny\"") == .Some(9) && at("a = \"x") == .Some(6)
+    assert at("a = 01") == .Some(4)
+    assert at("[t]\nx = [1 2]") == .Some(9)
+}
+
+/// toml_edit prints a table's name in every header as the first header wrote it.
+test "a repeated table name keeps its first spacing" {
+    assert tomledit.parse("[a]\n[ a . b ]\n")?.print() == "[a]\n[ a. b ]\n"
+}

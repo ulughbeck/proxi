@@ -1,0 +1,159 @@
+/// The proxi command. `main` is the only place that wires live layers. Ported from src/cli/mod.rs.
+namespace proxi
+
+pub fn main() -> u8 {
+    try {
+        provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, console.Termios, interfaces.Native, supervise.Family, mount.Hangups, net.Boring, net.Codecs, http.DnsLookup, http.HostLookup.Cached(60_000_000_000) } {
+            if std.os.args().len() == 1 && std.os.args()[0] == auth.HELPER {
+                provide { ids.Ids.Live, px.Journal.Memory, tracing.Log.Journal, net.Upstream.Live(net.Proxies.environment()), home.Store(paths.file("auth")), auth.Apart.Helper } { auth.help(auth.release())? }
+                return 0
+            }
+            let command = args.parse([args.word(b) for b in std.os.args_bytes()]) catch { usage.Page { text, code } => return show(text, code) }
+            provide { machine.Machine.Live, ids.Ids.Live, logs.ReadOnly(paths.file("logs.sqlite")), net.Upstream.Live(net.Proxies.environment()) } {
+                run(command) catch { e => { let _ = try std.sys.Stdio.write_err_bytes_no_sigpipe(std.bytes.of_str(e.page())); 1 } }
+            }
+        }
+    } catch {
+        // The name cache could not draw its key: the system has no randomness, and nothing here works without it. Or a
+        // helper could not listen for signals: it has not begun then.
+        std.sys.IoError { .. } => 1
+    }
+}
+
+/// Prints a page parsing ended with: help and the version to standard output, errors to standard error.
+priv fn show(text: str, code: u8) -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let fd: i32 = if code == 0 { 1 } else { 2 }
+    let page = if style.wanted(fd) { text.clone() } else { style.plain(text) }
+    // A closed pipe ends output, not the exit code.
+    let _ = if code == 0 { try std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(page)) } else { try std.sys.Stdio.write_err_bytes_no_sigpipe(std.bytes.of_str(page)) }
+    code
+}
+
+/// How this program is started to refresh one login, which outlives a crash of the server or Ctrl-C.
+priv fn helper() -> Vec<str> needs { std.sys.Process } fails { stop.Stop } {
+    [std.sys.Process.self_path() catch { e => fail stop.io("finding the proxi executable", e) }, auth.HELPER]
+}
+
+/// Runs a command and gives the exit code.
+priv fn run(c: args.Command) -> u8
+    needs {
+        console.Termios, http.HostLookup, interfaces.Native, machine.Machine, net.Boring, net.Codecs, px.Ids, px.Reports, px.Upstream, supervise.Family, mount.Hangups, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs
+        std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Tty, std.tasks.Tasks
+    }
+    fails { stop.Stop }
+{
+    let log = paths.file("logs.sqlite")
+    match c {
+        // Reports and the server log only read files. They need no accounts and write no settings.
+        .Logs { lines, follow } => server_log.show(paths.join(paths.absolute()?, "logs.sqlite"), lines, follow)?,
+        .Down => service.down(paths.absolute()?)?,
+        .Web => web.open(serving() ?? load()?.server.listen)?,
+        .Requests { id, filter } => reports.requests(log, id, filter)?,
+        .Stats { filter, group } => reports.stats(log, filter, group)?,
+        .Up { listen, detach, keep_alive } => return up(listen, detach, keep_alive)?,
+        .Login { .. } | .Logout { .. } | .Doctor { .. } => return with_accounts(c)?,
+    }
+    0
+}
+
+/// The address the running server listens on, which `up --listen` may have set for that run only.
+priv fn serving() -> Option<config.Listen> needs { machine.Machine, std.sys.Env, std.sys.Fs } {
+    if pidfile.running(paths.home()) is .Some(s) { s.address } else { .None }
+}
+
+priv fn load() -> config.Config needs { std.sys.Env, std.sys.Fs } fails { stop.Stop } {
+    home.load_config(paths.config()) catch { e => fail stop.from(e) }
+}
+
+/// Writes the settings file on the first run, so there is a file to edit, and gives each account its section. A home that
+/// cannot be written still works.
+priv fn settle() needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let path = paths.config()
+    let made = try home.create_default(path)
+    match made {
+        .Ok(true) => std.sys.Stdio.eprintln("Created $path with the default settings."),
+        .Ok(false) => (),
+        .Err(e) => std.sys.Stdio.eprintln("Could not create $path: ${e.message()}"),
+    }
+    provide { quiet.Journal.Off } {
+        provide { home.Store(paths.file("auth")), home.ConfigFile(path) } { login.report(auth.sync()) }
+    }
+}
+
+priv fn up(listen: Option<config.Listen>, detach: bool, keep_alive: bool) -> u8
+    needs {
+        http.HostLookup, interfaces.Native, machine.Machine, net.Boring, net.Codecs, px.Ids, px.Reports, px.Upstream, supervise.Family, mount.Hangups, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs
+        std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks
+    }
+    fails { stop.Stop }
+{
+    let here = !detach && !keep_alive
+    if supervise.wanted() { pidfile.outlast(paths.home()) }
+    if here && supervise.wanted() {
+        let words: Vec<str> = [std.sys.Process.self_path() catch { e => fail stop.io("finding the proxi executable", e) }]
+        for a in std.os.args() { words.push(a.clone()) }
+        let folder = paths.home()
+        return supervise.run(words, supervise.patience(), { why => up.record_failure(folder, why) })?
+    }
+    settle()
+    let settings = load() catch { e => {
+        if here { up.record_failure(paths.home(), "proxi stopped: ${e.line()}") }
+        fail e
+    } }
+    let address = listen ?? settings.server.listen
+    if here {
+        provide { home.Store(paths.file("auth")) } { up.run(up.Start { helper: helper()?, home: paths.home(), address, config: settings, at: auth.release() })? }
+        return 0
+    }
+    let launch = service.Launch { home: paths.absolute()?, address, listen }
+    if detach { service.detach(launch)? } else { service.keep_alive(launch)? }
+    0
+}
+
+priv fn with_accounts(c: args.Command) -> u8
+    needs {
+        console.Termios, interfaces.Native, machine.Machine, px.Ids, px.Upstream, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.sys.Tty
+        std.tasks.Tasks
+    }
+    fails { stop.Stop }
+{
+    settle()
+    let settings = load()?
+    provide { quiet.Journal.Off, console.Console.Live, std.Log.Null } {
+        provide { home.Store(paths.file("auth")), home.ConfigFile(paths.config()) } {
+            match c {
+                .Login { provider, name, manual, device, source } => match source {
+                    .Without => login.sign_in(provider, login.Options { name: name.clone(), manual, device })?,
+                    .Found => login.bring(.None, provider, name)?,
+                    .File(f) => login.bring(.Some(f.clone()), provider, name)?,
+                },
+                .Logout { name } => login.sign_out(name)?,
+                // The running server's own address first, since `up --listen` may have moved it for that run.
+                .Doctor { listen } => if !check(listen ?? serving() ?? settings.server.listen, settings)? { return 1 },
+                _ => (),
+            }
+        }
+    }
+    0
+}
+
+/// Checks the server and every account at once, and prints them in order. Gives whether everything works.
+priv fn check(listen: config.Listen, settings: config.Config) -> bool
+    needs { interfaces.Native, px.Accounts, px.Ids, px.Journal, px.Upstream, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { stop.Stop }
+{
+    let key: Option<str> = .None
+    settings.keys.for_each { _, k => if key.is_none() { key = .Some(k.expose().to_owned()) } }
+    let names = auth.check_names() catch { e => fail stop.from(e) }
+    let at = auth.release()
+    let done = std.sync.Channel.unbounded<(u64, admin.Check)>()
+    defer done.release()
+    let fine: Result<bool, stop.Stop> = provide { auth.Interfaces.Fixed(interfaces.list()), auth.Apart.Process(helper()?, auth.PATIENCE), auth.Sessions.Live(auth.release()) } {
+        scope {
+            let work = fork { std.tasks.for_n_unordered(names.len(), doctor.AT_ONCE) { i => let _ = done.send((i, auth.check_one(names[i], at, listen, key))) } }
+            let fine = try doctor.print(names, done)
+            work.join_ok()
+            fine
+        }
+    }
+    fine?
+}

@@ -1,0 +1,52 @@
+namespace logs
+
+priv fn more(at: i64, first: u64, last: u64) needs { px.Journal } fails { failure.Error } {
+    for i in first..last {
+        let r = row("r$i", at+i.to_i64(), .Completed)
+        r.attempts[0].tokens.input = .Some(1)
+        r.attempts[0].tokens.output = .Some(i)
+        px.Journal.record(move r)
+        if i % 40 == 39 { px.Journal.flush()? }
+    }
+}
+
+test "a report sees one snapshot while the writer adds requests and retention removes them" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/logs.sqlite"
+        provide { Live(path, config.Observability { max_requests: 840 }, true), ReadOnly(path) } { scope {
+            let t = fork { Writer.run() }
+            defer { Writer.stop(); t.join_ok() }
+            Writer.ready()?
+            let at = now()
+            more(at, 0, 840)?
+            let writes = fork { try more(at, 840, 1640) }
+            let exact = true
+            let checks = try {
+                for _ in 0..10 {
+                    let groups = px.Reports.stats(admin.StatsFilter { since: at }, .Model)?.groups
+                    let n = groups[0].at("requests").u64() ?? 0
+                    let input = groups[0].at("input_tokens").u64() ?? 0
+                    if n < 840 || n > 880 || input != n {
+                        std.sys.Stdio.eprintln("requests=$n input=$input")
+                        exact = false
+                    }
+                    let page = px.Reports.requests(admin.RequestFilter { limit: 125, search: .Some("test") })?
+                    if !page.has_older || page.requests.len() != 125 { exact = false; continue }
+                    let first = page.requests[0].started_at - at
+                    for i in 0..125 {
+                        let r = page.requests[i]
+                        let expected = first - i.to_i64()
+                        if r.id != "r$expected" || r.output_tokens != .Some(expected) || r.attempts.len() != 1 { exact = false }
+                    }
+                }
+            }
+            let result = writes.join_ok()
+            checks?
+            result?
+            assert px.Journal.lost() == 0 && exact
+            assert px.Reports.stats(admin.StatsFilter { since: at }, .Model)?.groups[0].at("requests").u64() == .Some(840)
+        } }
+    }
+}

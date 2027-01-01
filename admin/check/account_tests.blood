@@ -1,0 +1,219 @@
+/// Ported from tests/management_accounts.rs, tests/management_usage.rs and the doctor test of tests/management.rs, under
+/// their names. No token may show in any answer.
+namespace admincheck
+
+priv fn settings_file(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = "$dir/config.toml"
+    std.sys.write_text(file, "[dashboard]\npassword = \"test-dashboard-password\"\n")?
+    file
+}
+
+/// Asks until the sign-in is over. The task that runs it is a real one.
+priv fn outcome(id: str, page: Page) -> Got needs { admin.Dashboard, std.sys.Clock, std.tasks.Tasks } {
+    for _ in 0..500 {
+        let r = ask("GET", "/admin/logins/$id", page)
+        if !r.json().at("status").is("pending") { return r }
+        let _ = try std.tasks.sleep(std.time.millis(10))
+    }
+    Got { status: 0, headers: wire.Headers {}, text: "still pending" }
+}
+
+/// One field of the query in a sign-in's address.
+priv fn field(url: str, name: str) -> str { std.url.query_param(url[(url.find("?") ?? url.len() - 1) + 1..], name) ?? "" }
+
+priv fn redirect_body(url: str) -> str { json.object().with_str("redirect", url).encode() }
+
+priv fn window(used: f64, length: i64, resets: i64) -> usage.Window { usage.Window { used, length: std.time.seconds(length), resets_at: stamp.seconds(resets) } }
+
+test "api key add remove updates store and config without returning key" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("proxi-admin")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = settings_file(dir.path())?
+        provide { std.sys.Clock.Test, px.Journal.Memory, px.Ids.Counting, px.Reports.Closed, home.Store("${dir.path()}/auth"), home.ConfigFile(file.clone()), px.Upstream.Script([]), std.Log.Null, auth.Sessions.Fixed([], Map.new()), auth.Interfaces.Fixed([]), px.Control.Fixed(here()), admin.Dashboard.Live(page_only(), auth.release(), admin.Places {}) } {
+            let page = sign_in(PASSWORD)
+            let rows = ask("GET", "/admin/providers", page).json()
+            assert rows.at("providers").items().len() == 8 && rows.at("accounts").items().is_empty()
+            assert rows.at("providers").items().any({ r => r.at("id").is("gemini-api") && r.at("kind").is("api-key") })
+            assert rows.at("providers").items().any({ r => r.at("id").is("gemini-oauth") && r.at("oauth").is_true() })
+
+            let added = ask("POST", "/admin/accounts", page, r#"{"provider":"openai-api","name":"dashboard-test","key":"sk-local-test-secret"}"#)
+            assert added.status == 200 && !added.text.contains("sk-local-test-secret")
+            assert added.json().at("account").at("id").is("dashboard-test")
+            assert added.json().at("config").at("added").to_value().encode() == r#"["dashboard-test"]"#
+            assert std.sys.Fs.read_text(file)?.contains("[accounts.dashboard-test]")
+            let listed = ask("GET", "/admin/providers", page).json().at("accounts").items()[0].clone()
+            assert listed.at("provider").is("openai-api") && listed.has("shared_with")
+            assert ask("DELETE", "/admin/accounts/dashboard-test", page).status == 200
+            assert !std.sys.Fs.exists("${dir.path()}/auth/dashboard-test.json")?
+            assert !std.sys.Fs.read_text(file)?.contains("dashboard-test")
+
+            let google = ask("POST", "/admin/accounts", page, r#"{"provider":"gemini-api","name":"gemini-key","key":"fake-google-secret"}"#)
+            assert google.status == 200 && !google.text.contains("fake-google-secret")
+            let login = ask("POST", "/admin/logins", page, r#"{"provider":"gemini-oauth","method":"manual"}"#).json()
+            let url: str = login.at("url").text().to_owned()
+            assert url.starts_with("https://accounts.google.com/") && field(url, "access_type") == "offline"
+            assert ask("DELETE", "/admin/logins/${login.at("id").text()}", page).status == 200
+            assert ask("DELETE", "/admin/accounts/gemini-key", page).status == 200
+            assert ask("DELETE", "/admin/accounts/gemini-key", page).status == 404
+            assert px.UpstreamLog.asked().is_empty()
+        }
+    }
+}
+
+test "manual login status and cancel do not expose verifier" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Clock.Test, px.Journal.Memory, px.Ids.Counting, px.Reports.Closed, px.Accounts.Memory([]), px.Settings.Fixed(config.Config { dashboard: config.Dashboard { password: .Some(std.Redacted.new(PASSWORD.clone())) } }), Sections.Unused, px.Upstream.Script([]), std.Log.Null, auth.Sessions.Fixed([], Map.new()), auth.Interfaces.Fixed([]), px.Control.Fixed(here()), admin.Dashboard.Live(page_only(), auth.release(), admin.Places {}) } {
+            let page = sign_in(PASSWORD)
+            let started = ask("POST", "/admin/logins", page, r#"{"provider":"openai-oauth","method":"manual"}"#)
+            assert started.status == 200 && started.json().at("status").is("pending")
+            assert started.json().at("url").text().contains("code_challenge=") && !started.text.contains("verifier")
+            let id: str = started.json().at("id").text().to_owned()
+            assert ask("GET", "/admin/logins/$id", page).text == "{\"id\":\"$id\",\"status\":\"pending\",\"cancellable\":true}"
+            assert ask("DELETE", "/admin/logins/$id", page).text == "{\"id\":\"$id\",\"status\":\"cancelled\"}"
+            assert ask("GET", "/admin/logins/$id", page).text == "{\"id\":\"$id\",\"status\":\"cancelled\"}"
+            assert px.Accounts.names()?.is_empty()
+            // A sign-in is forgotten a quarter hour after it began.
+            std.sys.Clock.Test.advance(std.time.seconds(900))
+            assert ask("GET", "/admin/logins/$id", page).status == 404
+        }
+    }
+}
+
+test "manual login exchanges with mock endpoint and saves without returning tokens" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("proxi-admin")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let tokens = wire.Response { status: 200, body: std.bytes.of_str(r#"{"access_token":"management-access-secret","refresh_token":"management-refresh-secret","expires_in":3600,"account_id":"management-account-id"}"#) }
+        provide { std.sys.Clock.Test, px.Journal.Memory, px.Ids.Counting, px.Reports.Closed, home.Store("${dir.path()}/auth"), home.ConfigFile(settings_file(dir.path())?), px.Upstream.Script([.Ok(tokens)]), std.Log.Null, auth.Sessions.Fixed([], Map.new()), auth.Interfaces.Fixed([]), px.Control.Fixed(here()), admin.Dashboard.Live(page_only(), nowhere(), admin.Places {}) } {
+            scope {
+                let runner = fork { admin.Dashboard.run() }
+                defer { admin.Dashboard.stop(); runner.join_ok() }
+                let page = sign_in(PASSWORD)
+                let started = ask("POST", "/admin/logins", page, r#"{"provider":"openai-oauth","name":"mock-login","method":"manual"}"#).json()
+                let id: str = started.at("id").text().to_owned()
+                let state = field(started.at("url").text().to_owned(), "state")
+                let redirect = json.object().with_str("redirect", "http://localhost:1455/auth/callback?code=mock-authorization-code&state=$state").encode()
+                let sent = ask("POST", "/admin/logins/$id/complete", page, redirect)
+                assert sent.status == 200 && !sent.text.contains("secret")
+                let done = outcome(id, page)
+                assert done.json().at("status").is("complete") && done.json().at("account").at("id").is("mock-login")
+                assert !done.text.contains("management-access-secret") && !done.text.contains("management-refresh-secret")
+                let record = px.Accounts.read("mock-login")?
+                assert record.credentials.access_token.expose() == "management-access-secret"
+                let refresh = record.credentials.refresh_token ?? std.Redacted.new("")
+                assert refresh.expose() == "management-refresh-secret"
+                let asked = px.UpstreamLog.asked()
+                assert asked.len() == 1
+                let form = std.text.from_utf8_lossy(asked[0].body)
+                assert std.url.query_param(form, "code")? == "mock-authorization-code" && !std.url.query_param(form, "code_verifier")?.is_empty()
+                assert std.url.query_param(form, "redirect_uri")? == "http://localhost:1455/auth/callback"
+                // It can only be submitted once, and is past cancelling.
+                assert ask("POST", "/admin/logins/$id/complete", page, redirect).status == 409
+                assert ask("DELETE", "/admin/logins/$id", page).json().at("status").is("complete")
+            }
+        }
+    }
+}
+
+test "paid provider supports both browser sign in and api keys" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("proxi-admin")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let key = wire.Response { status: 200, body: std.bytes.of_str(r#"{"key":"mock-browser-key-secret"}"#) }
+        provide { std.sys.Clock.Test, px.Journal.Memory, px.Ids.Counting, px.Reports.Closed, home.Store("${dir.path()}/auth"), home.ConfigFile(settings_file(dir.path())?), px.Upstream.Script([.Ok(key)]), std.Log.Null, auth.Sessions.Fixed([], Map.new()), auth.Interfaces.Fixed([]), px.Control.Fixed(here()), admin.Dashboard.Live(page_only(), nowhere(), admin.Places {}) } {
+            scope {
+                let runner = fork { admin.Dashboard.run() }
+                defer { admin.Dashboard.stop(); runner.join_ok() }
+                let page = sign_in(PASSWORD)
+                let rows = ask("GET", "/admin/providers", page).json()
+                assert rows.at("providers").items().any({ r => r.at("id").is("openrouter") && r.at("kind").is("api-key") && r.at("oauth").is_true() })
+                let started = ask("POST", "/admin/logins", page, r#"{"provider":"openrouter","method":"manual","name":"browser-key"}"#).json()
+                let id: str = started.at("id").text().to_owned()
+                let url: str = started.at("url").text().to_owned()
+                let back = field(url, "callback_url")
+                assert !back.is_empty() && field(url, "client_id").is_empty() && field(url, "redirect_uri").is_empty()
+                assert ask("POST", "/admin/logins/$id/complete", page, redirect_body("$back?code=mock-code&state=wrong")).status == 400
+                assert px.UpstreamLog.asked().is_empty()
+                let sent = ask("POST", "/admin/logins/$id/complete", page, redirect_body("$back?code=mock-code&state=${field(url, "state")}"))
+                assert sent.status == 200 && !sent.text.contains("secret")
+                assert outcome(id, page).json().at("status").is("complete")
+                let pasted = ask("POST", "/admin/accounts", page, r#"{"provider":"openrouter","name":"pasted-key","key":"mock-pasted-key-secret"}"#)
+                assert pasted.status == 200 && !pasted.text.contains("mock-pasted-key-secret")
+                assert px.Accounts.names()? == ["browser-key", "pasted-key"]
+                let r = px.Accounts.read("browser-key")?
+                assert r.provider == "openrouter" && r.credentials.refresh_token.is_none() && r.credentials.expires_at.is_none()
+                let asked = px.UpstreamLog.asked()
+                assert asked.len() == 1
+                let sent_body = json.parse(std.text.from_utf8_lossy(asked[0].body))?
+                assert sent_body.at("code").is("mock-code") && sent_body.at("code_challenge_method").is("S256") && !sent_body.at("code_verifier").text().is_empty()
+            }
+        }
+    }
+}
+
+test "a cancelled exchange saves nothing and a refused one says so" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let refused = wire.Response { status: 400, body: std.bytes.of_str(r#"{"error":"invalid_grant","detail":"private-vendor-text"}"#) }
+        provide { std.sys.Clock.Test, px.Journal.Memory, px.Ids.Counting, px.Reports.Closed, px.Accounts.Memory([]), px.Settings.Fixed(config.Config { dashboard: config.Dashboard { password: .Some(std.Redacted.new(PASSWORD.clone())) } }), Sections.Unused, px.Upstream.Script([.Ok(refused)]), std.Log.Null, auth.Sessions.Fixed([], Map.new()), auth.Interfaces.Fixed([]), px.Control.Fixed(here()), admin.Dashboard.Live(page_only(), nowhere(), admin.Places {}) } {
+            let page = sign_in(PASSWORD)
+            let late = ask("POST", "/admin/logins", page, r#"{"provider":"openai-oauth","method":"manual"}"#).json()
+            let id: str = late.at("id").text().to_owned()
+            // Nothing runs jobs yet, so this one is cancelled before its exchange begins.
+            assert ask("POST", "/admin/logins/$id/complete", page, redirect_body("http://localhost:1455/auth/callback?code=c&state=${field(late.at("url").text().to_owned(), "state")}")).status == 200
+            assert ask("DELETE", "/admin/logins/$id", page).json().at("status").is("cancelled")
+            let next = ask("POST", "/admin/logins", page, r#"{"provider":"openai-oauth","method":"manual"}"#).json()
+            let other: str = next.at("id").text().to_owned()
+            assert ask("POST", "/admin/logins/$other/complete", page, redirect_body("http://localhost:1455/auth/callback?code=c&state=${field(next.at("url").text().to_owned(), "state")}")).status == 200
+            scope {
+                let runner = fork { admin.Dashboard.run() }
+                defer { admin.Dashboard.stop(); runner.join_ok() }
+                assert outcome(other, page).text == "{\"id\":\"$other\",\"status\":\"failed\",\"error\":\"Sign-in failed. Start a new sign-in and try again.\"}"
+                assert outcome(id, page).json().at("status").is("cancelled")
+            }
+            // Only the second one asked for tokens.
+            assert px.UpstreamLog.asked().len() == 1 && px.Accounts.names()?.is_empty()
+        }
+    }
+}
+
+test "at most sixteen sign ins wait at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Clock.Test, px.Journal.Memory, px.Ids.Counting, px.Reports.Closed, px.Accounts.Memory([]), px.Settings.Fixed(config.Config { dashboard: config.Dashboard { password: .Some(std.Redacted.new(PASSWORD.clone())) } }), Sections.Unused, px.Upstream.Script([]), std.Log.Null, auth.Sessions.Fixed([], Map.new()), auth.Interfaces.Fixed([]), px.Control.Fixed(here()), admin.Dashboard.Live(page_only(), nowhere(), admin.Places {}) } {
+            let page = sign_in(PASSWORD)
+            let body = r#"{"provider":"openai-oauth","method":"manual"}"#
+            let first: str = ask("POST", "/admin/logins", page, body).json().at("id").text().to_owned()
+            for _ in 1..16 { assert ask("POST", "/admin/logins", page, body).status == 200 }
+            assert ask("POST", "/admin/logins", page, body).status == 409
+            assert ask("DELETE", "/admin/logins/$first", page).status == 200
+            assert ask("POST", "/admin/logins", page, body).status == 200
+            assert ask("GET", "/admin/logins/$first", page).status == 404
+        }
+    }
+}
+
+test "dashboard checks reach the proxy and report missing accounts" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let answers: Vec<Result<wire.Response, wire.Broken>> = [.Ok(wire.Response { status: 200, body: std.bytes.of_str("{}") }), .Ok(wire.Response { status: 200, body: std.bytes.of_str(r#"{"data":[{},{}]}"#) })]
+        provide { std.sys.Clock.Test, px.Journal.Memory, px.Ids.Counting, px.Reports.Closed, px.Accounts.Memory([]), px.Settings.Fixed(config.Config { dashboard: config.Dashboard { password: .Some(std.Redacted.new(PASSWORD.clone())) } }), Sections.Unused, px.Upstream.Script(answers), std.Log.Null, auth.Sessions.Fixed([], Map.new()), auth.Interfaces.Fixed([]), px.Control.Fixed(here(4321)), admin.Dashboard.Live(page_only(), nowhere(), admin.Places {}) } {
+            let r = ask("POST", "/admin/doctor", sign_in(PASSWORD))
+            assert r.status == 200
+            assert r.text == r#"{"checks":[{"name":"proxy server","label":"http://127.0.0.1:4321","lines":["running, 2 models served","reachable from this machine only"],"problem":null},{"name":"accounts","label":"","lines":[],"problem":"none saved; run `proxi login` to add one"}]}"#
+            assert px.UpstreamLog.asked()[0].url == "http://127.0.0.1:4321/healthz"
+        }
+    }
+}
+
+test "dashboard reports the same remaining quota as doctor and hides expired windows" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let g = here()
+        g.usage.insert("a", usage.Usage { windows: [window(0.22, 604_800, 604_000), window(0.01, 18_000, 9_000), window(0.5, 86_400, 0)], observed: .Some(stamp.seconds(-5)), resets: [usage.BankedReset { id: "later", expires_at: .Some(stamp.seconds(900)) }, usage.BankedReset { id: "sooner", expires_at: .Some(stamp.seconds(800)) }, usage.BankedReset { id: "never" }] })
+        provide { std.sys.Clock.Test, px.Journal.Memory, px.Ids.Counting, px.Reports.Closed, px.Accounts.Memory([saved("a", .OpenAiOAuth)]), px.Settings.Fixed(config.Config { dashboard: config.Dashboard { password: .Some(std.Redacted.new(PASSWORD.clone())) } }), Sections.Unused, px.Upstream.Script([]), std.Log.Null, auth.Sessions.Fixed([], Map.new()), auth.Interfaces.Fixed([]), px.Control.Fixed(g), admin.Dashboard.Live(page_only(), nowhere(), admin.Places {}) } {
+            let page = sign_in(PASSWORD)
+            let want = r#"{"accounts":[{"id":"a","provider":"openai-oauth","email":"a@example.test","disabled":false,"usage":{"polled":null,"observed":"1969-12-31T23:59:55Z","windows":[{"label":"session","remaining_percent":99.0,"used":0.01,"length_seconds":18000,"resets_at":"1970-01-01T02:30:00Z"},{"label":"week","remaining_percent":78.0,"used":0.22,"length_seconds":604800,"resets_at":"1970-01-07T23:46:40Z"}],"banked_resets":3,"reset_expires_at":"1970-01-01T00:13:20Z"}}]}"#
+            assert ask("GET", "/admin/quota", page).text == want
+            assert ask("POST", "/admin/quota/refresh", page).text == want
+            assert px.UpstreamLog.asked().is_empty()
+        }
+    }
+}

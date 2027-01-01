@@ -1,0 +1,144 @@
+/// A reset can only be spent once. Selection and expiry use the same checks, repeated after a fresh reading.
+namespace gateway
+
+const RESET_CHECK_INTERVAL: u64 = 60_000_000_000
+/// How long after a spend no other reset is spent on the account, since the vendor's usage endpoint can lag by minutes. Also how
+/// long a spend whose answer was lost may be asked for again. Reference: Management Center RETRY_WINDOW_MS.
+const RESET_SETTLE: u64 = 600_000_000_000
+const EXPIRY_LEAD: i64 = 300_000_000_000
+
+@derive(Copy, Eq)
+pub enum Spend { UsedUp, Expiring }
+
+priv fn spend_reason(why: Spend) -> str {
+    match why { .UsedUp => "its limit is used up", .Expiring => "it is about to expire" }
+}
+
+priv fn soon(reset: usage.BankedReset, wall: stamp.At) -> bool {
+    let .Some(at) = reset.expires_at else { return false }
+    at > wall && at.since(wall).ns <= EXPIRY_LEAD
+}
+
+priv fn preferred(why: Spend, r: usage.BankedReset, old: usage.BankedReset) -> bool {
+    let narrow = !r.kind.broad() && old.kind.broad()
+    if why == .UsedUp && r.kind.broad() != old.kind.broad() { return narrow }
+    if r.expires_at == old.expires_at { return narrow }
+    let .Some(at) = r.expires_at else { return false }
+    if old.expires_at is .Some(previous) { at < previous } else { true }
+}
+
+/// The shared limits whose use has reached the threshold.
+priv fn scopes(u: usage.Usage, wall: stamp.At, threshold: f64, full: bool) -> usage.Shared {
+    let out = usage.Shared { session: false, week: false }
+    for w in u.windows {
+        if w.resets_at <= wall { continue }
+        let reached = if threshold <= 0.0 { w.used > 0.0 } else { w.used >= threshold }
+        if reached { if w.weekly() { out.week = true } else { out.session = true } }
+    }
+    if full && !out.session && !out.week && u.limited { usage.Shared { session: true, week: true } } else { out }
+}
+
+/// A cooldown alone is insufficient. A reading has to show which limits are used up.
+/// Deviation from Management Center: a person picks a grant there. Here it has to clear every full shared
+/// limit. Reference: Management Center resetGrantKind.
+pub fn reset_due(s: routing.State, c: config.Config, a: account.Loaded, u: usage.Usage, why: Spend, now: u64) -> Option<usage.BankedReset> {
+    if providers.kind(a.provider) == .ApiKey || !routable(c, a) { return .None }
+    // While it is unknown whether a reset was spent, only that one may be asked for, listed or not: its request ID makes a
+    // second request the same spend. Reference: Management Center createResetGrantOperations.
+    let pending: Option<usage.BankedReset> = .None
+    if s.claims.get_view(a.id) is .Some(claim) {
+        if now < claim.retry { pending = .Some(claim.reset.clone()) } else if now < claim.until { return .None }
+    }
+    if pending.is_none() && u.resets.is_empty() { return .None }
+    let settings = c.banked_resets
+    if why == .UsedUp {
+        if !settings.when_usage_exhausted || (pending.is_none() && u.redeemable == .Some(0)) { return .None }
+        let .Some(end) = exhausted_until(u, s.wall) else { return .None }
+        let wait = std.num.max<i64>(0, end.since(s.wall).ns).to_u64()
+        if s.cooldowns.get_view(a.id) is .Some(hs) {
+            wait = std.num.max<u64>(wait, (hs.account.until ?? 0).saturating_sub(now))
+        }
+        if wait <= settings.redeem_if_reset_farther_than.saturating_mul(SECOND) { return .None }
+    } else if !settings.when_reset_expiring { return .None }
+    let threshold = if why == .UsedUp { 1.0 } else { settings.before_expiry_above }
+    let shared = scopes(u, s.wall, threshold, why == .UsedUp)
+    let best: Option<usage.BankedReset> = .None
+    let choices: Vec<usage.BankedReset> = if pending is .Some(only) { [only.clone()] } else { u.resets.clone() }
+    for reset in choices {
+        if !reset.usable { continue }
+        let fits = match why {
+            .UsedUp => reset.kind.clears(shared),
+            // ChatGPT reports zero applicable resets until exhaustion. It still accepts expiring grants.
+            .Expiring => soon(reset, s.wall) && reset.kind.refreshes(shared),
+        }
+        if !fits { continue }
+        if best is .Some(prev) { if !preferred(why, reset, prev) { continue } }
+        best = .Some(reset.clone())
+    }
+    best
+}
+
+priv fn checked(s: routing.State, id: str, now: u64) -> bool {
+    let .Some(last) = s.reset_checked.lookup(id) else { return false }
+    now.saturating_sub(last) < RESET_CHECK_INTERVAL
+}
+
+priv fn begin_check(mut s: routing.State, id: str, now: u64) -> bool {
+    if checked(s, id, now) { return false }
+    s.reset_checked.insert(id.clone(), now)
+    true
+}
+
+/// Give a recently checked account's place to another. With no alternative, wait on the first spend.
+priv fn waiting_for_reset(s: routing.State, c: config.Config, accounts: [account.Loaded], want: routing.Want, now: u64) -> Option<account.Loaded> {
+    let (p, model) = route_model(s, accounts, want.model) ?? return .None
+    let next: Option<account.Loaded> = .None
+    let recent = true
+    for a in accounts {
+        if !routable(c, a) { continue }
+        if p is .Some(id) { if a.provider != id { continue } } else if !serves(s, a, model) { continue }
+        let writer = if want.writer is .Some(id) { id == a.id } else { false }
+        let due = if s.readings.get_view(a.id) is .Some(u) { reset_due(s, c, a, u, .UsedUp, now).is_some() } else { false }
+        if writer { return if due { .Some(a.clone()) } else { .None } }
+        if !due { continue }
+        let already = checked(s, a.id, now)
+        if next.is_none() || (recent && !already) { next = .Some(a.clone()); recent = already }
+    }
+    next
+}
+
+priv fn needs_reset(s: routing.State, c: config.Config, result: Result<Vec<account.Loaded>, failure.Error>) -> bool {
+    if !c.banked_resets.when_usage_exhausted { return false }
+    match result {
+        .Err(e) => e.status() == 429,
+        .Ok(accounts) => {
+            let .Some(a) = accounts.get_view(0) else { return true }
+            if providers.kind(a.provider) == .ApiKey { return true }
+            if s.readings.get_view(a.id) is .Some(u) { u.exhausted(s.wall) } else { false }
+        },
+    }
+}
+
+/// A failed post-spend reading clears only the limits the grant is known to refresh.
+priv fn after_spend(mut u: usage.Usage, reset: usage.BankedReset, wall: stamp.At) -> bool {
+    match reset.kind {
+        .Full => { u.windows.clear(); u.limited = false },
+        .Weekly => u.windows.retain { w => !w.weekly() },
+        .Session => u.windows.retain { w => w.weekly() },
+        .Any | .ModelWeekly => (),
+    }
+    for i in 0..u.resets.len() {
+        if u.resets[i].id == reset.id { let _ = u.resets.try_remove(i); break }
+    }
+    u.redeemable = .None
+    reset.kind == .Any || u.exhausted(wall)
+}
+
+priv fn lift_after_reset(mut s: routing.State, id: str, kind: usage.ResetKind, exhausted: bool, now: u64) {
+    if kind == .Full {
+        s.cooldowns.insert(id.clone(), routing.Cooldowns { reset: .Some(now) })
+    } else if !exhausted && kind != .ModelWeekly {
+        let i = s.cooldowns.ensure_str(id, routing.Cooldowns {})
+        s.cooldowns.with_value_mut(i) { mut h => h.account = routing.Cooldown { recovered: .Some(now) } }
+    }
+}

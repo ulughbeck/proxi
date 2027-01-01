@@ -1,0 +1,465 @@
+namespace web.view
+
+// The Providers tab: the quota timeline or table, and the accounts table.
+
+priv fn who(email: Option<str>, id: str) -> str {
+    if email is .Some(e) && !e.is_empty() { "$e" } else { "$id" }
+}
+
+/// A usage window with the instant it resets.
+priv struct Live {
+    priv label: str
+    priv used: f64
+    priv remaining: f64
+    priv length: f64
+    priv reset: f64
+    priv resets_at: str
+}
+
+/// The windows that have not reset yet, shortest first.
+priv fn live_windows(usage: Usage, now: f64) -> Vec<Live> {
+    let out: Vec<Live> = []
+    for w in usage.windows {
+        let reset = time_of(w.resets_at)
+        if std.f64.is_nan(reset) || reset <= now { continue }
+        out.push(Live { label: or_text(w.label, ""), used: w.used ?? std.f64.NAN, remaining: w.remaining_percent ?? std.f64.NAN, length: w.length_seconds ?? 0.0, reset, resets_at: or_text(w.resets_at, "") })
+    }
+    let lengths: Vec<f64> = []
+    for w in out { lengths.push(w.length) }
+    let sorted: Vec<Live> = []
+    for i in order(lengths.view_of()) {
+        let w: view Live = out[i]
+        sorted.push(Live { label: w.label.clone(), used: w.used, remaining: w.remaining, length: w.length, reset: w.reset, resets_at: w.resets_at.clone() })
+    }
+    sorted
+}
+
+priv fn usage_cell(mut b: html.Buffer, usage: Option<Usage>, provider: str, s: Screen) {
+    b.open("td", [("class", "usage-cell")])
+    b.open("div", [("class", "usage-list")])
+    let observed = if usage is .Some(u) { u.observed.is_some() } else { false }
+    let none: Vec<Live> = []
+    let windows = if usage is .Some(u) { live_windows(u, s.now_ms) } else { none }
+    let has_session = windows.any { w => w.label == "session" }
+    let inactive = observed && provider == "anthropic-oauth" && !has_session
+    if !observed {
+        leaf(mut b, "span", "muted", "No usage reading available")
+    } else if windows.is_empty() && !inactive {
+        leaf(mut b, "span", "muted", "No active quota windows")
+    }
+    if inactive {
+        b.open("div", [("class", "usage-row")])
+        leaf(mut b, "span", "usage-label", "Session")
+        b.element("span", [("class", "meter"), ("aria-hidden", "true")], "")
+        leaf(mut b, "span", "usage-reset", "No active session")
+        b.close("div")
+    }
+    if observed {
+        for w in windows {
+            let left = w.remaining
+            b.open("div", [("class", "usage-row")])
+            leaf(mut b, "span", "usage-label", window_name(w.label))
+            b.open("span", [at("class", "meter ${if left >= 70.0 { "high" } else if left >= 30.0 { "mid" } else { "low" }}"), ("aria-hidden", "true")])
+            b.element("span", [("class", "meter-fill"), at("data-style", "width: ${plain(std.f64.clamp(if std.f64.is_nan(left) { 0.0 } else { left }, 0.0, 100.0))}%;")], "")
+            b.close("span")
+            leaf(mut b, "span", "usage-left", "${plain(left)}% left")
+            leaf(mut b, "span", "usage-reset", "resets ${date(w.reset, false, s)} · ${relative(w.reset, s)}")
+            b.close("div")
+        }
+    }
+    if usage is .Some(u) {
+        if u.observed is .Some(seen) {
+            leaf(mut b, "span", "usage-stamp", "Updated ${date_text(seen, true, s)}")
+        } else if u.polled is .Some(seen) {
+            leaf(mut b, "span", "usage-stamp", "Last checked ${date_text(seen, true, s)}")
+        }
+    }
+    b.close("div")
+    b.close("td")
+}
+
+priv fn quota_table(mut b: html.Buffer, m: Model, data: Quota) {
+    let cols: Vec<Col> = [col("Account"), col("Usage windows"), col_num("Banked resets"), col("Reset expires")]
+    table_open(mut b, cols.view_of())
+    for a in data.accounts {
+        b.open("tr", [])
+        cell(mut b, "quota-account", who(a.email, a.id), m.provider_name(a.provider))
+        usage_cell(mut b, a.usage, a.provider, m.screen)
+        let banked = if a.usage is .Some(u) && u.banked_resets is .Some(n) { plain(n) } else { "—" }
+        td(mut b, "num", banked)
+        b.open("td", [("class", "quota-reset")])
+        let expires = if a.usage is .Some(u) { or_text(u.reset_expires_at, "") } else { "" }
+        if !expires.is_empty() {
+            leaf(mut b, "span", "primary tabular", date_text(expires, false, m.screen))
+            leaf(mut b, "span", "sub", dash(relative(parse_time(expires), m.screen)))
+        } else {
+            leaf(mut b, "span", "primary tabular", "—")
+        }
+        b.close("td")
+        b.close("tr")
+    }
+    table_close(mut b, data.accounts.len(), 4, "No data available.")
+}
+
+/// Weekly shows two weeks with today in the middle. 5-hour shows a day with now in the middle.
+pub fn timeline_range(t: TimelineState, s: Screen) -> (f64, f64) {
+    if t.scale == "hours" {
+        let zone = s.zone(s.now_ms)
+        let hour = std.f64.floor((s.now_ms + zone) / HOUR_MS) * HOUR_MS - zone
+        let start = hour + (t.offset.to_f64() * 24.0 - 12.0) * HOUR_MS
+        return (start, start + DAY_MS)
+    }
+    let today = local(s.now_ms, s).days
+    let first = today - 7 + t.offset * 14
+    (local_midnight(first, s), local_midnight(first + 14, s))
+}
+
+priv struct Bar {
+    priv from: f64
+    priv to: f64
+    priv cls: str
+    priv label: str
+    priv detail: str
+    priv used: f64
+}
+
+/// One line of an account in the timeline: a window, or a note that there is none.
+priv struct Line {
+    priv label: str
+    priv window: Option<u64>
+}
+
+priv fn pct(x: f64) -> str { plain(x) }
+
+priv fn timeline(mut b: html.Buffer, m: Model, data: Quota) -> (bool, bool) {
+    let s = m.screen
+    let t: view TimelineState = m.timeline
+    let hours = t.scale == "hours"
+    let range = timeline_range(t, s)
+    let start = range.0
+    let end = range.1
+    let span_ms = end - start
+    let now = s.now_ms
+    let used_mode = t.measure == "used"
+    let wanted = if hours { "session" } else { "week" }
+    let known = t.history.is_some() && t.history_window == wanted
+    // Gridlines sit on day or three-hour boundaries.
+    let lines: Vec<f64> = []
+    let count: u64 = if hours { 8 } else { 14 }
+    let day0 = local(start, s).days
+    for i in 0..=count {
+        // Three hours on the clock, which is two or four of them across a daylight-saving change.
+        let wall = start + s.zone(start) + i.to_f64() * 3.0 * HOUR_MS
+        lines.push(if hours { wall - s.zone(wall - s.zone(start)) } else { local_midnight(day0 + i.to_i64(), s) })
+    }
+    let now_position = (now - start) / span_ms * 100.0
+    let now_shown = now_position >= 0.0 && now_position <= 100.0
+    let today: Option<u64> = .None
+    if !hours {
+        for i in 0..lines.len() - 1 { if lines[i] <= now && now < lines[i + 1] { today = .Some(i) } }
+    }
+    let band = if today is .Some(i) {
+        "left: ${pct((lines[i] - start) / span_ms * 100.0)}%; width: ${pct((lines[i + 1] - lines[i]) / span_ms * 100.0)}%;"
+    } else {
+        ""
+    }
+    b.open("div", [at("class", "timeline-grid ${if hours { "hours" } else { "week" }}")])
+    b.open("div", [("class", "timeline-axis"), ("aria-hidden", "true")])
+    leaf(mut b, "div", "timeline-identity-head", "Account")
+    b.open("div", [("class", "timeline-plot timeline-axis-plot")])
+    if today.is_some() { b.element("span", [("class", "timeline-today"), ("aria-hidden", "true"), at("data-style", band)], "") }
+    if hours {
+        for i in 0..lines.len() {
+            let position = (lines[i] - start) / span_ms * 100.0
+            // The now marker owns its spot on the axis.
+            if now_shown && std.f64.abs(position - now_position) < 4.0 { continue }
+            let edge = if i == 0 { " start" } else if i == lines.len() - 1 { " end" } else { "" }
+            b.element("span", [at("class", "timeline-tick-label$edge"), at("data-style", "left: ${pct(position)}%;")], "${pad(local(lines[i], s).hour)}:00")
+        }
+        if now_shown {
+            b.open("span", [("class", "timeline-now"), at("data-style", "left: ${pct(now_position)}%;")])
+            b.element("span", [], "Now")
+            b.close("span")
+        }
+    } else {
+        for i in 0..lines.len() - 1 {
+            let is_today = today is .Some(k) && k == i
+            b.open("span", [at("class", if is_today { "timeline-day today" } else { "timeline-day" }), at("data-style", "left: ${pct((lines[i] - start) / span_ms * 100.0)}%; width: ${pct((lines[i + 1] - lines[i]) / span_ms * 100.0)}%;")])
+            b.element("span", [], WEEKDAYS[local(lines[i], s).weekday])
+            b.element("span", [], day_month(lines[i], s))
+            b.close("span")
+        }
+    }
+    b.close("div")
+    b.close("div")
+
+    let earliest = std.f64.INFINITY
+    let latest = std.f64.NEG_INFINITY
+    // Accounts are grouped under their provider, in the order providers first appear.
+    let groups: Vec<str> = []
+    for a in data.accounts {
+        let name = m.provider_name(a.provider)
+        if !groups.contains(name) { groups.push(move name) }
+    }
+    for group in groups {
+        leaf(mut b, "div", "timeline-provider", group)
+        for a in data.accounts {
+            if m.provider_name(a.provider) != group { continue }
+            let name = who(a.email, a.id)
+            let observed = if a.usage is .Some(u) { u.observed.is_some() } else { false }
+            let none: Vec<Live> = []
+            let windows = if observed && a.usage is .Some(u) { live_windows(u, now) } else { none }
+            windows.retain { w => w.length > 0.0 && (w.length <= 18000.0 || w.label == "session") == hours }
+            let ended: Vec<u64> = []
+            if known && t.history is .Some(h) {
+                for i in 0..h.ended.len() {
+                    let past: view Ended = h.ended[i]
+                    // Ended windows carry no label, so only their length places them.
+                    if past.account == a.id && (past.length_seconds <= 18000.0) == hours { ended.push(i) }
+                }
+            }
+            let rows: Vec<Line> = []
+            if !observed {
+                rows.push(Line { label: "No current quota reading", window: .None })
+            } else if windows.is_empty() && a.provider == "anthropic-oauth" && hours {
+                rows.push(Line { label: "No active session", window: .None })
+            } else if windows.is_empty() && !hours {
+                rows.push(Line { label: "No active weekly window", window: .None })
+            } else if windows.is_empty() {
+                rows.push(Line { label: "No active quota window", window: .None })
+            } else {
+                for i in 0..windows.len() { rows.push(Line { label: windows[i].label.clone(), window: .Some(i) }) }
+            }
+            // Ended windows belong to the row with the same length.
+            let ended_row: u64 = 0
+            if known && t.history is .Some(h) {
+                for i in 0..rows.len() {
+                    if rows[i].window is .Some(k) {
+                        let same = ended.any { e => h.ended[e].length_seconds == windows[k].length }
+                        if same {
+                            ended_row = i
+                            break
+                        }
+                    }
+                }
+            }
+            for index in 0..rows.len() {
+                let bars: Vec<Bar> = []
+                if index == ended_row && known && t.history is .Some(h) {
+                    for e in ended {
+                        let past: view Ended = h.ended[e]
+                        let length = past.length_seconds * 1000.0
+                        let measure = if used_mode { "${num0(std.f64.round(past.used * 100.0))}% used" } else { "${num0(std.f64.round((1.0 - past.used) * 100.0))}% left" }
+                        let when = if hours { clock(past.resets_at, s) } else { day_month(past.resets_at, s) }
+                        bars.push(Bar {
+                            from: past.resets_at - length,
+                            to: past.resets_at,
+                            cls: "ended",
+                            label: "Ended $when · $measure",
+                            detail: "${window_name(if hours { "session" } else { "week" })} · $measure · ended ${date(past.resets_at, false, s)}",
+                            used: past.used,
+                        })
+                    }
+                }
+                let note = rows[index].label.clone()
+                let idle = rows[index].window.is_none() && rows[index].label == "No active session"
+                if rows[index].window is .Some(k) {
+                    let w: view Live = windows[k]
+                    let length = w.length * 1000.0
+                    let measure = if used_mode { "${num0(std.f64.round(w.used * 100.0))}% used" } else { "${num0(std.f64.round(w.remaining))}% left" }
+                    let severity = if w.remaining >= 70.0 { "high" } else if w.remaining >= 30.0 { "mid" } else { "low" }
+                    let updated = if a.usage is .Some(u) { date_opt(u.observed, false, s) } else { "—" }
+                    let detail = "${window_name(w.label)} · $measure · resets ${date(w.reset, false, s)} · updated $updated"
+                    bars.push(Bar {
+                        from: w.reset - length,
+                        to: w.reset,
+                        cls: severity,
+                        label: "$measure · resets ${if hours { clock(w.reset, s) } else { day_time(w.reset, s) }}",
+                        detail: detail.clone(),
+                        used: w.used,
+                    })
+                    // The next window can start at the reset. Some vendors start it at the first request after that.
+                    bars.push(Bar {
+                        from: w.reset,
+                        to: w.reset + length,
+                        cls: "next",
+                        label: "Next · resets ${if hours { clock(w.reset + length, s) } else { day_month(w.reset + length, s) }}",
+                        detail: "${window_name(w.label)} · next window from ${date(w.reset, false, s)}, resets by ${date(w.reset + length, false, s)} at the earliest",
+                        used: std.f64.NAN,
+                    })
+                    let visible = std.f64.min(w.reset, end) > std.f64.max(w.reset - length, start)
+                    let share = (std.f64.min(w.reset, end) - std.f64.max(w.reset - length, start)) / span_ms
+                    note = if visible && share < 0.18 { move detail } else { "" }
+                }
+                b.open("div", [at("class", if a.disabled { "timeline-row disabled" } else { "timeline-row" })])
+                b.open("div", [("class", "timeline-identity")])
+                leaf_titled(mut b, "span", "timeline-account-name", name, "$name · ${a.id}")
+                if a.disabled { leaf(mut b, "span", "timeline-disabled", "Disabled") }
+                b.close("div")
+                b.open("div", [("class", "timeline-plot")])
+                if today.is_some() { b.element("span", [("class", "timeline-today"), ("aria-hidden", "true"), at("data-style", band)], "") }
+                for line in lines {
+                    b.element("span", [("class", "timeline-gridline"), ("aria-hidden", "true"), at("data-style", "left: ${pct((line - start) / span_ms * 100.0)}%;")], "")
+                }
+                if now_shown { b.element("span", [("class", "timeline-now"), ("aria-hidden", "true"), at("data-style", "left: ${pct(now_position)}%;")], "") }
+                if idle { b.element("span", [("class", "timeline-idle"), ("aria-hidden", "true")], "") }
+                for bar in bars {
+                    earliest = std.f64.min(earliest, bar.from)
+                    latest = std.f64.max(latest, bar.to)
+                    // Bars are clipped to the range. A window outside it draws nothing.
+                    let from = std.f64.max(bar.from, start)
+                    let to = std.f64.min(bar.to, end)
+                    if to <= from { continue }
+                    b.open("div", [at("class", "timeline-bar ${bar.cls}"), at("title", bar.detail), ("role", "img"), at("aria-label", bar.detail), at("data-style", "left: ${pct((from - start) / span_ms * 100.0)}%; width: ${pct((to - from) / span_ms * 100.0)}%;")])
+                    let amount = if used_mode { bar.used } else { 1.0 - bar.used }
+                    if std.f64.is_finite(amount) {
+                        b.element("span", [("class", "timeline-bar-fill"), at("data-style", "width: ${pct(std.f64.clamp(amount, 0.0, 1.0) * 100.0)}%;")], "")
+                    }
+                    leaf(mut b, "span", "timeline-bar-label", dash(bar.label))
+                    b.close("div")
+                }
+                b.close("div")
+                if !note.is_empty() { leaf_titled(mut b, "span", "timeline-window-label", note, note) }
+                b.close("div")
+            }
+        }
+    }
+    b.close("div")
+    let before = if known && t.history is .Some(h) && h.earliest is .Some(e) { e < start } else { false }
+    (earliest < start || before, latest > end)
+}
+
+priv fn quota_section(mut b: html.Buffer, m: Model) {
+    let shown = m.quota_loaded && !m.quota.accounts.is_empty()
+    let view = m.timeline.view.clone()
+    let table = view != "timeline"
+    // The timeline is drawn first, because the range buttons need to know what it found.
+    let grid = html.Buffer.new()
+    let reach = if !table && m.quota_loaded { timeline(mut grid, m, m.quota) } else { (false, false) }
+    let grid_html = grid.finish()
+    b.element_with("section", { mut t =>
+        t.attr("id", "quota-timeline")
+        t.attr("class", "section quota-timeline")
+        t.attr("aria-label", "Quota")
+        // Before the first subscription there is nothing to show, only accounts to add.
+        t.flag("hidden", !shown)
+    }, { mut b =>
+        b.open("div", [("class", "timeline-toolbar")])
+        b.open("div", [("class", "timeline-controls"), ("role", "group"), ("aria-label", "Quota view")])
+        b.element("h2", [], "Quota")
+        segmented(mut b, "Accounts view", "tl-view", view, [("timeline", "Timeline"), ("table", "Table")], false, false)
+        segmented(mut b, "Timeline scale", "tl-scale", m.timeline.scale, [("week", "Weekly"), ("hours", "5-hour")], true, table)
+        segmented(mut b, "Timeline measure", "tl-measure", m.timeline.measure, [("used", "Used"), ("left", "Left")], true, table)
+        b.close("div")
+        b.element_with("div", { mut t =>
+            t.attr("id", "timeline-range")
+            t.flag("data-timeline-only")
+            t.flag("hidden", table)
+        }, { mut b =>
+            if m.quota_loaded {
+                let s = m.screen
+                let range = timeline_range(m.timeline, s)
+                let label = if m.timeline.scale == "hours" { "${date_time_short(range.0, s)} – ${date_time_short(range.1, s)}" } else { "${day_month(range.0, s)} – ${day_month(range.1 - 1.0, s)}" }
+                range_nav(mut b, "tl-nav", label, reach.0, reach.1, m.timeline.offset == 0)
+            }
+        })
+        b.close("div")
+        b.element_with("div", { mut t =>
+            t.attr("id", "quota-timeline-output")
+            t.attr("class", "timeline-scroll")
+            t.attr("tabindex", "0")
+            t.attr("role", "region")
+            t.attr("aria-label", "Quota windows by account")
+            t.flag("hidden", table)
+        }, { mut b => b.html(grid_html) })
+        b.element_with("div", { mut t =>
+            t.attr("id", "quota-table")
+            t.flag("hidden", !table)
+        }, { mut b =>
+            if m.quota_loaded { quota_table(mut b, m, m.quota) }
+        })
+    })
+}
+
+priv fn accounts_table(mut b: html.Buffer, m: Model, accounts: [Account]) needs { Locale } {
+    let providers: Vec<str> = []
+    let names: Vec<str> = []
+    for a in accounts {
+        providers.push(m.provider_name(a.provider))
+        names.push(who(a.email, a.id))
+    }
+    let order = order_text(providers.view_of(), names.view_of())
+    let cols: Vec<Col> = [col("Account"), col("Provider"), Col { label: "Enabled", kind: "center" }, col("Shared login"), col("Token expires"), col("")]
+    table_open(mut b, cols.view_of())
+    for i in order {
+        let a: view Account = accounts[i]
+        let name = who(a.email, a.id)
+        b.open("tr", [at("data-key", a.id)])
+        cell(mut b, "", name, if name == a.id { "" } else { a.id })
+        let kind = match m.provider_kind(a.provider) {
+            "subscription" => "Subscription",
+            "api-key" => "API key",
+            _ => "",
+        }
+        cell(mut b, "", m.provider_name(a.provider), kind)
+        b.open("td", [("class", "center")])
+        b.void_element_with("input", { mut t =>
+            t.attr("name", "account.${a.id}.enabled")
+            t.attr("type", "checkbox")
+            t.attr("class", "account-switch")
+            t.attr("role", "switch")
+            t.attr("aria-label", "Enable $name")
+            t.attr("data-change", "account-enable:${a.id}")
+            t.flag("checked", !a.disabled)
+            t.flag("disabled", m.toggling.contains(a.id))
+            t.attr("data-rev", "${m.rev}")
+        })
+        b.close("td")
+        td(mut b, "", a.shared_with ?? "")
+        b.open("td", [("class", "nowrap")])
+        if a.expires_at is .Some(expires) && !expires.is_empty() {
+            leaf(mut b, "span", "primary tabular", date_text(expires, false, m.screen))
+            leaf(mut b, "span", "sub", dash(relative(parse_time(expires), m.screen)))
+        } else {
+            leaf(mut b, "span", "primary tabular", "—")
+        }
+        b.close("td")
+        b.open("td", [("class", "actions")])
+        b.element("button", [("class", "button danger secondary small"), ("type", "button"), at("aria-label", "Remove $name"), at("data-act", "account-remove:${a.id}")], "Remove")
+        b.close("td")
+        b.close("tr")
+    }
+    table_close(mut b, accounts.len, 6, "No accounts. Add a provider to get started.")
+}
+
+/// Everything inside the Providers tab.
+pub fn providers(mut b: html.Buffer, m: Model) needs { Locale } {
+    quota_section(mut b, m)
+    b.open("section", [("class", "section"), ("aria-label", "Accounts")])
+    b.open("div", [("class", "section-head")])
+    b.element("h2", [], "Accounts")
+    let meta = if m.accounts_loaded && !m.accounts.is_empty() {
+        let enabled: u64 = 0
+        for a in m.accounts { if !a.disabled { enabled += 1 } }
+        "${m.accounts.len()} total · $enabled enabled"
+    } else {
+        ""
+    }
+    b.element("span", [("id", "accounts-meta"), ("class", "section-meta")], meta)
+    b.element_with("button", { mut t =>
+        t.attr("id", "provider-add")
+        t.attr("class", "button")
+        t.attr("type", "button")
+        t.attr("data-act", "provider-add")
+        t.flag("disabled", m.adding)
+    }, { mut b => b.text("Add provider") })
+    b.close("div")
+    b.open("div", [("id", "providers-content")])
+    if m.accounts_loaded {
+        accounts_table(mut b, m, m.accounts.view_of())
+    } else {
+        leaf(mut b, "p", "muted", "Loading accounts and providers…")
+    }
+    b.close("div")
+    b.close("section")
+}

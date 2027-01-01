@@ -1,6 +1,6 @@
 # proxi
 
-proxi is a local gateway for your AI subscriptions. 
+proxi is a local gateway for your AI subscriptions.
 Sign in once, point your agent at it, and proxi spreads requests across your accounts, fails over when one hits a limit, and falls back to API keys when no subscription can answer.
 
 ## Features
@@ -14,14 +14,12 @@ Sign in once, point your agent at it, and proxi spreads requests across your acc
 
 ## Install
 
-proxi builds from source. With [mise](https://mise.jdx.dev/getting-started.html), which installs the pinned Rust and CMake:
+proxi builds from source on macOS (Apple silicon) and Linux (x86_64 and arm64). [mise](https://mise.jdx.dev/getting-started.html) installs the compilers it needs. The BoringSSL TLS stack also needs a C and C++ compiler, Git, Python 3, curl, and shasum, which comes with Perl; a build for Linux needs rsync too.
 
 ```sh
 mise install
-mise run build            # target/release/proxi
+mise run build            # prints where the binary is, target/<platform>/proxi
 ```
-
-Or with your own toolchain: `cargo build --release --locked`. The BoringSSL TLS stack also needs CMake, a C++ compiler, Perl, and libclang.
 
 ## Quick start
 
@@ -157,4 +155,4 @@ The first command writes `~/.proxi/config.toml` with every setting, its default,
 
 ## Acknowledgements
 
-proxi uses [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) as a behavioral reference for subscription authentication, upstream request preparation, and protocol mappings (commit 5fc580b1d72d87a7bcfe5cfb6f479c1aea5625b3, with selected changes through v8.0.76, commit 7df56074b252384d878ec4fca840552c6fb5236e).
+proxi uses [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) as a behavioral reference for subscription authentication, upstream request preparation, and protocol mappings (commit 5fc580b1d72d87a7bcfe5cfb6f479c1aea5625b3, with selected changes through v8.0.76, commit 7df56074b252384d878ec4fca840552c6fb5236e, and commit c56f8f375c776490b31b39cf1a47a26456148bae).

@@ -1,0 +1,121 @@
+namespace web.view
+
+// The page reads /admin with types of its own, lenient ones, so a missing field never blanks a
+// page. These tests pin them to the server's types in contract/admin.blood: what the server's
+// types write, the page's types read, and what the page sends, the server's types accept.
+
+/// Decodes `text` as the server's type, writes it again, and hands that to the page's type.
+priv fn through<Server: std.Json, Page: std.Json>(text: str) -> Option<Page> {
+    let server: Option<Server> = try std.json.decode<Server>(text)
+    let .Some(value) = server else { return .None }
+    try std.json.decode<Page>(std.json.encode(value))
+}
+
+test "the page reads what the server's admin types write" {
+    let providers: Option<Providers> = through<admin.Providers, Providers>(PROVIDERS)
+    assert providers is .Some(p) && p.providers.len() == 3 && p.accounts.len() == 2 && p.accounts[1].disabled && (p.accounts[0].email ?? "") == "work@example.com"
+    let quota: Option<Quota> = through<admin.Quota, Quota>(QUOTA)
+    assert quota is .Some(q) && q.accounts.len() == 2
+    if quota is .Some(q) && q.accounts[0].usage is .Some(u) {
+        assert u.windows.len() == 2 && (u.windows[1].remaining_percent ?? 0.0) == 20.0 && time_of(u.windows[1].resets_at) == parse_time("2027-01-04T00:00:00Z")
+        assert (u.banked_resets ?? 0.0) == 1.0 && u.observed.is_some()
+    }
+    let history: Option<History> = through<admin.History, History>(HISTORY)
+    assert history is .Some(h) && h.groups.len() == 1 && h.ended.len() == 1 && h.hours == 24.0 && h.groups[0].recorded.len() == 3 && (h.groups[0].accounts[1].remaining.is_none())
+    let config: Option<Config> = through<admin.ConfigView, Config>(CONFIG)
+    assert config is .Some(c) && c.revision == "abc" && c.keys.len() == 1 && c.accounts.len() == 1
+    if config is .Some(c) && c.routing is .Some(r) { assert (r.avoid_above ?? 0.0) == 0.875 && (r.max_attempts ?? 0.0) == 3.0 }
+    let saved: Option<Config> = through<admin.SavedConfig, Config>("{\"restart_required\":[\"server\"],${CONFIG[1..]}")
+    assert saved is .Some(c) && c.restart_required.len() == 1
+    let requests: Option<RequestPage> = through<admin.RequestList, RequestPage>(REQUESTS)
+    assert requests is .Some(r) && r.requests.len() == 2 && r.has_older && (r.requests[0].attempts[0].provider ?? "") == "openai-oauth"
+    if requests is .Some(r) && r.requests[1].affinity is .Some(a) { assert (a.reason ?? "") == "reused" }
+    let logs: Option<LogPage> = through<admin.LogPage, LogPage>(r#"{"available":true,"has_more":false,"has_older":true,"lines":[{"id":5,"at":1798761400000,"level":"WARN","request_id":null,"fields":{"account":"claude-work","message":"x"}}]}"#)
+    assert logs is .Some(l) && l.lines.len() == 1 && l.lines[0].id == 5.0 && log_time(l.lines[0]) == 1798761400000.0
+    let report: Option<Doctor> = through<admin.Report, Doctor>(r#"{"checks":[{"name":"proxy server","label":"http://127.0.0.1:1","lines":["ok"],"problem":null}]}"#)
+    assert report is .Some(d) && d.checks.len() == 1 && d.checks[0].problem.is_none()
+    let session: Option<Session> = through<admin.Bootstrap, Session>(r#"{"token":"t"}"#)
+    assert session is .Some(s) && (s.token ?? "") == "t"
+    let written: Option<AccountResult> = through<admin.AccountWritten, AccountResult>(r#"{"id":"a","disabled":true,"previous_revision":"p","revision":"r"}"#)
+    assert written is .Some(w) && (w.disabled ?? false) && (w.revision ?? "") == "r"
+    let started: Option<Login> = through<admin.StartedLogin, Login>(r#"{"id":"L","status":"pending","method":"manual","url":"https://x.example/","user_code":null}"#)
+    assert started is .Some(l) && (l.status ?? "") == "pending"
+}
+
+/// The body of the request the model last sent, as the server's type.
+priv fn sent<Server: std.Json>(effects: [Effect]) -> Option<Server> {
+    let body = ""
+    for e in effects {
+        if e is .Fetch { body: text, .. } { body = text.clone() }
+    }
+    try std.json.decode<Server>(body)
+}
+
+test "the server's admin types accept what the page sends" {
+    let m = Model { screen: Screen { now_ms: 1798761600000.0 } }
+    let out: Vec<Effect> = []
+    let _ = provide { Locale.English } { update(mut m, Event.Start { path: "/providers", theme: "" }, mut out) }
+    m.configured = true
+    m.connecting = false
+    out = []
+    let _ = provide { Locale.English } { update(mut m, Event.Dom { kind: "submit", verb: "signin", subject: "", value: r#"{"password":"pw"}"#, x: 0.0, y: 0.0 }, mut out) }
+    let sign_in: Option<admin.SignIn> = sent<admin.SignIn>(out.view_of())
+    assert sign_in is .Some(s) && s.password == "pw"
+
+    let m2 = signed_in()
+    let _ = press(mut m2, "tab", "providers")
+    let _ = reply(mut m2, "providers", 200, PROVIDERS)
+    let toggled = feed(mut m2, Event.Dom { kind: "change", verb: "account-enable", subject: "claude-work", value: "false", x: 0.0, y: 0.0 })
+    let write: Option<admin.AccountWrite> = sent<admin.AccountWrite>(toggled.view_of())
+    assert write is .Some(w) && w.disabled
+
+    let _ = press(mut m2, "provider-add", "")
+    let _ = reply(mut m2, "wizard-open", 200, PROVIDERS)
+    let _ = press(mut m2, "wiz-kind", "key")
+    let _ = press(mut m2, "wiz-provider", "openai-api")
+    let key = feed(mut m2, Event.Dom { kind: "submit", verb: "wizard", subject: "", value: r#"{"name":"","key":"sk-1"}"#, x: 0.0, y: 0.0 })
+    let add: Option<admin.AddKey> = sent<admin.AddKey>(key.view_of())
+    assert add is .Some(a) && a.provider == "openai-api" && a.key == "sk-1" && a.name.is_none()
+    let _ = reply(mut m2, "save-account", 500, "{}")
+    let _ = press(mut m2, "wiz-back", "")
+    let _ = press(mut m2, "wiz-back", "")
+    let _ = press(mut m2, "wiz-kind", "import")
+    let _ = press(mut m2, "wiz-source", "file")
+    let _ = feed(mut m2, Event.Dom { kind: "input", verb: "wiz", subject: "path", value: "/tmp/login.json", x: 0.0, y: 0.0 })
+    let file = feed(mut m2, Event.Dom { kind: "submit", verb: "wizard", subject: "", value: "{}", x: 0.0, y: 0.0 })
+    let import: Option<admin.Import> = sent<admin.Import>(file.view_of())
+    assert import is .Some(i) && (i.path ?? "") == "/tmp/login.json" && i.provider.is_none() && i.source.is_none()
+    let _ = reply(mut m2, "save-account", 500, "{}")
+    let _ = press(mut m2, "wiz-back", "")
+    let _ = press(mut m2, "wiz-back", "")
+    let _ = press(mut m2, "wiz-back", "")
+    let _ = press(mut m2, "wiz-kind", "account")
+    let _ = press(mut m2, "wiz-provider", "openai-oauth")
+    let _ = feed(mut m2, Event.Dom { kind: "change", verb: "wiz", subject: "method", value: "device", x: 0.0, y: 0.0 })
+    let login = feed(mut m2, Event.Dom { kind: "submit", verb: "wizard", subject: "", value: "{}", x: 0.0, y: 0.0 })
+    let start: Option<admin.StartLogin> = sent<admin.StartLogin>(login.view_of())
+    assert start is .Some(s) && s.provider == "openai-oauth" && s.method == "device" && s.name.is_none()
+    let _ = reply(mut m2, "login-start", 200, r#"{"id":"L1","status":"pending","method":"manual","url":"https://x.example/","user_code":null}"#)
+    let _ = feed(mut m2, Event.Dom { kind: "input", verb: "wiz", subject: "redirect", value: " http://localhost/?code=1 ", x: 0.0, y: 0.0 })
+    let done = feed(mut m2, Event.Dom { kind: "submit", verb: "wizard", subject: "", value: "{}", x: 0.0, y: 0.0 })
+    let complete: Option<admin.CompleteLogin> = sent<admin.CompleteLogin>(done.view_of())
+    assert complete is .Some(c) && c.redirect == "http://localhost/?code=1"
+
+    let m3 = signed_in()
+    let _ = press(mut m3, "tab", "logs")
+    let _ = reply(mut m3, "requests", 200, REQUESTS)
+    let tick = feed(mut m3, Event.Tick(T_REQUESTS))
+    let ids: Option<admin.UpdateQuery> = sent<admin.UpdateQuery>(tick.view_of())
+    assert ids is .Some(q) && q.ids.len() == 1 && q.ids[0] == "r2"
+
+    let _ = press(mut m3, "tab", "settings")
+    let _ = reply(mut m3, "config", 200, CONFIG)
+    let form = r#"{"routing.strategy":"balanced","routing.avoid_above":"87.5","routing.weekly_pacing":true,"routing.max_attempts":"3","routing.extra_usage":"never","routing.api_keys":"fallback","banked_resets.redeem_if_reset_farther_than":"1d","banked_resets.before_expiry_above":"12.5","server.listen":"127.0.0.1:1","server.log":"info","observability.trusted_proxies":"10.0.0.1","observability.retention_days":"30","observability.max_requests":"100000","account.claude-work.weight":"1.5","account.claude-work.order":"2","client-key-name":"laptop","client-key-value":"k"}"#
+    let saved = feed(mut m3, Event.Dom { kind: "submit", verb: "config", subject: "", value: form, x: 0.0, y: 0.0 })
+    let config: Option<admin.ConfigWrite> = sent<admin.ConfigWrite>(saved.view_of())
+    assert config is .Some(c) && c.revision == "abc" && c.routing.avoid_above == 0.875 && c.routing.max_attempts == 3 && c.banked_resets.before_expiry_above == 0.125
+    if config is .Some(c) {
+        assert c.accounts.len() == 1 && c.accounts[0].weight == 1.5 && c.accounts[0].order is .Some(order) && order == 2
+        assert c.keys.len() == 1 && (c.keys[0].key ?? "") == "k" && c.observability.retention_days == 30 && c.observability.trusted_proxies.len() == 1
+    }
+}

@@ -1,0 +1,7 @@
+/// Lines for the server log, under the names Rust's modules log them.
+namespace home
+
+pub fn log(level: str, target: str, message: str, extra: json.Value = json.object(), request: Option<str> = .None) needs { px.Journal, std.sys.Clock } {
+    let n = record.note(level, target, message, extra)
+    px.Journal.line(record.Line { at: stamp.wall(std.sys.Clock.wall()).ms(), level: n.level, target: n.target, request_id: request.clone(), fields: n.fields })
+}

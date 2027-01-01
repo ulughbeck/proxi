@@ -1,0 +1,6 @@
+/// Routing, attempts, streams, WebSocket turns, upkeep.
+Package {
+    name: "gateway", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    ffi: Ffi {}
+    deps: [Dep { name: "net", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }, Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }, Dep { name: "contract" }, Dep { name: "evidence" }, Dep { name: "formats" }, Dep { name: "providers" }, Dep { name: "auth" }, Dep { name: "home" }]
+}

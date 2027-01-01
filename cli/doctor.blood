@@ -1,0 +1,58 @@
+/// `proxi doctor`: runs checks that generate nothing and prints each as soon as it and those before it are done. Ported from
+/// src/cli/doctor.rs.
+namespace doctor
+
+const SPINNER: [str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+const TICK_NS: u64 = 80_000_000
+
+/// As many checks as run at once. Each waits on one account's provider.
+pub const AT_ONCE: u64 = 32
+
+/// Prints the checks as `done` brings them, by position in `names`. Gives whether everything works.
+pub fn print(names: Vec<str>, done: std.sync.Channel<(u64, admin.Check)>) -> bool needs { std.sys.Stdio } fails { stop.Stop } {
+    let color = std.sys.Stdio.is_tty(1)
+    let problems = show(names, done, color, color && std.sys.Stdio.is_tty(2))?
+    let mark = if problems == 0 { paint(color, "32", "•") } else { paint(color, "31", "!") }
+    say.line("$mark ${if problems == 0 { "Everything works." } else if problems == 1 { "1 problem found." } else { "$problems problems found." }}")?
+    problems == 0
+}
+
+priv fn show(names: Vec<str>, done: std.sync.Channel<(u64, admin.Check)>, color: bool, spinner: bool) -> u64
+    needs { std.sys.Stdio } fails { stop.Stop }
+{
+    let early: Map<u64, admin.Check> = Map.new()
+    let next: u64 = 0
+    let frame: u64 = 0
+    let problems: u64 = 0
+    while next < names.len() {
+        if early.remove(next) is .Some(row) {
+            if spinner { hint("\r\u{1b}[2K") }
+            if row.problem.is_some() { problems += 1 }
+            say.raw(page(row, color))?
+            next += 1
+            continue
+        }
+        if spinner {
+            hint("\r\u{1b}[2K${SPINNER[frame % 10]} checking ${names[next]}")
+            frame += 1
+        }
+        if done.recv_timeout(TICK_NS) is .Ok(got) { early.insert(got.0, got.1.clone()) }
+    }
+    problems
+}
+
+/// The spinner is only a hint, so a failed write does not matter.
+priv fn hint(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_err_bytes_no_sigpipe(std.bytes.of_str(text)) }
+
+priv fn paint(color: bool, code: str, text: str) -> str { if color { "\u{1b}[${code}m$text\u{1b}[0m" } else { text.clone() } }
+
+/// One check: its mark and name, what it found, and its problem.
+pub fn page(row: admin.Check, color: bool) -> str {
+    let mark = if row.problem.is_some() { paint(color, "31", "✗") } else { paint(color, "32", "✓") }
+    let label = if row.label.is_empty() { "" } else { paint(color, "2", " · ${row.label}") }
+    let out = "[$mark] ${paint(color, "1", row.name)}$label\n"
+    for line in row.lines { out.push("    • $line\n") }
+    if row.problem is .Some(p) { out.push("    ${paint(color, "31", "✗")} $p\n") }
+    out.push("\n")
+    out
+}

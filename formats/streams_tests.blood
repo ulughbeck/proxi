@@ -1,0 +1,307 @@
+/// Streams, whole answers and errors: tests/translation.rs, tests/format_parsing.rs, tests/openrouter_chat.rs and the tests in
+/// src/formats.
+namespace formats.tests
+
+const EMPTY: str = r#"{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[]}}"#
+
+priv fn interleaved() -> Vec<ir.Event> {
+    [
+        .ToolStart { key: 1, id: "a", name: "first" }, .ToolStart { key: 2, id: "b", name: "second" },
+        .ToolArgs { key: 1, delta: "{\"x\":" }, .ToolArgs { key: 2, delta: "{\"y\":2}" }, .ToolArgs { key: 1, delta: "1}" },
+        .ToolEnd { key: 2 }, .ToolEnd { key: 1 },
+    ]
+}
+
+/// Each block's tool input by index, after checking that one block is open at a time.
+priv fn block_inputs(events: json.Value) -> Vec<str> {
+    let inputs: std.BTreeMap<u64, str> = std.BTreeMap.new()
+    let open: Option<u64> = .None
+    for e in events.items() {
+        let index = e.at("index").u64()
+        match e.at("type").text() {
+            "content_block_start" => { assert open.is_none(); open = index },
+            "content_block_delta" => {
+                assert index == open
+                let n = index ?? 0
+                if e.at("delta").at("partial_json").owned() is .Some(piece) { inputs.insert(n, "${inputs.get_cloned(n) ?? ""}$piece") }
+            },
+            "content_block_stop" => open = .None,
+            _ => (),
+        }
+    }
+    let out: Vec<str> = []
+    inputs.for_each { _, text => out.push(text.clone()) }
+    out
+}
+
+test "interleaved_tool_arguments_reach_their_own_call" {
+    let claude = rendered(.Claude, ir.Request {}, interleaved())
+    assert block_inputs(claude) == [r#"{"x":1}"#, r#"{"y":2}"#]
+    assert claude.items().count({ e => e.at("type").is("content_block_stop") }) == 2
+    let responses = rendered(.Responses, ir.Request {}, interleaved())
+    let end = last(responses)
+    assert at(end, "response.output.0.arguments").is(r#"{"x":1}"#) && at(end, "response.output.1.arguments").is(r#"{"y":2}"#)
+    let added = [e.at("output_index").u64() ?? 9 for e in responses.items() if e.at("type").is("response.output_item.added")]
+    assert added == [0, 1]
+}
+
+test "interleaved_tool_calls_reach_a_claude_client_one_block_at_a_time" {
+    let events = rendered(.Claude, ir.Request {}, [
+        .ToolStart { key: 0, id: "a", name: "read" }, .ToolStart { key: 1, id: "b", name: "write" }, .ToolArgs { key: 1, delta: "{\"b\":1}" },
+        .ToolArgs { key: 0, delta: "{\"a\":" }, .Text("between"), .ToolArgs { key: 0, delta: "1}" }, .ToolEnd { key: 0 }, .ToolEnd { key: 1 },
+    ])
+    assert block_inputs(events) == [r#"{"a":1}"#, r#"{"b":1}"#]
+    assert events.items().any({ e => e.at("delta").at("text").is("between") })
+}
+
+test "refusals_from_responses_reach_every_client" {
+    let streamed = parsed(.Responses, [
+        r#"{"type":"response.created","response":{"id":"r"}}"#, r#"{"type":"response.refusal.delta","output_index":0,"delta":"I can't help with that."}"#,
+        r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"message","content":[{"type":"refusal","refusal":"I can't help with that."}]}}"#,
+        r#"{"type":"response.completed","response":{"usage":{"input_tokens":1,"output_tokens":1}}}"#,
+    ])
+    let full = full_events(.Responses, r#"{"output":[{"type":"message","content":[{"type":"refusal","refusal":"I can't help with that."}]}]}"#)
+    for events in [streamed, full] {
+        assert answer(events).refusal_text() == "I can't help with that."
+        assert at(whole(.Chat, ir.Request {}, events), "choices.0.message.refusal").is("I can't help with that.")
+        let claude = whole(.Claude, ir.Request {}, events)
+        assert at(claude, "stop_reason").is("refusal") && at(claude, "content.0.text").is("I can't help with that.")
+        assert eq(whole(.Responses, ir.Request {}, events), "output.0.content.0", r#"{"type":"refusal","refusal":"I can't help with that."}"#)
+    }
+    assert at(rendered(.Chat, ir.Request {}, [.Refusal("no")]), "0.choices.0.delta.refusal").is("no")
+}
+
+priv fn stopped(reason: str) -> Vec<ir.Event> {
+    parsed(.Claude, [
+        r#"{"type":"message_start","message":{"id":"m","usage":{"input_tokens":1}}}"#, r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}"#, r#"{"type":"content_block_stop","index":0}"#,
+        "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"$reason\"},\"usage\":{\"output_tokens\":1}}",
+    ])
+}
+
+test "claude_pause_and_context_exhaustion_keep_their_meaning" {
+    let paused = last(rendered(.Responses, ir.Request {}, stopped("pause_turn")))
+    assert at(paused, "type").is("response.completed") && eq(paused, "response.end_turn", "false")
+    let exceeded = last(rendered(.Responses, ir.Request {}, stopped("model_context_window_exceeded")))
+    assert at(exceeded, "type").is("response.incomplete") && at(exceeded, "response.incomplete_details.reason").is("max_output_tokens")
+    assert eq(exceeded, "response.usage.output_tokens", "1") && at(exceeded, "response.output.0.content.0.text").is("partial")
+    let chat = rendered(.Chat, ir.Request {}, stopped("model_context_window_exceeded"))
+    assert chat.items().any({ e => at(e, "choices.0.finish_reason").is("length") })
+    assert stopped("refusal").any({ e => if e is .Finish(f) { f == .Filter } else { false } })
+}
+
+test "an_input_too_long_for_the_model_reads_as_one_in_every_format" {
+    let claude = "prompt is too long: 210000 tokens > 200000 maximum"
+    let openai = "Your input exceeds the context window of this model. Please adjust your input and try again."
+    let google_paren = "The input token count (250000) exceeds the maximum number of tokens allowed (200000)."
+    let google_plain = "The input token count exceeds the maximum number of tokens allowed."
+    let output_limit = "The output token count (9000) exceeds the maximum number of tokens allowed (8192)."
+    for format in [ir.Format.Chat, ir.Format.Responses] {
+        for message in [claude.clone(), google_paren.clone(), google_plain.clone()] { assert at(formats.error_body(format, 400, message), "error.code").is("context_length_exceeded") }
+        for message in [output_limit.clone(), "bad tool"] { assert eq(formats.error_body(format, 400, message), "error.code", "400") }
+    }
+    assert at(formats.error_body(.Claude, 400, openai), "error.message").text.starts_with("prompt is too long: Your input")
+    let upper = "Prompt is too long: The input token count (250000) exceeds the maximum."
+    for message in [claude.clone(), upper, output_limit] { assert at(formats.error_body(.Claude, 400, message), "error.message").is(message) }
+    for google in [google_paren, google_plain] {
+        assert at(formats.error_body(.Claude, 400, google), "error.message").is("prompt is too long: $google")
+        // Non-4xx errors are never rewritten as context overflow.
+        assert at(formats.error_body(.Claude, 500, google), "error.message").is(google)
+    }
+    assert at(last(rendered(.Responses, ir.Request {}, [.Error { status: 400, message: claude }])), "response.error.code").is("context_length_exceeded")
+}
+
+test "chat_tool_calls_without_arguments_stay_well_formed" {
+    let arguments = ""
+    for e in rendered(.Chat, ir.Request {}, [.ToolStart { key: 0, id: "c", name: "now" }]).items() { arguments.push(at(e, "choices.0.delta.tool_calls.0.function.arguments").text) }
+    assert arguments == "{}"
+}
+
+test "generated_images_survive_streamed_and_full_responses_upstreams" {
+    let item = r#"{"type":"image_generation_call","result":"encoded-image","output_format":"png"}"#
+    let events = parsed(.Responses, [r#"{"type":"response.created","response":{"id":"r"}}"#, "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":$item}", r#"{"type":"response.completed","response":{}}"#])
+    assert at(whole(.Chat, ir.Request {}, events), "choices.0.message.images.0.image_url.url").is("data:image/png;base64,encoded-image")
+    assert full_events(.Responses, "{\"output\":[$item]}").any({ e => if e is .Image { data, .. } { data == "encoded-image" } else { false } })
+}
+
+test "claude_thinking_tokens_reach_chat_clients_as_reasoning_tokens" {
+    let events = parsed(.Claude, [
+        r#"{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"usage":{"input_tokens":10,"output_tokens":1}}}"#,
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#, r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"done"}}"#,
+        r#"{"type":"content_block_stop","index":0}"#, r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":40,"output_tokens_details":{"thinking_tokens":25}}}"#,
+        r#"{"type":"message_stop"}"#,
+    ])
+    let sent = go(.Chat, .Claude, v(r#"{"model":"m","stream_options":{"include_usage":true},"messages":[{"role":"user","content":"q"}]}"#), "claude-sonnet-4-6")?
+    let usage = last(json.array([e.clone() for e in rendered(.Chat, sent.request, events).items() if !e.at("usage").is_null()]))
+    assert eq(usage, "usage.completion_tokens", "40") && eq(usage, "usage.completion_tokens_details.reasoning_tokens", "25")
+}
+
+test "streaming_json_mode_strips_markdown_fences_after_reasoning" {
+    let events = parsed(.Claude, [
+        EMPTY, r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","text":"","thinking":"planning"}}"#, r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig1"}}"#,
+        r#"{"type":"content_block_stop","index":0}"#, r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#,
+        r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"```json\n"}}"#, r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"{\"ok\":true}\n```"}}"#,
+        r#"{"type":"content_block_stop","index":1}"#, r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#, r#"{"type":"message_stop"}"#,
+    ])
+    let sent = go(.Chat, .Claude, v(r#"{"model":"claude-sonnet-4-6","response_format":{"type":"json_object"},"messages":[{"role":"user","content":"q"}]}"#), "claude-sonnet-4-6")?
+    let text = ""
+    for e in rendered(.Chat, sent.request, events).items() { text.push(at(e, "choices.0.delta.content").text) }
+    assert text == r#"{"ok":true}"#
+}
+
+test "chat_array_content_keeps_thinking_and_text_in_order" {
+    let parts = r#"[{"type":"thinking","thinking":"plan"},{"type":"text","text":"Hello"},{"type":"reasoning","text":" more"},{"type":"image_url","image_url":{"url":"x"}},{"type":"text","text":" world"}]"#
+    let full = full_events(.Chat, "{\"choices\":[{\"message\":{\"content\":$parts},\"finish_reason\":\"stop\"}]}")
+    for events in [full.clone(), parsed(.Chat, ["{\"choices\":[{\"delta\":{\"content\":$parts},\"finish_reason\":null}]}"])] {
+        let order: Vec<str> = []
+        for e in events { match e { .Reasoning(t) => order.push("r:$t"), .Text(t) => order.push("t:$t"), _ => () } }
+        assert order == ["r:plan", "t:Hello", "r: more", "t: world"]
+    }
+    assert answer(full).text() == "Hello world"
+}
+
+test "trailing_empty_gemini_finish_reason_keeps_the_refusal" {
+    let trailing = r#"{"candidates":[{"finishReason":" "}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":1}}"#
+    let p = formats.parser(.Gemini, ir.Request {}, ir.Fresh { seed: "parser" })
+    let events: Vec<ir.Event> = []
+    p.feed(item(v(r#"{"candidates":[{"finishReason":"SAFETY"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":1}}"#)), mut events)
+    p.feed(item(v(trailing)), mut events)
+    let end: Option<ir.End> = .Some(.Incomplete)
+    assert p.end(item(v(trailing))) == end
+    assert events.count({ e => e is .Finish(_) }) == 1
+    assert events.any({ e => if e is .Finish(f) { f == .Filter } else { false } })
+}
+
+test "an_unspecified_gemini_finish_reason_does_not_end_the_turn" {
+    let placeholder = v(r#"{"candidates":[{"content":{"parts":[{"text":"Hel"}]},"finishReason":"FINISH_REASON_UNSPECIFIED"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":1}}"#)
+    let p = formats.parser(.Gemini, ir.Request {}, ir.Fresh { seed: "parser" })
+    let events: Vec<ir.Event> = []
+    p.feed(item(placeholder), mut events)
+    assert p.end(item(placeholder)).is_none() && !events.any({ e => e is .Finish(_) })
+}
+
+test "response_done_ends_a_responses_stream_by_its_status" {
+    let p = formats.parser(.Responses, ir.Request {}, ir.Fresh { seed: "parser" })
+    let ends: Vec<Option<ir.End>> = []
+    for status in ["completed", "incomplete", "failed"] {
+        let done = formats.item(ir.Sse { data: "{\"type\":\"response.done\",\"response\":{\"status\":\"$status\",\"output\":[]}}" })
+        ends.push(p.end(done))
+        assert p.response(done).is_some()
+    }
+    assert ends == [.Some(.Completed), .Some(.Incomplete), .Some(.Failed)]
+}
+
+test "usage_after_finish_and_clean_eof" {
+    let p = formats.parser(.Chat, ir.Request {}, ir.Fresh { seed: "parser" })
+    let completed: Option<ir.End> = .Some(.Completed)
+    let events: Vec<ir.Event> = []
+    p.feed(item(v(r#"{"choices":[{"delta":{"content":"hello"},"finish_reason":null}]}"#)), mut events)
+    let finish = item(v(r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#))
+    p.feed(finish, mut events)
+    assert p.end(finish).is_none()
+    p.feed(item(v(r#"{"choices":[],"usage":{"prompt_tokens":20,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":5},"completion_tokens_details":{"reasoning_tokens":3}}}"#)), mut events)
+    assert p.eof() == completed && p.end(formats.item(ir.Sse { data: "[DONE]" })) == completed
+    let a = answer(events)
+    assert a.text() == "hello" && a.usage.input == 15 && a.usage.reasoning == 3 && a.usage.output == 7
+}
+
+test "empty_dangling_and_errors_do_not_complete" {
+    let p = formats.parser(.Chat, ir.Request {}, ir.Fresh { seed: "parser" })
+    let failed: Option<ir.End> = .Some(.Failed)
+    let events: Vec<ir.Event> = []
+    assert p.eof().is_none() && p.end(formats.item(ir.Sse { data: "[DONE]" })) == failed
+    p.feed(item(v(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{"}}]},"finish_reason":"tool_calls"}]}"#)), mut events)
+    assert p.eof().is_none() && events.any({ e => if e is .Error { status, .. } { status == 502 } else { false } })
+    let error = item(v(r#"{"error":{"code":429,"message":"quota"}}"#))
+    p.feed(error, mut events)
+    assert p.end(error) == failed
+    assert if events[events.len() - 1] is .Error { status, .. } { status == 429 } else { false }
+}
+
+test "reasoning_and_tools_survive_all_clients" {
+    let details = r#"[{"index":0,"type":"reasoning.encrypted","data":"opaque","format":"anthropic-claude-v1"}]"#
+    let events = full_events(.Chat, "{\"choices\":[{\"message\":{\"content\":null,\"reasoning_details\":$details,\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"search\",\"arguments\":\"{\\\"q\\\":1}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2}}")
+    for format in [ir.Format.Chat, ir.Format.Claude, ir.Format.Responses] {
+        let shown = whole(format, ir.Request {}, events)
+        let req = match format {
+            .Chat => formats.chat.parse_request(json.object().with("messages", json.array([at(shown, "choices.0.message")])))?,
+            .Claude => formats.claude.parse_request(json.object().with("messages", json.array([json.object().with_str("role", "assistant").with("content", at(shown, "content"))])))?,
+            _ => formats.responses.parse_request(json.object().with("input", at(shown, "output")))?,
+        }
+        let none = json.null()
+        let ids = ir.Fresh { seed: "test" }
+        let replay = formats.chat.build_request(req, "anthropic/test", none.ref())
+        assert eq(replay, "messages.0.reasoning_details", details)
+        assert at(replay, "messages.0.tool_calls.0.function.arguments").is(r#"{"q":1}"#)
+        assert !formats.claude.build_request(req, "claude-test", none.ref(), mut ids).encode().contains("cpx-chat:")
+        assert !formats.responses.build_request(req, "gpt-test", none.ref()).encode().contains("cpx-chat:")
+    }
+}
+
+test "streamed_reasoning_and_argument_fragments_merge" {
+    let events = parsed(.Chat, [
+        r#"{"choices":[{"delta":{"reasoning_details":[{"index":0,"type":"reasoning.encrypted","data":"abc"}],"tool_calls":[{"index":0,"id":"call_1","function":{"name":"search","arguments":"{\"q\":"}}]},"finish_reason":null}]}"#,
+        r#"{"choices":[{"delta":{"reasoning_details":[{"index":0,"type":"reasoning.encrypted","data":"def"}],"tool_calls":[{"index":0,"id":"","function":{"name":"","arguments":"1}"}}]},"finish_reason":null}]}"#,
+        r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+    ])
+    let joined = false
+    for e in events { if e is .ReasoningSig(s) { if s is .Chat(details) { joined = details[0].at("data").is("abcdef") } } }
+    assert joined
+    assert at(whole(.Chat, ir.Request {}, events), "choices.0.message.tool_calls.0.function.arguments").is(r#"{"q":1}"#)
+}
+
+test "chunked_signature_deltas_assemble_on_content_block_stop" {
+    let events = parsed(.Claude, [
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#, r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm"}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-"}}"#, r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"part2"}}"#,
+        r#"{"type":"content_block_stop","index":0}"#,
+    ])
+    let sigs: Vec<str> = []
+    for e in events { if e is .ReasoningSig(s) { if s is .Claude(text) { sigs.push(text.clone()) } } }
+    assert sigs == ["sig-part2"]
+}
+
+/// Each call starts inside the one before and ends before it. Every end used to look through all that was held, and to nest.
+test "twenty_thousand_nested_calls_are_written_once_each" {
+    let n: u64 = 20_000
+    let events: Vec<ir.Event> = []
+    for key in 0..n { events.push(.ToolStart { key, id: "c$key", name: "f" }) }
+    for i in 0..n {
+        let key = n - 1 - i
+        events.push(.ToolArgs { key, delta: "{\"n\":$key}" })
+        events.push(.ToolEnd { key })
+    }
+    let frames = rendered(.Claude, ir.Request {}, events)
+    assert frames.items().count({ e => e.at("type").is("content_block_stop") }) == n
+    // Anthropic's blocks come one at a time, so call 7 is written whole as block 7.
+    let of_seven = [e.clone() for e in frames.items() if e.at("index").u64() == .Some(7)]
+    assert of_seven.len() == 3 && of_seven[1].at("delta").at("partial_json").is(r#"{"n":7}"#)
+}
+
+test "separate_codex_messages_reach_chat_clients_as_separate_paragraphs" {
+    // The first message streams its text; the second sends it only when the item completes.
+    let events = parsed(.Responses, [
+        r#"{"type":"response.created","response":{"id":"r"}}"#
+        r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","role":"assistant","phase":"commentary","content":[]}}"#
+        r#"{"type":"response.output_text.delta","output_index":0,"delta":"Checking the tests."}"#
+        r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Checking the tests."}]}}"#
+        r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"message","role":"assistant","content":[]}}"#
+        r#"{"type":"response.output_text.delta","output_index":1,"delta":"First"}"#, r#"{"type":"response.output_text.delta","output_index":1,"delta":" answer."}"#
+        r#"{"type":"response.output_item.done","output_index":1,"item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"First answer."}]}}"#
+        r#"{"type":"response.output_item.done","output_index":2,"item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Second answer."}]}}"#
+        r#"{"type":"response.completed","response":{}}"#
+    ])
+    let streamed = rendered(.Chat, ir.Request {}, events)
+    let field = ["", ""]
+    for chunk in streamed.items() {
+        field[0].push(at(chunk, "choices.0.delta.content").text)
+        field[1].push(at(chunk, "choices.0.delta.reasoning_content").text)
+    }
+    // Commentary stays reasoning and opens no paragraph in the answer.
+    assert field == ["First answer.\n\nSecond answer.", "Checking the tests."]
+    assert at(whole(.Chat, ir.Request {}, events), "choices.0.message.content").is("First answer.\n\nSecond answer.")
+    // A full response joins its messages the same way.
+    let full = full_events(.Responses, r#"{"output":[{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Checking the tests."}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"First answer."}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Second answer."}]}]}"#)
+    assert at(whole(.Chat, ir.Request {}, full), "choices.0.message.content").is("First answer.\n\nSecond answer.")
+}

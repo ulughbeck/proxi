@@ -1,4 +1,9 @@
 /target
+/.blood
 /.proxi
+# The dashboard as the binary embeds it, and the C libraries. mise builds both.
+/web/dist
+/web/assets/generated.blood
+/net/vendor
 /mise.local.toml
 .DS_Store

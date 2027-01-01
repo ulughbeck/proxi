@@ -1,0 +1,188 @@
+/// What several providers need: header rules, upstream error text, JSON answers and rate-limit times. Ported from
+/// src/providers/mod.rs. `Headers.text` is Rust's `header`, `wire.retry_after` its `retry_after`.
+namespace providers.shared
+
+/// The most a buffered answer from an account endpoint may hold.
+const ANSWER: u64 = 8_388_608
+
+/// Sets a request header in place. Refuses a value HTTP cannot carry.
+pub fn insert(mut headers: wire.Headers, name: str, value: str) fails { failure.Error } {
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if (b < 32 && b != '\t') || b == 127 { fail .Invalid("invalid $name header") }
+    }
+    headers.set(name, value)
+}
+
+/// Removes a header as `HeaderMap::remove` does: the last header takes its place in the order.
+pub fn swap_remove(mut headers: wire.Headers, name: str) {
+    let .Some(at) = headers.entries.find_index({ e => e.name == name }) else { return }
+    let _ = try headers.entries.swap_remove(at)
+}
+
+/// The upstream's own error text. Most use `error.message`; some ChatGPT errors use `detail`.
+pub fn error_message(body: json.Value) -> Option<str> {
+    let first: Option<str> = if body.items().len() > 0 { body.items()[0].at("error").at("message").owned() } else { .None }
+    let text = body.at("error").at("message").owned() ?? first ?? body.at("error").owned() ?? body.at("detail").owned()
+        ?? body.at("message").owned() ?? return .None
+    let trimmed = trim.both(text)
+    if trimmed.is_empty() { .None } else { .Some(trimmed.to_owned()) }
+}
+
+/// `Failure::from_status` with the answer's `Retry-After`.
+pub fn by_status(status: u16, headers: wire.Headers, now: stamp.At) -> failure.Failure {
+    let wait: Option<std.time.Duration> = if headers.text("retry-after") is .Some(text) { wire.retry_after(text, now) } else { .None }
+    failure.from_status(status, wait)
+}
+
+pub fn upstream(status: u16, message: view str) -> failure.Error {
+    .Upstream { status, message: message.to_owned(), retry_after: .None }
+}
+
+/// Sends a buffered request and returns its answer, or the transport error Rust would report.
+pub fn send(move req: wire.Request) -> wire.Response needs { px.Upstream } fails { failure.Error } {
+    req.limit = ANSWER
+    px.Upstream.call(req) catch {
+        b => fail if b.phase == .TooLarge { upstream(502, "upstream response exceeds the configured limit") } else { .Transport(b) },
+    }
+}
+
+/// The answer's JSON, or null when it is not JSON, or the upstream's error for it.
+pub fn answer(r: wire.Response, now: stamp.At) -> json.Value fails { failure.Error } {
+    let value = json.parse_bytes(r.body) catch { json.Bad { .. } => json.null() }
+    if r.status < 200 || r.status >= 300 {
+        let wait: Option<std.time.Duration> = if r.headers.text("retry-after") is .Some(text) { wire.retry_after(text, now) } else { .None }
+        fail .Upstream { status: r.status, message: error_message(value) ?? "upstream returned HTTP ${r.status}", retry_after: wait }
+    }
+    value
+}
+
+/// Reads a JSON response, or the upstream's error for it. Rust's `json`.
+pub fn fetch(move req: wire.Request, now: stamp.At) -> json.Value needs { px.Upstream } fails { failure.Error } {
+    let r = send(move req)?
+    answer(r, now)?
+}
+
+/// How an attempt to spend a banked reset ended. An attempt that never reached the upstream fails instead.
+pub enum Spent {
+    Confirmed
+    /// The upstream said that it spent nothing.
+    Refused(failure.Error)
+    /// It may have been spent: the answer was lost or settles nothing.
+    Unknown(failure.Error)
+}
+
+/// Why a spend is not confirmed.
+pub fn Spent.why(s: Spent) -> Option<failure.Error> {
+    match s { .Confirmed => .None, .Refused(e) => .Some(e.clone()), .Unknown(e) => .Some(e.clone()) }
+}
+
+/// Sends a request that spends a reset, once. Only the answers in `refusals` and the statuses for a rejected login and a rate
+/// limit prove that nothing was spent. Reference: CLIProxyAPI Management Center claimClaudeResetGrant.
+pub fn spend(move req: wire.Request, field: str, done: [str], refusals: [str], complaint: str, now: stamp.At) -> Spent needs { px.Upstream } fails { failure.Error } {
+    let r = send(move req) catch { e => {
+        if e is .Transport(b) { if !b.sent() { fail .Transport(b.clone()) } }
+        return .Unknown(e.clone())
+    } }
+    let value = answer(r, now) catch { e => return if r.status == 401 || r.status == 403 || r.status == 429 { .Refused(e.clone()) } else { .Unknown(e.clone()) } }
+    let said = value.at(field).owned() ?? "no answer"
+    for word in done { if said == word { return .Confirmed } }
+    let why = upstream(502, "$complaint: $said")
+    for word in refusals { if said == word { return .Refused(why) } }
+    .Unknown(why)
+}
+
+/// Reads a model-list response, or the upstream's error for it.
+pub fn model_list(move req: wire.Request, now: stamp.At) -> json.Value needs { px.Upstream } fails { failure.Error } {
+    let value = fetch(move req, now)?
+    if !value.at("data").is_array() { fail upstream(502, "model list has no data array") }
+    value
+}
+
+/// Chrono's latest time, in milliseconds.
+const LAST_MS: f64 = 8_210_266_876_799_999.0
+
+/// A point in time from a rate-limit header: Unix seconds or milliseconds, possibly fractional, RFC 3339, or an HTTP
+/// date. Reference: CLIProxyAPI parseUnixOrTimestamp.
+pub fn reset_time(input: str) -> Option<stamp.At> {
+    let text: str = trim.both(input).to_owned()
+    if (try std.num.parse_f64(text)).ok() is .Some(number) {
+        let seconds = if number > 1e11 { number / 1000.0 } else { number }
+        if !std.f64.is_finite(seconds) || seconds <= 0.0 { return .None }
+        let ms = seconds * 1000.0
+        if ms > LAST_MS { return .None }
+        return .Some(stamp.ms(ms.to_i64()))
+    }
+    if (try stamp.rfc3339(text)).ok() is .Some(at) { return .Some(at) }
+    stamp.rfc2822(text)
+}
+
+/// Reads an API key from a credential file: `{"api_key": ...}` or a client's own key field.
+pub fn import_api_key(value: json.Value, fields: [str]) -> account.Credentials fails { failure.Error } {
+    for field in ["api_key", "key"] { if string(value.at(field)) is .Some(key) { return account.api_key(key)? } }
+    for field in fields { if string(value.at(field)) is .Some(key) { return account.api_key(key)? } }
+    fail .Authentication("credential file contains no API key")
+}
+
+/// The trimmed string here, unless it is blank.
+pub fn string(v: json.Ref) -> Option<str> {
+    let text = trim.both(v.text())
+    if text.is_empty() { .None } else { .Some(text.to_owned()) }
+}
+
+/// The first line `proxi doctor` shows for a subscription, or what is known of it.
+pub fn signed_in(email: Option<str>, plan: Option<str>) -> Option<str> {
+    match (email, plan) {
+        (.Some(e), .Some(p)) => .Some("signed in as $e ($p plan)"),
+        (.Some(e), .None) => .Some("signed in as $e"),
+        (.None, .Some(p)) => .Some("$p plan"),
+        (.None, .None) => .None,
+    }
+}
+
+/// Reference: CLIProxyAPI 6cbfa06e. Only the exact plain-text challenge describes the client.
+pub fn signature_block(status: u16, body: [u8]) -> bool {
+    if status != 403 { return false }
+    let from: u64 = 0
+    let to = body.len()
+    while from < to && blank_byte(body[from]) { from += 1 }
+    while to > from && blank_byte(body[to - 1]) { to -= 1 }
+    let want = "error code: 1010"
+    if to - from != want.len() { return false }
+    for i in 0..want.len() { if std.text.ascii_lower(body[from + i]) != want.byte(i) { return false } }
+    true
+}
+
+priv fn blank_byte(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13 && b != 11) }
+
+// ---------------------------------------------------------------- UUIDs
+
+/// A version 4 UUID from 16 or more bytes.
+pub fn uuid_from(bytes: [u8]) -> str {
+    let b: Vec<u8> = Vec.filled(16, 0)
+    for i in 0..std.num.min<u64>(16, bytes.len()) { b[i] = bytes[i] }
+    b[6] = (b[6] & 0x0f) | 0x40
+    b[8] = (b[8] & 0x3f) | 0x80
+    dashed(std.enc.hex_str(b))
+}
+
+/// A UUID for one prepared request.
+pub fn uuid(mut ids: ir.Fresh) -> str {
+    ids.made += 1
+    uuid_from(std.crypto.sha256("${ids.seed}:${ids.made}"))
+}
+
+priv fn dashed(hex: str) -> str { "${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}" }
+
+/// A UUID in any of the forms `Uuid::parse_str` takes, written with dashes: plain, dashed, in braces, or as a URN.
+pub fn parse_uuid(text: str) -> Option<str> {
+    let inner: str = if text.len() == 38 && text.starts_with("{") && text.ends_with("}") { text[1..37].clone() }
+        else if text.len() == 45 && text.starts_with("urn:uuid:") { text[9..].clone() } else { text.clone() }
+    let hex = ""
+    if inner.len() == 36 {
+        for i in 0..36 { if (inner.byte(i) == '-') != (i == 8 || i == 13 || i == 18 || i == 23) { return .None } }
+        hex = inner.replace("-", "")
+    } else if inner.len() == 32 && inner.len() == text.len() { hex = inner } else { return .None }
+    for i in 0..hex.len() { if !std.text.is_ascii_hexdigit(hex.byte(i)) { return .None } }
+    .Some(dashed(std.text.ascii_lower_str(hex)))
+}

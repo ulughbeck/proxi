@@ -1,0 +1,39 @@
+/// The dashboard's routes on the shared port. Its answers are tested in `admin`.
+namespace mount_tests
+
+test "every dashboard path routes to the workers, and none of the gateway's do" {
+    let b = http.RouterBuilder.new()
+    mount.routes(mut b)?
+    assert b.len() == 63
+    let made: Result<http.Router, http.RouteConflict> = try b.compile()
+    assert made.is_ok()
+}
+
+test "a client that closed its end is noticed, also behind bytes nobody read" {
+    provide { std.sys.Host, mount.Hangups } {
+        let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let at: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: std.sys.Net.local_port(listener)? }
+        let stays = std.sys.Net.connect(at, .None)?
+        defer std.sys.Net.close_quiet(move stays)
+        let first = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move first)
+        let leaves = std.sys.Net.connect(at, .None)?
+        errdefer std.sys.Net.close_quiet(move leaves)
+        let second = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move second)
+        std.sys.Net.send(stays, "x")?
+        std.sys.Net.send(leaves, "x")?
+        std.sys.Net.close_quiet(move leaves)
+        std.sys.Clock.sleep(std.time.millis(50))
+        let left: Vec<u8> = [9, 9, 9]
+        mount.Hangups.px_left([first.borrow().raw_fd(), second.borrow().raw_fd(), 9999], mut left)
+        assert left == [0, 1, 1]
+        // More sockets than one call takes.
+        let many: Vec<i32> = Vec.filled(300, first.borrow().raw_fd())
+        many[299] = second.borrow().raw_fd()
+        let gone: Vec<u8> = Vec.filled(300, 9)
+        mount.Hangups.px_left(many, mut gone)
+        for i in 0..300 { assert gone[i] == (if i == 299 { 1 } else { 0 }) }
+    }
+}

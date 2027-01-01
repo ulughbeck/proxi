@@ -1,0 +1,114 @@
+namespace logs
+
+/// What a list shows of a request and of its attempts. A record is read once for all the fields that have no column. One that
+/// captured content is large, so what is shown is picked out of a row before the next one is read.
+priv const SUMMARY: str = "SELECT id,started_at,client,client_ip,user_agent,model,path,transport,operation,status,outcome,duration_ms,first_output_ms,session_id,detail FROM requests WHERE id IN ("
+priv const ATTEMPTS: str = "SELECT request_id,number,account,cache_write_tokens,input_tokens,output_tokens,cache_read_tokens,estimated_usd,detail FROM attempts WHERE request_id IN ("
+
+priv fn unsigned(n: Option<i64>) -> Option<u64> {
+    if n is .Some(v) { if v >= 0 { return .Some(v.to_u64()) } }
+    .None
+}
+
+priv fn add(mut total: Option<i64>, value: Option<i64>) {
+    if value is .Some(v) { total = .Some((total ?? 0).saturating_add(v)) }
+}
+
+priv fn cost(mut total: Option<f64>, value: Option<f64>) {
+    if value is .Some(v) { total = .Some((total ?? 0.0) + v) }
+}
+
+/// The requests with these IDs, in this order. Those that are not there are left out.
+priv fn summaries_of(mut db: bsqlite.Database, ids: [str]) -> Vec<admin.RequestSummary> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<admin.RequestSummary> = []
+    let from: u64 = 0
+    while from < ids.len() {
+        let some = ids[from..std.num.min<u64>(from + 100, ids.len())]
+        let marks = "${std.text.join(["?" for _ in some], ",")})"
+        let args = [text(id) for id in some]
+        let found: Map<str, admin.RequestSummary> = Map.new()
+        let rows = db.query_params("$SUMMARY$marks", args)?
+        for i in 0..rows.len() { let r = summary(rows, i)?; found.insert(r.id.clone(), move r) }
+        let rows = db.query_params("$ATTEMPTS$marks ORDER BY request_id,number", args)?
+        let i: u64 = 0
+        while i < rows.len() {
+            let id = col(rows, i, 0) ?? ""
+            let shown: Vec<admin.AttemptSummary> = []
+            let tried: Vec<Tried> = []
+            while i < rows.len() && col(rows, i, 0) == .Some(id.clone()) {
+                shown.push(attempt_summary(rows, i)?)
+                tried.push(Tried { number: num(rows, i, 1) ?? 0, account: col(rows, i, 2) ?? "", written: num(rows, i, 3), input: num(rows, i, 4), output: num(rows, i, 5), cached: num(rows, i, 6), usd: real(rows, i, 7) })
+                i += 1
+            }
+            let sums: Vec<Sums> = []
+            add_up(0, mut tried, false, mut sums)
+            found.modify(id) { mut r =>
+                r.input_tokens = sums[0].input
+                r.output_tokens = sums[0].output
+                r.cache_read_tokens = sums[0].cached
+                r.cache_write_tokens = sums[0].written
+                r.estimated_usd = sums[0].cost
+                r.attempts = shown.clone()
+            }
+        }
+        for id in some { if found.remove(id) is .Some(r) { out.push(move r) } }
+        from += some.len()
+    }
+    out
+}
+
+priv fn summary(rows: bsqlite.RowSet, i: u64) -> admin.RequestSummary fails { bsqlite.Error } {
+    let id = col(rows, i, 0) ?? ""
+    let at = num(rows, i, 1) ?? 0
+    let record = parse(rows, i, 14)?
+    let affinity: Option<json.Value> = .None
+    for e in record.at("events").items() {
+        if e.at("kind").is("affinity") { affinity = if e.at("data").is_null() { .None } else { .Some(e.at("data").to_value()) } }
+    }
+    admin.RequestSummary {
+        cursor: "$at:$id", id, started_at: at, client: col(rows, i, 2) ?? "", client_ip: col(rows, i, 3), device: .None,
+        user_agent: col(rows, i, 4), tailscale_user: record.at("caller").at("tailscale_user").owned(), model: col(rows, i, 5), path: col(rows, i, 6) ?? "",
+        transport: col(rows, i, 7) ?? "", operation: col(rows, i, 8), stream: record.at("stream").is_true(),
+        status: num(rows, i, 9), outcome: col(rows, i, 10) ?? "", duration_ms: num(rows, i, 11), first_output_ms: num(rows, i, 12),
+        session_id: col(rows, i, 13), input_tokens: .None, output_tokens: .None, cache_read_tokens: .None, cache_write_tokens: .None,
+        estimated_usd: .None, affinity, attempts: [],
+    }
+}
+
+priv fn attempt_summary(rows: bsqlite.RowSet, i: u64) -> admin.AttemptSummary fails { bsqlite.Error } {
+    let a = parse(rows, i, 8)?
+    admin.AttemptSummary {
+        number: num(rows, i, 1) ?? 0, provider: a.at("provider").owned() ?? "", account: col(rows, i, 2) ?? "", model: a.at("model").owned() ?? "",
+        outcome: a.at("outcome").owned() ?? "", status: a.at("status").i64(), error: a.at("error").owned(), started_at: a.at("started_at").i64(),
+        first_output_ms: a.at("first_output_ms").i64(), upstream_request_id: a.at("upstream_request_id").owned(), duration_ms: a.at("duration_ms").i64(),
+        cache_write_tokens: unsigned(num(rows, i, 3)), prefix_reused: unsigned(a.at("prefix").at("reused").i64()), prefix_changed: a.at("prefix").at("changed").owned(),
+    }
+}
+
+priv fn request_page(mut db: bsqlite.Database, f: admin.RequestFilter) -> admin.RequestList needs { std.sys.Fs } fails { bsqlite.Error } {
+    let forward = f.after.is_some()
+    let past = if forward { f.after.clone() } else { f.before.clone() }
+    let ids = walk(mut db, Wanted { forward, past, search: f.search.clone(), failed: f.failed }, f.limit.saturating_add(1))?
+    let extra = ids.len() > f.limit
+    let requests = summaries_of(mut db, ids[..std.num.min<u64>(f.limit, ids.len())])?
+    if forward { requests.reverse() }
+    admin.RequestList { available: true, requests, has_older: !forward && extra, has_more: forward && extra }
+}
+
+priv fn updates(mut db: bsqlite.Database, ids: Vec<str>) -> admin.Updates needs { std.sys.Fs } fails { bsqlite.Error } {
+    // By ID, as SQLite finds them.
+    let sorted = ids.clone()
+    sorted.sort_by { a, b => std.text.cmp(a, b) }
+    admin.Updates { available: true, requests: summaries_of(mut db, sorted)? }
+}
+
+priv fn detail(mut db: bsqlite.Database, id: str) -> Option<admin.RequestDetail> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let found = summaries_of(mut db, [id.clone()])?
+    let .Ok(request) = try found.pop() else { return .None }
+    let rows = db.query_params("SELECT json_extract(detail,'$$.events') FROM requests WHERE id=?1", [text(id)])?
+    let events = std.json.decode<Vec<json.Value>>(col(rows, 0, 0) ?? "[]") catch { _ => fail .Mismatch }
+    let logs = linked(mut db, id, 501)?
+    let truncated = logs.len() > 500
+    if truncated { logs.try_remove(500) }
+    .Some(admin.RequestDetail { request, events, logs, logs_truncated: truncated })
+}

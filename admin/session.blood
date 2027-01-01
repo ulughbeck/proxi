@@ -1,0 +1,136 @@
+/// Password sessions, and the turns wrong passwords take. Ported from src/management/session.rs and `login`. Times are
+/// monotonic nanoseconds.
+namespace admin
+
+priv const SESSION_LIMIT: u64 = 128
+priv const SESSION_NS: u64 = 604_800_000_000_000
+/// How long a wrong dashboard password holds up the next sign-in, so guesses arrive at most once a second.
+priv const FAILED_SIGN_IN_NS: u64 = 1_000_000_000
+
+/// Tokens and passwords are kept as SHA-256, so neither can be read from memory or told apart by timing.
+pub struct Session { key: [u8; 32], expires: u64, password: [u8; 32] }
+
+pub struct Sessions { all: Vec<Session> = [] }
+
+priv fn digest(text: str) -> [u8; 32] { std.crypto.sha256(text) }
+
+priv fn same_digest(a: [u8; 32], b: [u8; 32]) -> bool {
+    let difference: u8 = 0
+    for i in 0..32 { difference |= a[i] ^ b[i] }
+    difference == 0
+}
+
+pub fn Sessions.add(mut s: Sessions, token: str, password: [u8; 32], now: u64) {
+    s.all.retain { x => x.expires > now }
+    if s.all.len() >= SESSION_LIMIT {
+        let oldest: u64 = 0
+        for i in 1..s.all.len() { if s.all[i].expires < s.all[oldest].expires { oldest = i } }
+        let _ = s.all.try_remove(oldest)
+    }
+    s.all.push(Session { key: digest(token), expires: now.saturating_add(SESSION_NS), password })
+}
+
+pub fn Sessions.holds(mut s: Sessions, token: str, password: [u8; 32], now: u64) -> bool {
+    s.all.retain { x => x.expires > now }
+    let key = digest(token)
+    for x in s.all { if same_digest(x.key, key) { return same_digest(x.password, password) } }
+    false
+}
+
+pub fn Sessions.drop_token(mut s: Sessions, token: str) {
+    let key = digest(token)
+    s.all.retain { x => !same_digest(x.key, key) }
+}
+
+/// Sign-ins take turns, and a wrong password keeps the turn through the delay, so concurrent guesses wait too. Rust
+/// holds an async mutex through the delay; here the queue is data, so waiting costs no thread.
+pub struct Turns {
+    next_ticket: u64 = 1
+    waiting: Vec<Turn> = []
+}
+
+/// What a sign-in brought along.
+@derive(Copy)
+pub struct Claim {
+    /// Whether the password was the configured one.
+    pub right: bool
+    /// The digest of the configured one.
+    pub password: [u8; 32]
+    /// The page came over HTTPS.
+    pub secure: bool = false
+}
+
+@derive(Copy)
+pub struct Turn {
+    ticket: u64
+    claim: Claim
+    /// When this turn began. Unset while others are ahead.
+    began: Option<u64> = .None
+}
+
+pub fn Turn.ends(t: Turn) -> Option<u64> {
+    if t.began is .Some(at) { .Some(if t.claim.right { at } else { at.saturating_add(FAILED_SIGN_IN_NS) }) } else { .None }
+}
+
+/// Takes a place in the queue.
+pub fn Turns.join(mut q: Turns, claim: Claim, now: u64) -> u64 {
+    let ticket = q.next_ticket
+    q.next_ticket += 1
+    let began: Option<u64> = if q.waiting.is_empty() { .Some(now) } else { .None }
+    q.waiting.push(Turn { ticket, claim, began })
+    ticket
+}
+
+/// The turn that is over by `now`, if one is. Call until there is none.
+pub fn Turns.next_over(mut q: Turns, now: u64) -> Option<Turn> {
+    if q.waiting.is_empty() { return .None }
+    let .Some(end) = q.waiting[0].ends() else { return .None }
+    if end > now { return .None }
+    let turn = q.waiting.try_remove(0)
+    if !q.waiting.is_empty() { q.waiting[0].began = .Some(end) }
+    turn
+}
+
+pub fn Turns.next_end(q: Turns) -> Option<u64> { if q.waiting.is_empty() { .None } else { q.waiting[0].ends() } }
+
+/// A client that hung up gives its place back at once. A wrong password whose turn began still keeps it through the
+/// delay: in Rust hanging up ends the delay too, so a guesser who never waits for the answer is not slowed down.
+pub fn Turns.leave(mut q: Turns, ticket: u64, now: u64) {
+    q.waiting.retain { t => t.ticket != ticket || t.began.is_some() && !t.claim.right }
+    if !q.waiting.is_empty() { if q.waiting[0].began.is_none() { q.waiting[0].began = .Some(now) } }
+}
+
+test "an expired session is rejected and removed" {
+    let sessions = Sessions {}
+    let password = digest("test-password")
+    sessions.add("token", password, 5)
+    assert sessions.holds("token", password, 5 + SESSION_NS - 1)
+    assert !sessions.holds("token", digest("other"), 6)
+    assert !sessions.holds("token", password, 5 + SESSION_NS)
+    assert sessions.all.is_empty()
+}
+
+test "the oldest session makes room for a new one" {
+    let sessions = Sessions {}
+    let password = digest("p")
+    for i in 0..SESSION_LIMIT + 1 { sessions.add("t$i", password, i) }
+    assert sessions.all.len() == SESSION_LIMIT
+    assert !sessions.holds("t0", password, 200)
+    assert sessions.holds("t1", password, 200)
+}
+
+test "a place given back moves the queue on, and a wrong password's turn runs out without its client" {
+    let q = Turns {}
+    let first = q.join(Claim { right: false, password: digest("a") }, 0)
+    let second = q.join(Claim { right: false, password: digest("b") }, 10)
+    let third = q.join(Claim { right: true, password: digest("c") }, 20)
+    q.leave(second, 400)
+    q.leave(first, 500)
+    assert q.next_over(999_999_999).is_none()
+    let over = q.next_over(1_000_000_000)
+    assert (if over is .Some(t) { t.ticket == first } else { false })
+    // The right password behind them answers at once.
+    let last = q.next_over(1_000_000_000)
+    assert (if last is .Some(t) { t.ticket == third } else { false })
+    assert q.waiting.is_empty()
+}

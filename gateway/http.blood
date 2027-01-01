@@ -1,0 +1,329 @@
+/// The HTTP endpoints clients call, and who may call them. Ported from src/gateway/http.rs.
+namespace gateway
+
+/// What the server takes in, and how patient it is. Heads are bounded as hyper bounds Rust's, since coding clients put whole
+/// JSON documents in them and proxies add their own. Nothing else of hyper's waits ends, so these are long: an idle
+/// connection outlives the 90 seconds reqwest keeps one for, and a client that stops reading, as a suspended one does, gets
+/// the rest of its answer when it goes on.
+pub fn limits() -> http.Config {
+    http.Config { max_body: turn.MAX_BODY, max_head: 409_600, max_headers: 100, idle_ms: 300_000, write_ms: 3_600_000 }
+}
+
+/// What a path and method ask for.
+pub enum Route {
+    Generate { format: ir.Format, operation: provider.Operation }
+    /// The action a Gemini client names after the model, as in `gemini-4-neon:streamGenerateContent`.
+    Gemini(str)
+    Socket
+    Models
+    Model(str)
+    GeminiModels
+    GeminiModel(str)
+    /// The path takes these methods only.
+    Wrong(str)
+}
+
+priv fn below(path: str, prefix: str) -> Option<str> {
+    if path.len() <= prefix.len() || !path.starts_with(prefix) { return .None }
+    let out = ""
+    if (try std.url.decode_segment(path[prefix.len()..], mut out)) is .Err(_) { return .None }
+    .Some(out)
+}
+
+/// The route of a path clients call, or `None` for anything else, such as the dashboard.
+pub fn route(method: http.Method, path: str) -> Option<Route> {
+    let get = method is .Get | .Head
+    let post = method is .Post
+    let one: Option<Route> = match path {
+        "/v1/chat/completions" => .Some(.Generate { format: .Chat, operation: .Generate }),
+        "/v1/responses" | "/backend-api/codex/responses" => {
+            if get { return .Some(.Socket) }
+            return .Some(if post { Route.Generate { format: .Responses, operation: .Generate } } else { Route.Wrong("POST,GET,HEAD") })
+        },
+        "/v1/responses/compact" | "/backend-api/codex/responses/compact" => .Some(.Generate { format: .Responses, operation: .Compact }),
+        "/v1/responses/input_tokens" => .Some(.Generate { format: .Responses, operation: .CountTokens }),
+        "/v1/alpha/search" | "/backend-api/codex/alpha/search" => .Some(.Generate { format: .Responses, operation: .Search }),
+        "/v1/messages" => .Some(.Generate { format: .Claude, operation: .Generate }),
+        "/v1/messages/count_tokens" => .Some(.Generate { format: .Claude, operation: .CountTokens }),
+        _ => .None,
+    }
+    if one is .Some(found) { return .Some(if post { found.clone() } else { Route.Wrong("POST") }) }
+    let list: Option<Route> = match path {
+        "/v1/models" | "/backend-api/codex/models" => .Some(.Models),
+        "/v1beta/models" => .Some(.GeminiModels),
+        _ => if below(path, "/v1/models/") is .Some(id) { .Some(.Model(id.clone())) } else { .None },
+    }
+    if list is .Some(found) { return .Some(if get { found.clone() } else { Route.Wrong("GET,HEAD") }) }
+    if below(path, "/v1beta/models/") is .Some(name) {
+        return .Some(if post { Route.Gemini(name.clone()) } else if get { Route.GeminiModel(name.clone()) } else { Route.Wrong("POST,GET,HEAD") })
+    }
+    .None
+}
+
+/// A request's headers. `names` also has those whose value is not visible ASCII, which `headers` leaves out.
+pub struct Sent { pub headers: wire.Headers, pub names: Vec<str> }
+
+/// Only the first value of a name is ever read, so an unreadable one hides those after it.
+pub fn Sent.add(mut s: Sent, name: str, value: str) {
+    let lower = lowered(name)
+    if visible(value) && (s.headers.has(lower) || !s.names.contains(lower)) { s.headers.append(lower, std.text.trim(value)) }
+    s.names.push(lower)
+}
+
+/// Whether a header by this name was sent that `headers` leaves out.
+pub fn Sent.hides(s: Sent, name: str) -> bool {
+    let out: i64 = 0
+    for n in s.names { if n == name { out += 1 } }
+    for h in s.headers.entries { if h.name == name { out -= 1 } }
+    out != 0
+}
+
+pub fn sent(req: http.Request) -> Sent {
+    let rx: [u8] = req.rx.view_of()
+    let span = req.head.headers
+    let at = span.off.to_u64()
+    let end = std.num.min<u64>(at + span.len.to_u64(), rx.len())
+    let out = Sent { headers: wire.Headers {}, names: [] }
+    while at < end {
+        let stop = std.bytes.find(rx, at, end, "\r\n")
+        let colon = std.bytes.find_byte(rx, at, stop, ':')
+        if colon < stop {
+            out.add(std.text.from_utf8_lossy(rx[at..colon]), std.text.from_utf8_lossy(rx[colon + 1..stop]))
+        }
+        at = stop + 2
+    }
+    out
+}
+
+/// The configured client whose key the request carries.
+pub fn client_name(c: config.Config, headers: wire.Headers) -> Option<str> {
+    let given = client_key(headers) ?? return .None
+    let provided = std.crypto.sha256(given)
+    let found: Option<str> = .None
+    c.keys.for_each { name, key =>
+        let expected = std.crypto.sha256(key.expose().to_owned())
+        let difference: u8 = 0
+        for i in 0..32 { difference = difference | (expected[i] ^ provided[i]) }
+        if difference == 0 { found = .Some(name.clone()) }
+    }
+    found
+}
+
+/// Whether a connection accepted earlier still has a configured key, as each WebSocket turn checks: a key removed
+/// from the settings ends the access it gave. Reference: CLIProxyAPI b9bb031d.
+pub fn still_authorized(c: config.Config, headers: wire.Headers) -> bool { c.keys.len() == 0 || client_name(c, headers).is_some() }
+
+priv fn loopback(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(a) => (a.addr >> 24) == 127,
+        .V6(a) => a.hi == 0 && (a.lo == 1 || ((a.lo >> 32) == 0xffff && ((a.lo >> 24) & 0xff) == 127)),
+    }
+}
+
+/// Whether a `Host` names this machine without asking DNS: `localhost` or an IP address, with or without a port.
+pub fn local_host(host: str) -> bool {
+    let name: str = host.clone()
+    if host.starts_with("[") {
+        name = host[1..].clone()
+        if (try name.find("]")) is .Ok(end) { name = name[0..end].clone() }
+    } else if (try host.rfind(":")) is .Ok(at) {
+        let port: str = host[at + 1..].clone()
+        let digits: str = if port.starts_with("+") { port[1..].clone() } else { port }
+        let number: Option<u16> = try std.num.parse_u16(digits)
+        if number.is_some() { name = host[0..at].clone() }
+    }
+    std.text.eq_ignore_ascii_case(name, "localhost") || (try std.sys.IpAddr.parse(name)) is .Ok(_)
+}
+
+/// Whether a request may come from a web page. Serving this machine without a key trusts its programs, not every site
+/// open in its browser: a page can open a WebSocket or send a form-like POST to loopback without any CORS check, and
+/// a page on a name rebound to 127.0.0.1 can even read the replies. Coding clients send none of these signs.
+pub fn from_browser(s: Sent) -> bool {
+    for name in s.names { if name == "origin" || name.starts_with("sec-fetch-") { return true } }
+    if s.headers.get("host") is .Some(host) { !local_host(host.to_owned()) } else { false }
+}
+
+/// Names the caller, or says why it is refused. Without keys, only this machine is served, even if the last key was
+/// removed while listening on a network. A trusted proxy on this machine connects over loopback, so the address it
+/// forwards decides. An unknown peer counts as another machine, and so does a caller
+/// whose forwarded address could not be read.
+pub fn admitted(s: Sent, peer: Option<std.sys.IpAddr>, c: config.Config, mut caller: record.Caller) -> Option<str> {
+    if client_name(c, s.headers) is .Some(name) { caller.client = name.clone(); return .None }
+    let remote = if peer is .Some(ip) { !loopback(ip) } else { true }
+    // No address at all means a proxy whose word on the caller could not be read.
+    let from: Option<std.sys.IpAddr> = if caller.client_ip is .Some(text) { (try std.sys.IpAddr.parse(text)).ok() } else { .None }
+    if !(if from is .Some(ip) { loopback(ip) } else { false }) { remote = true }
+    if remote || c.keys.len() > 0 { return .Some("invalid or missing client API key") }
+    if from_browser(s) { return .Some("requests from a web browser need a client API key") }
+    .None
+}
+
+/// Whose error bodies a path's clients read.
+priv fn dialect(path: str) -> ir.Format {
+    if path.starts_with("/v1/messages") { .Claude } else if path.starts_with("/v1beta/") { .Gemini } else { .Responses }
+}
+
+pub fn not_found(message: str) -> failure.Error { .Upstream { status: 404, message: message.clone(), retry_after: .None } }
+
+/// A request on its way to the lane.
+pub enum Arrival {
+    Turn { trace: Trace, raw: Raw }
+    Socket { trace: Trace, headers: wire.Headers }
+}
+
+pub enum Reply {
+    /// Answered at once.
+    Now(http.Response)
+    Later(Arrival)
+}
+
+/// An answer given at once, with its record finished.
+priv fn at_once(mut t: Trace, status: u16, headers: wire.Headers, move body: str, now: Now) -> http.Response needs { px.Journal } {
+    let r = if body.is_empty() { http.Response.empty(status) } else { http.Response.bytes(status, std.bytes.of_str(body)) }
+    for h in headers.entries { r = r.with_header(h.name, h.value) }
+    t.request.status = .Some(status)
+    t.sent(now)
+    t.save()
+    r.with_header("x-proxi-request-id", t.request.id)
+}
+
+priv fn json_now(mut t: Trace, value: json.Value, now: Now) -> http.Response needs { px.Journal } {
+    let headers = wire.Headers {}
+    headers.append("content-type", "application/json")
+    at_once(mut t, 200, headers, value.encode(), now)
+}
+
+pub fn error_now(mut t: Trace, format: ir.Format, error: failure.Error, now: Now) -> http.Response needs { px.Journal } {
+    at_once(mut t, valid_status(error.status()), error_headers(error), error_json(format, error).encode(), now)
+}
+
+priv fn plain(mut t: Trace, status: u16, text: str, now: Now) -> http.Response needs { px.Journal } {
+    let headers = wire.Headers {}
+    headers.append("content-type", "text/plain; charset=utf-8")
+    at_once(mut t, status, headers, text.clone(), now)
+}
+
+/// Why a request body could not be taken in, in the words Rust's clients get.
+pub fn unbuffered(why: str) -> str { "Failed to buffer the request body: $why" }
+
+/// The methods a path takes stand on every answer to another one, whoever gives it.
+priv fn allowing(move r: http.Response, found: Route) -> http.Response { if found is .Wrong(allow) { r.with_header("allow", allow) } else { r } }
+
+/// Starts the record of a request that began at `start`, a monotonic time the server noted.
+priv fn start(s: Sent, peer: Option<std.sys.IpAddr>, c: config.Config, path: str, start: u64, now: Now) -> Trace needs { px.Ids, px.Journal } {
+    let ago = if start > 0 { now.mono.saturating_sub(start) } else { 0 }
+    // A value that is not visible ASCII is in `names` only.
+    let caller = evidence.caller(peer, s.headers, c.observability.trusted_proxies, s.hides("x-forwarded-for"))
+    let began = Now { mono: now.mono - ago, wall: now.wall.plus(std.time.Duration { ns: 0 - std.num.min<u64>(ago, 1 << 62).to_i64() }) }
+    trace(px.Journal.enabled(), px.Ids.uuid(), caller, path, began)
+}
+
+/// Refuses a request before its body is read. `None` lets it through, or leaves it to another part of the server.
+pub fn gate(req: http.Request, peer: Option<std.sys.IpAddr>, began: u64) -> Option<http.Response> needs { px.Settings, px.Journal, px.Ids, std.sys.Clock } {
+    let path = std.text.from_utf8_lossy(req.path())
+    let .Some(found) = route(req.method(), path) else { return .None }
+    let s = sent(req)
+    let c = px.Settings.current()
+    let now = clock()
+    let t = start(s, peer, c, path, began, now)
+    let caller = t.request.caller.clone()
+    if admitted(s, peer, c, mut caller) is .Some(reason) { return .Some(allowing(move error_now(mut t, dialect(path), .Authentication(reason), now), found)) }
+    // A body that says it is too long is not read. One without a length is cut off by the server.
+    let length: Option<u64> = try std.num.parse_u64(s.headers.get("content-length") ?? "")
+    if (length ?? 0) <= turn.MAX_BODY || found is .Wrong(_) { return .None }
+    .Some(plain(mut t, 413, unbuffered("length limit exceeded"), now))
+}
+
+/// The health check, which anyone may ask.
+pub fn health(req: http.Request) -> Option<http.Response> {
+    if std.text.from_utf8_lossy(req.path()) != "/healthz" { return .None }
+    if !(req.method() is .Get | .Head) { return .Some(http.Response.empty(405).with_header("allow", "GET,HEAD")) }
+    .Some(http.Response.bytes(200, std.bytes.of_str(r#"{"status":"ok"}"#)).with_header("content-type", "application/json"))
+}
+
+/// Answers a request that `gate` let through, or hands it on. `None` when the path is not one of these.
+pub fn answer(req: http.Request, peer: Option<std.sys.IpAddr>, began: u64) -> Option<Reply>
+    needs { Hub, auth.Sessions, px.Settings, px.Journal, px.Ids, std.sys.Clock } {
+    if health(req) is .Some(r) { return .Some(.Now(r)) }
+    let path = std.text.from_utf8_lossy(req.path())
+    let .Some(found) = route(req.method(), path) else { return .None }
+    let s = sent(req)
+    let c = px.Settings.current()
+    let now = clock()
+    let t = start(s, peer, c, path, began, now)
+    if admitted(s, peer, c, mut t.request.caller) is .Some(reason) { return .Some(.Now(allowing(move error_now(mut t, dialect(path), .Authentication(reason), now), found))) }
+    if !((s.headers.get("content-encoding") ?? "identity") is "identity" | "gzip" | "deflate" | "br" | "zstd") {
+        let headers = wire.Headers {}
+        headers.append("accept-encoding", "zstd,gzip,deflate,br")
+        return .Some(.Now(at_once(mut t, 415, headers, "", now)))
+    }
+    let made: Reply = match found {
+        .Generate { format, operation } => .Later(.Turn { trace: t, raw: Raw { source: format, operation, headers: s.headers.clone(), body: req.body_bytes().to_vec() } }),
+        .Gemini(name) => {
+            let pair = std.text.rsplit_once(name, ":") ?? std.text.Pair { before: "", after: "" }
+            let action = pair.after.clone()
+            if !(action is "generateContent" | "streamGenerateContent") {
+                return .Some(.Now(error_now(mut t, .Gemini, not_found("$name is not a Gemini action proxi serves"), now)))
+            }
+            .Later(.Turn { trace: t, raw: Raw {
+                source: .Gemini, operation: .Generate, headers: s.headers.clone(), body: req.body_bytes().to_vec()
+                gemini: .Some((pair.before.clone(), action == "streamGenerateContent"))
+            } })
+        },
+        .Socket => {
+            if handshake_fault(s.headers) is .Some(why) { return .Some(.Now(plain(mut t, 400, why, now))) }
+            .Later(.Socket { trace: t, headers: s.headers.clone() })
+        },
+        .Models => {
+            let query = std.text.from_utf8_lossy(req.query())
+            .Now(json_now(mut t, providers.models.list(served_models(c), s.headers, query_value(query, "client_version")), now))
+        },
+        .GeminiModels => .Now(json_now(mut t, providers.models.gemini_list(served_models(c)), now)),
+        .Model(id) => {
+            if providers.models.detail(served_models(c), id, s.headers) is .Some(entry) { .Now(json_now(mut t, entry, now)) }
+            else { .Now(error_now(mut t, .Responses, not_found("model not found"), now)) }
+        },
+        .GeminiModel(id) => {
+            if providers.models.gemini_detail(served_models(c), id) is .Some(entry) { .Now(json_now(mut t, entry, now)) }
+            else { .Now(error_now(mut t, .Gemini, not_found("model not found"), now)) }
+        },
+        .Wrong(_) => .Now(allowing(move at_once(mut t, 405, wire.Headers {}, "", now), found)),
+    }
+    .Some(move made)
+}
+
+/// Whether a comma-separated header names `word`.
+priv fn lists(h: wire.Headers, name: str, word: str) -> bool {
+    let value: str = (h.get(name) ?? "").to_owned()
+    for part in value.split(",") { if std.text.eq_ignore_ascii_case(trim.both(part), word) { return true } }
+    false
+}
+
+/// Why a WebSocket handshake can't be answered, in the server's words Rust's clients get.
+priv fn handshake_fault(h: wire.Headers) -> Option<str> {
+    if !lists(h, "connection", "upgrade") { return .Some("Connection header did not include 'upgrade'") }
+    if !lists(h, "upgrade", "websocket") { return .Some("`Upgrade` header did not include 'websocket'") }
+    if (h.get("sec-websocket-version") ?? "") != "13" { return .Some("`Sec-WebSocket-Version` header did not include '13'") }
+    if h.get("sec-websocket-key").is_none() { return .Some("`Sec-WebSocket-Key` header missing") }
+    .None
+}
+
+priv fn served_models(c: config.Config) -> Vec<json.Value> needs { Hub, auth.Sessions } {
+    let accounts = auth.Sessions.loaded()
+    let out: Vec<json.Value> = []
+    Hub.core { mut core => out = available_models(core.state, accounts, core.known, c) }
+    out
+}
+
+/// The last value of a query parameter, as a map read from the query keeps it; `""` when it is named without one.
+priv fn query_value(query: str, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for part in query.split("&") {
+        let pair = std.text.split_once(part, "=") ?? std.text.Pair { before: part.clone(), after: "" }
+        let key = ""
+        let value = ""
+        if (try std.url.decode_segment(pair.before, mut key)) is .Err(_) || (try std.url.decode_segment(pair.after, mut value)) is .Err(_) { continue }
+        if key == name { found = .Some(value) }
+    }
+    found
+}

@@ -1,0 +1,118 @@
+namespace gateway
+
+priv fn scripted_core() -> Core {
+    let s = router()
+    s.readings.insert("a", windows(0.2, 1.0))
+    Core { state: s, at: [provider.Endpoints { base: "http://127.0.0.1:1", token: "" } for _p in provider.ALL] }
+}
+
+priv fn reply(body: str) -> Result<wire.Response, wire.Broken> {
+    .Ok(wire.Response { status: 200, body: std.bytes.of_str(body) })
+}
+
+priv fn limited() -> Result<wire.Response, wire.Broken> {
+    reply(r#"{"rate_limit":{"secondary_window":{"used_percent":100,"limit_window_seconds":604800,"reset_after_seconds":432000}},"rate_limit_reset_credits":{"available_count":1,"applicable_available_count":1}}"#)
+}
+
+priv fn credits() -> Result<wire.Response, wire.Broken> {
+    reply(r#"{"credits":[{"id":"spare","status":"available","expires_at":"1970-01-01T00:04:00Z"}]}"#)
+}
+
+priv fn throttled() -> Result<wire.Response, wire.Broken> {
+    let headers = wire.Headers {}
+    headers.append("retry-after", "60")
+    .Ok(wire.Response { status: 429, headers })
+}
+
+priv fn reset_script() -> Vec<Result<wire.Response, wire.Broken>> {
+    [limited(), credits(), reply(r#"{"code":"reset"}"#), reply("{}")]
+}
+
+test "a_reset_is_spent_only_while_a_new_reading_still_calls_for_it_and_only_once" {
+    let count = provide { std.sys.MemFs(), Hub.Live(scripted_core()), auth.Sessions.Fixed([sub("a")], Map.new()), px.Settings.Fixed(config.Config {}),
+        px.Upstream.Script(reset_script()), px.Ids.Counting, px.Journal.Memory, std.Log.Null, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        scope {
+            let first = fork { spend_reset(sub("a"), 0, .UsedUp) }
+            let second = fork { spend_reset(sub("a"), 0, .Expiring) }
+            let a = first.join_ok()
+            let b = second.join_ok()
+            assert a != b
+        }
+        let asks = px.UpstreamLog.asked()
+        assert asks.len() == 4
+        asks.filter { req => req.method == .Post }.len()
+    }
+    assert count == 1
+}
+
+test "a_websocket_turn_spends_a_reset_as_an_http_request_does" {
+    let requests = provide { std.sys.MemFs(), Hub.Live(scripted_core()), auth.Sessions.Fixed([sub("a")], Map.new()), px.Settings.Fixed(config.Config {}),
+        px.Upstream.Script(reset_script()), px.Ids.Counting, px.Journal.Memory, std.Log.Null, std.sys.Clock.Fixed } {
+        let notes: Vec<Note> = []
+        let w = question()
+        w.operation = .WebSocket
+        let accounts = select(w, mut notes)?
+        assert accounts.get(0)?.id == "a"
+        px.UpstreamLog.asked()
+    }
+    assert requests.get(2)?.url.ends_with("/rate-limit-reset-credits/consume")
+}
+
+test "a_used_up_reading_after_a_spend_does_not_spend_a_second_grant" {
+    let replies: Vec<Result<wire.Response, wire.Broken>> = [limited(), credits(), reply(r#"{"code":"reset"}"#), limited(), credits()]
+    let count = provide { std.sys.MemFs(), Hub.Live(scripted_core()), auth.Sessions.Fixed([sub("a")], Map.new()), px.Settings.Fixed(config.Config {}),
+        px.Upstream.Script(move replies), px.Ids.Counting, px.Journal.Memory, std.Log.Null, std.sys.Clock.Fixed } {
+        assert spend_reset(sub("a"), 0, .UsedUp)
+        tend_resets()
+        px.UpstreamLog.asked().len()
+    }
+    assert count == 5
+}
+
+test "a_banked_reset_is_spent_only_when_allowed_and_when_it_would_refresh_a_window" {
+    let requests = provide { std.sys.MemFs(), Hub.Live(scripted_core()), auth.Sessions.Fixed([sub("a")], Map.new()), px.Settings.Fixed(config.Config {}),
+        px.Upstream.Script([reply("{}")]), px.Ids.Counting, px.Journal.Memory, std.Log.Null, std.sys.Clock.Fixed } {
+        let notes: Vec<Note> = []
+        let accounts = select(question(), mut notes)?
+        assert accounts.len() == 1
+        px.UpstreamLog.asked()
+    }
+    assert requests.len() == 1 && requests.get(0)?.method == .Get
+}
+
+test "queued_refreshes_respect_the_wait_and_leave_other_accounts_and_routing_available" {
+    let count = provide { std.sys.MemFs(), Hub.Live(scripted_core()), auth.Sessions.Fixed([sub("a"), sub("b")], Map.new()),
+        px.Upstream.Script([throttled(), reply("{}")]), px.Journal.Memory, std.Log.Null, std.sys.Clock.Fixed } {
+        let .Err(first) = try poll_usage(sub("a"), 0, false, false) else { assert false; return }
+        assert first.status() == 429
+        let .Err(second) = try poll_usage(sub("a"), 0, false, false) else { assert false; return }
+        assert second.status() == 503 && second.message() == "usage checks deferred by the upstream"
+        let _ = quota_report("b")?
+        px.UpstreamLog.asked().len()
+    }
+    assert count == 2
+}
+
+test "a_throttled_grants_check_defers_polling_without_losing_successful_usage" {
+    let count = provide { std.sys.MemFs(), Hub.Live(scripted_core()), auth.Sessions.Fixed([sub("a")], Map.new()),
+        px.Upstream.Script([limited(), throttled()]), px.Journal.Memory, std.Log.Null, std.sys.Clock.Fixed } {
+        let read = poll_usage(sub("a"), 0, false, false)?
+        assert read.exhausted(stamp.seconds(0))
+        assert (try poll_usage(sub("a"), 0, false, false)).is_err()
+        assert quota_report("a")?.usage.at("rate_limit").is_object()
+        px.UpstreamLog.asked().len()
+    }
+    assert count == 2
+}
+
+test "the_reset_list_is_read_again_only_when_its_count_changes_or_a_reset_is_spent" {
+    let count = provide { std.sys.MemFs(), Hub.Live(scripted_core()), auth.Sessions.Fixed([sub("a")], Map.new()),
+        px.Upstream.Script([limited(), credits(), limited(), limited(), credits()]), px.Journal.Memory, std.Log.Null, std.sys.Clock.Fixed } {
+        for fresh in [false, false, true] {
+            let read = poll_usage(sub("a"), 0, fresh, false)?
+            assert read.resets.len() == 1
+        }
+        px.UpstreamLog.asked().len()
+    }
+    assert count == 5
+}

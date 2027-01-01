@@ -1,0 +1,80 @@
+/// The dashboard's files. Rust serves its page, script and stylesheet from the binary, uncompressed; here they are the
+/// ones the web build made, compressed ahead of time.
+namespace admin
+
+/// Rust's policy, and `wasm-unsafe-eval`, without which the browser refuses to compile the page's own module.
+priv const POLICY: str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+
+/// The files as the binary holds them, in base64. Each is unpacked when a browser asks for it: most days nobody does, and
+/// unpacked they would take 1.5 MB for as long as the server runs.
+pub struct Bundle { pub files: Vec<assets.Packed> }
+
+/// A body of `assets.built()`, which the tests below unpack whole.
+priv fn unpack(text: str) -> Vec<u8> { std.enc.base64_decode_vec(text, .Standard) ?? [] }
+
+/// The file behind a path. The page tells its tabs apart by path, so each of them is the same page.
+pub fn Bundle.find(s: Bundle, path: str) -> Option<u64> {
+    let name: str = match path { "/index.html" | "/providers" | "/logs" | "/settings" => "/", _ => path.clone() }
+    for i in 0..s.files.len() { if s.files[i].path == name { return .Some(i) } }
+    .None
+}
+
+/// Nothing may be cached, so an upgrade shows at once, except files whose path changes with their content.
+pub fn Bundle.reply(s: Bundle, index: u64, headers: wire.Headers) -> Reply {
+    let f = s.files[index]
+    let out = wire.Headers {}
+    out.append("content-type", f.mime)
+    out.append("cache-control", if f.hashed { "public, max-age=31536000, immutable" } else { "no-store" })
+    if f.path == "/" { out.append("content-security-policy", POLICY) }
+    if f.hashed { out.append("vary", "accept-encoding") }
+    let (gzip, brotli) = accepted(headers)
+    if brotli && !f.brotli.is_empty() { out.append("content-encoding", "br"); return Reply { status: 200, headers: out, body: unpack(f.brotli) } }
+    if gzip && !f.gzip.is_empty() { out.append("content-encoding", "gzip"); return Reply { status: 200, headers: out, body: unpack(f.gzip) } }
+    Reply { status: 200, headers: out, body: unpack(f.plain) }
+}
+
+/// Whether the browser takes gzip and Brotli.
+priv fn accepted(headers: wire.Headers) -> (bool, bool) {
+    let gzip = false
+    let brotli = false
+    for h in headers.entries {
+        if h.name != "accept-encoding" { continue }
+        for item in h.value.split(",") {
+            let parts = item.split(";")
+            let refused = false
+            for i in 1..parts.len() {
+                let weight = std.text.ascii_lower_str(parts[i].replace(" ", ""))
+                if weight.starts_with("q=") { refused = ((try std.num.parse_f64(weight[2..])).ok() ?? 0.0) == 0.0 }
+            }
+            let name = std.text.ascii_lower_str(parts[0].trim())
+            if refused { continue }
+            if name == "gzip" { gzip = true }
+            if name == "br" { brotli = true }
+        }
+    }
+    (gzip, brotli)
+}
+
+test "files are sent compressed only to those who take it" {
+    let s = Bundle { files: [assets.Packed { path: "/", mime: "text/html; charset=utf-8", hash: "", plain: std.enc.base64_str("plain", .Standard), gzip: std.enc.base64_str("gz", .Standard), brotli: std.enc.base64_str("br", .Standard) }] }
+    let ask = wire.Headers {}
+    let index = s.find("/logs") ?? 9
+    assert s.find("/admin").is_none()
+    assert s.reply(index, ask).body == b"plain"
+    assert !s.reply(index, ask).headers.has("content-encoding")
+    ask.append("accept-encoding", "gzip, deflate, br;q=0")
+    assert s.reply(index, ask).body == b"gz"
+    ask.set("accept-encoding", "gzip, deflate, br;q=0.5, zstd")
+    let r = s.reply(index, ask)
+    assert r.body == b"br" && (r.headers.get("content-encoding") ?? "") == "br"
+}
+
+test "the built files hold what their hashes say" {
+    let s = Bundle { files: assets.built() }
+    assert s.find("/").is_some() && s.find("/settings").is_some()
+    for f in s.files {
+        assert std.enc.hex_str(std.crypto.sha256(std.enc.base64_decode_vec(f.plain, .Standard)?)) == f.hash
+        let _ = std.enc.base64_decode_vec(f.gzip, .Standard)?
+        let _ = std.enc.base64_decode_vec(f.brotli, .Standard)?
+    }
+}

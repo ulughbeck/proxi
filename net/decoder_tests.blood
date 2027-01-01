@@ -1,0 +1,88 @@
+namespace net
+
+// Small deterministic mutations exercise truncation, framing lengths and invalid cross-frame state.
+priv fn mutation(mut rng: std.rand.Rng, seed: [u8]) -> Vec<u8> {
+    let b = seed.to_vec()
+    for _ in 0..(1 + rng.next() % 4) {
+        if b.is_empty() { break }
+        let at = rng.next() % b.len()
+        b[at] = (rng.next() % 256).to_u8()
+    }
+    if !b.is_empty() && rng.next() % 5 == 0 { b.truncate(rng.next() % b.len()) }
+    move b
+}
+
+test "seeded malformed H1, H2, HPACK, proxy and WebSocket inputs never trap" {
+    let rng = std.rand.seeded(79183)
+    let frames: [u8] = b"\0\0\0\x04\0\0\0\0\0\0\0\x01\x01\x04\0\0\0\x01\x88\0\0\x01\0\x01\0\0\0\x01x"
+    let h1: [u8] = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ntest\r\n0\r\n\r\n"
+    let ws: [u8] = b"\x01\x01x\x89\x01x\x80\x01y\x88\x02\x03\xe8"
+    let hop = Hop { scheme: .Socks5h, host: "localhost", port: 1080 }
+    let id = Ticket { request: 1, attempt: 0 }
+    for i in 0..1024 {
+        let stream = Stream { id, deadline: 99, idle: 99 }
+        let p = Protocol { streams: [move stream] }
+        let b = mutation(mut rng, h1)
+        p.rx.push_bytes(b.view_of())
+        p.eof = true
+        if (try p.h1_read()) is .Ok(_) { assert p.streams.len() == 1 && p.streams[0].end }
+        let sample = mutation(mut rng, ws)
+        let socket = WebSocket.client()
+        socket.feed(sample.view_of())?
+        for _ in 0..5 {
+            if !((try socket.next()) is .Ok(.Some(_))) { break }
+        }
+        let io = Duplex {}
+        io.rx.push_bytes(sample.view_of())
+        let state: Phase = match i % 5 { 0 => .Socks5, 1 => .Socks4, 2 => .Greeting, 3 => .Password, _ => .Connect }
+        if (try negotiate(hop, hop, state, mut io)) is .Ok(_) { assert io.rx.len() <= sample.len() }
+        let h2 = Protocol {}
+        h2.enable_h2()
+        let .Some(h) = std.mem.replace<Option<http.H2Conn>>(mut h2.h2, .None) else { assert false; return }
+        let fields: Vec<http.H2Field> = [http.H2Field.new(":method", "GET"), http.H2Field.new(":scheme", "https"),
+            http.H2Field.new(":authority", "localhost"), http.H2Field.new(":path", "/")]
+        let n = h.open_stream(move fields, true, mut h2.tx)?
+        h2.h2 = .Some(move h)
+        h2.streams.push(Stream { id, number: n, deadline: 99, idle: 99 })
+        let data = mutation(mut rng, frames)
+        h2.rx.push_bytes(data.view_of())
+        if (try h2.process(1)) is .Ok(_) { assert h2.rx.len() <= data.len() }
+        let hp = http.Hpack.new()
+        if (try hp.decode_limits(sample.view_of(), 64, 8192)) is .Ok(list) { assert list.len() <= 64 }
+    }
+}
+
+test "seeded gzip, zlib, brotli and zstd corruption stays within output credit" {
+    provide { Codecs } {
+        let rng = std.rand.seeded(78433)
+        let seeds: Vec<(Coding, Vec<u8>)> = [
+            (Coding.Gzip, std.compress.gzip.compress(b"first\nsecond\n")),
+            (Coding.Deflate, std.compress.deflate.deflate_zlib(b"first\nsecond\n")),
+            (Coding.Br, b"\x0b\x02\x80hello\x03".to_vec()),
+            (Coding.Zstd, std.compress.zstd.compress(b"first\nsecond\n")),
+        ]
+        let checked: u64 = 0
+        for seed in seeds {
+            let (kind, bytes) = seed
+            for _ in 0..256 {
+                let b = mutation(mut rng, bytes.view_of())
+                let decoder = Decoder { kind }
+                let used: u64 = 0
+                if (try decoder.read(b.view_of(), mut used, true)) is .Ok(chunk) {
+                    assert used <= b.len() && chunk.len() <= SLICE
+                }
+                decoder.clear()
+                checked += 1
+            }
+        }
+        assert checked == 1024
+    }
+}
+
+test "gzip body decoded size limit" {
+    provide { Codecs } {
+        let bytes = Vec.filled<u8>(BODY_LIMIT + 1, 65)
+        let encoded = std.compress.gzip.compress_level(bytes.view_of(), 1)
+        assert (try decode_body("gzip", encoded.view_of())) is .Err(wire.Broken { phase: .TooLarge, .. })
+    }
+}

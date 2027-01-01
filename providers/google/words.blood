@@ -1,0 +1,22 @@
+/// Trimmed text in one case, as an owned copy.
+namespace providers.google.words
+
+pub fn upper(s: view str) -> str {
+    let own: str = trim.both(s).to_owned()
+    std.text.ascii_upper_str(own)
+}
+
+pub fn lower(s: view str) -> str {
+    let own: str = trim.both(s).to_owned()
+    std.text.ascii_lower_str(own)
+}
+
+/// A number as Rust's `f64::from_str` reads one: `5.`, `.5` and `+5` count, a lone `.` does not.
+pub fn number(s: view str) -> Option<f64> {
+    let text: str = trim.both(s).to_owned()
+    if text.starts_with("+") && text.len() > 1 && text.byte(1) != '-' && text.byte(1) != '+' { text = text[1..].clone() }
+    if text == "." { return .None }
+    if text.starts_with(".") { text = "0$text" }
+    if text.ends_with(".") { text.push("0") }
+    try std.num.parse_f64(text)
+}

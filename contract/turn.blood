@@ -1,0 +1,16 @@
+/// The bounds of a client request, which `gateway.step` keeps. Ported from src/gateway/{attempt,stream}.rs.
+namespace turn
+
+/// Before the first output, events are held this long or up to these bounds. Reference: CLIProxyAPI
+/// codexBootstrapMaxBufferedBytes.
+pub const BOOTSTRAP_WAIT: std.time.Duration = std.time.Duration { ns: 10_000_000_000 }
+pub const BOOTSTRAP_EVENTS: u64 = 32
+pub const BOOTSTRAP_BYTES: u64 = 1_048_576
+/// An upstream silent this long after accepting a request has stalled.
+pub const STALL_WAIT: std.time.Duration = std.time.Duration { ns: 120_000_000_000 }
+pub const MAX_FRAME: u64 = 33_554_432
+pub const MAX_RESPONSE: u64 = 67_108_864
+/// The most a client request body or WebSocket message may hold.
+pub const MAX_BODY: u64 = 33_554_432
+/// The pause before trying the only account again after a server error.
+pub const RETRY_ALONE: std.time.Duration = std.time.Duration { ns: 500_000_000 }

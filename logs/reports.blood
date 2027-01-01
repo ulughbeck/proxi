@@ -1,0 +1,86 @@
+namespace logs
+
+/// Each call opens its own read-only WAL snapshot. Readers never create the schema or touch the writer lock.
+pub layer ReadOnly(path: str): px.Reports needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    fn requests(filter: admin.RequestFilter) -> admin.RequestList fails { failure.Error } {
+        let db = reader(path)?
+        defer db.close()
+        db.transaction { mut tx => request_page(mut tx, filter)? } catch { e => fail report_error(e) }
+    }
+    fn updates(ids: Vec<str>) -> admin.Updates fails { failure.Error } {
+        let db = reader(path)?
+        defer db.close()
+        db.transaction { mut tx => updates(mut tx, ids)? } catch { e => fail report_error(e) }
+    }
+    fn detail(id: str) -> Option<admin.RequestDetail> fails { failure.Error } {
+        let db = reader(path)?
+        defer db.close()
+        db.transaction { mut tx => detail(mut tx, id)? } catch { e => fail report_error(e) }
+    }
+    fn lines(filter: admin.LogFilter) -> admin.LogPage fails { failure.Error } {
+        let db = reader(path)?
+        defer db.close()
+        page(mut db, filter) catch { e => fail report_error(e) }
+    }
+    fn stats(filter: admin.StatsFilter, group: admin.GroupBy) -> admin.Stats fails { failure.Error } {
+        let db = reader(path)?
+        defer db.close()
+        stats(mut db, filter, group)?
+    }
+    fn samples(since: i64) -> Vec<usage.Sample> fails { failure.Error } {
+        let db = reader(path)?
+        defer db.close()
+        samples(mut db, since) catch { e => fail report_error(e) }
+    }
+    fn earliest_sample() -> Option<i64> fails { failure.Error } {
+        let db = reader(path)?
+        defer db.close()
+        let rows = db.query("SELECT MIN(at) FROM quota_samples") catch { e => fail report_error(e) }
+        num(rows, 0, 0)
+    }
+    fn devices(ips: Vec<str>) -> Map<str, str> { device_names(ips) }
+}
+
+priv fn tailscale() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/which")
+    std.sys.arg(mut cmd, "tailscale")
+    std.sys.timeout(mut cmd, 3000000000)
+    let found: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if found is .Some(result) {
+        let path = trim.both(result.stdout)
+        if !path.is_empty() { return .Some(path.to_owned()) }
+    }
+    for path in ["/Applications/Tailscale.app/Contents/MacOS/Tailscale", "/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale"] {
+        if std.sys.Fs.exists(path) ?? false { return .Some(path.clone()) }
+    }
+    .None
+}
+
+pub fn device_names(ips: Vec<str>) -> Map<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let out = Map.new<str, str>()
+    let unique = std.BTreeMap.new<str, bool>()
+    for ip in ips { unique.insert(ip.clone(), true) }
+    let addresses: Vec<str> = []
+    unique.for_each { ip, _ => addresses.push(ip.clone()) }
+    let program: Option<Option<str>> = .None
+    for ip in addresses {
+        let .Ok(addr) = try std.sys.IpAddr.parse(ip) else { continue }
+        let local = match addr { .V4(a) => a.addr >> 24 == 127, .V6(a) => a.hi == 0 && a.lo == 1 }
+        if local { out.insert(ip.clone(), "this machine"); continue }
+        let tailnet = match addr { .V4(a) => a.addr >> 22 == 401, .V6(a) => a.hi >> 16 == 0xfd7a115ca1e0 }
+        if !tailnet { continue }
+        if program.is_none() { program = .Some(tailscale()) }
+        let .Some(.Some(path)) = program else { continue }
+        let cmd = std.sys.command(path)
+        std.sys.arg(mut cmd, "whois")
+        std.sys.arg(mut cmd, "--json")
+        std.sys.arg(mut cmd, ip)
+        std.sys.timeout(mut cmd, 3000000000)
+        let result = std.sys.Process.run(cmd) ?? continue
+        let .Ok(data) = try json.parse(result.stdout) else { continue }
+        let node = data.at("Node")
+        if node.at("ComputedName").owned() is .Some(name) { out.insert(ip.clone(), name.clone()) }
+        else if node.at("Hostinfo").at("Hostname").owned() is .Some(name) { out.insert(ip.clone(), name.clone()) }
+    }
+    out
+}

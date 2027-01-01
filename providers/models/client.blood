@@ -1,0 +1,290 @@
+/// How the model list is shown to each client. Codex and Claude Code each expect their own vendor's entries, so other
+/// vendors' models are dressed as theirs. Ported from src/models/client.rs.
+namespace providers.models
+
+/// Anthropic model lists name every other model with this prefix and its ID reversed, so Claude Code offers it. Requests for
+/// such a name go to the original model. Reference: CLIProxyAPI EnsureClaudeModelIDPrefix.
+const CLAUDE_ALIAS: str = "claude-fable-5-dd-"
+
+/// Short instructions for a model Codex does not know. Codex caps a model list at 1 MiB, and copying a real entry's full
+/// instructions onto every such model can exceed it.
+const CODEX_FALLBACK_INSTRUCTIONS: str = "You are Codex, a coding agent. You and the user share one workspace."
+
+priv fn reversed(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let b: [u8] = text
+    let end = b.len()
+    while end > 0 {
+        let from = text.floor_char_boundary(end - 1)
+        out.push_bytes(b[from..end])
+        end = from
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// The model a Claude-shaped alias stands for, or `None` when `id` is not one.
+pub fn unalias(id: str) -> Option<str> { if id.starts_with(CLAUDE_ALIAS) { .Some(reversed(id[CLAUDE_ALIAS.len()..])) } else { .None } }
+
+/// Takes the `variants` out of a model list just read, by the family they serve. They go into `catalog.Listed`, since plans
+/// differ in them, and never into the shared catalog or a client's list. Ported from src/gateway/upkeep.rs `read_models`.
+pub fn take_variants(mut models: Vec<json.Value>) -> Map<str, Vec<str>> {
+    let out: Map<str, Vec<str>> = Map.new()
+    for model in mut models {
+        if !model.at("variants").is_array() { continue }
+        let .Some(members) = model.swap_remove("variants") else { continue }
+        if model.at("id").owned() is .Some(id) { out.insert(id.clone(), [m.text.clone() for m in members.kids if m.kind == .String]) }
+    }
+    out
+}
+
+/// Whether each listed variant serves dedicated search, for `provider.Prepare.listed_search`.
+pub fn listed_search(known: catalog.Catalog, listed: [str]) -> Vec<Option<bool>> {
+    let out: Vec<Option<bool>> = Vec.with_capacity(listed.len())
+    for id in listed {
+        let support: Option<bool> = .None
+        if known.key(id) is .Some(key) { if known.models.get_view(key) is .Some(entry) { support = entry.at("web_search").bool() } }
+        out.push(support)
+    }
+    out
+}
+
+priv fn agent_starts(headers: wire.Headers, prefix: str) -> bool { if headers.get("user-agent") is .Some(agent) { agent.starts_with(prefix) } else { false } }
+priv fn wants_anthropic(headers: wire.Headers) -> bool { headers.has("anthropic-version") || agent_starts(headers, "claude-cli/") }
+
+/// The model list in the shape the requesting client expects. `asked` is the query's `client_version`, which Codex sends.
+pub fn list(move models: Vec<json.Value>, headers: wire.Headers, asked: Option<str>) -> json.Value {
+    if asked.is_some() || agent_starts(headers, "codex-") { return codex_list(models, if asked.is_some() { asked } else { codex_version(headers) }) }
+    if wants_anthropic(headers) {
+        let data = [anthropic_model(move model, .None) for model in move models]
+        let first = if data.is_empty() { json.null() } else { data[0].at("id").to_value() }
+        let last = if data.is_empty() { json.null() } else { data[data.len() - 1].at("id").to_value() }
+        return json.object().with("first_id", first).with("last_id", last).with("has_more", json.bool(false)).with("data", json.array(move data))
+    }
+    json.object().with_str("object", "list").with("data", json.array([public(move model) for model in move models]))
+}
+
+priv fn codex_list(models: Vec<json.Value>, version: Option<str>) -> json.Value {
+    // A listed model's own entry is the template, preferring one Codex shows in its picker.
+    let template: Option<u64> = .None
+    for i in 0..models.len() {
+        let client = models[i].at("client")
+        if !client.is_object() { continue }
+        if client.at("visibility").is("list") { template = .Some(i); break }
+        if template.is_none() { template = .Some(i) }
+    }
+    let base = if template is .Some(i) { models[i].at("client").to_value() } else { json.null() }
+    let entries: Vec<json.Value> = Vec.with_capacity(models.len())
+    for model in models {
+        let entry = codex_model(model, base)
+        fit_reasoning_levels(mut entry, version)
+        entries.push(move entry)
+    }
+    json.object().with("models", json.array(move entries))
+}
+
+/// One model's entry, looked up by the ID the client knows it by.
+pub fn detail(models: Vec<json.Value>, id: str, headers: wire.Headers) -> Option<json.Value> {
+    let native = unalias(id) ?? "$id"
+    for model in models {
+        if !model.at("id").is(native) { continue }
+        return .Some(if wants_anthropic(headers) || id != native { anthropic_model(model.clone(), .Some("$id")) } else { public(model.clone()) })
+    }
+    .None
+}
+
+/// A model entry for any client other than the upstream's own.
+priv fn public(move model: json.Value) -> json.Value {
+    let _ = model.swap_remove("client")
+    model
+}
+
+/// A Codex model entry: the upstream's own when an account listed it, or one built from the model's metadata. A built entry
+/// starts from `template`, a real entry, since Codex rejects the whole list when an entry lacks a key it requires.
+/// `template` is null when no account listed one. Reference: CLIProxyAPI applyCodexClientModelMetadata.
+pub fn codex_model(model: json.Value, template: json.Value) -> json.Value {
+    if model.at("client").is_object() { return model.at("client").to_value() }
+    let id = model.at("id").text()
+    let entry = if template.is_object() { template.clone() } else {
+        json.object().with_str("visibility", "list").with("supported_in_api", json.bool(true)).with("priority", json.uint(100)).with_str("shell_type", "shell_command")
+            .with("supports_reasoning_summaries", json.bool(true)).with("support_verbosity", json.bool(false)).with("supports_parallel_tool_calls", json.bool(true))
+            .with("input_modalities", texts(["text", "image"]))
+    }
+    let levels: Vec<str> = if model.at("thinking").bool() is .Some(false) { [] }
+        else if model.at("thinking").at("levels").is_array() { [level.text.clone() for level in model.at("thinking").at("levels").items() if level.kind == .String] }
+        else { ["low", "medium", "high"] }
+    entry.set("slug", json.string(id))
+    entry.set("display_name", json.string(text_or(model.at("display_name").text(), id)))
+    entry.set("description", json.string(text_or(model.at("description").text(), id)))
+    // Reference: CLIProxyAPI c39b20d4 forces supported_in_api=true and visibility=list on fallback entries.
+    entry.set("visibility", json.string("list"))
+    entry.set("supported_in_api", json.bool(true))
+    entry.set("prefer_websockets", json.bool(false))
+    entry.set("service_tiers", json.array([]))
+    // These describe Codex's own tools and upgrades, which another vendor's model does not have.
+    entry.set("apply_patch_tool_type", json.null())
+    entry.set("tool_mode", json.string("direct"))
+    entry.set("use_responses_lite", json.bool(false))
+    // Reference: CLIProxyAPI a1eeb60e. Only Codex's own models take original-detail images.
+    entry.set("supports_image_detail_original", json.bool(false))
+    entry.set("supports_reasoning_effort_updates", json.bool(false))
+    entry.set("upgrade", json.null())
+    entry.set("availability_nux", json.null())
+    entry.set("supported_reasoning_levels", json.array([json.object().with_str("effort", level).with_str("description", level) for level in levels]))
+    entry.set("base_instructions", json.string(CODEX_FALLBACK_INSTRUCTIONS))
+    let messages = json.object().with_str("instructions_template", CODEX_FALLBACK_INSTRUCTIONS)
+    for key in ["instructions_variables", "approvals", "collaboration_modes", "auto_review", "permissions", "multi_agent"] { messages.set(key, json.null()) }
+    entry.set("model_messages", move messages)
+    if levels.is_empty() { let _ = entry.swap_remove("default_reasoning_level") }
+    else { entry.set("default_reasoning_level", json.string(if levels.contains("medium") { "medium" } else { levels[0] })) }
+    if model.at("context_length").u64() is .Some(context) {
+        if context > 0 {
+            entry.set("context_window", json.uint(context))
+            entry.set("max_context_window", json.uint(context))
+        }
+    }
+    // A model's own list decides what it reads, among the inputs Codex knows. Without one, the template's inputs are a guess,
+    // so audio is left out of it. Reference: CLIProxyAPI 4c9f73cd, filterCodexInputModalities and
+    // filterCodexTemplateInputModalities.
+    let declared = model.at("input_modalities").is_array()
+    let inputs = if declared { model.at("input_modalities").to_value() } else { entry.at("input_modalities").to_value() }
+    if inputs.is_array() {
+        let modalities: Vec<str> = []
+        for input in inputs.kids {
+            if input.kind != .String { continue }
+            let name = trimmed_lower(input.text)
+            let known = name == "text" || name == "image" || (declared && name == "audio")
+            if known && !modalities.contains(name) { modalities.push(move name) }
+        }
+        entry.set("input_modalities", texts(modalities))
+    }
+    entry
+}
+
+priv fn texts(items: [str]) -> json.Value { json.array([json.string(item) for item in items]) }
+priv fn text_or(text: view str, other: view str) -> view str { if text.is_empty() { other } else { text } }
+
+priv fn trimmed_lower(text: view str) -> str {
+    let own: str = trim.both(text).to_owned()
+    std.text.ascii_lower_str(own)
+}
+
+/// An Anthropic model entry. Other vendors' models get Claude-shaped names.
+priv fn anthropic_model(move raw: json.Value, id: Option<str>) -> json.Value {
+    let model = public(move raw)
+    let original: str = model.at("id").text().to_owned()
+    let shown = id ?? (if original.starts_with("claude-") { original } else { "$CLAUDE_ALIAS${reversed(original)}" })
+    model.set("id", json.string(shown))
+    model.set("type", json.string("model"))
+    if model.at("display_name").is_null() { model.set("display_name", json.string(shown)) }
+    model.set("created_at", json.take(rfc3339(model.at("created").i64() ?? 0)))
+    model
+}
+
+/// Unix seconds as chrono's `to_rfc3339` writes them, or "" outside the years it holds.
+priv fn rfc3339(seconds: i64) -> str {
+    let .Some(at) = stamp.seconds(seconds).checked() else { return "" }
+    let text = at.text()
+    "${text[..text.len() - 1]}+00:00"
+}
+
+/// The Gemini models in the Gemini API's list shape. The Gemini route serves no other vendor's models, so they are left out.
+pub fn gemini_list(models: Vec<json.Value>) -> json.Value {
+    let entries: Vec<json.Value> = []
+    for model in models { if gemini_model(model) is .Some(entry) { entries.push(entry.clone()) } }
+    json.object().with("models", json.array(move entries))
+}
+
+/// One Gemini model's entry, by the ID in its `models/` name.
+pub fn gemini_detail(models: Vec<json.Value>, id: str) -> Option<json.Value> {
+    for model in models { if model.at("id").is(id) { if gemini_model(model) is .Some(entry) { return .Some(entry.clone()) } } }
+    .None
+}
+
+priv fn gemini_model(model: json.Value) -> Option<json.Value> {
+    let id = model.at("id").text()
+    if !id.starts_with("gemini-") { return .None }
+    let shown = if model.at("display_name").str() is .Some(name) { name } else { id }
+    let entry = json.object().with_str("name", "models/$id").with_str("baseModelId", id).with_str("displayName", shown)
+        .with("supportedGenerationMethods", texts(["generateContent", "streamGenerateContent"]))
+    if model.at("context_length").u64() is .Some(tokens) { entry.set("inputTokenLimit", json.uint(tokens)) }
+    if model.at("max_completion_tokens").u64() is .Some(tokens) { entry.set("outputTokenLimit", json.uint(tokens)) }
+    let thinking = model.at("thinking")
+    if !thinking.is_null() { entry.set("thinking", json.bool(thinking.kind() != .False)) }
+    .Some(entry)
+}
+
+/// The version in a Codex user agent such as `codex-tui/0.177.1 (...)`.
+priv fn codex_version(headers: wire.Headers) -> Option<str> {
+    let agent: str = (headers.get("user-agent") ?? return .None).to_owned()
+    let slash = agent.find("/") ?? return .None
+    if !agent.starts_with("codex") || slash < 5 { return .None }
+    let rest = trim.both(agent[slash + 1..])
+    let end: u64 = 0
+    while end < rest.len() {
+        let c = std.text.decode_char(rest, end)
+        if std.text.is_whitespace(c.c) { break }
+        end += c.len
+    }
+    if end == 0 { .None } else { .Some(rest[0..end].clone()) }
+}
+
+/// Dotted whole numbers, or `None` when any part is not one.
+priv fn version_parts(text: str) -> Option<Vec<u64>> {
+    let own: str = trim.both(text).to_owned()
+    let out: Vec<u64> = []
+    for part in own.split(".") {
+        // Rust's parser takes a leading `+`.
+        let digits: str = if part.len() > 1 && part.starts_with("+") { part[1..].clone() } else { part.clone() }
+        if digits.is_empty() { return .None }
+        for i in 0..digits.len() { if !std.text.is_ascii_digit(digits.byte(i)) { return .None } }
+        out.push(std.num.parse_u64(digits) ?? return .None)
+    }
+    .Some(out)
+}
+
+/// A version that does not parse is treated as current, as CLIProxyAPI does.
+priv fn at_least(version: Option<str>, floor: [u64]) -> bool {
+    let .Some(parts) = version_parts(version ?? "") else { return true }
+    for i in 0..floor.len() {
+        if i >= parts.len() { return false }
+        if parts[i] != floor[i] { return parts[i] > floor[i] }
+    }
+    true
+}
+
+priv fn is_mode(level: str) -> bool { level == "ultra" || level == "persistent" }
+
+/// Keeps the reasoning levels the requesting Codex can read. ChatGPT lists them for proxi's own Codex version, and an older
+/// client rejects a level it does not know: `max` and `ultra` came in 0.144, and Persistent, which also needs its
+/// instructions and turn budget, in 0.177. Ultra and Persistent are modes the user picks, never the default.
+/// Reference: CLIProxyAPI sanitizeCodexClientReasoningMetadata and normalizeCodexClientReasoningLevel, commit d059100f.
+priv fn fit_reasoning_levels(mut entry: json.Value, version: Option<str>) {
+    let messages = entry.at("model_messages")
+    let budget = messages.at("persistent_turn_budget").at("budget_seconds").i64() ?? 0
+    let persistent = at_least(version, [0, 177, 0]) && !messages.at("persistent_instructions").text().is_empty() && budget > 0
+    let extended = at_least(version, [0, 144, 0])
+    let .Some(at) = entry.index("supported_reasoning_levels") else { return }
+    if !entry.kids[at].is_array() { return }
+    let efforts: Vec<str> = []
+    let kept: Vec<json.Value> = []
+    for level in move std.mem.take(mut entry.kids[at].kids) {
+        if level.at("effort").str().is_none() { continue }
+        let effort = trimmed_lower(level.at("effort").text())
+        let known = match effort {
+            "none" | "minimal" | "low" | "medium" | "high" | "xhigh" => true,
+            "max" | "ultra" => extended,
+            "persistent" => extended && persistent,
+            _ => false,
+        }
+        if !known { continue }
+        level.set("effort", json.string(effort))
+        kept.push(move level)
+        efforts.push(move effort)
+    }
+    entry.kids[at].kids = move kept
+    let current = trimmed_lower(entry.at("default_reasoning_level").text())
+    if !is_mode(current) && efforts.contains(current) { entry.set("default_reasoning_level", json.string(current)); return }
+    for effort in efforts { if !is_mode(effort) { entry.set("default_reasoning_level", json.string(effort)); return } }
+    if efforts.is_empty() { let _ = entry.swap_remove("default_reasoning_level") }
+    else { entry.set("default_reasoning_level", json.string(efforts[0])) }
+}

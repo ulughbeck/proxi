@@ -1,0 +1,370 @@
+namespace web.view
+
+// The Logs tab, Requests view: one line per request, and the details dialog.
+
+pub const REQUEST_PAGE: u64 = 50
+pub const REQUEST_MAX: u64 = 500
+
+pub fn requests_message(m: Model) -> str {
+    let r: view RequestsState = m.requests
+    if !r.error.is_empty() { return r.error.clone() }
+    if !r.loaded { return "Loading requests…" }
+    if !r.available { return "Request log is not available." }
+    if r.rows.is_empty() { return "No matching requests." }
+    let running: u64 = 0
+    for row in r.rows { if (row.data.outcome ?? "") == "in_progress" { running += 1 } }
+    "${r.rows.len()} loaded${if running > 0 { " · $running running" } else { "" }}${if r.head { " · live" } else { " · more above" }}${if r.older { " · more below" } else { "" }}"
+}
+
+pub fn requests_live(m: Model) -> bool {
+    m.requests.loaded && m.requests.available && m.requests.error.is_empty() && m.requests.head
+}
+
+/// A cell whose full text is also its title, since values that do not fit are cut.
+priv fn plain_cell(mut b: html.Buffer, cls: str, value: str, title: str) {
+    let shown = dash(value)
+    let tip = if !title.is_empty() { "$title" } else if shown == "—" { "" } else { "$shown" }
+    leaf_titled(mut b, "td", cls, shown, tip)
+}
+
+priv fn request_cells(mut b: html.Buffer, m: Model, data: Request) needs { Locale } {
+    let s = m.screen
+    plain_cell(mut b, "tabular", if data.started_at is .Some(at) { date(at, true, s) } else { "" }, "")
+    b.element_with("td", { mut t =>
+        if data.status is .Some(code) { t.attr("title", "HTTP ${plain(code)}") }
+    }, { mut b =>
+        status_text(mut b, outcome_name(data.outcome), outcome_tone(data.outcome, data.status))
+        // Only failures repeat the HTTP code; it is the useful part of an error.
+        if data.status is .Some(code) && code >= 400.0 { leaf(mut b, "span", "sub tabular", plain(code)) }
+    })
+    let device = data.device ?? ""
+    let user = data.tailscale_user ?? ""
+    plain_cell(mut b, "", device, if user.is_empty() { "" } else if device.is_empty() { "$user" } else { "$device · $user" })
+    plain_cell(mut b, "mono", data.client_ip ?? "", "")
+    plain_cell(mut b, "", data.client ?? "", data.user_agent ?? "")
+    plain_cell(mut b, "", data.model ?? "", "")
+    let attempts = data.attempts.len()
+    if attempts > 0 {
+        let last: view Attempt = data.attempts[attempts - 1]
+        let provider = last.provider ?? ""
+        plain_cell(mut b, "", if provider.is_empty() { "" } else { m.provider_name(provider) }, provider)
+        let account = last.account ?? ""
+        if attempts > 1 {
+            b.open("td", [at("title", "${dash(account)} · $attempts attempts")])
+            b.text(dash(account))
+            leaf(mut b, "span", "sub tabular", "×$attempts")
+            b.close("td")
+        } else {
+            plain_cell(mut b, "", account, "")
+        }
+    } else {
+        plain_cell(mut b, "", "", "")
+        plain_cell(mut b, "", "", "")
+    }
+    plain_cell(mut b, "num", ms(data.duration_ms), "")
+    plain_cell(mut b, "num", ms(data.first_output_ms), "")
+    let tokens = if data.input_tokens.is_none() && data.output_tokens.is_none() { "—" } else { "${count(data.input_tokens)} / ${count(data.output_tokens)}" }
+    plain_cell(mut b, "num", tokens, "")
+    plain_cell(mut b, "num", request_cost(data.estimated_usd), "")
+    b.open("td", [])
+    b.element("button", [("type", "button"), ("class", "link-button request-id"), at("data-detail", data.id), at("data-act", "detail:${data.id}"), at("title", data.id), at("aria-label", "Details for request ${data.id}")], data.id)
+    b.close("td")
+}
+
+/// The rows of the requests table, newest first.
+pub fn request_rows(mut b: html.Buffer, m: Model) needs { Locale } {
+    for row in m.requests.rows {
+        b.open("tr", [at("data-key", row.data.id)])
+        request_cells(mut b, m, row.data)
+        b.close("tr")
+    }
+}
+
+priv fn reason(code: str) -> str {
+    match code {
+        "new_session" => "New session",
+        "reused" => "Same account",
+        "billing_tier" => "Subscription available",
+        "unavailable" => "Previous account unavailable",
+        "failover" => "Switched after failure",
+        "attempt_limit" => "Attempt limit reached",
+        "cooldown" => "Account cooling down",
+        "quota" => "Quota exhausted",
+        "disabled" => "Account disabled",
+        "token_refresh" => "Credentials refreshed",
+        "server_error" => "Upstream server error",
+        "repair" => "Request adjusted for upstream",
+        _ => "",
+    }
+}
+
+/// snake_case and camelCase names as words.
+priv fn words(value: str) -> str {
+    let out = ""
+    let previous: u8 = 0
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c == '_' {
+            out.push(" ")
+        } else {
+            if c >= 'A' && c <= 'Z' && previous >= 'a' && previous <= 'z' { out.push(" ") }
+            if c < 128 {
+                let one: view str = value[i..i + 1]
+                out.push(one)
+            }
+        }
+        previous = c
+    }
+    if out.len() == value.len() || value.is_empty() { return out }
+    // Text outside ASCII is kept whole rather than cut between bytes.
+    let ascii = true
+    for i in 0..value.len() { if value.byte(i) >= 128 { ascii = false } }
+    if ascii { out } else { value.replace("_", " ") }
+}
+
+priv fn reason_or_words(code: str) -> str {
+    let known = reason(code)
+    if known.is_empty() { words(code) } else { known }
+}
+
+/// A JSON value as the timeline shows it: text as it is, anything else as JSON.
+priv fn safe_value(v: Option<view std.json.Value>) -> str {
+    let .Some(value) = v else { return "" }
+    if value.is_null() { return "" }
+    if value.as_str() is .Some(text) { return text }
+    value.encode()
+}
+
+priv fn field_text(data: std.json.Value, key: str) -> str { safe_value(data.get_view(key)) }
+
+priv fn field_number(data: std.json.Value, key: str) -> Option<f64> {
+    if data.get_view(key) is .Some(v) { v.as_f64() } else { .None }
+}
+
+priv struct Moment {
+    priv at: f64
+    priv label: str
+    priv detail: str
+    priv tone: str = ""
+    /// The routing event whose ranking table follows the text.
+    priv ranking: Option<u64> = .None
+}
+
+priv fn joined(parts: [str]) -> str {
+    let out = ""
+    for p in parts {
+        if p.is_empty() { continue }
+        if !out.is_empty() { out.push(" · ") }
+        out.push(p)
+    }
+    out
+}
+
+priv fn moments(m: Model, data: Request, detail: Option<RequestDetail>) -> Vec<Moment> {
+    let s = m.screen
+    let started = data.started_at ?? std.f64.NAN
+    let items: Vec<Moment> = [Moment { at: 0.0, label: "Request started", detail: if data.started_at.is_some() { date(started, true, s) } else { "—" } }]
+    if detail is .Some(d) {
+        for i in 0..d.events.len() {
+            let event: view TraceEvent = d.events[i]
+            let info: view std.json.Value = event.data
+            let at = event.elapsed_ms ?? 0.0
+            if event.kind == "routing" {
+                let parts: Vec<str> = [words(field_text(info, "strategy"))]
+                let route = ""
+                if info.get_view("candidates") is .Some(list) {
+                    for k in 0..list.len() {
+                        if k > 0 { route.push(" → ") }
+                        route.push(safe_value(list.at_view(k)))
+                    }
+                }
+                parts.push(move route)
+                if info.get_view("skipped") is .Some(list) {
+                    for k in 0..list.len() {
+                        let .Some(c) = list.at_view(k) else { continue }
+                        let line = "${field_text(c, "account")}: ${reason_or_words(field_text(c, "reason"))}"
+                        if field_number(c, "retry_after_seconds") is .Some(wait) { line.push(" · retry in ${ms(.Some(wait * 1000.0))}") }
+                        parts.push(move line)
+                    }
+                }
+                let ranked = if info.get_view("ranking") is .Some(list) { list.len() > 0 } else { false }
+                items.push(Moment { at, label: "Accounts ranked", detail: joined(parts.view_of()), ranking: if ranked { .Some(i) } else { .None } })
+                continue
+            }
+            let label = match event.kind {
+                "affinity" => "Session routing",
+                "retry" => "Retry",
+                "failover" => "Failover",
+                "account_skipped" => "Account skipped",
+                "cooldown_probe" => "Checking cooldown",
+                _ => words(event.kind),
+            }
+            let previous = field_text(info, "previous_account")
+            let status = field_text(info, "status")
+            let parts: Vec<str> = [
+                field_text(info, "account"),
+                if previous.is_empty() { "" } else { "Previous: $previous" },
+                reason_or_words(field_text(info, "reason")),
+                if status.is_empty() || status == "0" { "" } else { "HTTP $status" },
+                if field_number(info, "retry_after_seconds") is .Some(wait) { "Retry in ${ms(.Some(wait * 1000.0))}" } else { "" },
+            ]
+            items.push(Moment { at, label, detail: joined(parts.view_of()) })
+        }
+    }
+    for a in data.attempts {
+        let number = if a.number is .Some(n) { plain(n) } else { "—" }
+        let elapsed = if a.started_at is .Some(at) && at != 0.0 { at - started } else { 0.0 }
+        let line = "${m.provider_name(a.provider ?? "")} · ${dash_opt(a.account)} · ${dash_opt(a.model)}"
+        if a.upstream_request_id is .Some(id) && !id.is_empty() { line.push(" · $id") }
+        items.push(Moment { at: elapsed, label: "Attempt $number started", detail: move line })
+        if a.first_output_ms is .Some(first) {
+            items.push(Moment { at: elapsed + first, label: "Attempt $number first token", detail: ms(.Some(first)) })
+        }
+        if a.duration_ms is .Some(took) {
+            let line = outcome_name(a.outcome)
+            if a.status is .Some(code) && code != 0.0 { line.push(" · HTTP ${plain(code)}") }
+            if a.error is .Some(error) && !error.is_empty() { line.push(" · $error") }
+            items.push(Moment { at: elapsed + took, label: "Attempt $number ended", detail: move line, tone: outcome_tone(a.outcome, a.status) })
+        }
+    }
+    if data.first_output_ms is .Some(first) { items.push(Moment { at: first, label: "First token", detail: ms(.Some(first)) }) }
+    if data.duration_ms is .Some(took) {
+        items.push(Moment { at: took, label: "Request ended", detail: "${outcome_name(data.outcome)} · ${ms(.Some(took))}", tone: outcome_tone(data.outcome, data.status) })
+    }
+    if detail is .Some(d) {
+        let keys: [str; 5] = ["provider", "account", "status", "outcome", "attempt"]
+        for line in d.logs {
+            let fields = ""
+            if line.fields is .Object { keys: names, values } {
+                for k in 0..names.len() {
+                    let name: view str = names.get(k)
+                    let wanted = false
+                    for key in keys { if key == name { wanted = true } }
+                    if !wanted { continue }
+                    if !fields.is_empty() { fields.push(" · ") }
+                    fields.push("$name=${safe_value(.Some(values.get(k)))}")
+                }
+            }
+            let level = line.level ?? "info"
+            let lower = std.text.ascii_lower_str(level)
+            let at = if line.at.as_f64() is .Some(ms_at) { ms_at } else { time_of(line.at.as_str()) }
+            let parts: Vec<str> = [field_text(line.fields, "message"), move fields, or_text(line.target, "")]
+            items.push(Moment {
+                at: at - started,
+                label: "Server ${std.text.ascii_upper_str(if level.is_empty() { "info" } else { level })}",
+                detail: joined(parts.view_of()),
+                tone: if lower == "error" { "bad" } else if lower == "warn" { "warn" } else { "" },
+            })
+        }
+    }
+    // Sorting keeps the order of moments at the same instant.
+    let times: Vec<f64> = []
+    for item in items { times.push(if std.f64.is_nan(item.at) { 0.0 } else { item.at }) }
+    let order = order(times.view_of())
+    let sorted: Vec<Moment> = []
+    for i in order { sorted.push(Moment { at: items[i].at, label: items[i].label.clone(), detail: items[i].detail.clone(), tone: items[i].tone.clone(), ranking: items[i].ranking }) }
+    sorted
+}
+
+priv fn ranking_table(mut b: html.Buffer, info: std.json.Value) {
+    let cols: Vec<Col> = [col("Account"), col("Tier"), col("Usage"), col_num("Score"), col_num("In flight")]
+    table_open(mut b, cols.view_of())
+    let fill_first = field_text(info, "strategy") == "FillFirst"
+    let rows: u64 = 0
+    if info.get_view("ranking") is .Some(list) {
+        rows = list.len()
+        for k in 0..list.len() {
+            let .Some(c) = list.at_view(k) else { continue }
+            b.open("tr", [])
+            td(mut b, "", field_text(c, "account"))
+            let priority = field_number(c, "priority") ?? -1.0
+            td(mut b, "", if priority == 0.0 { "Subscription" } else if priority == 1.0 { "API key" } else { "—" })
+            let bucket = field_number(c, "bucket") ?? -1.0
+            td(mut b, "", if bucket == 0.0 { "Available" } else if bucket == 1.0 { "Near limit" } else if bucket == 2.0 { "Extra usage" } else { "—" })
+            td(mut b, "num", if field_number(c, "score") is .Some(score) { std.text.fmt_f64_fixed(score, 4) } else { "—" })
+            td(mut b, "num", if fill_first { "—" } else { field_text(c, "busy") })
+            b.close("tr")
+        }
+    }
+    table_close(mut b, rows, 5, "")
+}
+
+priv fn yes_no(v: Option<bool>) -> str {
+    if v is .Some(on) { if on { "Yes" } else { "No" } } else { "—" }
+}
+
+priv fn detail_field(mut b: html.Buffer, label: str, value: str, cls: str) {
+    b.element("dt", [], label)
+    leaf(mut b, "dd", cls, dash(value))
+}
+
+/// Every field of one request, its attempts, and what happened when.
+pub fn request_detail(mut b: html.Buffer, m: Model) needs { Locale } {
+    let d: view DetailState = m.detail
+    let .Some(data) = d.request else { return }
+    let s = m.screen
+    b.open("dl", [("class", "detail-list")])
+    detail_field(mut b, "Request ID", data.id, "mono select")
+    detail_field(mut b, "Started", if data.started_at is .Some(at) { date(at, true, s) } else { "" }, "")
+    detail_field(mut b, "Status", outcome_name(data.outcome), "")
+    detail_field(mut b, "HTTP status", if data.status is .Some(code) { plain(code) } else { "" }, "")
+    detail_field(mut b, "Device", data.device ?? "", "")
+    detail_field(mut b, "IP address", data.client_ip ?? "", "mono")
+    detail_field(mut b, "Client key", data.client ?? "", "")
+    detail_field(mut b, "Session hash", data.session_id ?? "", "mono")
+    let why = if data.affinity is .Some(a) { reason(a.reason ?? "") } else { "" }
+    detail_field(mut b, "Session routing", why, "")
+    detail_field(mut b, "Previous account", if data.affinity is .Some(a) { a.previous_account ?? "" } else { "" }, "")
+    detail_field(mut b, "Tailscale user", data.tailscale_user ?? "", "")
+    detail_field(mut b, "User agent", data.user_agent ?? "", "mono")
+    detail_field(mut b, "Model", data.model ?? "", "")
+    detail_field(mut b, "Endpoint", data.path ?? "", "mono")
+    detail_field(mut b, "Transport", data.transport ?? "", "")
+    detail_field(mut b, "Operation", data.operation ?? "", "")
+    detail_field(mut b, "Streaming", yes_no(data.stream), "")
+    detail_field(mut b, "Duration", ms(data.duration_ms), "")
+    detail_field(mut b, "First token", ms(data.first_output_ms), "")
+    detail_field(mut b, "Input tokens", count(data.input_tokens), "")
+    detail_field(mut b, "Output tokens", count(data.output_tokens), "")
+    detail_field(mut b, "Cache read tokens", count(data.cache_read_tokens), "")
+    detail_field(mut b, "Cache write tokens", count(data.cache_write_tokens), "")
+    detail_field(mut b, "Estimated cost", request_cost(data.estimated_usd), "")
+    b.close("dl")
+    b.element("h3", [], "Upstream attempts")
+    let cols: Vec<Col> = [col_num("#"), col("Provider"), col("Account"), col("Model"), col("Outcome"), col_num("HTTP"), col_num("Duration"), col_num("Cache write"), col_num("Prefix reused"), col("Prefix changed at")]
+    table_open(mut b, cols.view_of())
+    for a in data.attempts {
+        b.open("tr", [])
+        td(mut b, "num", if a.number is .Some(n) { plain(n) } else { "" })
+        let id = a.provider ?? ""
+        let name = m.provider_name(id)
+        cell(mut b, "", name, if id == name { "" } else { id })
+        td(mut b, "", a.account ?? "")
+        td(mut b, "", a.model ?? "")
+        b.open("td", [("class", "nowrap")])
+        status_text(mut b, outcome_name(a.outcome), outcome_tone(a.outcome, a.status))
+        b.close("td")
+        td(mut b, "num", if a.status is .Some(code) { plain(code) } else { "" })
+        td(mut b, "num", ms(a.duration_ms))
+        td(mut b, "num", count(a.cache_write_tokens))
+        td(mut b, "num", if a.prefix_reused is .Some(n) { "${plain(n)} segments" } else { "—" })
+        cell(mut b, "", a.prefix_changed ?? "", "")
+        b.close("tr")
+    }
+    table_close(mut b, data.attempts.len(), 10, "No upstream attempt yet.")
+    b.element("h3", [], "Timeline")
+    b.open("ol", [("class", "request-timeline")])
+    for item in moments(m, data, d.detail) {
+        open(mut b, "li", item.tone)
+        leaf(mut b, "time", "tabular", ms(.Some(item.at)))
+        b.element("strong", [], item.label)
+        b.open("div", [("class", "timeline-detail")])
+        b.element("span", [], dash(item.detail))
+        if item.ranking is .Some(i) && d.detail is .Some(full) { ranking_table(mut b, full.events[i].data) }
+        b.close("div")
+        b.close("li")
+    }
+    if d.detail is .Some(full) && full.logs_truncated { leaf(mut b, "li", "muted", "Showing the first 500 linked server log entries.") }
+    b.close("ol")
+    if !d.error.is_empty() { b.element("p", [("id", "request-detail-error"), ("class", "feedback error"), ("role", "status")], d.error) }
+}

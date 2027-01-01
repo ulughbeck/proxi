@@ -1,0 +1,6 @@
+/// The dashboard's browser module.
+Package {
+    name: "web.wasm", caps: [], entry: "web.wasm.root"
+    deps: [Dep { name: "web.view" }, Dep { name: "contract" }]
+    ffi: Ffi { symbols: ["dash_*"], common: Link { ld_flags: ["--allow-undefined"] } }
+}

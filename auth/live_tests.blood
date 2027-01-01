@@ -1,0 +1,449 @@
+/// Refreshes against a scripted token endpoint. Ported from tests/{native_link,refresh_outcomes,auth}.rs.
+namespace auth_tests
+
+const HOUR: i64 = 3600
+
+/// What the token endpoint does with one request.
+pub enum Answer {
+    Tokens(json.Value)
+    Status { status: u16, body: str }
+    Broken(wire.Phase)
+    /// Answers with tokens after writing `text` to `path`, as a client that refreshes at the same moment does.
+    Meanwhile { path: str, text: str, body: json.Value }
+}
+
+pub shareable service Asked { fn bodies() -> Vec<str>; }
+
+priv struct Endpoint { answers: Vec<Answer>, bodies: Vec<str> = [] }
+
+priv fn endpoint(move answers: Vec<Answer>) -> Shared<Mutex<Endpoint>> { Shared.new_mutex<Endpoint>(Endpoint { answers }) }
+
+/// Answers token requests in order; the last answer repeats. Anything else, such as a profile lookup, gets a 404.
+pub layer TokenEndpoint(move answers: Vec<Answer>): px.Upstream, Asked needs { std.sys.Fs } {
+    let state: Shared<Mutex<Endpoint>> = endpoint(move answers)
+    fn call(req: wire.Request) -> wire.Response fails { wire.Broken } {
+        if !req.url.ends_with("/token") { return wire.Response { status: 404 } }
+        let a = Shared.with_mutex(state) { mut s =>
+            s.bodies.push(std.text.from_utf8_lossy(req.body))
+            if s.answers.len() > 1 { s.answers.try_remove(0) } else { s.answers.get_cloned(0) }
+        }
+        match a ?? .Broken(.Connect) {
+            .Tokens(v) => wire.Response { status: 200, body: std.bytes.of_str(v.encode()) },
+            .Status { status, body } => wire.Response { status, body: std.bytes.of_str(body) },
+            .Broken(phase) => fail wire.Broken { phase, detail: "scripted" },
+            .Meanwhile { path, text, body } => {
+                std.sys.Fs.write(path, std.bytes.of_str(text)) catch { _ => fail wire.Broken { phase: .Body, detail: "test file" } }
+                wire.Response { status: 200, body: std.bytes.of_str(body.encode()) }
+            },
+        }
+    }
+    fn bodies() -> Vec<str> { Shared.with_mutex(state) { mut s => s.bodies.clone() } }
+}
+
+pub fn jwt(v: json.Value) -> str {
+    let part = std.enc.base64_str(v.encode(), .UrlNoPad)
+    "e30.$part.x"
+}
+
+priv fn from_now(seconds: i64) -> stamp.At needs { std.sys.Clock } { auth.wall().plus(std.time.seconds(seconds)) }
+
+priv fn tokens(access: str, extra: json.Value) -> json.Value {
+    let v = json.object().with_str("access_token", access).with_str("refresh_token", "rotated").with("expires_in", json.uint(28_800))
+    for i in 0..extra.keys.len() { v.set(extra.keys[i], extra.kids[i].clone()) }
+    v
+}
+
+priv fn read_json(path: str) -> json.Value needs { std.sys.Fs } fails { std.sys.IoError, json.Bad } { json.parse_bytes(std.sys.Fs.read(path)?)? }
+
+priv fn write(path: str, v: json.Value) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write(path, std.bytes.of_str(v.encode()))? }
+
+pub fn claude_file(dir: str, access: str, refresh: str, expires_in: i64) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let path = "$dir/.credentials.json"
+    let login = json.object().with_str("accessToken", access).with_str("refreshToken", refresh)
+        .with("expiresAt", json.int(from_now(expires_in).ms())).with("refreshTokenExpiresAt", json.int(from_now(72 * HOUR).ms()))
+        .with("scopes", json.array([json.string("user:inference"), json.string("user:plugins"), json.string("user:profile")]))
+        .with_str("subscriptionType", "max").with_str("rateLimitTier", "default_claude_max_20x")
+    let other = json.object().with("server", json.object().with_str("accessToken", "unrelated"))
+    write(path, json.object().with("claudeAiOauth", move login).with("mcpOAuth", move other))?
+    path
+}
+
+pub fn codex_login(access: str, refresh: str, owner: str = "account-1") -> json.Value {
+    let claims = json.object().with("https://api.openai.com/auth", json.object().with_str("chatgpt_account_id", "account-1"))
+    let t = json.object().with_str("id_token", jwt(claims)).with_str("access_token", access).with_str("refresh_token", refresh).with_str("account_id", owner)
+    json.object().with_str("auth_mode", "chatgpt").with("OPENAI_API_KEY", json.null()).with("tokens", move t)
+}
+
+/// Links a native file as account `id`, as an import does.
+priv fn link(id: str, p: provider.Id, path: str) -> account.Record needs { px.Accounts, px.Ids, std.sys.Fs } fails { failure.Error, std.sys.IoError, json.Bad } {
+    let value = read_json(path)?
+    let c = providers.import(p, value)?
+    let l = auth.detect(path, value)
+    if l is .Some(l) { auth.identify(l, mut c) }
+    let r = account.Record { id: id.clone(), provider: p.name(), credentials: c, link: l }
+    px.Accounts.create(r)?
+    r
+}
+
+priv fn text(c: Option<std.Redacted<str>>) -> str { if c is .Some(t) { t.expose().to_owned() } else { "" } }
+
+priv fn expired(refresh: str) -> account.Record needs { std.sys.Clock } {
+    let c = account.Credentials { access_token: std.Redacted.new("old"), refresh_token: .Some(std.Redacted.new(refresh.clone())), expires_at: .Some(from_now(-60)), client_id: .Some("app_issued") }
+    account.Record { id: "plan", provider: "openai-siwc", credentials: c }
+}
+
+test "a shared Claude login is refreshed under Claude Code's lock and written back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, px.Journal.Memory, px.Ids.Counting } {
+        let t = std.r#test.TempDir.with_prefix("claude")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.sys.Fs.resolve(t.path())?
+        std.sys.Fs.create_dir("$dir/client")?
+        let file = claude_file("$dir/client", "old", "first", 60)?
+        write("$dir/client/.claude.json", json.parse(r#"{"oauthAccount":{"accountUuid":"account-1","emailAddress":"test@example.invalid"}}"#)?)?
+        let answer = json.object().with("refresh_token_expires_in", json.uint(2_592_000)).with_str("scope", "user:inference user:plugins user:profile")
+        provide { home.Store("$dir/auth"), TokenEndpoint([.Tokens(tokens("new", answer))]) } {
+            provide { auth.Apart.Never, auth.Sessions.Live(auth.release()) } {
+                let r = link("claude", .AnthropicOAuth, file)?
+                assert (r.link ?? account.Link { path: "", format: .Codex }).path == file && r.credentials.email == .Some("test@example.invalid")
+                assert auth.Sessions.reload()?.added.len() == 1
+                // Claude Code is refreshing: proxi waits for its lock instead of spending the same token.
+                let lock = "$dir/client/.oauth_refresh.lock"
+                std.sys.Fs.create_dir(lock)?
+                let started = std.sys.Clock.now()
+                let got: Result<account.Credentials, failure.Error> = scope {
+                    let release = fork { std.time.sleep(std.time.millis(600)); let _ = try std.sys.Fs.remove(lock) }
+                    let c: Result<account.Credentials, failure.Error> = try auth.Sessions.credentials("claude", .None, .None)
+                    release.join_ok()
+                    c
+                }
+                let c = got?
+                assert std.sys.Clock.now() - started >= 500_000_000
+                assert text(c.refresh_token) == "rotated"
+                // The refresh asked for the scopes Claude Code was granted, including ones proxi does not ask for itself.
+                let sent = json.parse(Asked.bodies()[0])?
+                assert sent.at("refresh_token").is("first") && sent.at("scope").is("user:inference user:plugins user:profile")
+                // Claude Code's file has the new login in its own format, with everything else kept.
+                let native = read_json(file)?
+                let login = native.at("claudeAiOauth")
+                assert login.at("refreshToken").is("rotated") && login.at("accessToken").is("new") && login.at("subscriptionType").is("max")
+                assert (login.at("expiresAt").i64() ?? 0) > from_now(7 * HOUR).ms() && (login.at("refreshTokenExpiresAt").i64() ?? 0) > from_now(29 * 24 * HOUR).ms()
+                assert native.at("mcpOAuth").at("server").at("accessToken").is("unrelated")
+                assert !std.sys.Fs.exists(lock)? && !std.sys.Fs.exists("$dir/client.lock")? && std.sys.Fs.stat(file)?.mode.to_u32() & 511 == 384
+                // Later Claude Code refreshes on its own. When the upstream rejects proxi's token, proxi takes the new one.
+                let _ = claude_file("$dir/client", "from-claude-code", "claude-code-refresh", 8 * HOUR)?
+                let again = auth.Sessions.credentials("claude", .Some("new"), .None)?
+                assert again.access_token.eq_str("from-claude-code") && Asked.bodies().len() == 1
+                assert text(px.Accounts.read("claude")?.credentials.refresh_token) == "claude-code-refresh"
+                assert auth.Sessions.loaded()[0].login == 1 && auth.Sessions.loaded()[0].generation == 2
+            }
+        }
+    }
+}
+
+test "a shared login is not refreshed while its file cannot be read" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, px.Journal.Memory, px.Ids.Counting } {
+        let t = std.r#test.TempDir.with_prefix("half")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.sys.Fs.resolve(t.path())?
+        let file = claude_file(dir, "old", "first", 60)?
+        provide { home.Store("$dir/auth"), TokenEndpoint([.Tokens(tokens("new", json.object()))]) } {
+            provide { auth.Apart.Never, auth.Sessions.Live(auth.release()) } {
+                let _ = link("claude", .AnthropicOAuth, file)?
+                let _ = auth.Sessions.reload()?
+                // Half a file, as while Claude Code writes it. Proxi cannot tell whether Claude Code has refreshed.
+                let whole = std.sys.Fs.read(file)?
+                std.sys.Fs.write(file, whole.view_of()[0..whole.len() / 2].to_vec())?
+                let blocked: Result<account.Credentials, failure.Error> = try auth.Sessions.credentials("claude", .None, .None)
+                assert blocked is .Err(e) && e.message() == "$file cannot be read, so the login shared with Claude Code is not refreshed"
+                assert Asked.bodies().is_empty() && !std.sys.Fs.exists("$dir/.oauth_refresh.lock")?
+                // Once the file reads again, the refresh goes through and Claude Code gets the new tokens.
+                std.sys.Fs.write(file, whole)?
+                assert text(auth.Sessions.credentials("claude", .None, .None)?.refresh_token) == "rotated"
+                assert read_json(file)?.at("claudeAiOauth").at("refreshToken").is("rotated")
+            }
+        }
+    }
+}
+
+test "a shared Codex login is written back for Codex to reload" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, px.Journal.Memory, px.Ids.Counting } {
+        let t = std.r#test.TempDir.with_prefix("codex")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.sys.Fs.resolve(t.path())?
+        let file = "$dir/auth.json"
+        let access = jwt(json.object().with("exp", json.int(from_now(HOUR).secs)))
+        write(file, codex_login(access, "first").with_str("last_refresh", "2026-10-01T00:00:00Z"))?
+        let fresh = { let v = tokens(jwt(json.object().with("exp", json.int(from_now(8 * HOUR).secs))), json.object()); v.set("id_token", json.string(jwt(json.object().with_str("email", "new@example.invalid")))); v }
+        provide { home.Store("$dir/auth"), TokenEndpoint([.Tokens(fresh.clone())]) } {
+            provide { auth.Apart.Never, auth.Sessions.Live(auth.release()) } {
+                let _ = link("chatgpt", .OpenAiOAuth, file)?
+                let _ = auth.Sessions.reload()?
+                // The token expires within the renewal lead, so proxi refreshes it and hands the result to Codex.
+                let lead = providers.refresh_lead(.OpenAiOAuth) ?? std.time.seconds(0)
+                assert auth.Sessions.needs_renewal("chatgpt", lead) && auth.Sessions.renew("chatgpt", lead)?
+                let native = read_json(file)?
+                assert native.at("tokens").at("refresh_token").is("rotated") && !native.at("tokens").at("access_token").is(access)
+                assert native.at("tokens").at("id_token").is(fresh.at("id_token").text()) && native.at("tokens").at("account_id").is("account-1")
+                assert native.at("OPENAI_API_KEY").is_null() && native.at("auth_mode").is("chatgpt") && std.text.cmp(native.at("last_refresh").text(), "2026-10-02") == .Greater
+                // A file that now holds another account is left alone and not adopted.
+                let other = native.clone()
+                other.edit("tokens") { mut v => v.set("account_id", json.string("account-2")); v.set("refresh_token", json.string("someone-else")) }
+                write(file, other)?
+                let current = auth.Sessions.credentials("chatgpt", .None, .None)?
+                let next = auth.Sessions.credentials("chatgpt", .Some(current.access_token.expose().to_owned()), .None)?
+                assert text(next.refresh_token) != "someone-else" && json.same(read_json(file)?, other)
+                // The account no longer shares a login with Codex.
+                assert px.Accounts.read("chatgpt")?.link.is_none()
+                let _ = auth.Sessions.credentials("chatgpt", .Some(next.access_token.expose().to_owned()), .None)?
+                assert json.same(read_json(file)?, other)
+            }
+        }
+    }
+}
+
+test "tokens the client wrote during a refresh are not overwritten" {
+    // Codex has no lock, so it can refresh while proxi does. Its newer tokens then stay in its file.
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, px.Journal.Memory, px.Ids.Counting } {
+        let t = std.r#test.TempDir.with_prefix("during")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.sys.Fs.resolve(t.path())?
+        let file = "$dir/auth.json"
+        write(file, codex_login("access-first", "first"))?
+        let theirs = codex_login("access-from-codex", "from-codex")
+        provide { home.Store("$dir/auth"), TokenEndpoint([.Meanwhile { path: file.clone(), text: theirs.encode(), body: tokens("proxi-access", json.object()) }]) } {
+            provide { auth.Apart.Never, auth.Sessions.Live(auth.release()) } {
+                let _ = link("chatgpt", .OpenAiOAuth, file)?
+                let _ = auth.Sessions.reload()?
+                let c = auth.Sessions.credentials("chatgpt", .Some("access-first"), .Some("req-1"))?
+                assert c.access_token.eq_str("proxi-access") && json.same(read_json(file)?, theirs)
+                let said = px.JournalLog.lines()
+                assert said.len() == 2 && said[0].fields.at("message").is("token refreshed") && said[0].request_id == .Some("req-1") && said[0].target == "proxi::auth"
+                assert said[1].fields.encode() == r#"{"account":"chatgpt","message":"Codex changed its login meanwhile; leaving it alone"}"#
+            }
+        }
+    }
+}
+
+test "a failed refresh takes the tokens Codex got with the same one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, px.Journal.Memory, px.Ids.Counting } {
+        let t = std.r#test.TempDir.with_prefix("raced")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.sys.Fs.resolve(t.path())?
+        let file = "$dir/auth.json"
+        write(file, codex_login("access-first", "first"))?
+        let theirs = codex_login("access-from-codex", "from-codex")
+        // No access token in the answer: a failure after Codex wrote its own.
+        provide { home.Store("$dir/auth"), TokenEndpoint([.Meanwhile { path: file.clone(), text: theirs.encode(), body: json.object() }]) } {
+            provide { auth.Apart.Never, auth.Sessions.Live(auth.release()) } {
+                let _ = link("chatgpt", .OpenAiOAuth, file)?
+                let _ = auth.Sessions.reload()?
+                assert auth.Sessions.credentials("chatgpt", .Some("access-first"), .None)?.access_token.eq_str("access-from-codex")
+                assert text(px.Accounts.read("chatgpt")?.credentials.refresh_token) == "from-codex"
+            }
+        }
+    }
+}
+
+test "a server error is not retried with the same token" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, px.Journal.Memory, px.Ids.Counting } {
+        let t = std.r#test.TempDir.with_prefix("error")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { home.Store("${t.path()}/auth"), TokenEndpoint([.Status { status: 502, body: "" }, .Tokens(tokens("renewed", json.object()))]) } {
+            provide { auth.Apart.Never, auth.Sessions.Live(auth.release()) } {
+                px.Accounts.create(expired("refresh"))?
+                let _ = auth.Sessions.reload()?
+                for _ in 0..2 {
+                    let r: Result<account.Credentials, failure.Error> = try auth.Sessions.credentials("plan", .None, .None)
+                    assert r is .Err(e) && providers.oauth.is_unknown_outcome(e) && e.message().contains("sign in")
+                }
+                assert Asked.bodies().len() == 1 && auth.Sessions.is_spent("plan") && auth.Sessions.loaded()[0].needs_sign_in
+                // New credentials lift the latch.
+                px.Accounts.remove("plan")?
+                px.Accounts.create(expired("fresh"))?
+                assert auth.Sessions.credentials("plan", .None, .None)?.access_token.eq_str("renewed")
+                assert Asked.bodies().len() == 2 && !auth.Sessions.is_spent("plan")
+            }
+        }
+    }
+}
+
+test "an unreadable success and a dropped connection are not retried with the same token" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, px.Journal.Memory, px.Ids.Counting } {
+        let cases: Vec<Answer> = [.Status { status: 200, body: "not json" }, .Broken(.Sent), .Broken(.Body), .Broken(.Timeout)]
+        for a in cases {
+            let t = std.r#test.TempDir.with_prefix("dropped")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            provide { home.Store("${t.path()}/auth"), TokenEndpoint([a.clone()]) } {
+                provide { auth.Apart.Never, auth.Sessions.Live(auth.release()) } {
+                    px.Accounts.create(expired("refresh"))?
+                    let _ = auth.Sessions.reload()?
+                    for _ in 0..2 {
+                        let r: Result<account.Credentials, failure.Error> = try auth.Sessions.credentials("plan", .None, .None)
+                        assert r is .Err(e) && providers.oauth.is_unknown_outcome(e)
+                    }
+                    assert Asked.bodies().len() == 1
+                }
+            }
+        }
+    }
+}
+
+test "a dead token still serves while its access token works" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, px.Journal.Memory, px.Ids.Counting } {
+        let t = std.r#test.TempDir.with_prefix("dead")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { home.Store("${t.path()}/auth"), TokenEndpoint([.Status { status: 400, body: r#"{"error":"invalid_grant"}"# }]) } {
+            provide { auth.Apart.Never, auth.Sessions.Live(auth.release()) } {
+                let r = expired("refresh")
+                // Inside the five minutes in which a token is renewed before use.
+                r.credentials.expires_at = .Some(from_now(120))
+                px.Accounts.create(r)?
+                let _ = auth.Sessions.reload()?
+                for _ in 0..2 { assert auth.Sessions.credentials("plan", .None, .None)?.access_token.eq_str("old") }
+                assert Asked.bodies().len() == 1 && !auth.Sessions.loaded()[0].needs_sign_in
+                let r: Result<account.Credentials, failure.Error> = try auth.Sessions.credentials("plan", .Some("old"), .None)
+                assert r is .Err(e) && providers.oauth.is_dead_grant(e)
+            }
+        }
+    }
+}
+
+test "many requests share one refresh" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, px.Journal.Memory, px.Ids.Counting } {
+        let t = std.r#test.TempDir.with_prefix("shared")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { home.Store("${t.path()}/auth"), TokenEndpoint([.Tokens(tokens("renewed", json.object()))]) } {
+            provide { auth.Apart.Never, auth.Sessions.Live(auth.release()) } {
+                px.Accounts.create(expired("refresh"))?
+                let _ = auth.Sessions.reload()?
+                let got = std.tasks.par_map(Vec.from_fn(16) { i => i }) { _ => if (try auth.Sessions.credentials("plan", .None, .None)) is .Ok(c) { c.access_token.expose().to_owned() } else { "" } }
+                assert got.len() == 16 && got.all({ g => g == "renewed" }) && Asked.bodies().len() == 1
+                assert auth.Sessions.loaded()[0].generation == 1 && auth.Sessions.loaded()[0].login == 0
+                assert auth.Sessions.reject_current("plan") && !auth.Sessions.reject_current("none")
+                let _ = auth.Sessions.credentials("plan", .None, .None)?
+                assert Asked.bodies().len() == 2
+            }
+        }
+    }
+}
+
+test "accounts come and go with their files" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, px.Journal.Memory, px.Ids.Counting } {
+        let t = std.r#test.TempDir.with_prefix("reload")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = "${t.path()}/auth"
+        provide { home.Store(dir.clone()), TokenEndpoint([]) } {
+            provide { auth.Apart.Never, auth.Sessions.Live(auth.release()) } {
+                assert auth.Sessions.reload()?.added.is_empty()
+                px.Accounts.create(expired("r"))?
+                std.sys.write_text("$dir/bad.json", "{")?
+                let first = auth.Sessions.reload()?
+                assert first.added.len() == 1 && first.added[0].id == "plan" && auth.Sessions.reload()?.added.is_empty()
+                px.Accounts.remove("plan")?
+                let gone = auth.Sessions.reload()?
+                assert gone.removed.len() == 1 && auth.Sessions.loaded().is_empty()
+                let said = [l.fields.encode() for l in px.JournalLog.lines()]
+                assert said.len() == 3 && said[0] == r#"{"account":"bad","message":"account not loaded: invalid JSON: EOF while parsing an object at line 1 column 1"}"#
+                assert said[1] == r#"{"account":"plan","message":"account added","provider":"openai-siwc"}"# && said[2] == r#"{"account":"plan","message":"account removed"}"#
+            }
+        }
+    }
+}
+
+test "a failed connection is tried again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, px.Journal.Memory, px.Ids.Counting } {
+        let t = std.r#test.TempDir.with_prefix("connect")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        // Three tries of one refresh, then the endpoint comes up: the same token is sent and works.
+        provide { home.Store("${t.path()}/auth"), TokenEndpoint([.Broken(.Connect), .Broken(.Resolve), .Broken(.Tls), .Tokens(tokens("renewed", json.object()))]) } {
+            provide { auth.Apart.Never, auth.Sessions.Live(auth.release()) } {
+                px.Accounts.create(expired("refresh"))?
+                let _ = auth.Sessions.reload()?
+                let first: Result<account.Credentials, failure.Error> = try auth.Sessions.credentials("plan", .None, .None)
+                assert first is .Err(.Transport(_)) && !auth.Sessions.is_spent("plan")
+                assert auth.Sessions.credentials("plan", .None, .None)?.access_token.eq_str("renewed")
+                for body in Asked.bodies() { assert body.contains("refresh_token=refresh") }
+            }
+        }
+    }
+}
+
+test "the renewal window holds for forced refreshes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, px.Journal.Memory, px.Ids.Counting } {
+        let t = std.r#test.TempDir.with_prefix("window")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let later = json.object().with_str("earliest_refresh_at", from_now(HOUR).text())
+        provide { home.Store("${t.path()}/auth"), TokenEndpoint([.Tokens(tokens("renewed", later))]) } {
+            provide { auth.Apart.Never, auth.Sessions.Live(auth.release()) } {
+                px.Accounts.create(expired("refresh"))?
+                let _ = auth.Sessions.reload()?
+                let c = auth.Sessions.credentials("plan", .None, .None)?
+                // The bound survives the saved file, and a forced refresh sends nothing before it.
+                assert (px.Accounts.read("plan")?.credentials.issued ?? account.Issued {}).earliest_refresh_at.is_some()
+                assert auth.Sessions.credentials("plan", .Some("renewed"), .None)?.access_token.eq_str("renewed") && c.access_token.eq_str("renewed")
+                assert Asked.bodies().len() == 1
+                // Past the bound, the refresh goes out.
+                let due = px.Accounts.read("plan")?.credentials
+                due.issued = .Some(account.Issued { earliest_refresh_at: .Some(from_now(-1)) })
+                let _ = providers.refresh(.OpenAiSiwc, providers.endpoints(.OpenAiSiwc), due, true, auth.wall())?
+                assert Asked.bodies().len() == 2
+            }
+        }
+    }
+}
+
+test "expires in may be a string or a whole float" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, px.Journal.Memory, px.Ids.Counting } {
+        let cases: Vec<(str, i64)> = [("\"3600\"", 3600), ("3600.0", 3600), ("\" 7200.0 \"", 7200), ("1.5", 0), ("\"soon\"", 0), ("-5", 0), ("1e300", 0), ("\"99999999999999999999\"", 0)]
+        for (value, seconds) in cases {
+            let extra = json.object().with("expires_in", json.parse(value)?)
+            let at = providers.endpoints(.OpenAiSiwc)
+            provide { TokenEndpoint([.Tokens(tokens("renewed", extra))]) } {
+                let c = providers.refresh(.OpenAiSiwc, at, expired("refresh").credentials, false, auth.wall())?
+                assert if c.expires_at is .Some(e) { seconds > 0 && std.i64.abs(e.secs - auth.wall().secs - seconds) < 5 } else { seconds == 0 }
+            }
+        }
+    }
+}
+
+test "a failed profile lookup keeps the rotated Claude tokens" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, px.Journal.Memory, px.Ids.Counting } {
+        let t = std.r#test.TempDir.with_prefix("profile")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.sys.Fs.resolve(t.path())?
+        // Without .claude.json beside it, the login has no account identity, so the refresh also asks for the profile.
+        let file = claude_file(dir, "old", "first", 60)?
+        provide { home.Store("$dir/auth"), TokenEndpoint([.Tokens(tokens("new-access", json.object()))]) } {
+            provide { auth.Apart.Never, auth.Sessions.Live(auth.release()) } {
+                assert link("claude", .AnthropicOAuth, file)?.credentials.account_id.is_none()
+                let _ = auth.Sessions.reload()?
+                assert auth.Sessions.credentials("claude", .None, .None)?.access_token.eq_str("new-access")
+                assert text(px.Accounts.read("claude")?.credentials.refresh_token) == "rotated" && read_json(file)?.at("claudeAiOauth").at("refreshToken").is("rotated")
+                // The missing identity is looked up again later, not on every request.
+                let _ = auth.Sessions.credentials("claude", .None, .None)?
+                assert Asked.bodies().len() == 1
+            }
+        }
+    }
+}
+
+test "signing in again in Codex brings back an account whose login failed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, px.Journal.Memory, px.Ids.Counting } {
+        let t = std.r#test.TempDir.with_prefix("back")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.sys.Fs.resolve(t.path())?
+        write("$dir/auth.json", codex_login("revoked", "dead"))?
+        provide { home.Store("$dir/auth"), TokenEndpoint([.Status { status: 400, body: r#"{"error":"invalid_grant"}"# }]) } {
+            provide { auth.Apart.Never, auth.Sessions.Live(auth.release()) } {
+                let _ = link("chatgpt", .OpenAiOAuth, "$dir/auth.json")?
+                let _ = auth.Sessions.reload()?
+                for _ in 0..2 { assert (try auth.Sessions.credentials("chatgpt", .Some("revoked"), .None)) is .Err(e) && e.message().ends_with("sign in again") }
+                assert auth.Sessions.is_spent("chatgpt") && Asked.bodies().len() == 1
+                write("$dir/auth.json", codex_login("fresh", "second"))?
+                auth.Sessions.sync("chatgpt")?
+                assert !auth.Sessions.is_spent("chatgpt") && auth.Sessions.loaded()[0].login == 1
+                assert auth.Sessions.credentials("chatgpt", .None, .None)?.access_token.eq_str("fresh")
+            }
+        }
+    }
+}

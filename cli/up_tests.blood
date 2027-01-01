@@ -1,0 +1,215 @@
+/// The whole server on a free port, stopped as by `proxi down`. The names are Rust's, from tests/web.rs and tests/runtime.rs.
+namespace up_tests
+
+/// Asks for a path and gives the status, the headers in lowercase, and the body.
+priv fn get(port: u16, path: str, headers: str = "") -> (str, str, str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }, .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str("GET $path HTTP/1.1\r\nhost: 127.0.0.1:$port\r\nconnection: close\r\n$headers\r\n"))?
+    let all = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(fd, mut all, 65_536)? > 0 {}
+    let text = std.text.from_utf8_lossy(all)
+    let cut = text.find("\r\n\r\n") ?? text.len()
+    let head: str = text[..cut].clone()
+    (head.split(" ").get_cloned(1) ?? "", std.text.ascii_lower_str(head), if cut < text.len() { text[cut + 4..].clone() } else { "" })
+}
+
+priv fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.local_port(fd)?
+}
+
+/// How a test's client tells the server to stop, since a test must not signal its own process.
+shareable service Halt { fn ask(); fn take() -> bool; }
+priv fn unasked() -> Shared<Mutex<bool>> { Shared.new_mutex<bool>(false) }
+layer Halt.Flag: Halt {
+    let flag: Shared<Mutex<bool>> = unasked()
+    fn ask() { Shared.with_mutex(flag) { mut f => f = true } }
+    /// True once for each request, as a signal is delivered once: the server reads signals until none is left.
+    fn take() -> bool { Shared.with_mutex(flag) { mut f => let was = f; f = false; was } }
+}
+/// Reads the request to stop as a signal.
+layer Signals.Halting: std.sys.Signals needs { std.sys.Signals, Halt } {
+    fn try_recv(_w: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } { if Halt.take() { .Some(.Term) } else { .None } }
+    ..
+}
+
+/// Waits for the server to answer, for as long as a busy machine may take.
+priv fn answers(port: u16) -> bool needs { std.sys.Clock, std.sys.Net } {
+    for _ in 0..6000 {
+        if (try get(port, "/healthz")) is .Ok(r) { return r.0 == "200" }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    false
+}
+
+priv struct Seen { status: str, head: str, body: str }
+
+/// Serves `home` until every path in `paths` was asked for, and gives the answers in order.
+priv fn visit(folder: str, settings: str, paths: Vec<(str, str)>) -> Vec<Seen>
+    needs { interfaces.Native, net.Boring, net.Codecs, supervise.Family, mount.Hangups, std.sys.Host, std.os.Libc, std.tasks.Tasks } fails { stop.Stop }
+{
+    during(folder, settings) { port =>
+        let out: Vec<Seen> = []
+        for p in paths { if (try get(port, p.0, p.1)) is .Ok(r) { out.push(Seen { status: r.0.clone(), head: r.1.clone(), body: r.2.clone() }) } }
+        out
+    }?
+}
+
+/// Serves `home` while `client` runs, which gets the port. No provider is asked.
+priv fn during<T: std.Default>(folder: str, settings: str, client: u16 -> T) -> T
+    needs { interfaces.Native, net.Boring, net.Codecs, supervise.Family, mount.Hangups, std.sys.Host, std.os.Libc, std.tasks.Tasks } fails { stop.Stop }
+{
+    provide { http.DnsLookup, px.Upstream.Script([]) } { served(folder, settings, auth.release(), client)? }
+}
+
+/// `during` with the providers at `at`.
+pub fn served<T: std.Default>(folder: str, settings: str, at: Vec<provider.Endpoints>, client: u16 -> T) -> T
+    needs { http.HostLookup, px.Upstream, interfaces.Native, net.Boring, net.Codecs, supervise.Family, mount.Hangups, std.sys.Host, std.os.Libc, std.tasks.Tasks } fails { stop.Stop }
+{
+    if !settings.is_empty() { std.sys.write_text("$folder/config.toml", settings) catch { e => fail stop.io("writing the settings", e) } }
+    let port = free_port() catch { e => fail stop.io("finding a port", e) }
+    let config = home.load_config("$folder/config.toml") catch { e => fail stop.from(e) }
+    let start = up.Start { home: folder.clone(), address: config.Listen { port }, config, at: at.clone() }
+    provide {
+        std.sys.Stdio.Capture, std.sys.Env.Empty, ids.Ids.Live
+        logs.ReadOnly("$folder/logs.sqlite"), home.Store("$folder/auth"), Halt.Flag, std.sys.Signals.Test, Signals.Halting
+    } {
+        scope {
+            let server = fork { try up.run(start) }
+            let seen = T.default()
+            if answers(port) { seen = client(port) }
+            Halt.ask()
+            server.join_ok()?
+            seen
+        }
+    }
+}
+
+test "the_page_and_proxy_share_a_port_without_changing_api_authentication" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, net.Boring, net.Codecs, supervise.Family, mount.Hangups, interfaces.Native } {
+        let dir = std.r#test.TempDir.with_prefix("proxi-up")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let navigate = "sec-fetch-mode: navigate\r\n"
+        let paths: Vec<(str, str)> = [(p.clone(), navigate.clone()) for p in ["/", "/index.html", "/providers", "/logs", "/settings"]]
+        paths.append_move([("/v1/models", ""), ("/missing", ""), ("/v1/models", "sec-fetch-site: same-origin\r\n")])
+        let seen = visit(dir.path(), "", paths)?
+        assert [s.status.clone() for s in seen] == ["200", "200", "200", "200", "200", "200", "404", "401"]
+        let page = std.text.from_utf8_lossy(std.enc.base64_decode_vec(assets.built()[0].plain, .Standard)?)
+        for s in seen.view_of()[..5] {
+            assert s.head.contains("content-type: text/html; charset=utf-8") && s.head.contains("cache-control: no-store") && s.head.contains("frame-ancestors 'none'")
+            assert s.body == page
+        }
+        assert !std.sys.Fs.exists("${dir.path()}/auth")? && !std.sys.Fs.exists("${dir.path()}/config.toml")?
+        assert !std.sys.Fs.exists("${dir.path()}/proxi.pid")?
+    }
+}
+
+test "the_hub_accepts_a_client_key_without_a_dashboard_session_over_http" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, net.Boring, net.Codecs, supervise.Family, mount.Hangups, interfaces.Native } {
+        let dir = std.r#test.TempDir.with_prefix("proxi-up")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let key = "authorization: Bearer hub-test-key\r\n"
+        let hub = "/v0/management/auth-files"
+        let seen = visit(dir.path(), "[keys]\nt3 = \"hub-test-key\"\n", [(hub.clone(), ""), (hub, key.clone()), ("/missing", ""), ("/admin/config", key)])?
+        assert [s.status.clone() for s in seen] == ["401", "200", "404", "401"]
+        assert seen[1].body == "{\"files\":[]}"
+    }
+}
+
+test "an_embedded_server_serves_and_stops_without_process_signals" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, net.Boring, net.Codecs, supervise.Family, mount.Hangups, interfaces.Native } {
+        let dir = std.r#test.TempDir.with_prefix("proxi-up")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let timer = std.time.Timer.start()
+        let seen = visit(dir.path(), "", [("/healthz", "")])?
+        assert seen.len() == 1 && seen[0].body == "{\"status\":\"ok\"}"
+        assert timer.elapsed_ms() < 30_000
+        // Once more in the same process and home: nothing of the first run holds the log or a port.
+        assert visit(dir.path(), "", [("/healthz", "")])?.len() == 1
+    }
+}
+
+test "a server beyond loopback needs a client key, and says so in the log" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("proxi-up")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = dir.path()
+        let start = up.Start { home: folder.clone(), address: config.listen("0.0.0.0:0") ?? config.Listen {}, config: config.Config {}, at: auth.release() }
+        provide {
+            std.sys.Stdio.Capture, std.sys.Env.Empty, net.Boring, net.Codecs, http.DnsLookup, supervise.Family, mount.Hangups, interfaces.Native, ids.Ids.Live
+            px.Upstream.Script([]), logs.ReadOnly("$folder/logs.sqlite"), home.Store("$folder/auth"), std.sys.Signals.Test
+        } {
+            let got = try up.run(start)
+            let why = "add a key to [keys] in $folder/config.toml before listening outside loopback"
+            assert got is .Err(e) && e.text == why
+            let lines = px.Reports.lines(admin.LogFilter {})?.lines
+            assert lines.len() == 1 && lines[0].level == "ERROR" && lines[0].fields.at("message").is("proxi stopped: $why")
+        }
+    }
+}
+
+/// Sends the start of a request, all of it or not, and keeps the connection.
+priv fn begin(port: u16, line: str, length: str, body: str) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }, .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str("$line HTTP/1.1\r\nhost: 127.0.0.1:$port\r\ncontent-type: application/json\r\n$length\r\n\r\n$body"))?
+    fd
+}
+
+/// A sign-in with a password of two letters.
+priv fn guess(port: u16, word: str) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    begin(port, "POST /admin/session", "content-length: 17", "{\"password\":\"$word\"}")?
+}
+
+/// The status of an answer, or "" when the connection ends without one.
+priv fn status(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    while got.len() < 12 { if (std.sys.Net.recv_upto(fd, mut got, 4096) ?? 0) == 0 { return "" } }
+    std.text.from_utf8_lossy(got.view_of()[9..12])
+}
+
+test "guesses whose clients left keep nobody waiting, and one that waits keeps its turn" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, net.Boring, net.Codecs, supervise.Family, mount.Hangups, interfaces.Native } {
+        let dir = std.r#test.TempDir.with_prefix("proxi-up")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let took = during(dir.path(), "[dashboard]\npassword = \"pw\"\n") { port =>
+            let out: Vec<u64> = []
+            for abandoned in [40u64, 0] {
+                for _ in 0..abandoned { if (try guess(port, "no")) is .Ok(fd) { std.sys.Net.close_quiet(move fd) } }
+                let stays = guess(port, "no") catch { std.sys.IoError { .. } => continue }
+                // The server takes them in the order they came.
+                std.sys.Clock.sleep(std.time.millis(100))
+                let start = std.sys.Clock.now()
+                if (try guess(port, "pw")) is .Ok(right) {
+                    out.push(if status(right) == "200" { (std.sys.Clock.now() - start) / 1_000_000 } else { 99_999 })
+                    std.sys.Net.close_quiet(move right)
+                }
+                out.push(if status(stays) == "401" { 1 } else { 0 })
+                std.sys.Net.close_quiet(move stays)
+            }
+            out
+        }?
+        assert took.len() == 4
+        // One guess waits for its answer, so the right password comes after its second, and after nobody else's.
+        assert took[0] >= 700 && took[0] < 2_500 && took[1] == 1
+        assert took[2] >= 700 && took[2] < 2_500 && took[3] == 1
+    }
+}
+
+test "a body nobody may send is answered before it comes" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, net.Boring, net.Codecs, supervise.Family, mount.Hangups, interfaces.Native } {
+        let dir = std.r#test.TempDir.with_prefix("proxi-up")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let seen = during(dir.path(), "[dashboard]\npassword = \"pw\"\n") { port =>
+            let out: Vec<str> = []
+            for line in ["POST /admin/session", "PUT /admin/config", "POST /v0/management/api-call", "POST /nope", "POST /", "POST /healthz"] {
+                if (try begin(port, line, "content-length: 30000000", "{")) is .Ok(fd) { out.push(status(fd)); std.sys.Net.close_quiet(move fd) }
+            }
+            if (try begin(port, "POST /nope", "transfer-encoding: chunked", "5\r\n")) is .Ok(fd) { out.push(status(fd)); std.sys.Net.close_quiet(move fd) }
+            out
+        }?
+        assert seen == ["413", "413", "413", "404", "405", "405", "404"]
+    }
+}

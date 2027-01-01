@@ -1,0 +1,96 @@
+namespace logs
+
+priv fn text(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+priv fn string(s: Option<str>) -> bsqlite.OwnedVal { if s is .Some(v) { text(v) } else { .Null } }
+priv fn int(n: Option<i64>) -> bsqlite.OwnedVal { if n is .Some(v) { .Int(v) } else { .Null } }
+priv fn count(n: Option<u64>) -> bsqlite.OwnedVal {
+    if n is .Some(v) { if v <= std.i64.MAX.to_u64() { return .Int(v.to_i64()) } }
+    .Null
+}
+
+priv fn col(rows: bsqlite.RowSet, i: u64, j: u64) -> Option<str> {
+    if rows.cell(i, j) is .Some(c) { c.as_str() } else { .None }
+}
+priv fn num(rows: bsqlite.RowSet, i: u64, j: u64) -> Option<i64> {
+    if rows.cell(i, j) is .Some(c) { c.as_i64() } else { .None }
+}
+priv fn real(rows: bsqlite.RowSet, i: u64, j: u64) -> Option<f64> {
+    let .Some(c) = rows.cell(i, j) else { return .None }
+    if c.as_i64() is .Some(n) { return .Some(n.to_f64()) }
+    c.as_f64()
+}
+
+priv fn save(mut db: bsqlite.Database, snapshot: record.Snapshot) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let r = snapshot.request
+    let status: bsqlite.OwnedVal = if r.status is .Some(s) { .Int(s.to_i64()) } else { .Null }
+    let args: Vec<bsqlite.OwnedVal> = [
+        text(r.id), string(r.parent_id), .Int(r.started_at), text(r.path), text(r.transport), string(r.operation), text(r.caller.client),
+        string(r.caller.client_ip), string(r.caller.user_agent), string(r.session_id), string(r.requested_model), status,
+        text(r.outcome.name()), count(r.duration_ms), count(r.first_output_ms), text(std.json.encode(r)),
+    ]
+    db.exec_params("INSERT OR REPLACE INTO requests(id,parent_id,started_at,path,transport,operation,client,client_ip,user_agent,session_id,model,status,outcome,duration_ms,first_output_ms,detail) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", args)?
+    for a in snapshot.attempts {
+        if a.number > std.i64.MAX.to_u64() { fail .IntegerOverflow }
+        let cost: bsqlite.OwnedVal = if a.estimated_usd is .Some(v) { .Real(v) } else { .Null }
+        let attempt: Vec<bsqlite.OwnedVal> = [
+            text(r.id), .Int(a.number.to_i64()), text(a.account), text(a.billing), count(a.tokens.input),
+            count(a.tokens.output), count(a.tokens.cache_read), count(a.tokens.cache_write), cost, text(std.json.encode(a)),
+        ]
+        db.exec_params("INSERT OR REPLACE INTO attempts(request_id,number,account,billing,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,estimated_usd,detail) VALUES(?,?,?,?,?,?,?,?,?,?)", attempt)?
+    }
+}
+
+priv enum Write { Record(record.Snapshot), Line(record.Line), Prices(std.BTreeMap<str, catalog.Price>), Sample(usage.Sample), Flush(u64) }
+
+priv fn insert(mut db: bsqlite.Database, w: Write) needs { std.sys.Fs } fails { bsqlite.Error } {
+    match w {
+        .Record(r) => save(mut db, r)?,
+        .Line(l) => {
+            let args: Vec<bsqlite.OwnedVal> = [.Int(l.at), text(l.level), text(l.target), string(l.request_id), text(l.fields.encode())]
+            db.exec_params("INSERT INTO logs(at,level,target,request_id,fields) VALUES(?,?,?,?,?)", args)?
+            ()
+        },
+        .Prices(p) => {
+            db.exec_params("INSERT OR REPLACE INTO prices(id,data) VALUES(1,?)", [text(std.json.encode(p))])?
+            ()
+        },
+        .Sample(q) => {
+            let args: Vec<bsqlite.OwnedVal> = [text(q.account), text(q.provider), .Int(q.at), text(std.json.encode(q.windows))]
+            db.exec_params("INSERT INTO quota_samples(account,provider,at,windows) SELECT ?1,?2,?3,?4 WHERE NOT EXISTS (SELECT 1 FROM quota_samples WHERE account=?1 AND provider=?2 AND at>?3-300000)", args)?
+            ()
+        },
+        .Flush(_) => (),
+    }
+}
+
+/// Forgets what is older than the log keeps, and the oldest of what is too much. What goes is looked up first: bsqlite reads the
+/// whole table for a `DELETE` with a condition, and most times nothing has to go.
+priv fn prune(mut db: bsqlite.Database, config: config.Observability) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let before = now().saturating_sub(config.retention_days.to_i64() * 86400000)
+    let limit = config.max_requests.to_i64()
+    db.transaction { mut tx =>
+        tx.exec_params("DELETE FROM quota_samples WHERE at<?1", [bsqlite.OwnedVal.Int(before)])?
+        let old = first_column(mut tx, "SELECT id FROM requests WHERE started_at<?1", [.Int(before)])?
+        let many = num(tx.query("SELECT COUNT(*) FROM requests")?, 0, 0) ?? 0
+        if many - old.len().to_i64() > limit {
+            // A request that has not ended stays, however old, until its time is over.
+            let over = first_column(mut tx, "SELECT id FROM requests WHERE outcome!='in_progress' ORDER BY started_at DESC, rowid DESC LIMIT -1 OFFSET ?1", [.Int(limit)])?
+            old.append_move(move over)
+        }
+        for id in old {
+            tx.exec_params("DELETE FROM requests WHERE id=?1", [text(id)])?
+            tx.exec_params("DELETE FROM attempts WHERE request_id=?1", [text(id)])?
+        }
+        let lines = tx.query_params("SELECT id FROM logs ORDER BY id DESC LIMIT 1 OFFSET ?1", [bsqlite.OwnedVal.Int(limit * 10)])?
+        if num(lines, 0, 0) is .Some(last) { tx.exec_params("DELETE FROM logs WHERE id<=?1", [bsqlite.OwnedVal.Int(last)])? }
+        let aged = tx.query_params("SELECT id FROM logs WHERE at<?1", [bsqlite.OwnedVal.Int(before)])?
+        for i in 0..aged.len() { tx.exec_params("DELETE FROM logs WHERE id=?1", [bsqlite.OwnedVal.Int(num(aged, i, 0) ?? 0)])? }
+    }?
+}
+
+priv fn first_column(mut db: bsqlite.Database, sql: str, args: [bsqlite.OwnedVal]) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(sql, args)?
+    [col(rows, i, 0) ?? "" for i in 0..rows.len()]
+}
+
+priv fn now() -> i64 needs { std.sys.Clock } { std.i64.div_floor(std.sys.Clock.wall().ns, 1000000) }

@@ -1,0 +1,129 @@
+/// Credentials in upstream text. Ported from src/error.rs.
+namespace redact
+
+priv fn value_char(c: u32) -> bool {
+    match c { '&' | '"' | '\'' | '<' | '>' | '\\' | ',' | ';' | ')' | '}' | ']' => false, _ => true }
+}
+
+priv fn before_plt(c: u32) -> bool {
+    match c { '?' | '&' | '"' | '\'' | '(' | '=' | ',' | ':' | ';' | '[' => true, _ => false }
+}
+
+priv fn token_char(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '-' }
+
+/// Whether the word `want`, in lowercase ASCII, is at `at`, in any case.
+priv fn word_at(b: [u8], at: u64, want: str) -> bool {
+    let w: [u8] = want
+    if at + w.len() > b.len() { return false }
+    for i in 0..w.len() { if std.text.ascii_lower(b[at + i]) != w[i] { return false } }
+    true
+}
+
+/// The character that ends just before `at`, and where it starts.
+priv fn previous(text: str, at: u64) -> std.text.Decoded {
+    let from = text.floor_char_boundary(at - 1)
+    std.text.decode_char(text, from)
+}
+
+/// Whether a word character ends just before `at`, as `\b` in Rust's regex sees one.
+pub fn after_word(text: str, at: u64) -> bool {
+    if at == 0 { return false }
+    let c = previous(text, at).c
+    let code: u32 = c
+    std.text.is_alphanumeric(c) || code == '_' || code == 0x200C || code == 0x200D
+}
+
+/// Where a `plt=` value ends, or `from` when there is none.
+priv fn value_end(text: str, from: u64) -> u64 {
+    let b: [u8] = text
+    let at = from
+    while at < b.len() {
+        if word_at(b, at, "[redacted]") { at += 10; continue }
+        let c = std.text.decode_char(text, at)
+        if !value_char(c.c) || std.text.is_whitespace(c.c) { break }
+        at += c.len
+    }
+    at
+}
+
+/// An appeal link's `plt=` token. `${1}plt=[REDACTED]` in the reference: what stands before it stays.
+priv fn links(text: str) -> str {
+    let b: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(b.len() + 16)
+    let from: u64 = 0
+    let at: u64 = 0
+    while at + 4 < b.len() {
+        if !word_at(b, at, "plt=") { at += 1; continue }
+        let open = at == 0
+        if at > from {
+            let c = previous(text, at).c
+            open = before_plt(c) || std.text.is_whitespace(c) || (at >= from + 6 && (word_at(b, at - 6, "\\u0026") || word_at(b, at - 6, "\\u003f")))
+        }
+        let end = if open { value_end(text, at + 4) } else { at + 4 }
+        if end > at + 4 {
+            out.push_bytes(b[from..at])
+            out.push_str("plt=[REDACTED]")
+            from = end
+        }
+        at = end
+    }
+    out.push_bytes(b[from..])
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Google OAuth tokens and `sk-` keys.
+priv fn tokens(text: str) -> str {
+    let b: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < b.len() {
+        let c = b[at]
+        let head: u64 = if c == 'y' && at + 5 <= b.len() && std.slice.eq(b[at..at + 5], b"ya29.") { 5 }
+            else if c == '1' && at + 3 <= b.len() && std.slice.eq(b[at..at + 3], b"1//") { 3 }
+            else if c == 's' && at + 3 <= b.len() && std.slice.eq(b[at..at + 3], b"sk-") { 3 }
+            else { 0 }
+        if head == 0 || after_word(text, at) { at += 1; continue }
+        let end = at + head
+        while end < b.len() && token_char(b[end]) { end += 1 }
+        let least: u64 = if c == 's' { 16 } else { 1 }
+        if end - at - head < least { at += 1; continue }
+        out.push_bytes(b[from..at])
+        out.push_str("[REDACTED]")
+        from = end
+        at = end
+    }
+    out.push_bytes(b[from..])
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Whether the text could hold anything to redact, so most texts are neither scanned twice nor copied.
+priv fn suspect(text: str) -> bool {
+    let b: [u8] = text
+    for i in 0..b.len() {
+        let hit = match b[i] {
+            '=' => i >= 3 && word_at(b, i - 3, "plt="),
+            '.' => i >= 4 && word_at(b, i - 4, "ya29."),
+            '/' => i >= 2 && word_at(b, i - 2, "1//"),
+            '-' => i >= 2 && word_at(b, i - 2, "sk-"),
+            _ => false,
+        }
+        if hit { return true }
+    }
+    false
+}
+
+/// Replaces Google OAuth tokens, `sk-` API keys, and `plt=` appeal-link tokens in upstream text with `[REDACTED]`, so an
+/// error that names one never carries it to a client or the request log. Reference: CLIProxyAPI
+/// util.RedactCredentialSecrets, commit 7d3e9b88.
+pub fn credentials(text: view str) -> str {
+    if !suspect(text) { return text.to_owned() }
+    let without = links(text)
+    tokens(without)
+}
+
+/// `credentials` on every string in a JSON value. Keys stay as they are.
+pub fn value(mut v: json.Value) {
+    if v.kind == .String { if suspect(v.text) { v.text = credentials(v.text) } }
+    for kid in mut v.kids { value(mut kid) }
+}

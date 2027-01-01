@@ -1,0 +1,45 @@
+/// What tests/inline_tools.rs says about translation.
+namespace formats.tests
+
+const LOOKUP: str = r#"{"type":"function","name":"lookup","description":"Finds a page","parameters":{"type":"object","properties":{"query":{"type":"string"}}}}"#
+const SHELL: str = r#"{"type":"function","name":"shell","description":"Runs a command","parameters":{"type":"object","properties":{"query":{"type":"string"}}}}"#
+
+/// The names declared in each system turn, as `index:names`.
+priv fn additions(body: json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let messages = body.at("messages").items()
+    for i in 0..messages.len() {
+        if !messages[i].at("role").is("system") { continue }
+        out.push("$i:${std.text.join([b.at("tool").at("definition").at("name").text().to_owned() for b in messages[i].at("content").items()], ",")}")
+    }
+    out
+}
+
+test "a_tool_added_mid_conversation_is_declared_in_place_and_keeps_the_prefix" {
+    let docs = "{\"type\":\"additional_tools\",\"tools\":[{\"type\":\"namespace\",\"name\":\"docs\",\"tools\":[$LOOKUP]}]}"
+    let first = "{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello\"}]},$docs,{\"role\":\"user\",\"content\":\"look it up\"}"
+    // The next turn repeats the addition unchanged and adds the model's answer.
+    let second = "$first,{\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"which page?\"}]},$docs,{\"role\":\"user\",\"content\":\"the first\"}"
+    let sent = wire(.Responses, .Claude, "{\"tools\":[$SHELL],\"input\":[$first]}", "claude-opus-5-5")?
+    let next = go(.Responses, .Claude, v("{\"tools\":[$SHELL],\"input\":[$second]}"), "claude-opus-5-5")?
+    assert each(sent, "tools", "name") == "shell" && json.same(at(sent, "tools"), at(next.body, "tools"))
+    assert additions(sent) == ["3:docs__lookup"] && additions(next.body) == additions(sent)
+    assert at(sent, "messages.2.role").is("user") && at(sent, "tool_choice.type").is("auto")
+    for i in [0u64, 1, 3] { assert json.same(at(sent, "messages.$i"), at(next.body, "messages.$i")) }
+    // The call comes back under the client's own name and namespace.
+    let shown = whole(.Responses, next.request, [.ToolStart { key: 0, id: "toolu_2", name: "docs__lookup" }])
+    assert at(shown, "output.0.name").is("lookup") && at(shown, "output.0.namespace").is("docs")
+}
+
+test "a_changed_definition_is_declared_again_under_the_same_name" {
+    let titled = LOOKUP.replace("Finds a page", "Finds a page by title")
+    let sent = wire(.Responses, .Claude, "{\"input\":[{\"role\":\"user\",\"content\":\"hi\"},{\"type\":\"additional_tools\",\"tools\":[$LOOKUP]},{\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello\"}]},{\"role\":\"user\",\"content\":\"again\"},{\"type\":\"additional_tools\",\"tools\":[$titled]}]}", "claude-opus-5-5")?
+    // The last turn closes with the redefinition, which Anthropic takes at the end of the messages.
+    assert additions(sent) == ["1:lookup", "4:lookup"] && at(sent, "messages").items().len() == 5
+    assert !sent.has("tools") && at(sent, "tool_choice.type").is("auto")
+}
+
+test "a_tool_called_before_a_user_turn_closes_its_addition_joins_the_tool_list" {
+    let sent = wire(.Responses, .Claude, "{\"tools\":[$SHELL],\"input\":[{\"role\":\"user\",\"content\":\"hi\"},{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"shell\",\"arguments\":\"{}\"},{\"type\":\"additional_tools\",\"tools\":[$LOOKUP]},{\"type\":\"function_call\",\"call_id\":\"call_2\",\"name\":\"lookup\",\"arguments\":\"{}\"},{\"type\":\"function_call_output\",\"call_id\":\"call_1\",\"output\":\"done\"},{\"type\":\"function_call_output\",\"call_id\":\"call_2\",\"output\":\"found\"}]}", "claude-opus-5-5")?
+    assert additions(sent).is_empty() && each(sent, "tools", "name") == "shell lookup"
+}

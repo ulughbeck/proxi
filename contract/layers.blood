@@ -1,0 +1,158 @@
+/// In-memory layers for tests. Each keeps its state for the length of its `provide`.
+namespace px
+
+/// Answers calls from a list, in order, and remembers what was asked.
+pub shareable service UpstreamLog {
+    fn asked() -> Vec<wire.Request>;
+}
+
+priv struct ScriptState { replies: Vec<Result<wire.Response, wire.Broken>>, asked: Vec<wire.Request> }
+
+pub layer Upstream.Script(move replies: Vec<Result<wire.Response, wire.Broken>>): Upstream, UpstreamLog {
+    let state: Shared<Mutex<ScriptState>> = script(move replies)
+    fn call(req: wire.Request) -> wire.Response fails { wire.Broken } {
+        let next: Option<Result<wire.Response, wire.Broken>> = Shared.with_mutex(state) { mut s =>
+            s.asked.push(req.clone())
+            s.replies.try_remove(0)
+        }
+        if next is .Some(reply) {
+            match reply { .Ok(r) => return r.clone(), .Err(b) => fail b.clone() }
+        }
+        fail wire.Broken { phase: .Connect, detail: "the script has no more replies" }
+    }
+    fn asked() -> Vec<wire.Request> { Shared.with_mutex(state) { mut s => s.asked.clone() } }
+}
+
+priv fn script(move replies: Vec<Result<wire.Response, wire.Broken>>) -> Shared<Mutex<ScriptState>> {
+    Shared.new_mutex<ScriptState>(ScriptState { replies, asked: [] })
+}
+
+priv fn counter() -> Shared<Mutex<u64>> { Shared.new_mutex<u64>(0) }
+
+/// IDs that count up, so runs repeat.
+pub layer Ids.Counting: Ids {
+    let made: Shared<Mutex<u64>> = counter()
+    fn uuid() -> str {
+        let n = Shared.with_mutex(made) { mut n => n += 1; n }
+        "00000000-0000-4000-8000-${std.text.fmt_hex_u64(n, 12)}"
+    }
+    fn bytes(n: u64) -> Vec<u8> {
+        let first = Shared.with_mutex(made) { mut m => m += 1; m }
+        Vec.from_fn(n) { i => ((first * 31 + i) % 256).to_u8() }
+    }
+}
+
+priv fn saved(move records: Vec<account.Record>) -> Shared<Mutex<Vec<account.Record>>> { Shared.new_mutex<Vec<account.Record>>(move records) }
+
+/// Accounts without files. `lock` only counts, since nothing else can hold it.
+pub layer Accounts.Memory(move records: Vec<account.Record>): Accounts {
+    let state: Shared<Mutex<Vec<account.Record>>> = saved(move records)
+    fn names() -> Vec<str> fails { failure.Error } {
+        let names: Vec<str> = Shared.with_mutex(state) { mut s => [r.id.clone() for r in s] }
+        names.sort()
+        names
+    }
+    fn read(id: str) -> account.Record fails { failure.Error } {
+        let found: Option<account.Record> = Shared.with_mutex(state) { mut s => s.find { r => r.id == id } }
+        if found is .Some(r) { return r.clone() }
+        fail .Storage("No such file or directory (os error 2)")
+    }
+    fn create(record: account.Record) fails { failure.Error } {
+        let fresh = Shared.with_mutex(state) { mut s =>
+            if s.any({ r => r.id == record.id }) { false } else { s.push(record.clone()); true }
+        }
+        if !fresh { fail .Storage("File exists (os error 17)") }
+    }
+    fn replace(record: account.Record) fails { failure.Error } {
+        Shared.with_mutex(state) { mut s => for r in mut s { if r.id == record.id { r = record.clone() } } }
+    }
+    fn remove(id: str) fails { failure.Error } { Shared.with_mutex(state) { mut s => s.retain { r => r.id != id } } }
+    fn lock(_id: str) -> u64 fails { failure.Error } { 1 }
+    fn unlock(_token: u64) {}
+}
+
+/// Settings that never change.
+pub layer Settings.Fixed(move value: config.Config): Settings {
+    fn current() -> config.Config { value.clone() }
+    fn text() -> str fails { failure.Error } { "" }
+    fn replace(_expected: str, _text: str) -> bool fails { failure.Error } { false }
+}
+
+/// What was journaled, for tests to read back.
+pub shareable service JournalLog {
+    fn records() -> Vec<record.Snapshot>;
+    fn lines() -> Vec<record.Line>;
+}
+
+priv struct JournalState { prefixes: record.Prefixes = record.Prefixes.new(), records: Vec<record.Snapshot> = [], lines: Vec<record.Line> = [], samples: Vec<usage.Sample> = [], prices: std.BTreeMap<str, catalog.Price> = std.BTreeMap.new() }
+
+priv fn journal() -> Shared<Mutex<JournalState>> { Shared.new_mutex<JournalState>(JournalState {}) }
+
+pub layer Journal.Memory: Journal, JournalLog {
+    let state: Shared<Mutex<JournalState>> = journal()
+    fn enabled() -> bool { true }
+    fn capture_content() -> bool { false }
+    fn prefix(key: str, segments: Vec<(str, u64)>) -> Option<record.Prefix> {
+        Shared.with_mutex(state) { mut s => s.prefixes.compare(key, segments) }
+    }
+    fn record(move r: record.Snapshot) { Shared.with_mutex(state) { mut s => s.records.push(r.clone()) } }
+    fn line(move l: record.Line) { Shared.with_mutex(state) { mut s => s.lines.push(l.clone()) } }
+    fn quota(move q: usage.Sample) { Shared.with_mutex(state) { mut s => s.samples.push(q.clone()) } }
+    fn price(provider: str, model: str) -> Option<catalog.Price> {
+        Shared.with_mutex(state) { mut s => s.prices.get_cloned("$provider/$model") }
+    }
+    fn set_prices(move prices: std.BTreeMap<str, catalog.Price>) { Shared.with_mutex(state) { mut s => s.prices = prices.clone() } }
+    fn lost() -> u64 { 0 }
+    fn flush() fails { failure.Error } {}
+    fn records() -> Vec<record.Snapshot> { Shared.with_mutex(state) { mut s => s.records.clone() } }
+    fn lines() -> Vec<record.Line> { Shared.with_mutex(state) { mut s => s.lines.clone() } }
+}
+
+/// What a test's gateway says of itself.
+pub struct Gateway {
+    pub accounts: Vec<account.Loaded> = []
+    pub usage: Map<str, usage.Usage> = Map.new()
+    pub listening: Option<config.Listen> = .None
+    pub uptime: std.time.Duration = std.time.seconds(0)
+}
+
+priv fn running(move g: Gateway) -> Shared<Mutex<Gateway>> { Shared.new_mutex<Gateway>(move g) }
+
+/// A gateway at rest. `reload` loads what the store holds, as the real one does, and keeps what was loaded.
+pub layer Control.Fixed(move gateway: Gateway): Control needs { Accounts } {
+    let state: Shared<Mutex<Gateway>> = running(move gateway)
+    fn accounts() -> Vec<account.Loaded> { Shared.with_mutex(state) { mut s => s.accounts.clone() } }
+    fn usage(id: str) -> Option<usage.Usage> { Shared.with_mutex(state) { mut s => s.usage.lookup(id) } }
+    fn read_usage() {}
+    fn quota_report(id: str) -> usage.QuotaReport fails { failure.Error } {
+        let known: Option<usage.Usage> = Shared.with_mutex(state) { mut s => s.usage.lookup(id) }
+        if known is .Some(u) { if u.report is .Some(r) { return r.clone() } }
+        fail .Upstream { status: 503, message: "account quota is unavailable", retry_after: .None }
+    }
+    fn reload() fails { failure.Error } {
+        let names = Accounts.names()?
+        let known: Vec<account.Loaded> = Shared.with_mutex(state) { mut s => s.accounts.clone() }
+        let kept: Vec<account.Loaded> = [a.clone() for a in known if names.contains(a.id)]
+        for name in names {
+            if known.any({ a => a.id == name }) { continue }
+            let r = Accounts.read(name)?
+            let .Some(p) = provider.find(r.provider) else { continue }
+            kept.push(account.Loaded { id: name.clone(), provider: p, email: r.credentials.email.clone(), account_id: r.credentials.account_id.clone() })
+        }
+        Shared.with_mutex(state) { mut s => s.accounts = kept.clone() }
+    }
+    fn listening() -> Option<config.Listen> { Shared.with_mutex(state) { mut s => s.listening } }
+    fn uptime() -> std.time.Duration { Shared.with_mutex(state) { mut s => s.uptime } }
+}
+
+/// A log database that was never opened, as when logging could not start.
+pub layer Reports.Closed: Reports {
+    fn requests(_filter: admin.RequestFilter) -> admin.RequestList fails { failure.Error } { admin.RequestList { available: false, requests: [], has_older: false, has_more: false } }
+    fn updates(_ids: Vec<str>) -> admin.Updates fails { failure.Error } { admin.Updates { available: false, requests: [] } }
+    fn detail(_id: str) -> Option<admin.RequestDetail> fails { failure.Error } { .None }
+    fn lines(_filter: admin.LogFilter) -> admin.LogPage fails { failure.Error } { admin.LogPage { available: false, has_more: false, has_older: false, lines: [] } }
+    fn stats(_filter: admin.StatsFilter, _group: admin.GroupBy) -> admin.Stats fails { failure.Error } { admin.Stats { groups: [] } }
+    fn samples(_since: i64) -> Vec<usage.Sample> fails { failure.Error } { [] }
+    fn earliest_sample() -> Option<i64> fails { failure.Error } { .None }
+    fn devices(_ips: Vec<str>) -> Map<str, str> { Map.new() }
+}

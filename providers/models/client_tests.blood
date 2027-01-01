@@ -1,0 +1,78 @@
+/// The lists of tests/models.rs, tests/gemini_client.rs and the in-source test of src/models/client.rs.
+namespace providers.models.client_tests
+
+priv fn read(texts: [str]) -> Vec<json.Value> fails { json.Bad } {
+    let out: Vec<json.Value> = []
+    for text in texts { out.push(json.parse(text)?) }
+    out
+}
+
+const SONNET: str = r#"{"id":"claude-sonnet-4-6","display_name":"Claude Sonnet 4.6","context_length":200000,"thinking":{"levels":["low","medium","high","max"],"dynamic_allowed":true}}"#
+const GPT: str = r#"{"id":"gpt-5.4","display_name":"GPT-5.4","context_length":272000,"client":{"slug":"gpt-5.4","priority":1,"upstream_marker":true,"visibility":"list","supports_image_detail_original":true}}"#
+
+test "declared inputs decide a built codex entry" {
+    // Reference: CLIProxyAPI 4c9f73cd. A declared list may grant audio, and Codex sees only inputs it knows.
+    let template = json.parse(r#"{"input_modalities":["text","image","audio"]}"#)?
+    for case in [
+        (r#"{"id":"vendor/listen","input_modalities":["Text","audio","video","audio"]}"#, r#"["text","audio"]"#), (r#"{"id":"vendor/plain","input_modalities":["text"]}"#, r#"["text"]"#)
+        (r#"{"id":"vendor/silent"}"#, r#"["text","image"]"#)
+    ] { assert providers.models.codex_model(json.parse(case.0)?, template).at("input_modalities").to_value().encode() == case.1 }
+    assert providers.models.codex_model(json.parse(r#"{"id":"vendor/silent"}"#)?, json.null()).at("input_modalities").to_value().encode() == r#"["text","image"]"#
+}
+
+test "model lists use client shapes and include metadata" {
+    let models = read([SONNET, GPT])?
+    let public = providers.models.list(models.clone(), wire.Headers {}, .None)
+    assert public.at("object").is("list") && public.at("data").items().len() == 2 && !public.encode().contains("upstream_marker")
+    let anthropic = wire.Headers {}
+    anthropic.append("anthropic-version", "2023-06-01")
+    let claude = providers.models.list(models.clone(), anthropic, .None)
+    assert claude.at("first_id").is("claude-sonnet-4-6") && claude.at("last_id").is("claude-fable-5-dd-4.5-tpg") && claude.at("has_more").bool() == .Some(false)
+    assert claude.at("data").items()[0].at("created_at").is("1970-01-01T00:00:00+00:00")
+    let .Some(one) = providers.models.detail(models, "claude-fable-5-dd-4.5-tpg", wire.Headers {}) else { assert false; return }
+    assert one.at("id").is("claude-fable-5-dd-4.5-tpg") && one.at("context_length").u64() == .Some(272_000) && providers.models.unalias("claude-fable-5-dd-4.5-tpg") == .Some("gpt-5.4")
+    assert providers.models.detail(models, "missing", wire.Headers {}).is_none()
+}
+
+test "codex receives real entries and ones built on them" {
+    let models = read([SONNET, GPT])?
+    let codex = providers.models.list(models, wire.Headers {}, .Some("1")).at("models").to_value()
+    assert codex.kids[1].at("upstream_marker").is_true()
+    // Built on the ChatGPT entry, so Codex finds every key it requires, with Codex-only features off.
+    let built = codex.kids[0].clone()
+    assert built.at("slug").is("claude-sonnet-4-6") && built.at("context_window").u64() == .Some(200_000) && built.at("tool_mode").is("direct") && built.at("priority").u64() == .Some(1)
+    assert built.at("use_responses_lite").bool() == .Some(false) && built.at("supports_image_detail_original").bool() == .Some(false) && built.at("supported_reasoning_levels").items().len() == 4
+    assert built.at("base_instructions").text().starts_with("You are Codex")
+}
+
+test "a built codex entry never inherits audio from its template" {
+    let models = read([r#"{"id":"gpt-audio-template","client":{"slug":"gpt-audio-template","visibility":"list","input_modalities":["text","image","audio","video"]}}"#, SONNET])?
+    let codex = providers.models.list(models, wire.Headers {}, .Some("0.177.1")).at("models").to_value()
+    // ChatGPT's own entry is served unchanged.
+    assert codex.kids[0].at("input_modalities").to_value().encode() == r#"["text","image","audio","video"]"# && codex.kids[1].at("input_modalities").to_value().encode() == r#"["text","image"]"#
+}
+
+test "codex sees only the reasoning levels its version reads" {
+    // Reference: CLIProxyAPI d059100f. Persistent needs Codex 0.177 and its instructions and turn budget.
+    let levels = r#"[{"effort":"low"},{"effort":"medium"},{"effort":"high"},{"effort":"xhigh"},{"effort":"max"},{"effort":"ultra"},{"effort":"persistent"}]"#
+    let astra = r#"{"id":"a","client":{"slug":"a","default_reasoning_level":"persistent","supported_reasoning_levels":LEVELS,"model_messages":{"persistent_instructions":"keep going","persistent_turn_budget":{"budget_seconds":3600}}}}"#.replace("LEVELS", levels)
+    let plain = r#"{"id":"b","client":{"slug":"b","default_reasoning_level":"medium","supported_reasoning_levels":LEVELS,"model_messages":{}}}"#.replace("LEVELS", levels)
+    // A mode is never the default. Without its instructions and turn budget, Persistent is left out.
+    for case in [("0.177.1", 7u64, "low", 6u64), ("0.169.0", 6, "low", 6), ("0.140.2", 4, "low", 4), ("not a version", 7, "low", 6)] {
+        let codex = providers.models.list(read([astra.clone(), plain.clone()])?, wire.Headers {}, .Some(case.0.clone())).at("models").to_value()
+        assert codex.kids[0].at("supported_reasoning_levels").items().len() == case.1 && codex.kids[0].at("default_reasoning_level").is(case.2)
+        assert codex.kids[1].at("supported_reasoning_levels").items().len() == case.3 && codex.kids[1].at("default_reasoning_level").is("medium")
+    }
+    // Without a query, the version is the user agent's.
+    let agent = wire.Headers {}
+    agent.append("user-agent", "codex-tui/0.140.2 (Mac OS)")
+    assert providers.models.list(read([plain])?, agent, .None).at("models").items()[0].at("supported_reasoning_levels").items().len() == 4
+}
+
+test "the gemini model list names models as gemini does" {
+    let models = read([SONNET, r#"{"id":"gemini-test","display_name":"Gemini Test","context_length":1000,"max_completion_tokens":100,"thinking":false}"#])?
+    let list = providers.models.gemini_list(models)
+    assert list.encode() == r#"{"models":[{"name":"models/gemini-test","baseModelId":"gemini-test","displayName":"Gemini Test","supportedGenerationMethods":["generateContent","streamGenerateContent"],"inputTokenLimit":1000,"outputTokenLimit":100,"thinking":false}]}"#
+    assert providers.models.gemini_detail(models, "gemini-test") is .Some(one) && json.same(one, list.at("models").items()[0])
+    assert providers.models.gemini_detail(models, "claude-sonnet-4-6").is_none()
+}

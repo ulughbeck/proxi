@@ -1,0 +1,90 @@
+/// The same windows as src/usage.rs, with a fixed reset clock.
+namespace gateway
+
+priv fn measured(spec: [(f64, i64, i64)]) -> usage.Usage {
+    let u = usage.Usage { observed: .Some(stamp.seconds(0)) }
+    for (used, hours, minutes) in spec {
+        u.windows.push(usage.Window { used, length: std.time.seconds(hours * 3600), resets_at: stamp.seconds(minutes * 60) })
+    }
+    u
+}
+
+test "capacity_that_resets_soon_is_used_first" {
+    let now = stamp.seconds(0)
+    let early = measured([(0.5, 5, 40), (0.3, 168, 5760)])
+    let late = measured([(0.1, 5, 240), (0.3, 168, 5760)])
+    let ahead = measured([(0.5, 5, 40), (0.9, 168, 5760)])
+    let rank = score(.UseExpiring, early, 1.0, true, now)
+    assert rank > score(.UseExpiring, late, 1.0, true, now)
+    assert rank > score(.UseExpiring, ahead, 1.0, true, now)
+    assert score(.Balanced, early, 1.0, false, now) < score(.Balanced, late, 1.0, false, now)
+    assert score(.Balanced, early, 4.0, false, now) > score(.Balanced, late, 1.0, false, now)
+}
+
+test "use_expiring_accounts_for_weekly_capacity_alongside_session_capacity" {
+    let now = stamp.seconds(0)
+    let tight = measured([(0.5, 5, 60), (0.8, 168, 7200)])
+    let room = measured([(0.1, 5, 240), (0.1, 168, 7200)])
+    assert score(.UseExpiring, room, 1.0, false, now) > score(.UseExpiring, tight, 1.0, false, now)
+    assert score(.UseExpiring, tight, 2.0, false, now) > score(.UseExpiring, tight, 1.0, false, now)
+}
+
+test "use_expiring_normalizes_window_lengths_and_matches_fresh_baseline" {
+    let now = stamp.seconds(0)
+    let five = measured([(0.2, 5, 240)])
+    let week = measured([(0.2, 168, 8064)])
+    let full = measured([(0.0, 5, 300), (0.0, 168, 10080)])
+    assert std.f64.abs(score(.UseExpiring, five, 1.0, false, now) - score(.UseExpiring, week, 1.0, false, now)) < 0.0001
+    assert std.f64.abs(score(.UseExpiring, full, 1.0, false, now) - score(.UseExpiring, usage.Usage {}, 1.0, false, now)) < 0.0001
+}
+
+test "round_robin_ranks_accounts_alike_with_or_without_a_reading" {
+    let now = stamp.seconds(0)
+    for strategy in [config.Strategy.RoundRobin, .FillFirst] {
+        assert score(strategy, usage.Usage {}, 1.0, true, now) == score(strategy, measured([(0.1, 5, 240)]), 1.0, true, now)
+    }
+}
+
+test "use_expiring_without_a_reading_or_current_windows_uses_fresh_capacity" {
+    let now = stamp.seconds(0)
+    assert score(.UseExpiring, usage.Usage {}, 2.0, true, now) == 2.0
+    assert score(.UseExpiring, measured([(1.0, 5, -1)]), 2.0, true, now) == 2.0
+}
+
+test "a_window_past_its_reset_counts_as_unused" {
+    let now = stamp.seconds(0)
+    let old = measured([(1.0, 5, -1)])
+    let full = measured([(1.0, 5, 30)])
+    assert !old.exhausted(now) && old.fullest(now) == 0.0
+    assert full.exhausted(now) && exhausted_until(full, now).is_some()
+}
+
+test "a_limit_flag_waits_for_the_full_window_only" {
+    let u = measured([(1.0, 5, 120), (0.4, 168, 7200)])
+    u.limited = true
+    assert exhausted_until(u, stamp.seconds(0)) == .Some(stamp.seconds(7200))
+    u.windows[0].used = 0.9
+    assert exhausted_until(u, stamp.seconds(0)) == .Some(stamp.seconds(432000))
+}
+
+test "response_observations_keep_poll_only_quota_reports" {
+    let u = usage.Usage { report: .Some(usage.QuotaReport { usage: json.object().with_str("vendor", "quota") }) }
+    observe(mut u, usage.Usage {})
+    let .Some(report) = u.report else { assert false; return }
+    assert report.usage.at("vendor").is("quota")
+}
+
+test "weekly_capacity_changes_selection_without_routing_to_an_exhausted_account" {
+    let s = router()
+    let c = config.Config { routing: config.Routing { weekly_pacing: false } }
+    let accounts = [sub("a-tight"), sub("full"), sub("z-room")]
+    s.readings.insert("a-tight", measured([(0.5, 5, 180), (0.8, 168, 7200)]))
+    s.readings.insert("z-room", measured([(0.5, 5, 180), (0.1, 168, 7200)]))
+    s.readings.insert("full", measured([(1.0, 5, 180), (0.1, 168, 7200)]))
+    let want = routing.Want { model: "gpt-5.4", operation: .Generate }
+    for i in 0..2 {
+        let .Take(lease) = choose(mut s, c, accounts, catalog.Catalog {}, want, i) else { assert false; return }
+        assert lease.account.id == "z-room"
+        settle(mut s, lease, .Succeeded, i)
+    }
+}

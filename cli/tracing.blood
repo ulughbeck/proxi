@@ -1,0 +1,27 @@
+/// Sends what the provider packages log through `std.Log` to the journal, as `tracing` does in Rust.
+namespace tracing
+
+/// Rust names each line's module. These lines come without one.
+const TARGET: str = "proxi::providers"
+
+pub layer Log.Journal: std.Log needs { px.Journal, std.sys.Clock } {
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(level: std.log.Level, target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let out = json.object().with_str("message", msg)
+        for f in fields {
+            match f {
+                .Str(k, v) => out.set(k, json.string(v)),
+                .Int(k, v) => out.set(k, json.int(v)),
+                .Uint(k, v) => out.set(k, json.uint(v)),
+                .Float(k, v) => out.set(k, json.float(v)),
+                .Bool(k, v) => out.set(k, json.bool(v)),
+            }
+        }
+        let name = match level { .Trace => "TRACE", .Debug => "DEBUG", .Info => "INFO", .Warn => "WARN", .Error => "ERROR" }
+        px.Journal.line(record.Line {
+            at: stamp.wall(std.sys.Clock.wall()).ms(), level: name, target: if target.is_empty() { TARGET } else { target.clone() }, fields: out
+        })
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+}

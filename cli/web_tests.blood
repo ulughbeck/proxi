@@ -1,0 +1,29 @@
+/// `proxi web` on a fake machine. The names are Rust's; the page itself is tested with the gateway and admin.
+namespace web_tests
+
+priv fn answering(status: u16) -> Vec<Result<wire.Response, wire.Broken>> { [.Ok(wire.Response { status })] }
+
+test "web_opens_the_recorded_listen_address_and_does_not_modify_settings" {
+    provide { std.sys.Stdio.Capture, px.Upstream.Script(answering(200)), machine.Machine.Table(.MacOs, [], [true]) } {
+        web.open(config.listen("0.0.0.0:4321") ?? config.Listen {})?
+        assert machine.Asked.lines() == ["open http://127.0.0.1:4321/"]
+        assert px.UpstreamLog.asked()[0].url == "http://127.0.0.1:4321/healthz"
+        assert std.sys.Stdio.Capture.stdout_text()? == "Opened http://127.0.0.1:4321/\n"
+    }
+}
+
+test "web_reports_browser_failure_with_a_url_to_open_manually" {
+    let refuse = machine.Answer { line: "xdg-open", ran: machine.Ran { ok: false } }
+    provide { std.sys.Stdio.Capture, px.Upstream.Script(answering(204)), machine.Machine.Table(.Linux, [refuse], [true]) } {
+        let got = try web.open(config.Listen {})
+        assert got is .Err(e) && e.page() == "Error: could not open the browser; open http://127.0.0.1:7769/\n"
+    }
+}
+
+test "web_does_not_open_a_browser_when_the_proxy_is_stopped" {
+    provide { std.sys.Stdio.Capture, px.Upstream.Script([]), machine.Machine.Table(.MacOs, [], [false]) } {
+        let got = try web.open(config.Listen {})
+        assert got is .Err(e) && e.page() == "Error: proxi is not running at http://127.0.0.1:7769/; start it with `proxi up`\n"
+        assert machine.Asked.lines().is_empty()
+    }
+}

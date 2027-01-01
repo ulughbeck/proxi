@@ -1,0 +1,398 @@
+/// The clock and race rules of an HTTP turn. Ported from the tests in src/gateway/{attempt,stream}.rs and from those in
+/// tests/{streaming,routing,requests,gemini_gateway}.rs that wait, race or need many megabytes.
+namespace gateway
+
+const ASK: str = r#"{"model":"gpt-5.4","input":"question","stream":true}"#
+const ASK_WHOLE: str = r#"{"model":"gpt-5.4","input":"question"}"#
+const STALLED: str = "upstream sent nothing for 120 seconds after accepting the request"
+
+priv fn pair() -> Vec<account.Loaded> { [chatgpt_account("a"), chatgpt_account("b")] }
+priv fn alone() -> Vec<account.Loaded> { [chatgpt_account("a")] }
+
+test "streaming_bootstrap_refuses_a_silent_upstream_before_committing_output" {
+    provide { Hub.Live(bench_core(pair(), ["gpt-5.4"])), auth.Sessions.Fixed(pair(), Map.new()), px.Settings.Fixed(fill_first()), net.Codecs, Bench } {
+        let d = ask_responses(ASK)
+        d.streams()
+        d.wait(119)
+        assert d.went_to() == ["a"] && d.status == 0
+        d.wait(1)
+        // The client has seen nothing, so the other account takes the request.
+        assert d.went_to() == ["a", "b"]
+        assert d.cancels == 1 && seconds_now() == 120
+        assert last_record()?.attempts.get(0)?.error == .Some(STALLED)
+    }
+}
+
+test "buffered_collection_refuses_a_silent_upstream_before_committing_output" {
+    provide { Hub.Live(bench_core(pair(), ["gpt-5.4"])), auth.Sessions.Fixed(pair(), Map.new()), px.Settings.Fixed(fill_first()), net.Codecs, Bench } {
+        let d = ask_responses(ASK_WHOLE)
+        d.streams()
+        d.wait(119)
+        assert d.went_to() == ["a"]
+        d.wait(1)
+        assert d.went_to() == ["a", "b"] && d.status == 0
+        assert last_record()?.attempts.get(0)?.error == .Some(STALLED)
+    }
+}
+
+test "an_accepted_upstream_silent_before_its_first_event_times_out" {
+    provide { Hub.Live(bench_core(alone(), ["gpt-5.4"])), auth.Sessions.Fixed(alone(), Map.new()), px.Settings.Fixed(fill_first()), net.Codecs, Bench } {
+        let d = ask_responses(ASK)
+        // Time before the response head is the request's own and no stall.
+        d.wait(300)
+        d.streams()
+        d.wait(120)
+        assert d.went_to() == ["a"] && d.status == 0
+        // The only account gets one more try, after a pause.
+        d.wait(1)
+        assert d.went_to() == ["a", "a"] && d.status == 0
+        d.streams()
+        d.wait(120)
+        assert d.status == 504 && d.finished && d.body.contains(STALLED)
+        assert last_record()?.request.outcome == .Error
+    }
+}
+
+test "the_first_upstream_event_does_not_wait_for_the_stall_deadline" {
+    provide { Hub.Live(bench_core(pair(), ["gpt-5.4"])), auth.Sessions.Fixed(pair(), Map.new()), px.Settings.Fixed(fill_first()), net.Codecs, Bench } {
+        let d = ask_responses(ASK)
+        d.streams()
+        d.sends([DELTA])
+        assert d.status == 200 && d.body.contains("hello") && !d.finished && seconds_now() == 0
+        // Once the client has output, a silence is the upstream's to end.
+        d.wait(1000)
+        assert !d.finished && d.went_to() == ["a"]
+        d.sends([COMPLETED])
+        assert d.finished && last_record()?.request.outcome == .Completed
+    }
+}
+
+test "late_first_holdable_event_still_gets_full_bootstrap_window_for_failover" {
+    provide { Hub.Live(bench_core(pair(), ["gpt-5.4"])), auth.Sessions.Fixed(pair(), Map.new()), px.Settings.Fixed(fill_first()), net.Codecs, Bench } {
+        let d = ask_responses(ASK)
+        d.streams()
+        d.wait(20)
+        d.sends([CREATED])
+        d.wait(2)
+        assert d.status == 0
+        d.sends([OVERLOAD])
+        assert d.went_to() == ["a", "b"]
+    }
+}
+
+test "held events go out ten seconds after the first one" {
+    provide { Hub.Live(bench_core(pair(), ["gpt-5.4"])), auth.Sessions.Fixed(pair(), Map.new()), px.Settings.Fixed(fill_first()), net.Codecs, Bench } {
+        let d = ask_responses(ASK)
+        d.streams()
+        d.wait(20)
+        d.sends([CREATED])
+        d.wait(9)
+        assert d.status == 0
+        d.wait(1)
+        assert d.status == 200 && d.body.contains("response.created")
+        // The account keeps the request from here on.
+        d.sends([OVERLOAD])
+        assert d.finished && d.went_to() == ["a"] && d.body.contains("overloaded")
+    }
+}
+
+test "held_bootstrap_events_are_bounded_by_size" {
+    provide { Hub.Live(bench_core(pair(), ["gpt-5.4"])), auth.Sessions.Fixed(pair(), Map.new()), px.Settings.Fixed(fill_first()), net.Codecs, Bench } {
+        let d = ask_responses(ASK)
+        d.streams()
+        let padded = CREATED.replace("\"id\":\"r1\"", "\"id\":\"r1\",\"instructions\":\"${std.text.repeat("x", 1536 * 1024)}\"")
+        d.sends([padded])
+        d.sends([OVERLOAD])
+        // More than 1 MiB was held, so the stream was released and the error arrives in it.
+        assert d.status == 200 && d.body.contains("overloaded") && d.went_to() == ["a"]
+    }
+}
+
+test "a_quiet_upstream_sends_the_client_only_events" {
+    provide { Hub.Live(bench_core(alone(), ["gpt-5.4"])), auth.Sessions.Fixed(alone(), Map.new()), px.Settings.Fixed(fill_first()), net.Codecs, Bench } {
+        let d = ask_responses(ASK)
+        d.streams()
+        d.sends([CREATED, DELTA])
+        d.wait(16)
+        d.sends([COMPLETED])
+        assert d.status == 200 && d.finished && d.body.contains("hello")
+        for row in d.body.lines() { assert !row.starts_with(":") }
+    }
+}
+
+test "a_gemini_tool_call_does_not_turn_a_transport_error_into_clean_eof" {
+    provide { Hub.Live(bench_core([], [])), px.Journal.Memory } {
+        let now = Now { mono: 0, wall: stamp.seconds(0) }
+        let record = trace(true, "r", record.Caller {}, "/v1/responses", now)
+        let read = reader(.Gemini, ir.Request {}, ir.Fresh { seed: "" }, .Every, .Held, .None, 0)
+        let steps: Vec<Step> = []
+        read.push(sse([r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"lookup","args":{}}}]}}]}"#]), mut record, now, mut steps)
+        assert read.parser.eof() == .Some(.Completed)
+        let steps: Vec<Step> = []
+        read.broken(.Disconnected(wire.Broken { phase: .Body, detail: "disconnected" }), mut record, now, mut steps)
+        assert steps.len() == 1 && steps.get(0)? is .Broken(.Disconnected(_))
+        let empty = reader(.Gemini, ir.Request {}, ir.Fresh { seed: "" }, .Every, .Held, .None, 0)
+        let steps: Vec<Step> = []
+        empty.eof(mut record, now, mut steps)
+        assert steps.len() == 1 && steps.get(0)? is .Broken(.Unterminated)
+    }
+}
+
+test "a_plan_limit_error_gets_the_pool_wait_and_the_pool_headers" {
+    provide { Hub.Live(bench_core(alone(), ["gpt-5.4"])), auth.Sessions.Fixed(alone(), Map.new()), px.Settings.Fixed(fill_first()), net.Codecs, Bench } {
+        let own: Vec<wire.Header> = [wire.Header { name: "x-own", value: "1" }]
+        let limit: failure.Error = .PlanLimit { message: "limit", retry_after: std.time.seconds(5), headers: own }
+        let asking = Asking { route: "gpt-5.4", writer: .None, operation: .Generate }
+        let try_ = Try { who: chatgpt_account("a"), model: "gpt-5.4", dispatch: routing.Dispatch { login: 0, sequence: 1, started: 0 }, keep: false }
+        let notes: Vec<Note> = []
+        // The pool's recovery carries no headers, so the error keeps its own and gains the wait.
+        let f = failure.account(429, .Some(std.time.seconds(600)))
+        let _ = failed(try_, f, limit.clone(), clock(), mut notes)
+        let .PlanLimit { message, retry_after, headers } = pool_cooldown_error(limit.clone(), asking, [], clock()) else { assert false; return }
+        assert message.starts_with("limit (resets in ")
+        assert retry_after.ns / 1_000_000_000 >= 600 && retry_after.ns / 1_000_000_000 <= 602
+        assert headers.len() == 1 && headers.get(0)?.name == "x-own"
+        // When the cooldown that ends first has plan-limit headers, they speak for the wait.
+        f.plan_limit = [wire.Header { name: "x-pool", value: "2" }]
+        let _ = failed(try_, f, limit.clone(), clock(), mut notes)
+        let .PlanLimit { headers, .. } = pool_cooldown_error(limit.clone(), asking, [], clock()) else { assert false; return }
+        assert headers.len() == 1 && headers.get(0)?.name == "x-pool" && headers.get(0)?.value == "2"
+    }
+}
+
+const OWN_ID: str = "3f2b8c1e-9a4d-4e6f-8b7a-1c2d3e4f5a6b"
+const OTHER_ID: str = "00000000-9a4d-4e6f-8b7a-1c2d3e4f5a6b"
+
+priv fn cli_prompt(id: str, artifacts: str) -> str { "App Data Directory: /home/me/.agy\nConversation ID: $id\nArtifact Directory Path: $artifacts\n" }
+priv fn with_prompt(text: str) -> json.Value {
+    let parts = json.array([json.object().with_str("text", "Rules"), json.object().with_str("text", text)])
+    json.object().with("systemInstruction", json.object().with("parts", move parts))
+}
+
+test "antigravitys_cli_names_its_conversation_in_the_system_prompt" {
+    let own = cli_prompt(OWN_ID, "/home/me/.agy/brain/$OWN_ID")
+    let quoted = cli_prompt(OTHER_ID, "/tmp/brain/$OTHER_ID")
+    let found = [own.clone(), cli_prompt(OWN_ID.upper(), "C:\\agy\\brain\\$OWN_ID\\"), "$quoted$own"]
+    // An earlier group is a quote.
+    for text in found { assert antigravity_conversation(with_prompt(text)) == .Some(OWN_ID) }
+    // Anything that does not agree with itself is ordinary text.
+    let ordinary = [cli_prompt(OWN_ID, "/home/me/.agy/brain/$OTHER_ID"), cli_prompt(OWN_ID, "/home/me/.agy/notbrain/$OWN_ID")
+        cli_prompt("one", "/home/me/.agy/brain/one"), own.replace("Conversation", "${std.text.repeat("\n", 21)}Conversation")]
+    for text in ordinary { assert antigravity_conversation(with_prompt(text)).is_none() }
+
+    // It outranks a generic session header, but not a session the body names.
+    let headers = wire.Headers {}
+    let unnamed = session_identity(headers, with_prompt(own))
+    assert unnamed.is_some()
+    headers.append("x-session-id", "generic")
+    assert session_identity(headers, with_prompt(own)) == unnamed
+    let body = with_prompt(own).with_str("sessionId", "named")
+    assert session_identity(headers, body) == session_identity(headers, json.object())
+}
+
+priv fn in_flight(id: str) -> u64 needs { Hub } {
+    let n: u64 = 0
+    Hub.core { mut c => n = c.state.busy.lookup(id) ?? 0 }
+    n
+}
+
+test "a client that leaves ends the exchange and frees the account" {
+    provide { Hub.Live(bench_core(alone(), ["gpt-5.4"])), auth.Sessions.Fixed(alone(), Map.new()), px.Settings.Fixed(fill_first()), net.Codecs, Bench } {
+        let d = ask_responses(ASK)
+        assert in_flight("a") == 1
+        d.streams()
+        d.hear(.ClientGone)
+        assert d.cancels == 1 && in_flight("a") == 0 && last_record()?.request.outcome == .Cancelled
+        // Whatever was still on its way means nothing.
+        d.sends([DELTA])
+        assert d.status == 0 && d.body.is_empty()
+        let d = ask_responses(ASK)
+        d.streams()
+        d.sends([DELTA])
+        d.hear(.ClientGone)
+        assert d.cancels == 1 && in_flight("a") == 0
+        let last = last_record()?
+        assert last.request.outcome == .ClientDisconnected && last.attempts.get(0)?.outcome == .Interrupted
+    }
+}
+
+test "a connection that failed moves on, and one that broke after sending does not" {
+    provide { Hub.Live(bench_core(pair(), ["gpt-5.4"])), auth.Sessions.Fixed(pair(), Map.new()), px.Settings.Fixed(fill_first()), net.Codecs, Bench } {
+        let d = ask_responses(ASK)
+        d.hear(.Broken(wire.Broken { phase: .Connect, detail: "refused" }))
+        assert d.went_to() == ["a", "b"] && d.status == 0
+        // The request may have been served, so no account gets it again.
+        d.hear(.Broken(wire.Broken { phase: .Sent, detail: "reset" }))
+        assert d.went_to() == ["a", "b"] && d.status == 502 && d.finished
+        let attempts = last_record()?.attempts.clone()
+        assert attempts.get(0)?.outcome == .ConnectError && attempts.get(1)?.outcome == .TransportError
+    }
+}
+
+priv fn login(id: str, n: u64) -> account.Loaded { account.Loaded { login: n, generation: n, ..chatgpt_account(id) } }
+
+/// The user signs in again under the same name while a request is in flight.
+priv fn sign_in_again(a: account.Loaded) needs { Hub, Logins, std.sys.Clock } {
+    Logins.replace([a.clone()])
+    Hub.core { mut c => renewed(mut c.state, a, clock().mono) }
+}
+
+test "responses_from_replaced_accounts_do_not_publish_usage_or_cooldowns" {
+    for fails in [false, true] {
+        provide { Hub.Live(bench_core([login("old", 1)], ["gpt-5.4"])), Relogin([login("old", 1)]), px.Settings.Fixed(config.Config {}), net.Codecs, Bench } {
+            let d = ask_responses(ASK_WHOLE)
+            sign_in_again(login("old", 2))
+            let used: Vec<(str, str)> = [("content-type", if fails { "application/json" } else { "text/event-stream" }), ("x-codex-primary-used-percent", "100")
+                ("x-codex-primary-window-minutes", "300"), ("x-codex-primary-reset-after-seconds", "7200")]
+            d.answers(if fails { 429 } else { 200 }, used)
+            if fails { d.hear(.Bytes(std.bytes.of_str(r#"{"error":{"message":"limited"}}"#))) } else { d.sends([CREATED, DELTA, COMPLETED]) }
+            d.hear(.Eof)
+            assert d.status == if fails { 429 } else { 200 }
+            let known = true
+            Hub.core { mut c => known = c.state.readings.contains("old") || c.state.cooldowns.contains("old") }
+            assert !known
+            let next = ask_responses(ASK_WHOLE)
+            assert next.went_to() == ["old-2"]
+        }
+    }
+}
+
+/// The reason is what suspends; the message alone is an ordinary 403.
+const TERMS: str = r#"{"error":{"code":403,"status":"PERMISSION_DENIED","message":"suspended","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION","metadata":{"appeal_url":"https://appeal.invalid/form?token=secret"}}]}}"#
+
+test "a_terms_violation_for_a_replaced_login_does_not_suspend_the_new_one" {
+    let first = account.Loaded { id: "a", provider: .GeminiOAuth, login: 1, generation: 1 }
+    let second = account.Loaded { login: 2, generation: 2, ..first.clone() }
+    provide { Hub.Live(bench_core([first.clone()], ["gemini-3-pro"])), Relogin([first.clone()]), px.Settings.Fixed(config.Config {}), net.Codecs, Bench } {
+        let question = r#"{"model":"gemini-3-pro","messages":[{"role":"user","content":"hi"}]}"#
+        let d = ask_path("/v1/chat/completions", .Chat, .Generate, wire.Headers {}, question)
+        sign_in_again(second)
+        d.replies(403, TERMS)
+        assert d.status == 403
+        let held = true
+        Hub.core { mut c => held = c.state.suspended.contains("a") }
+        assert !held
+        let next = ask_path("/v1/chat/completions", .Chat, .Generate, wire.Headers {}, question)
+        assert next.went_to() == ["a-2"]
+    }
+}
+
+const NOT_FOUND: str = r#"{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}"#
+
+priv fn antigravity(id: str) -> account.Loaded { account.Loaded { id: id.clone(), provider: .GeminiOAuth, login: 1, generation: 1 } }
+
+/// The account `a` after a refresh or a sign-in, beside `b`.
+priv fn change(a: account.Loaded) needs { Hub, Logins, std.sys.Clock } {
+    Logins.replace([a.clone(), antigravity("b")])
+    Hub.core { mut c => renewed(mut c.state, a, clock().mono) }
+}
+
+/// A refresh and a new login need the accounts to change.
+test "a_terms_violation_keeps_the_account_out_of_rotation_until_its_login_changes" {
+    let question = r#"{"model":"gemini-3-pro","messages":[{"role":"user","content":"hi"}]}"#
+    provide { Hub.Live(bench_core([antigravity("a"), antigravity("b")], ["gemini-3-pro"])), Relogin([antigravity("a"), antigravity("b")]), px.Settings.Fixed(fill_first()), net.Codecs, Bench } {
+        let d = ask_path("/v1/chat/completions", .Chat, .Generate, wire.Headers {}, question)
+        d.replies(403, TERMS)
+        assert d.went_to() == ["a-1", "b-1"]
+        // A refresh brings another token of the same login, and the account stays out.
+        change(account.Loaded { generation: 2, ..antigravity("a") })
+        let refreshed = ask_path("/v1/chat/completions", .Chat, .Generate, wire.Headers {}, question)
+        assert refreshed.went_to() == ["b-1"]
+        refreshed.replies(403, TERMS)
+        assert refreshed.status == 403
+        // With both suspended nobody is asked, and the client is told to stop, not to wait.
+        let nobody = ask_path("/v1/chat/completions", .Chat, .Generate, wire.Headers {}, question)
+        assert nobody.opened.is_empty() && nobody.status == 403 && nobody.body.contains("suspended")
+        assert !nobody.headers.has("retry-after") && !nobody.headers.has("x-should-retry")
+        change(account.Loaded { login: 2, generation: 3, ..antigravity("a") })
+        assert ask_path("/v1/chat/completions", .Chat, .Generate, wire.Headers {}, question).went_to() == ["a-2"]
+    }
+}
+
+test "a generic Antigravity 404 is asked again three times, then another account" {
+    let both: Vec<account.Loaded> = [antigravity("a"), antigravity("b")]
+    provide { Hub.Live(bench_core(both, ["gemini-3-pro"])), Relogin(both.clone()), px.Settings.Fixed(fill_first()), net.Codecs, Bench } {
+        let d = ask_path("/v1/chat/completions", .Chat, .Generate, wire.Headers {}, r#"{"model":"gemini-3-pro","messages":[{"role":"user","content":"hi"}]}"#)
+        for ms in [100u64, 200, 400] {
+            let n = d.opened.len()
+            let at = std.sys.Clock.Test.reading()
+            d.replies(404, NOT_FOUND)
+            assert d.opened.len() == n
+            assert d.turn.deadline == .Some(at + ms * 1_000_000)
+            std.sys.Clock.Test.advance(std.time.millis(ms.to_i64()))
+            d.hear(.Tick)
+            assert d.opened.len() == n + 1
+        }
+        d.replies(404, NOT_FOUND)
+        assert d.went_to() == ["a-1", "a-1", "a-1", "a-1", "b-1"] && d.status == 0
+        // The account's model rests for thirty seconds.
+        let wait: Option<u64> = .None
+        Hub.core { mut c => if c.state.cooldowns.get_view("a") is .Some(h) { if h.models.get_view("gemini-3-pro") is .Some(m) { wait = m.until } } }
+        assert wait == .Some(std.sys.Clock.Test.reading() + 30_000_000_000)
+    }
+}
+
+const SUMMARIZE: str = r#"{"model":"MODEL","input":"Summarize this conversation"}"#
+
+/// Asks for a compaction, answers it with `events`, and returns how it went: the status, the accounts asked and the answer.
+priv fn compacted(model: str, events: [str]) -> Drive needs { Bench, net.Codecs, Hub, auth.Sessions, px.Settings } {
+    let d = ask_path("/v1/responses/compact", .Responses, .Compact, wire.Headers {}, SUMMARIZE.replace("MODEL", model))
+    d.streams()
+    d.sends(events)
+    d.hear(.Eof)
+    d
+}
+
+priv fn claude_says(reason: str) -> Vec<str> {
+    [r#"{"type":"message_start","message":{"id":"m","type":"message","role":"assistant","content":[],"usage":{"input_tokens":1,"output_tokens":0}}}"#
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"A summary."}}"#
+        r#"{"type":"content_block_stop","index":0}"#
+        "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"$reason\"},\"usage\":{\"output_tokens\":1}}", r#"{"type":"message_stop"}"#]
+}
+
+test "a Claude summary that ended in a refusal is an error and is not repeated" {
+    let both: Vec<account.Loaded> = [claude_account("a"), claude_account("b")]
+    provide { Hub.Live(bench_core(both, ["claude-sonnet-4-6"])), auth.Sessions.Fixed(both.clone(), Map.new()), px.Settings.Fixed(fill_first()), net.Codecs, Bench } {
+        let good = compacted("claude-sonnet-4-6", claude_says("end_turn"))
+        assert good.status == 200 && good.body.contains("cpa-ag-compact-v1:")
+        let d = compacted("claude-sonnet-4-6", claude_says("refusal"))
+        assert d.status == 502 && d.went_to() == ["a"] && !d.body.contains("cpa-ag-compact-v1:")
+        // The turn was paid for and says nothing against the account.
+        let resting = true
+        Hub.core { mut c => resting = c.state.cooldowns.contains("a") }
+        assert !resting && last_record()?.attempts.len() == 1 && last_record()?.attempts.get(0)?.outcome == .UpstreamError
+    }
+}
+
+/// Providers are a closed set here, so none can be registered at run time as Rust's test does. This asks one that the
+/// gateway never names, and nothing in `gateway` switches on it.
+test "a_third_provider_uses_the_gateway_without_a_provider_switch" {
+    let only: Vec<account.Loaded> = [account.Loaded { id: "custom", provider: .OpenRouter }]
+    provide { Hub.Live(bench_core(only, ["custom-model"])), auth.Sessions.Fixed(only.clone(), Map.new()), px.Settings.Fixed(config.Config {}), net.Codecs, Bench } {
+        let d = ask_path("/v1/messages", .Claude, .Generate, wire.Headers {}, r#"{"model":"custom-model","max_tokens":9,"messages":[{"role":"user","content":"question"}]}"#)
+        d.replies(200, r#"{"id":"c","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#)
+        assert d.status == 200 && d.body.contains("hello") && d.went_to() == ["custom"]
+    }
+}
+
+/// An upstream whose usage answers take so long that the user signs in again under the same name meanwhile.
+layer SignsInAgain(after: account.Loaded): px.Upstream needs { Hub, Logins, std.sys.Clock } {
+    fn call(req: wire.Request) -> wire.Response fails { wire.Broken } {
+        if !req.url.ends_with("/wham/usage") { return wire.Response { status: 200, body: std.bytes.of_str(r#"{"credits":[]}"#) } }
+        sign_in_again(after)
+        Hub.core { mut c => let was = c.jobs.revision.lookup(after.id) ?? 0; c.jobs.revision.insert(after.id.clone(), was + 1) }
+        wire.Response { status: 200, body: std.bytes.of_str(r#"{"rate_limit":{"allowed":false,"limit_reached":true,"primary_window":{"used_percent":100,"limit_window_seconds":18000,"reset_after_seconds":7200}}}"#) }
+    }
+}
+
+test "usage_polls_from_replaced_accounts_are_discarded" {
+    provide { Hub.Live(bench_core([login("old", 1)], ["gpt-5.4"])), Relogin([login("old", 1)]), px.Settings.Fixed(config.Config {}), net.Codecs, Bench } {
+        provide { SignsInAgain(login("old", 2)), std.tasks.PoolTasks } { read_usage(std.time.seconds(0)) }
+        let known = true
+        Hub.core { mut c => known = c.state.readings.contains("old") }
+        assert !known
+        let d = ask_responses(ASK_WHOLE)
+        assert d.went_to() == ["old-2"]
+    }
+}

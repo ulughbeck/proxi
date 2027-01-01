@@ -1,0 +1,98 @@
+/// Account model lists. Reference: CLIProxyAPI c56f8f37. ChatGPT uses the client version to decide which models to list.
+namespace providers.openai
+
+pub const VERSION: str = "0.180.0"
+
+pub fn user_agent() -> str { "codex-tui/$VERSION (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; $VERSION)" }
+
+pub fn base(at: provider.Endpoints) -> str {
+    let n = at.base.len()
+    while n > 0 && at.base.byte(n - 1) == '/' { n -= 1 }
+    at.base[0..n].clone()
+}
+
+pub fn accepts(model: str) -> bool {
+    model.starts_with("gpt-") || model.starts_with("codex-") || model == "o1" || model == "o3" || model == "o4-mini" || model.starts_with("o3-")
+}
+
+pub fn plan_type(c: account.Credentials) -> Option<str> {
+    providers.oauth.claims(c.access_token.expose()).at("https://api.openai.com/auth").at("chatgpt_plan_type").owned()
+}
+
+pub fn bearer(c: account.Credentials) -> wire.Headers fails { failure.Error } {
+    let headers = wire.Headers {}
+    providers.shared.insert(mut headers, "authorization", "Bearer ${c.access_token.expose()}")?
+    headers
+}
+
+pub fn backend(p: provider.Id, url: str, c: account.Credentials) -> wire.Request fails { failure.Error } {
+    let headers = bearer(c)?
+    if p == .OpenAiOAuth {
+        headers.append("user-agent", user_agent())
+        headers.append("originator", "codex-tui")
+    }
+    if p != .OpenAiApi { headers.append("accept", "application/json") }
+    if p == .OpenAiOAuth && c.account_id is .Some(id) { providers.shared.insert(mut headers, "chatgpt-account-id", id)? }
+    wire.Request { method: .Get, url: url.clone(), headers, profile: providers.profile(p), timeout: .Some(std.time.seconds(20)) }
+}
+
+/// Reference: CLIProxyAPI internal/modelconfig/model_info.go. An effort of none means zero is allowed.
+pub fn codex_entry(model: json.Value) -> Option<json.Value> {
+    let .Some(id) = model.at("slug").str() else { return .None }
+    let levels = json.array([])
+    let zero = false
+    for level in model.at("supported_reasoning_levels").items() {
+        let effort = trim.both(level.at("effort").text())
+        if std.text.eq_ignore_ascii_case(effort, "none") { zero = true }
+        else if thinking.from_effort(effort) is .Some(.Level(_)) { levels.push(json.string(effort)) }
+    }
+    let support = json.null()
+    if !levels.kids.is_empty() || zero { support.set("levels", move levels) }
+    if zero { support.set("zero_allowed", json.bool(true)) }
+    .Some(json.object().with_str("id", id).with_str("object", "model").with_str("owned_by", "openai")
+        .with("display_name", model.at("display_name").to_value()).with("description", model.at("description").to_value())
+        .with("context_length", model.at("context_window").to_value()).with("thinking", move support)
+        .with("input_modalities", model.at("input_modalities").to_value()).with("client", model.clone()))
+}
+
+priv fn api_entry(model: json.Value) -> Option<json.Value> {
+    let .Some(id) = model.at("id").str() else { return .None }
+    for part in ["embedding", "whisper", "tts", "dall-e", "image", "moderation", "davinci", "babbage", "transcribe", "audio", "realtime", "search-preview"] {
+        if id.contains(part) { return .None }
+    }
+    .Some(json.object().with_str("id", id).with_str("object", "model").with("created", model.at("created").to_value()).with("owned_by", model.at("owned_by").to_value()))
+}
+
+priv fn siwc_entry(model: json.Value) -> Option<json.Value> {
+    let .Some(id) = model.at("slug").str() else { return .None }
+    if !model.at("visibility").is("list") { return .None }
+    .Some(json.object().with_str("id", id).with_str("object", "model").with_str("owned_by", "openai").with("display_name", model.at("display_name").to_value()))
+}
+
+pub fn list_models(p: provider.Id, at: provider.Endpoints, c: account.Credentials, now: stamp.At) -> Vec<json.Value> needs { px.Upstream } fails { failure.Error } {
+    let url = "${base(at)}/models"
+    if p == .OpenAiOAuth { url.push("?client_version=$VERSION") }
+    let req = backend(p, url, c)?
+    let value = if p == .OpenAiApi { providers.shared.model_list(move req, now)? } else { providers.shared.fetch(move req, now)? }
+    let models = value.at(if p == .OpenAiApi { "data" } else { "models" })
+    if !models.is_array() {
+        let name = if p == .OpenAiOAuth { "Codex" } else { "Sign in with ChatGPT" }
+        fail providers.shared.upstream(502, "$name model list has no models array")
+    }
+    let out: Vec<json.Value> = []
+    for m in models.items() {
+        let entry = match p { .OpenAiOAuth => codex_entry(m), .OpenAiSiwc => siwc_entry(m), _ => api_entry(m) }
+        if entry is .Some(e) { out.push(e.clone()) }
+    }
+    out
+}
+
+pub fn check(p: provider.Id, at: provider.Endpoints, c: account.Credentials, now: stamp.At) -> Vec<str> needs { px.Upstream } fails { failure.Error } {
+    let models = list_models(p, at, c, now)?
+    let lines: Vec<str> = []
+    let plan: Option<str> = if p == .OpenAiOAuth { plan_type(c) } else { .None }
+    if providers.shared.signed_in(c.email, plan) is .Some(s) { lines.push(s.clone()) }
+    lines.push("${models.len()} models available")
+    if p == .OpenAiSiwc { lines.push("usage is shown only at https://chatgpt.com/settings/usage") }
+    lines
+}

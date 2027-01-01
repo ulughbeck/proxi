@@ -1,0 +1,55 @@
+/// The quota pages. Ported from src/management/quota.rs and settings.rs.
+namespace admin
+
+priv fn quota_history(call: Call, c: config.Config) -> Reply needs { px.Reports, px.Control, px.Journal, std.sys.Clock } fails { Refused } {
+    let invalid = bad("Invalid quota history query")
+    let q = query(call.query, ["window", "hours", "from"])
+    if q.repeated.is_some() { fail invalid.clone() }
+    // serde reads every field before the handler looks at one, but both answers are the same.
+    let hours: u64 = 24
+    if q.get("hours") is .Some(n) { hours = count(n) ?? fail invalid.clone() }
+    let asked: Option<i64> = .None
+    if q.get("from") is .Some(n) { asked = .Some(whole(n) ?? fail invalid.clone()) }
+    let period: Period = match q.get("window") ?? "week" { "week" => .Week, "session" => .Session, _ => fail invalid.clone() }
+    if !(hours == 1 || hours == 3 || hours == 6 || hours == 24) { fail invalid.clone() }
+    let pools: Vec<Pooled> = []
+    for a in px.Control.accounts() {
+        let settings = c.account(a.id)
+        if providers.kind(a.provider) != .Subscription || settings.disabled { continue }
+        let current: Option<usage.Sample> = if px.Control.usage(a.id) is .Some(u) { usage.sample(a.id, a.provider.name(), u) } else { .None }
+        pools.push(Pooled { id: a.id.clone(), name: a.email.clone() ?? a.id.clone(), provider: a.provider.name(), label: a.provider.label(), weight: settings.weight, current })
+    }
+    let now = stamp.wall(std.sys.Clock.wall()).ms()
+    let from = std.num.max<i64>(std.num.min<i64>(asked ?? now - HISTORY, now), 0)
+    // Burn rates read the last day even when the requested range starts later.
+    let samples = px.Reports.samples(std.num.min<i64>(from, now - LONGEST_BURN) - 1_200_000) catch { e => fail from_logs(e) }
+    let earliest = px.Reports.earliest_sample() catch { e => fail from_logs(e) }
+    let report = history(pools, samples, period, hours.to_u32(), from, now)
+    report.available = px.Journal.enabled()
+    report.earliest = earliest
+    ok(report)
+}
+
+priv fn usage_view(u: usage.Usage, now: stamp.At) -> QuotaUsage {
+    let windows = u.current(now)
+    windows.sort_by { a, b => a.length_seconds().cmp(b.length_seconds()) }
+    let expires: Option<stamp.At> = .None
+    for r in u.resets { if r.expires_at is .Some(at) { if (if expires is .Some(e) { at.before(e) } else { true }) { expires = .Some(at) } } }
+    QuotaUsage {
+        polled: u.polled, observed: u.observed
+        windows: [QuotaWindow { label: w.label(), remaining_percent: w.remaining_percent(), used: w.used, length_seconds: w.length_seconds(), resets_at: w.resets_at } for w in windows]
+        banked_resets: u.resets.len(), reset_expires_at: expires
+    }
+}
+
+/// GET `/admin/quota`: the last known usage of every saved subscription.
+priv fn get_quota() -> Reply needs { px.Accounts, px.Settings, px.Control, std.sys.Clock } fails { Refused } {
+    let (_, c) = read_config()?
+    let now = stamp.wall(std.sys.Clock.wall())
+    let rows: Vec<QuotaAccount> = []
+    for r in subscriptions()? {
+        let usage: Option<QuotaUsage> = if px.Control.usage(r.id) is .Some(u) { .Some(usage_view(u, now)) } else { .None }
+        rows.push(QuotaAccount { id: r.id.clone(), provider: r.provider.clone(), email: r.credentials.email.clone(), disabled: c.account(r.id).disabled, usage })
+    }
+    ok(Quota { accounts: rows })
+}

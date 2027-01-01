@@ -1,0 +1,15 @@
+namespace gateway
+
+test "full_wake_has_graphics_and_network" {
+    assert fully_awake("System sleep state\nCurrent System Capabilities are: CPU Graphics Audio Network\n")
+}
+
+test "dark_wake_defers" {
+    assert !fully_awake("  Current System Capabilities are: CPU Audio Network\n")
+    assert !fully_awake("Current System Capabilities are: CPU Graphics Audio\n")
+}
+
+test "unexpected_output_defers" {
+    assert !fully_awake("something else\n") && !fully_awake("")
+    assert !fully_awake("Current System Capabilities are: NoGraphics Network")
+}

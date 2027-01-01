@@ -1,0 +1,235 @@
+/// GET and PUT `/admin/config`, and the switch of one account. Edits keep the file's comments and layout. Ported from
+/// src/management/settings.rs.
+namespace admin
+
+const CONFLICT: str = "configuration changed; reload before saving"
+
+priv fn unavailable(message: str) -> Refused { refuse(503, message) }
+
+/// What a write must name to show it read the current file.
+priv fn revision(text: str) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(b"proxi-config-v1\x00")
+    h.update(text)
+    std.enc.hex_str(h.finish())
+}
+
+/// The file as it is now, which may be newer than the settings in use.
+priv fn read_config() -> (str, config.Config) needs { px.Settings } fails { Refused } {
+    let text = px.Settings.text() catch {
+        failure.Error.Configuration(_) => fail bad("configuration file is not UTF-8"),
+        _ => fail unavailable("could not read configuration file"),
+    }
+    if text.is_empty() { return (text, config.Config {}) }
+    let c = (try home.parse_config(text)).ok() ?? fail bad("configuration file is invalid")
+    (text, c)
+}
+
+/// The saved subscription accounts by name.
+priv fn subscriptions() -> Vec<account.Record> needs { px.Accounts } fails { Refused } {
+    let all = (try saved()).ok() ?? fail unavailable("could not read saved accounts")
+    let out: Vec<account.Record> = []
+    for r in move all {
+        if provider.find(r.provider) is .Some(p) { if providers.kind(p) == .Subscription { out.push(move r) } }
+    }
+    out.sort_by { a, b => std.text.cmp(a.id, b.id) }
+    out
+}
+
+/// Every saved account. One that cannot be read fails them all.
+priv fn saved() -> Vec<account.Record> needs { px.Accounts } fails { failure.Error } {
+    let out: Vec<account.Record> = []
+    for name in px.Accounts.names()? { out.push(px.Accounts.read(name)?) }
+    out
+}
+
+priv fn config_view(revision: str, c: config.Config, accounts: [account.Record]) -> ConfigView {
+    ConfigView {
+        revision: revision.clone()
+        routing: Routing {
+            strategy: c.routing.strategy.name(), avoid_above: c.routing.avoid_above, weekly_pacing: c.routing.weekly_pacing
+            extra_usage: c.routing.extra_usage.name(), api_keys: c.routing.api_keys.name(), max_attempts: c.routing.max_attempts
+        }
+        banked_resets: BankedResets {
+            when_usage_exhausted: c.banked_resets.when_usage_exhausted
+            redeem_if_reset_farther_than: duration_text(c.banked_resets.redeem_if_reset_farther_than)
+            when_reset_expiring: c.banked_resets.when_reset_expiring
+            before_expiry_above: c.banked_resets.before_expiry_above
+        }
+        accounts: [account_view(r, c.account(r.id)) for r in accounts]
+        server: Server { listen: c.server.listen.text(), log: c.server.log.clone() }
+        keys: [KeyName { name: name.clone() } for name in c.keys.keys_cloned()]
+        observability: Observability {
+            capture_content: c.observability.capture_content, retention_days: c.observability.retention_days
+            max_requests: c.observability.max_requests, trusted_proxies: [p.text() for p in c.observability.trusted_proxies]
+        }
+    }
+}
+
+priv fn account_view(r: account.Record, a: config.Account) -> AccountConfig {
+    AccountConfig { id: r.id.clone(), provider: r.provider.clone(), email: r.credentials.email.clone(), weight: a.weight, order: a.order }
+}
+
+/// The largest unit that divides the duration: `2d`, `36h`, `90m`, `45s`.
+priv fn duration_text(seconds: u64) -> str {
+    if seconds == 0 { return "0s" }
+    if seconds % 86_400 == 0 { return "${seconds / 86_400}d" }
+    if seconds % 3600 == 0 { return "${seconds / 3600}h" }
+    if seconds % 60 == 0 { return "${seconds / 60}m" }
+    "${seconds}s"
+}
+
+priv fn get_config() -> Reply needs { px.Accounts, px.Settings } fails { Refused } {
+    let (text, c) = read_config()?
+    ok(config_view(revision(text), c, subscriptions()?))
+}
+
+priv fn put_config(call: Call) -> Reply needs { px.Accounts, px.Settings } fails { Refused } {
+    let input = config_write(call) catch { e => fail unread(e) }
+    let (text, current) = read_config()?
+    if input.revision != revision(text) { fail conflict(CONFLICT) }
+    let accounts = subscriptions()?
+    let d = tomledit.parse(text) catch { _ => fail bad("configuration file has invalid TOML") }
+    update_config(mut d, input, current)?
+    update_routing(mut d, input, [r.id.clone() for r in accounts])?
+    let edited = d.print()
+    let parsed = (try home.parse_config(edited)).ok() ?? fail bad("configuration values are invalid")
+    // Another program may have written the file since it was read.
+    if !replace(text, edited)? { fail conflict(CONFLICT) }
+    let restart: Vec<str> = []
+    if current.server.listen != parsed.server.listen || current.server.log != parsed.server.log { restart.push("server") }
+    if set_up_anew(current.observability, parsed.observability) { restart.push("observability") }
+    ok(SavedConfig { view: config_view(revision(edited), parsed, accounts), restart_required: restart })
+}
+
+/// Trusted proxies apply at once; the rest of `[observability]` is set up when `up` starts.
+priv fn set_up_anew(was: config.Observability, now: config.Observability) -> bool {
+    was.capture_content != now.capture_content || was.retention_days != now.retention_days || was.max_requests != now.max_requests
+}
+
+priv fn replace(expected: str, text: str) -> bool needs { px.Settings } fails { Refused } {
+    px.Settings.replace(expected, text) catch { _ => fail unavailable("could not write configuration file") }
+}
+
+/// PATCH `/admin/accounts/{id}`. Tries again when the file changed meanwhile, since only this one value matters.
+priv fn save_account(id: str, call: Call) -> Reply needs { px.Accounts, px.Settings } fails { Refused } {
+    let disabled = account_write(call) catch { e => fail unread(e) }
+    let names = px.Accounts.names() catch { _ => fail unavailable("could not read saved accounts") }
+    if !names.contains(id) { fail refuse(404, "Account not found") }
+    for _ in 0..8 {
+        let (text, _) = read_config()?
+        let d = tomledit.parse(text) catch { _ => fail bad("configuration file has invalid TOML") }
+        let section = account_section(mut d, id)?
+        d.set(section, "disabled", .Bool(disabled))
+        let edited = d.print()
+        if (try home.parse_config(edited)).is_err() { fail bad("account settings are invalid") }
+        if replace(text, edited)? {
+            return ok(AccountWritten { id: id.clone(), disabled, previous_revision: revision(text), revision: revision(edited) })
+        }
+    }
+    fail conflict(CONFLICT)
+}
+
+priv fn account_write(call: Call) -> bool fails { Unread } {
+    let f = body(call, ["disabled"])?
+    if f.unknown { fail .Malformed }
+    f.flag("disabled")?
+}
+
+priv fn section(mut d: tomledit.Document, name: str) -> u64 fails { Refused } {
+    d.table(tomledit.ROOT, name) ?? fail bad("configuration section must be a table")
+}
+
+priv fn account_section(mut d: tomledit.Document, id: str) -> u64 fails { Refused } {
+    let accounts = section(mut d, "accounts")?
+    d.table(accounts, id) ?? fail bad("account settings must be tables")
+}
+
+priv fn update_config(mut d: tomledit.Document, input: ConfigWrite, current: config.Config) fails { Refused } {
+    let server = section(mut d, "server")?
+    d.set(server, "listen", .Text(input.server.listen.clone()))
+    d.set(server, "log", .Text(input.server.log.clone()))
+    let names: Set<str> = Set.new()
+    for item in input.keys {
+        if !names.insert(item.name.clone()) { fail bad("client key names must be unique") }
+        let key: str = trim.both(item.key ?? "").to_owned()
+        // A blank key keeps the saved one, which the page never sees.
+        if key.is_empty() {
+            let kept = current.keys.get_cloned(item.name) ?? fail bad("enter a key for each new client name")
+            key = kept.expose().to_owned()
+        }
+        let keys = section(mut d, "keys")?
+        d.set(keys, item.name, .Text(key))
+    }
+    if d.find(tomledit.ROOT, "keys") is .Some(keys) {
+        if d.is_table(keys) {
+            for name in d.keys(keys) { if !names.contains(name) { let _ = d.remove(keys, name) } }
+            if d.keys(keys).is_empty() { let _ = d.remove(tomledit.ROOT, "keys") }
+        }
+    }
+    let observability = section(mut d, "observability")?
+    d.set(observability, "capture-content", .Bool(input.observability.capture_content))
+    d.set(observability, "retention-days", .Int(input.observability.retention_days.to_i64()))
+    d.set(observability, "max-requests", .Int(input.observability.max_requests.to_i64()))
+    d.set(observability, "trusted-proxies", .Texts(input.observability.trusted_proxies.clone()))
+}
+
+priv fn update_routing(mut d: tomledit.Document, input: ConfigWrite, ids: [str]) fails { Refused } {
+    let routing = section(mut d, "routing")?
+    if config.strategy(input.routing.strategy).is_none() { fail bad("routing.strategy must be use-expiring, balanced, fill-first, or round-robin") }
+    d.set(routing, "strategy", .Text(input.routing.strategy.clone()))
+    d.set(routing, "avoid-above", .Float(input.routing.avoid_above))
+    d.set(routing, "weekly-pacing", .Bool(input.routing.weekly_pacing))
+    if config.extra_usage(input.routing.extra_usage).is_none() { fail bad("routing.extra_usage has an unsupported value") }
+    d.set(routing, "extra-usage", .Text(input.routing.extra_usage.clone()))
+    if config.api_keys(input.routing.api_keys).is_none() { fail bad("routing.api_keys has an unsupported value") }
+    d.set(routing, "api-keys", .Text(input.routing.api_keys.clone()))
+    if input.routing.max_attempts > std.i64.MAX.to_u64() { fail bad("routing.max_attempts is too large") }
+    d.set(routing, "max-attempts", .Int(input.routing.max_attempts.to_i64()))
+    let banked = section(mut d, "banked-resets")?
+    d.set(banked, "when-usage-exhausted", .Bool(input.banked_resets.when_usage_exhausted))
+    d.set(banked, "redeem-if-reset-farther-than", .Text(trim.both(input.banked_resets.redeem_if_reset_farther_than).to_owned()))
+    d.set(banked, "when-reset-expiring", .Bool(input.banked_resets.when_reset_expiring))
+    d.set(banked, "before-expiry-above", .Float(input.banked_resets.before_expiry_above))
+    let changed: Set<str> = Set.new()
+    for a in input.accounts {
+        if !ids.any({ id => id == a.id }) { fail bad("account list includes an account that is not saved") }
+        if !changed.insert(a.id.clone()) { fail bad("account settings must be unique") }
+        let own = account_section(mut d, a.id)?
+        d.set(own, "weight", .Float(a.weight))
+        if a.order is .Some(order) { d.set(own, "order", .Int(order)) } else { let _ = d.remove(own, "order") }
+    }
+    if changed.len() != ids.len() { fail bad("include every saved subscription account") }
+}
+
+/// The body of a PUT, field by field in serde's order.
+priv fn config_write(call: Call) -> ConfigWrite fails { Unread } {
+    let f = body(call, ["revision", "routing", "banked_resets", "accounts", "server", "keys", "observability"])?
+    if f.unknown { fail .Malformed }
+    let r = f.inner("routing", ["strategy", "avoid_above", "weekly_pacing", "extra_usage", "api_keys", "max_attempts"])?
+    let b = f.inner("banked_resets", ["when_usage_exhausted", "redeem_if_reset_farther_than", "when_reset_expiring", "before_expiry_above"])?
+    let s = f.inner("server", ["listen", "log"])?
+    let o = f.inner("observability", ["capture_content", "retention_days", "max_requests", "trusted_proxies"])?
+    let accounts: Vec<AccountConfigInput> = []
+    for a in f.rows("accounts", ["id", "weight", "order"])? { accounts.push(AccountConfigInput { id: a.text("id")?, weight: a.number("weight")?, order: a.maybe_int("order")? }) }
+    let keys: Vec<KeyInput> = []
+    for k in f.rows("keys", ["name", "key"])? { keys.push(KeyInput { name: k.text("name")?, key: k.maybe_text("key", true)? }) }
+    ConfigWrite {
+        revision: f.text("revision")?
+        routing: Routing {
+            strategy: r.text("strategy")?, avoid_above: r.number("avoid_above")?, weekly_pacing: r.flag("weekly_pacing")?
+            extra_usage: r.text("extra_usage")?, api_keys: r.text("api_keys")?, max_attempts: r.unsigned("max_attempts")?
+        }
+        banked_resets: BankedResets {
+            when_usage_exhausted: b.flag("when_usage_exhausted")?, redeem_if_reset_farther_than: b.text("redeem_if_reset_farther_than")?
+            when_reset_expiring: b.flag("when_reset_expiring")?, before_expiry_above: b.number("before_expiry_above")?
+        }
+        accounts
+        server: Server { listen: s.text("listen")?, log: s.text("log")? }
+        keys
+        observability: Observability {
+            capture_content: o.flag("capture_content")?, retention_days: o.unsigned("retention_days", 4_294_967_295)?.to_u32()
+            max_requests: o.unsigned("max_requests", 4_294_967_295)?.to_u32(), trusted_proxies: o.texts("trusted_proxies")?
+        }
+    }
+}

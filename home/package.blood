@@ -1,0 +1,2 @@
+/// The `.proxi/` home: config.toml, credential files and their locks, models.json, compactions.json.
+Package { name: "home", caps: [], test_caps: [.Clock, .Env, .Fs], deps: [Dep { name: "contract" }, Dep { name: "regex", source: .Blood }] }

@@ -1,0 +1,169 @@
+/// What upstream error events and bodies say, and the waits proxi rewrites in them. Ported from src/gateway/stream.rs
+/// and websocket.rs.
+namespace gateway
+
+const MAX_ERROR_MESSAGE: u64 = 4096
+
+/// The upstream's error text, bounded.
+pub fn upstream_message(body: json.Value) -> Option<str> {
+    let .Some(text) = providers.shared.error_message(body) else { return .None }
+    .Some(text[0..text.floor_char_boundary(std.num.min<u64>(text.len(), MAX_ERROR_MESSAGE))].clone())
+}
+
+/// An error event as an error response body: `{"error": {...}}`, where a Responses failure nests it in `response` and
+/// a WebSocket error frame in `body`.
+pub fn event_error_value(value: json.Value) -> json.Value {
+    if value.at("error").is_object() { return value.clone() }
+    for part in ["response", "body"] {
+        let error = value.at(part).at("error")
+        if error.is_object() { return json.object().with("error", error.to_value()) }
+    }
+    let kind = value.at("type").text()
+    if (kind == "error" || kind == "response.failed") && (value.at("code").str().is_some() || value.at("error_type").str().is_some()) {
+        // Codex can name the error, and when it resets, in the event itself. Reference: CLIProxyAPI 4b6f627d,
+        // codexTerminalTopLevelErrorBody.
+        let error = value.clone()
+        let _ = error.swap_remove("type")
+        return json.object().with("error", move error)
+    }
+    json.null()
+}
+
+/// Edits the value at `path`, when every member on the way is there. Returns whether it was.
+priv fn edit_at(mut v: json.Value, path: [str], f: (mut json.Value) -> ()) -> bool {
+    if path.is_empty() { f(mut v); return true }
+    let .Some(i) = v.index(path[0]) else { return false }
+    edit_at(mut v.kids[i], path[1..path.len()], f)
+}
+
+pub fn append_blocking_summary(mut body: json.Value, summary: str) {
+    if summary.is_empty() { return }
+    let places: Vec<Vec<str>> = [["error", "message"], ["body", "error", "message"], ["response", "error", "message"], ["message"]]
+    for path in places {
+        let done = false
+        let _ = edit_at(mut body, path) { mut v => if v.kind == .String { v.text.push(summary); done = true } }
+        if done { return }
+    }
+}
+
+/// A header name in lowercase, when HTTP takes it.
+pub fn header_name(name: view str) -> Option<str> {
+    let text = lowered(trim.both(name))
+    if text.is_empty() || text.len() > 65535 { return .None }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let token = std.text.is_ascii_alnum(b) || (match b { '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~' => true, _ => false })
+        if !token { return .None }
+    }
+    .Some(text)
+}
+
+/// Whether text may go in a header value: no control characters but tab.
+pub fn header_value(text: str) -> bool {
+    for i in 0..text.len() { let b = text.byte(i); if (b < 32 && b != 9) || b == 127 { return false } }
+    true
+}
+
+/// The headers an error event carries, as an HTTP error would have them. Codex nests them with the error as well as
+/// at the top, as in `{"type":"error","error":{"headers":{"retry-after":"326"}}}`. The outermost value of a name
+/// wins, even when it is blank. Reference: CLIProxyAPI deacbf21 parseCodexWebsocketErrorHeaders.
+pub fn event_headers(value: json.Value) -> wire.Headers {
+    let out = wire.Headers {}
+    let seen: Set<str> = Set.new()
+    let body = value.at("body")
+    for place in [value.at("headers"), body.at("headers"), value.at("error").at("headers"), body.at("error").at("headers"), value.at("response").at("error").at("headers")] {
+        let .Some(headers) = place.v else { continue }
+        if headers.kind != .Object { continue }
+        for i in 0..headers.keys.len() {
+            let .Some(name) = header_name(headers.keys[i]) else { continue }
+            if !seen.insert(name.clone()) { continue }
+            let header = headers.kids[i]
+            let text: str = match header.kind {
+                .String => trim.both(header.text).to_owned(),
+                .Number | .True | .False => header.encode(),
+                _ => continue,
+            }
+            if !text.is_empty() && visible(text) { out.append(name, text) }
+        }
+    }
+    out
+}
+
+/// Moves the reset time a limit error states in its body to the pool's soonest recovery. Only numbers already there
+/// change. Returns whether any did. Reference: CLIProxyAPI a0d7e29d, ReconcilePoolCooldownResetDoc.
+pub fn fit_resets(mut value: json.Value, wait: std.time.Duration, now: stamp.At) -> bool {
+    let root = false
+    for field in ["type", "error_type", "code"] {
+        let code = lowered(trim.both(value.at(field).text()))
+        if code == "usage_limit_reached" || code == "subscription_sharing_usage_limit_exceeded" { root = true }
+    }
+    let seconds = recovery_seconds(wait)
+    let at = now.seconds().saturating_add(seconds.to_i64())
+    let fitted = false
+    let places: Vec<Vec<str>> = [["error"], ["body", "error"], ["response", "error"]]
+    if root { places.push([]) }
+    for path in places {
+        let _ = edit_at(mut value, path) { mut error =>
+            if error.at("resets_at").kind() == .Number { error.set("resets_at", json.int(at)); fitted = true }
+            if error.at("resets_in_seconds").kind() == .Number { error.set("resets_in_seconds", json.uint(seconds)); fitted = true }
+        }
+    }
+    fitted
+}
+
+pub fn whole_seconds(d: std.time.Duration) -> u64 { if d.ns <= 0 { 0 } else { (d.ns / 1_000_000_000).to_u64() } }
+
+priv fn wait_header(name: view str) -> bool { let n = lowered(trim.both(name)); n == "retry-after" || n == "retry-after-ms" }
+
+/// Replaces the waits an error event or body names, wherever [`event_headers`] would read them, with the pool's
+/// decision: `None` drops them, because another account can take the request now. A header object left empty is
+/// dropped. Returns whether the value named a wait. Reference: CLIProxyAPI 187dc5e6,
+/// reconcileResponsesWebsocketErrorRetryAfterDoc.
+pub fn fit_waits(mut value: json.Value, wait: Option<std.time.Duration>) -> bool {
+    let named = false
+    let places: Vec<Vec<str>> = [[], ["body"], ["error"], ["body", "error"], ["response", "error"]]
+    for path in places {
+        let _ = edit_at(mut value, path) { mut parent =>
+            if parent.at("headers").is_object() {
+                let kept = json.object()
+                for i in 0..parent.at("headers").v_len() {
+                    let (key, item) = parent.at("headers").member(i)
+                    if !wait_header(key) { kept.set(key, move item) }
+                }
+                if kept.keys.len() != parent.at("headers").v_len() {
+                    named = true
+                    if wait is .Some(d) { kept.set("retry-after", json.take("${recovery_seconds(d)}")) }
+                    // `Map::remove` lets the last member take the hole.
+                    if kept.keys.is_empty() { let _ = parent.swap_remove("headers") } else { parent.set("headers", move kept) }
+                }
+            }
+        }
+    }
+    named
+}
+
+priv fn json.Ref.v_len(r: json.Ref) -> u64 { if r.v is .Some(v) { v.keys.len() } else { 0 } }
+priv fn json.Ref.member(r: json.Ref, i: u64) -> (str, json.Value) { if r.v is .Some(v) { (v.keys[i].clone(), v.kids[i].clone()) } else { ("", json.null()) } }
+
+/// Whether an error event says the upstream connection is too old for another turn. Reference: CLIProxyAPI
+/// isCodexWebsocketConnectionLimitError.
+pub fn connection_limit(value: json.Value) -> bool {
+    let limit = "websocket_connection_limit_reached"
+    value.at("type").is("error") && (value.at("error").at("code").is(limit) || value.at("error").at("type").is(limit)
+        || value.at("body").at("error").at("code").is(limit) || value.at("code").is(limit))
+}
+
+/// Whether a failed frame says the upstream is overloaded. Reference: CLIProxyAPI df35c451,
+/// isResponsesWebsocketOverloadJSONBody.
+pub fn overloaded(value: json.Value) -> bool {
+    for error in [value.ref(), value.at("error"), value.at("body").at("error"), value.at("response").at("error")] {
+        if error.at("type").is("service_unavailable_error") || error.at("code").is("server_is_overloaded") { return true }
+    }
+    false
+}
+
+/// Visible ASCII, spaces and tabs: what `HeaderValue::to_str` reads back.
+pub fn visible(text: str) -> bool {
+    for i in 0..text.len() { let b = text.byte(i); if (b < 32 && b != 9) || b > 126 { return false } }
+    true
+}

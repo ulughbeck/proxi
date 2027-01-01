@@ -1,0 +1,98 @@
+namespace evidence
+
+test "forwarded_ip_requires_a_trusted_peer_and_walks_the_chain_from_the_right" {
+    let h = wire.Headers {}
+    h.set("x-forwarded-for", "203.0.113.1, 192.168.1.5, 10.0.0.3")
+    let peer: Option<std.sys.IpAddr> = .Some(std.sys.IpAddr.parse("10.0.0.2")?)
+    let trusted = [config.Cidr { ip: std.sys.IpAddr.parse("10.0.0.0")?, bits: 24 }]
+    assert caller(peer, h, []).client_ip == .Some("10.0.0.2")
+    assert caller(peer, h, trusted).client_ip == .Some("192.168.1.5")
+    h.set("x-forwarded-for", "203.0.113.1, invalid")
+    h.set("tailscale-user-login", "someone@example.com")
+    // Rust names the proxy here, which made the caller a local one when the proxy is.
+    let unread = caller(peer, h, trusted)
+    assert unread.client_ip.is_none() && unread.ip_source == "unknown" && unread.peer_ip == .Some("10.0.0.2")
+    assert caller(.None, h, trusted).client_ip.is_none()
+    assert caller(peer, h, []).tailscale_user.is_none()
+    assert caller(peer, h, trusted).tailscale_user == .Some("someone@example.com")
+    h.set("x-forwarded-for", "2001:db8::12")
+    assert caller(peer, h, trusted).client_ip == .Some("2001:db8::12")
+    assert caller(peer, h, trusted, true).client_ip.is_none() && caller(peer, h, [], true).client_ip == .Some("10.0.0.2")
+    for chain in ["", "203.0.113.9:4711", "[2001:db8::1]", "unknown, 203.0.113.9", "${std.text.repeat("10.0.0.1, ", 32)}203.0.113.9"] {
+        h.set("x-forwarded-for", chain)
+        assert caller(peer, h, trusted).client_ip.is_none()
+    }
+    h.remove("x-forwarded-for")
+    assert caller(peer, h, trusted).client_ip == .Some("10.0.0.2")
+    assert caller(.Some(std.sys.IpAddr.parse("::ffff:192.168.1.8")?), h, []).client_ip == .Some("192.168.1.8")
+}
+
+test "snapshots_keep_the_requested_price_but_other_models_do_not" {
+    assert is_snapshot("gpt-5.4-2026-03-05", "gpt-5.4")
+    assert !is_snapshot("gpt-5.4-mini", "gpt-5.4")
+    assert !is_snapshot("gpt-5.4", "gpt-5.4")
+}
+
+test "claude_iterations_replace_the_top_level_counts" {
+    let v = json.parse(r#"{"usage":{"input_tokens":40,"output_tokens":20,"iterations":[{"input_tokens":1000,"output_tokens":300,"output_tokens_details":{"thinking_tokens":0}},{"input_tokens":40,"output_tokens":20,"cache_read_input_tokens":100,"cache_creation_input_tokens":10,"cache_creation":{"ephemeral_1h_input_tokens":0},"output_tokens_details":{"thinking_tokens":5}}]}}"#)?
+    let t = catalog.Tokens {}
+    observe(mut t, .Claude, v)
+    observe(mut t, .Claude, json.parse(r#"{"message":{"usage":{"input_tokens":40,"output_tokens":1}}}"#)?)
+    assert t.input == .Some(1150) && t.output == .Some(320)
+    assert t.cache_read == .Some(100) && t.cache_write == .Some(10) && t.cache_write_1h == .Some(0)
+    assert t.reasoning == .Some(5)
+    let price = catalog.Price { provider: "anthropic", model: "m", fetched_at: 0, cost: json.parse(r#"{"input":3,"output":15,"cache_read":0.3,"cache_write":3.75}"#)? }
+    assert std.f64.abs((estimate(price, t, catalog.Served {}) ?? 0.0) - 0.0079875) < 1e-12
+    let partial = catalog.Tokens {}
+    observe(mut partial, .Claude, json.parse(r#"{"usage":{"iterations":[{"output_tokens":1},{"output_tokens_details":{"thinking_tokens":5}}]}}"#)?)
+    assert partial.reasoning.is_none()
+}
+
+test "claude_usage_without_iterations_is_read_from_the_top_level" {
+    let t = catalog.Tokens {}
+    observe(mut t, .Claude, json.parse(r#"{"usage":{"input_tokens":40,"output_tokens":20,"cache_read_input_tokens":100,"cache_creation":{"ephemeral_1h_input_tokens":7},"iterations":[]}}"#)?)
+    assert t.input == .Some(140) && t.output == .Some(20) && t.cache_read == .Some(100)
+    assert t.cache_write.is_none() && t.cache_write_1h == .Some(7)
+}
+
+test "costs_apply_context_tiers_and_do_not_double_charge_reasoning" {
+    let p = catalog.Price { provider: "openai", model: "m", fetched_at: 0, cost: json.parse(r#"{"input":2,"output":10,"cache_read":0.2,"tiers":[{"tier":{"type":"context","size":272000},"input":4,"output":15,"cache_read":0.4}]}"#)? }
+    let t = catalog.Tokens { input: .Some(300000), output: .Some(1000), cache_read: .Some(200000), reasoning: .Some(900) }
+    assert std.f64.abs((estimate(p, t, catalog.Served {}) ?? 0.0) - 0.495) < 1e-12
+    assert estimate(p, t, catalog.Served { service_tier: .Some("priority") }).is_none()
+    assert estimate(p, catalog.Tokens {}, catalog.Served {}).is_none()
+}
+
+test "anthropic_usage_records_how_it_was_served_and_leaves_unknown_rates_unpriced" {
+    let p = catalog.Price { provider: "anthropic", model: "m", fetched_at: 0, cost: json.parse(r#"{"input":5,"output":25}"#)? }
+    let a = record.Attempt { number: 1, provider: "anthropic", account: "a", model: "m", billing: "api_estimate", started_at: 0, price: .Some(p.clone()), speed: .Some("fast") }
+    provide { px.Journal.Memory } {
+        value(mut a, .Claude, json.parse(r#"{"message":{"usage":{"input_tokens":100,"service_tier":"standard","speed":"standard","inference_geo":"global"}}}"#)?)
+        value(mut a, .Claude, json.parse(r#"{"usage":{"output_tokens":300,"output_tokens_details":{"thinking_tokens":120},"server_tool_use":{"web_search_requests":0}}}"#)?)
+    }
+    assert a.speed == .Some("standard") && a.tokens.reasoning == .Some(120)
+    assert close(mut a, .Completed, 100)
+    assert a.estimated_usd == .Some(0.008)
+    assert !close(mut a, .Interrupted, 101)
+    a.tokens.web_search = .Some(2)
+    assert estimate(p, a.tokens, catalog.Served {}).is_none()
+}
+
+test "gemini_price_counts_cached_input_and_thinking_once" {
+    let t = catalog.Tokens {}
+    observe(mut t, .Gemini, json.parse(r#"{"usageMetadata":{"promptTokenCount":20,"cachedContentTokenCount":5,"candidatesTokenCount":2,"thoughtsTokenCount":3}}"#)?)
+    assert t.input == .Some(20) && t.output == .Some(5) && t.cache_read == .Some(5) && t.reasoning == .Some(3)
+    let p = catalog.Price { provider: "google", model: "gemini-2.5-pro", fetched_at: 0, cost: json.parse(r#"{"input":1,"output":2,"cache_read":0.1}"#)? }
+    assert std.f64.abs((estimate(p, t, catalog.Served {}) ?? 0.0) - 0.0000255) < 1e-12
+}
+
+test "completed_openai_web_searches_leave_a_request_unpriced" {
+    let p = catalog.Price { provider: "openai", model: "m", fetched_at: 0, cost: json.parse(r#"{"input":2,"output":10}"#)? }
+    let t = catalog.Tokens {}
+    observe(mut t, .Responses, json.parse(r#"{"type":"response.completed","response":{"output":[{"type":"message","id":"m1"}],"usage":{"input_tokens":1000,"output_tokens":100}}}"#)?)
+    assert estimate(p, t, catalog.Served {}).is_some()
+    let searched = catalog.Tokens {}
+    observe(mut searched, .Responses, json.parse(r#"{"type":"response.completed","response":{"output":[{"type":"web_search_call","id":"ws_1","status":"completed"},{"type":"web_search_call","id":"ws_1","status":"completed"},{"type":"web_search_call","id":"ws_2","status":"completed"},{"type":"web_search_call","id":"ws_3","status":"failed"},{"type":"message","id":"m1"}],"usage":{"input_tokens":1000,"output_tokens":100}}}"#)?)
+    assert searched.web_search == .Some(2)
+    assert estimate(p, searched, catalog.Served {}).is_none()
+}

@@ -1,0 +1,328 @@
+/// A Google account: its Code Assist project, its quota, and its tokens. Ported from src/providers/google/mod.rs.
+namespace providers.google.account
+
+const CLIENT_ID: str = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"
+// Reference: CLIProxyAPI internal/auth/antigravity/constants.go. This is an embedded installed-client credential.
+const CLIENT_SECRET: str = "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"
+// Reference: CLIProxyAPI 8a6dcb9b. New logins use Unified OAuth. A refresh must use the client that issued the grant.
+const UNIFIED_SECRET: str = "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"
+
+/// The scopes a Unified refresh names. `aicode` is last, since a business account goes without it.
+const UNIFIED_SCOPES: [str; 6] = [
+    "https://www.googleapis.com/auth/cloud-platform",
+    "https://www.googleapis.com/auth/userinfo.email",
+    "https://www.googleapis.com/auth/userinfo.profile",
+    "https://www.googleapis.com/auth/cclog",
+    "https://www.googleapis.com/auth/experimentsandconfigs",
+    "https://www.googleapis.com/auth/aicode",
+]
+
+/// OAuth errors by which an organization's policy refuses a scope. Reference: CLIProxyAPI 2ce2c934c,
+/// IsUnifiedOAuthScopeRefusal.
+priv fn scope_refusal(code: str) -> bool {
+    match providers.google.words.lower(code) {
+        "org_internal" | "access_denied" | "invalid_scope" | "policy_enforced" | "restricted_client" | "access_not_configured"
+        | "admin_policy_enforced" | "insufficient_scope_authorize" => true,
+        _ => false,
+    }
+}
+
+/// Reference: CLIProxyAPI BuildUnifiedAuthURLWithPKCE, commit 8a6dcb9b.
+pub fn oauth(at: provider.Endpoints) -> providers.oauth.Config {
+    providers.oauth.Config {
+        authorize_url: "https://accounts.google.com/o/oauth2/v2/auth"
+        token_url: at.token.clone()
+        client_id: providers.google.UNIFIED_ID
+        redirect_uri: "http://localhost:51121/oauth-callback"
+        scopes: "https://www.googleapis.com/auth/flexible-api"
+        extra_authorize: [("access_type", "offline"), ("prompt", "consent")]
+    }
+}
+
+priv fn wall() -> stamp.At needs { std.sys.Clock } { stamp.wall(std.sys.Clock.wall()) }
+
+/// A Cloud Code account call. They use HTTP/1.1, as the Hub does.
+pub fn request(host: str, path: str, c: account.Credentials, body: json.Value) -> wire.Request {
+    let headers = hub_headers(c)
+    headers.append("content-type", "application/json")
+    wire.Request { url: "${providers.google.base(host)}/v1internal:$path", headers, body: std.bytes.of_str(body.encode()), profile: .Http1, timeout: .Some(std.time.seconds(30)) }
+}
+
+priv fn hub_headers(c: account.Credentials) -> wire.Headers {
+    let headers = wire.Headers {}
+    providers.google.tracked(mut headers, c)
+    headers.append("authorization", "Bearer ${c.access_token.expose()}")
+    headers.append("user-agent", providers.google.USER_AGENT)
+    headers
+}
+
+/// A Code Assist account call's JSON, or its error with what the body says: a wait in its RetryInfo or message for a
+/// timeout, rate limit, or outage, and an account refusal, such as a suspension, as an authentication error that keeps the
+/// account out of rotation until its login changes. Reference: CLIProxyAPI missingAntigravityProjectIDError, commit 64e7647d.
+priv fn code_assist(move req: wire.Request) -> json.Value needs { px.Upstream, std.sys.Clock } fails { failure.Error } {
+    let r = providers.shared.send(move req)?
+    let now = wall()
+    if r.status >= 200 && r.status < 300 { return providers.shared.answer(r, now)? }
+    let value = json.parse_bytes(r.body) ?? json.null()
+    redact.value(mut value)
+    let message = providers.shared.error_message(value) ?? "upstream returned HTTP ${r.status}"
+    if providers.google.errors.policy_denial(value) is .Some(denial) {
+        if denial.account { fail .Authentication("Google refuses this account (${denial.reason}): $message") }
+    }
+    let wait: Option<std.time.Duration> = .None
+    if r.status == 408 || r.status == 429 || r.status == 503 {
+        wait = providers.google.errors.structured_delay(value)
+        if wait.is_none() { wait = providers.google.errors.message_delay(value) }
+    }
+    if wait.is_none() { wait = providers.google.errors.stated_by_header(r.headers, now) }
+    fail .Upstream { status: r.status, message, retry_after: wait }
+}
+
+// ---------------------------------------------------------------- the project
+
+/// A Cloud project ID without its `projects/` prefix, or `None` for a local workspace placeholder, which names no project
+/// upstream. Reference: CLIProxyAPI NormalizeQuotaProjectID and IsLocalAntigravityProjectID, commit 99bc0001.
+pub fn project_id(raw: view str) -> Option<str> {
+    let id: str = trim.both(raw).to_owned()
+    if id.len() >= 9 && id.is_char_boundary(9) && std.text.eq_ignore_ascii_case(id[..9], "projects/") { id = id[9..].clone() }
+    if id.is_empty() { return .None }
+    for name in ["outside-of-project", "default-cli-project", "agy-sobi-project"] { if std.text.eq_ignore_ascii_case(id, name) { return .None } }
+    for c in id.chars() { let code: u32 = c; if code < 32 || (code >= 127 && code < 160) { return .None } }
+    .Some(id)
+}
+
+priv fn project(value: json.Ref) -> Option<str> {
+    for key in ["cloudaicompanionProject", "cloudaicompanion_project", "projectId", "project"] {
+        let named = if value.at(key).str().is_some() { value.at(key) } else { value.at(key).at("id") }
+        if project_id(named.text()) is .Some(id) { return .Some(id) }
+    }
+    .None
+}
+
+/// The URL that reports on a long-running operation, if its name is a plain resource path under the same host.
+/// Reference: CLIProxyAPI buildOnboardLROPollURL, commit b90c5a58.
+pub fn operation_url(base_url: str, raw: view str) -> Option<str> {
+    let name: str = trim.both(raw).to_owned()
+    let from: u64 = 0
+    while from < name.len() && name.byte(from) == '/' { from += 1 }
+    name = name[from..].clone()
+    if name.starts_with("v1internal/") { name = name[11..].clone() }
+    if name.len() > 512 { return .None }
+    for segment in name.split("/") {
+        if segment.is_empty() || segment == "." || segment == ".." { return .None }
+        for i in 0..segment.len() {
+            let b = segment.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' && b != ':' && b != '~' { return .None }
+        }
+    }
+    .Some("${providers.google.base(base_url)}/v1internal/$name")
+}
+
+/// Reference: CLIProxyAPI AntigravityAuth.doLoadCodeAssist and onboardUserWithEndpoint, commit b90c5a58.
+priv fn discover_project(at: provider.Endpoints, c: account.Credentials) -> str needs { px.Upstream, std.sys.Clock } fails { failure.Error } {
+    let hub = json.object().with_str("ideType", "ANTIGRAVITY")
+    let value = code_assist(request(at.base, "loadCodeAssist", c, json.object().with("metadata", hub.clone()).with_str("mode", "FULL_ELIGIBILITY_CHECK")))?
+    if project(value.ref()) is .Some(id) { return id }
+    let tier = value.at("currentTier").at("id")
+    if tier.str().is_some() && !tier.is("free-tier") { fail .Authentication("this Google account needs a configured Cloud project for its paid Code Assist tier") }
+    let allowed = value.at("allowedTiers").items()
+    if !allowed.is_empty() && !allowed.any({ t => t.at("id").is("free-tier") }) {
+        fail .Authentication("this Google account has no free Code Assist tier; a project must be configured in its credential file")
+    }
+    // A free-tier onboarding can assign a managed project. Paid tiers may activate billing and are never started. The Hub posts
+    // once and then polls the operation it gets back, since a second post could start another onboarding.
+    // Reference: CLIProxyAPI onboardUserAtBaseURL and onboardPollingConfig, commit b90c5a58.
+    let operation = code_assist(request(at.base, "onboardUser", c, json.object().with_str("tierId", "free-tier").with("metadata", hub)))?
+    for _ in 0..30 {
+        if operation.at("done").is_true() {
+            return project(operation.at("response")) ?? fail .Authentication("Google Code Assist returned no project after free-tier onboarding")
+        }
+        let named: Option<str> = operation_url(at.base, operation.at("name").text())
+        let .Some(url) = named else { fail .Authentication("Google Code Assist onboarding returned no operation to follow") }
+        std.sys.Clock.sleep(std.time.seconds(1))
+        operation = code_assist(wire.Request { method: .Get, url, headers: hub_headers(c), profile: .Http1, timeout: .Some(std.time.seconds(30)) })?
+    }
+    fail .Authentication("Google Code Assist free-tier onboarding did not finish")
+}
+
+// ---------------------------------------------------------------- tokens
+
+/// The account's address, which also identifies it. An answer without one changes nothing.
+priv fn identity(at: provider.Endpoints, mut c: account.Credentials) needs { px.Upstream, std.sys.Clock } {
+    if c.email.is_none() {
+        let headers = wire.Headers {}
+        headers.append("authorization", "Bearer ${c.access_token.expose()}")
+        let req = wire.Request { method: .Get, url: at.extra.get_cloned(0) ?? "", headers, profile: .Http1, timeout: .Some(std.time.seconds(15)) }
+        let value: Option<json.Value> = try providers.shared.fetch(move req, wall())
+        let .Some(found) = value else { return }
+        c.email = providers.oauth.string(found.ref(), "email")
+    }
+    c.account_id = if c.email is .Some(email) { .Some(std.text.ascii_lower_str(email)) } else { .None }
+}
+
+/// Each Google grant stays with the installed client that exchanged the authorization code. Token requests stay on the
+/// standard profile, which can speak HTTP/2, while Cloud Code calls use HTTP/1.1. Reference: CLIProxyAPI 0861f9e1,
+/// refreshTokenSingleFlight.
+priv fn token(at: provider.Endpoints, unified: bool, move params: std.BTreeMap<str, str>) -> json.Value needs { px.Upstream, std.sys.Clock } fails { failure.Error } {
+    params.insert("client_id", if unified { providers.google.UNIFIED_ID.clone() } else { CLIENT_ID.clone() })
+    params.insert("client_secret", if unified { UNIFIED_SECRET.clone() } else { CLIENT_SECRET.clone() })
+    providers.oauth.request_token(.Standard, oauth(at), params, wall())?
+}
+
+priv fn grant(refresh: str, scopes: [str]) -> std.BTreeMap<str, str> {
+    let params: std.BTreeMap<str, str> = std.BTreeMap.new()
+    params.insert("grant_type", "refresh_token")
+    params.insert("refresh_token", refresh.clone())
+    if !scopes.is_empty() { params.insert("scope", std.text.join([s.clone() for s in scopes], " ")) }
+    params
+}
+
+/// Renews a grant. A Unified refresh names its scopes, and one that an organization's policy refuses is asked again without
+/// `aicode`, as a business account's always is. Google does not spend the refresh token on a refusal. Reference: CLIProxyAPI
+/// 2ce2c934c, ExchangeAntigravityGrantForMetadata. Its `aicode_scope_granted` flag only skips the first of the two requests,
+/// so proxi does not keep it.
+priv fn renew(at: provider.Endpoints, c: account.Credentials, refresh: str) -> json.Value needs { px.Upstream, std.sys.Clock, std.Log } fails { failure.Error } {
+    let .Some(track) = providers.google.track(c) else { return token(at, false, grant(refresh, []))? }
+    if track == providers.google.BUSINESS { return token(at, true, grant(refresh, UNIFIED_SCOPES[..5]))? }
+    let e = match try token(at, true, grant(refresh, UNIFIED_SCOPES)) { .Ok(v) => return v, .Err(err) => err }
+    if !scope_refusal(providers.oauth.refusal_code(e) ?? "") { fail e }
+    std.Log.warn("Google refused the aicode scope; refreshing without it")
+    token(at, true, grant(refresh, UNIFIED_SCOPES[..5]))?
+}
+
+pub fn refresh(at: provider.Endpoints, c: account.Credentials, force: bool) -> account.Credentials needs { px.Upstream, std.sys.Clock, std.Log } fails { failure.Error } {
+    let rotated = force || c.needs_refresh(wall())
+    let updated = c.clone()
+    if rotated {
+        let refresh: str = if c.refresh_token is .Some(t) { t.expose().to_owned() } else { fail .Authentication("Google account has no refresh token") }
+        let tokens = renew(at, c, refresh)?
+        updated = providers.oauth.parse_tokens(tokens, .Some(c.clone()), wall())?
+    }
+    identity(at, mut updated)
+    if updated.project_id.is_none() {
+        match try discover_project(at, updated) {
+            .Ok(id) => updated.project_id = .Some(id),
+            .Err(e) => {
+                if !rotated { fail e }
+                // A refresh may rotate its token. Persist the new grant even if project lookup fails.
+                std.Log.warn("Google Code Assist project lookup failed after token refresh; will retry")
+            },
+        }
+    }
+    updated
+}
+
+pub fn exchange(at: provider.Endpoints, code: str, verifier: str) -> account.Credentials needs { px.Upstream, std.sys.Clock, std.Log } fails { failure.Error } {
+    let params: std.BTreeMap<str, str> = std.BTreeMap.new()
+    params.insert("grant_type", "authorization_code")
+    params.insert("code", code.clone())
+    params.insert("code_verifier", verifier.clone())
+    params.insert("redirect_uri", oauth(at).redirect_uri.clone())
+    let tokens = token(at, true, move params)?
+    let c = providers.oauth.parse_tokens(tokens, .None, wall())?
+    c.client_id = .Some(providers.google.UNIFIED_ID)
+    // The initial grant can contain only flexible-api. Exchange it once before discovery.
+    let granted = providers.oauth.scopes(tokens.at("scope").text().to_owned())
+    let narrow = !granted.contains(UNIFIED_SCOPES[0]) || !granted.contains(UNIFIED_SCOPES[1])
+    let refresh: str = if c.refresh_token is .Some(t) { t.expose().to_owned() } else { "" }
+    if narrow && !refresh.is_empty() {
+        let broad = renew(at, c, refresh)?
+        c = providers.oauth.parse_tokens(broad, .Some(c.clone()), wall())?
+    }
+    identity(at, mut c)
+    if c.email.is_none() { fail .Authentication("Google sign-in returned no account email") }
+    c.project_id = .Some(discover_project(at, c)?)
+    c
+}
+
+priv fn imported_unified(value: json.Value) -> bool {
+    match providers.google.words.lower(value.at("oauth_client").text()) {
+        "unified" | "enterprise" | "gcp" => true,
+        "legacy" | "consumer" => false,
+        _ => value.at("unified").is_true() || (providers.oauth.string(value.ref(), "client_id") ?? "") == providers.google.UNIFIED_ID,
+    }
+}
+
+pub fn import(value: json.Value) -> account.Credentials fails { failure.Error } {
+    if !value.at("type").is("antigravity") && !value.at("type").is("gemini-oauth") { fail .Authentication("credential file belongs to another provider") }
+    let v = value.ref()
+    let expires = providers.oauth.timestamp(value.at("expired"))
+    let email = providers.oauth.string(v, "email")
+    let track = providers.google.words.lower(value.at("account_track").text())
+    let c = account.Credentials {
+        access_token: std.Redacted.new(providers.oauth.string(v, "access_token") ?? "")
+        refresh_token: if providers.oauth.string(v, "refresh_token") is .Some(t) { .Some(std.Redacted.new(t.clone())) } else { .None }
+        expires_at: if expires.is_some() { expires } else { providers.oauth.timestamp(value.at("expires_at")) }
+        account_id: if email is .Some(e) { .Some(std.text.ascii_lower_str(e)) } else { .None }
+        email
+        client_id: if imported_unified(value) { .Some(providers.google.UNIFIED_ID) } else { .None }
+        account_track: if track == providers.google.BUSINESS { .Some(track) } else { .None }
+        project_id: project_id(value.at("project_id").text())
+    }
+    c.validate()?
+    c
+}
+
+// ---------------------------------------------------------------- quota
+
+/// The Gemini group's limits from the quota summary. proxi only sends Gemini models to Antigravity, so they are the
+/// account's limits here, and the Claude and GPT group never cools it. The hosts are asked in turn, since the daily host can
+/// leave out the Gemini group. Reference: Management Center fetchAntigravityQuota and buildAntigravityQuotaGroups at 7a66203.
+pub fn read_usage(at: provider.Endpoints, c: account.Credentials, now: stamp.At) -> usage.Usage needs { px.Upstream } fails { failure.Error } {
+    let project = c.project_id ?? fail .Authentication("Google Code Assist account has no project ID")
+    let windows: Option<Vec<usage.Window>> = .None
+    let problem: Option<failure.Error> = .None
+    let hosts: Vec<str> = [at.base.clone()]
+    for i in 1..at.extra.len() { hosts.push(at.extra[i].clone()) }
+    for host in hosts {
+        match try providers.shared.fetch(request(host, "retrieveUserQuotaSummary", c, json.object().with_str("project", project)), now) {
+            .Ok(value) => {
+                if quota_windows(value, now) is .Some(found) { windows = .Some(found.clone()); break }
+                if windows.is_none() { windows = .Some([]) }
+            },
+            .Err(e) => {
+                // A refused account is the clearest answer, so a later host's failure does not hide it.
+                let refused = if problem is .Some(before) { if before is .Upstream { status, .. } { status == 403 || status == 404 } else { false } } else { false }
+                if !refused { problem = .Some(e.clone()) }
+            },
+        }
+    }
+    if windows is .Some(found) { return usage.Usage { windows: found.clone(), observed: .Some(now) } }
+    fail problem ?? .Configuration("no Antigravity quota host")
+}
+
+priv fn either(v: json.Value, camel: str, snake: str) -> json.Ref { if v.at(camel).is_null() { v.at(snake) } else { v.at(camel) } }
+
+/// The Gemini buckets of a quota summary as usage windows, or `None` when the summary has no Gemini bucket.
+pub fn quota_windows(summary: json.Value, now: stamp.At) -> Option<Vec<usage.Window>> {
+    let windows: Vec<usage.Window> = []
+    for group in summary.at("groups").items() {
+        let gemini_group = providers.google.words.lower(either(group, "displayName", "display_name").text()).contains("gemini")
+        for bucket in group.at("buckets").items() {
+            let id = either(bucket, "bucketId", "bucket_id")
+            let gemini = if id.str() is .Some(name) { starts_gemini(name) } else { gemini_group }
+            let length = match providers.google.words.lower(bucket.at("window").text()) {
+                "5h" | "five-hour" | "five_hour" => std.time.seconds(5 * 3600),
+                "weekly" | "week" => std.time.seconds(7 * 86_400),
+                _ => continue,
+            }
+            let .Some(remaining) = fraction(either(bucket, "remainingFraction", "remaining_fraction")) else { continue }
+            if !gemini || !std.f64.is_finite(remaining) || windows.any({ w => w.length == length }) { continue }
+            // A window nobody has started yet has no reset time; it could end no later than a full length away.
+            let text: str = either(bucket, "resetTime", "reset_time").text().to_owned()
+            let resets_at = stamp.parse(text) ?? now.plus(length)
+            windows.push(usage.Window { used: std.num.clamp<f64>(1.0 - remaining, 0.0, 1.0), length, resets_at })
+        }
+    }
+    if windows.is_empty() { .None } else { .Some(windows) }
+}
+
+priv fn starts_gemini(name: view str) -> bool { name.len() >= 7 && name.is_char_boundary(7) && std.text.eq_ignore_ascii_case(name[..7], "gemini-") }
+
+/// A share of a quota, as a number or a percentage such as `40%`.
+priv fn fraction(v: json.Ref) -> Option<f64> {
+    if v.f64() is .Some(n) { return .Some(n) }
+    let text = trim.both(v.text())
+    if !text.ends_with("%") { return .None }
+    if providers.google.words.number(text[..text.len() - 1]) is .Some(percent) { .Some(percent / 100.0) } else { .None }
+}

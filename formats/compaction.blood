@@ -1,0 +1,188 @@
+/// CLIProxyAPI's fixed key is a public wire encoding. The caller supplies a fresh random nonce for each capsule.
+namespace formats.compaction
+
+const PREFIX: str = "cpa-ag-compact-v1:"
+const PROMPT: str = "Please provide a concise and comprehensive summary of the preceding conversation and task progress so far, including user goals, key findings, actions taken, and current status, so that work can continue smoothly."
+
+pub fn triggered(body: json.Value) -> bool {
+    for item in body.at("input").items() { if item.at("type").is("compaction_trigger") { return true } }
+    false
+}
+
+priv fn invalid() -> failure.Error { .Invalid("invalid compaction capsule") }
+
+priv fn encode(data: str, nonce: [u8]) -> str fails { failure.Error } {
+    if nonce.len() != 12 { fail invalid() }
+    let wire = std.bytes.Bytes.new()
+    wire.push_bytes(nonce)
+    if (try std.crypto.aes_gcm_seal(std.crypto.sha256("CLIProxyAPI"), nonce, b"", data, mut wire)).is_err() { fail invalid() }
+    "$PREFIX${std.enc.base64_str(wire.view_of(), .UrlNoPad)}"
+}
+
+pub fn seal(summary: str, model: str, created: i64, nonce: [u8]) -> str fails { failure.Error } {
+    let data = json.object().with_str("summary", summary).with_str("model", model).with("created_at", json.int(created))
+    encode(data.encode(), nonce)?
+}
+
+pub fn unseal(value: str) -> str fails { failure.Error } {
+    if !value.starts_with(PREFIX) { fail invalid() }
+    let data = std.enc.base64_decode_vec_with(value[PREFIX.len()..], .UrlNoPad, .Strict) catch { std.Malformed { .. } => fail invalid() }
+    if data.len() < 28 { fail invalid() }
+    let plain = std.bytes.Bytes.new()
+    let b = data.view_of()
+    if (try std.crypto.aes_gcm_open(std.crypto.sha256("CLIProxyAPI"), b[0..12], b"", b[12..], mut plain)).is_err() { fail invalid() }
+    let v = json.parse_bytes(plain.view_of()) catch { json.Bad { .. } => fail invalid() }
+    let .Some(s) = v.at("summary").str() else { fail invalid() }
+    s.to_owned()
+}
+
+/// Only OpenAI can read capsules it issued.
+pub fn sealed(item: json.Value) -> Option<view str> {
+    let content = item.at("encrypted_content").text()
+    let text = trim.both(content)
+    if item.at("type").is("compaction") && !text.is_empty() && !text.starts_with(PREFIX) { .Some(content) } else { .None }
+}
+
+pub fn expand(mut body: json.Value) fails { failure.Error } { expand_capsules(mut body, false)? }
+pub fn expand_own(mut body: json.Value) fails { failure.Error } { expand_capsules(mut body, true)? }
+
+priv fn expand_capsules(mut body: json.Value, keep_foreign: bool) fails { failure.Error } {
+    if !body.at("input").is_array() { return }
+    body.edit_if("input") { input =>
+        if input.kids.any({ item => item.at("type").is("compaction") }) {
+            let expanded: Vec<json.Value> = Vec.with_capacity(input.kids.len())
+            for item in move std.mem.take(mut input.kids) {
+                if item.at("type").is("compaction") {
+                    let capsule = trim.both(item.at("encrypted_content").text())
+                    if capsule.starts_with(PREFIX) {
+                        let text = unseal(capsule)?
+                        expanded.push(formats.history.message("developer", "Context summary from previous turns:\n$text"))
+                        continue
+                    }
+                    if !keep_foreign { continue }
+                }
+                expanded.push(move item)
+            }
+            input.kids = move expanded
+        }
+    }?
+}
+
+/// A summary has no running clock or turn budget. Reference: CLIProxyAPI 56eaf797.
+pub fn summary(move body: json.Value) -> json.Value fails { failure.Error } {
+    expand(mut body)?
+    let input = if body.at("input").is_array() {
+        let i = body.ensure("input")
+        std.mem.take(mut body.kids[i].kids)
+    } else { formats.history.input(body)? }
+    input.retain({ item => match item.at("type").text() {
+        "compaction_trigger" | "configuration_update" | "clock_call" | "clock_call_output" | "reasoning_deadline" => false,
+        _ => true,
+    } })
+    body.edit_if("tools") { tools => if tools.is_array() { tools.kids.retain({ t => !t.at("type").is("clock") }) } }
+    body.edit_if("reasoning") { reasoning =>
+        let empty = false
+        reasoning.edit_if("experimental") { x => empty = x.swap_remove("persistent").is_some() && x.keys.is_empty() }
+        if empty { let _ = reasoning.swap_remove("experimental") }
+    }
+    input.push(formats.history.message("user", PROMPT))
+    let has_tools = !body.at("tools").items().is_empty() || input.any({ item => item.at("type").is("additional_tools") })
+    if !has_tools {
+        for item in mut input {
+            match item.at("type").text() {
+                "function_call" | "custom_tool_call" => {
+                    let text = "Tool call ${item.at("name").text()}: ${item.at("arguments").text()}"
+                    item = formats.history.message("assistant", text)
+                },
+                "function_call_output" | "custom_tool_call_output" => {
+                    let output = item.at("output")
+                    let text = output.owned() ?? output.to_value().encode()
+                    item = formats.history.message("user", "Tool result: $text")
+                },
+                _ => (),
+            }
+        }
+    }
+    body.set("input", json.array(move input))
+    // A client's schema would shape the summary as JSON instead of prose. Reference: CLIProxyAPI d576416a.
+    for key in ["stream", "tool_choice", "previous_response_id", "parallel_tool_calls", "truncation", "metadata", "text"] {
+        let _ = body.swap_remove(key)
+    }
+    if has_tools { body.set("tool_choice", json.string("none")) }
+    body.set("stream", json.bool(false))
+    body
+}
+
+/// Gateway must terminate this request without retrying it on another account.
+pub struct Abnormal { pub message: str }
+pub fn Abnormal.error(e: Abnormal) -> failure.Error { .Upstream { status: 502, message: e.message.clone(), retry_after: .None } }
+
+/// Inspect the raw candidate before translation can map a missing finish reason to success.
+/// Reference: CLIProxyAPI validateGeminiRawCompactionSummaryFinishReason and ace29b6a.
+pub fn check_summary(upstream: ir.Upstream, body: json.Value) fails { Abnormal } {
+    if upstream == .Claude && std.text.eq_ignore_ascii_case(trim.both(body.at("stop_reason").text()), "refusal") {
+        fail Abnormal { message: "compaction summary stop_reason is \"refusal\", want \"end_turn\" or \"stop_sequence\"" }
+    }
+    if upstream != .Gemini { return }
+    let direct = body.at("candidates")
+    let candidates = if direct.is_array() { direct } else { body.at("response").at("candidates") }
+    let list = candidates.items()
+    if list.is_empty() { fail Abnormal { message: "gemini compaction summary returned no candidates" } }
+    let reason = trim.both(list[0].at("finishReason").text())
+    if reason.is_empty() { reason = trim.both(list[0].at("finish_reason").text()) }
+    if !std.text.eq_ignore_ascii_case(reason, "STOP") {
+        let display = if reason.is_empty() { "missing" } else { reason.to_owned() }
+        fail Abnormal { message: "gemini compaction summary finished with ${std.json.encode(display)}, want \"STOP\"" }
+    }
+}
+
+pub fn finish(value: json.Value, model: str, created: i64, nonce: [u8], id: str, item_id: str) -> json.Value fails { failure.Error } {
+    if value.at("status").str() is .Some(status) && status != "completed" {
+        fail .Upstream { status: 502, message: "compaction summary is $status, not complete", retry_after: .None }
+    }
+    let text = ""
+    let first = true
+    for item in value.at("output").items() {
+        if !item.at("type").is("message") { continue }
+        for block in item.at("content").items() {
+            if block.at("text").str() is .Some(t) {
+                if !first { text.push("\n") }
+                first = false
+                text.push(t)
+            }
+        }
+    }
+    if trim.both(text).is_empty() {
+        fail .Upstream { status: 502, message: "compaction returned no text summary", retry_after: .None }
+    }
+    let item = json.object().with_str("id", "cmp_$item_id").with_str("type", "compaction")
+        .with("encrypted_content", json.take(seal(text, model, created, nonce)?))
+    json.object().with_str("id", "cmp_$id").with_str("object", "response.compaction").with("created_at", json.int(created))
+        .with("output", json.array([move item])).with("usage", value.at("usage").to_value())
+}
+
+priv fn frame(mut out: std.bytes.Bytes, move value: json.Value, mut sequence: u64) {
+    value.set("sequence_number", json.uint(sequence))
+    sequence = sequence.saturating_add(1)
+    out.push_str(formats.sse_frame(ir.Frame { event: value.at("type").owned(), data: value.encode() }))
+}
+
+pub fn stream(move response: json.Value, model: str) -> Vec<u8> {
+    response.set("object", json.string("response"))
+    response.set("model", json.string(model))
+    response.set("status", json.string("completed"))
+    let started = response.clone().with_str("status", "in_progress").with("output", json.array([]))
+    let out = std.bytes.Bytes.new()
+    let sequence: u64 = 0
+    for kind in ["response.created", "response.in_progress"] {
+        frame(mut out, json.typed(kind).with("response", started.clone()), mut sequence)
+    }
+    let items = response.at("output").items()
+    for i in 0..items.len() {
+        for kind in ["response.output_item.added", "response.output_item.done"] {
+            frame(mut out, json.typed(kind).with("output_index", json.uint(i)).with("item", items[i].clone()), mut sequence)
+        }
+    }
+    frame(mut out, json.typed("response.completed").with("response", move response), mut sequence)
+    std.bytes.Bytes.into_vec(move out)
+}

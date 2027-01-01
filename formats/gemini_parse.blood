@@ -1,0 +1,264 @@
+/// Google streams may end a candidate before the usage frame, and may split one call over several chunks.
+namespace formats.gemini
+
+pub struct Parser {
+    ids: ir.Fresh = ir.Fresh { seed: "gemini" }
+    next_tool: u64 = 0
+    output: bool = false
+    pending_end: Option<ir.End> = .None
+    active: bool = false
+    id: str = ""
+    name: str = ""
+    args: json.Value = json.null()
+    grounded: bool = false
+    shell: bool = false
+    continued: bool = false
+    carrier: Option<str> = .None
+    server_tool: bool = false
+    server_signatures: std.BTreeSet<str> = std.BTreeSet.new()
+}
+
+pub fn Parser.seed(mut p: Parser, seed: str) { p.ids.seed = seed.clone() }
+
+pub fn Parser.normalize(mut p: Parser, mut v: json.Value) -> bool {
+    let changed = in_band_error(mut v)
+    let r = v.at("response")
+    if r.at("candidates").is_array() || r.at("usageMetadata").is_object() || r.at("usage_metadata").is_object() ||
+        r.at("promptFeedback").is_object() || r.at("error").is_object() {
+        let inner = v.swap_remove("response") ?? json.null()
+        v = move inner
+        changed = true
+    }
+    if camel_case_fields(mut v) { changed = true }
+    for c in v.at("candidates").items() {
+        if std.text.eq_ignore_ascii_case(trim.both(c.at("finishReason").text()), "CONTINUATION") { p.continued = true }
+    }
+    // After commit a frame can be relayed without reaching feed.
+    p.output = p.output || frame_has_output(v)
+    p.shell = p.shell || v.at("candidates").is_array() || v.at("usageMetadata").is_object()
+    mark(mut v, p.output) || changed
+}
+
+priv fn finish(reason: str, tools: bool) -> ir.Finish {
+    if tools { return .ToolCalls }
+    match reason {
+        "MAX_TOKENS" => .Length,
+        "SAFETY" | "RECITATION" | "PROHIBITED_CONTENT" | "SPII" | "BLOCKLIST" | "IMAGE_SAFETY" | "MALFORMED_RESPONSE" => .Filter,
+        _ => .Stop,
+    }
+}
+
+priv fn terminal(reason: str, output: bool) -> ir.End {
+    if invalid_finish(reason, output) { return .Failed }
+    match finish(reason, false) { .Length | .Filter => .Incomplete, _ => .Completed }
+}
+
+pub fn Parser.end(p: Parser, v: json.Value) -> Option<ir.End> {
+    if v.at("error").is_object() { return .Some(.Failed) }
+    if !v.at("usageMetadata").is_object() { return .None }
+    let list = v.at("candidates").items()
+    if !list.is_empty() {
+        if finish_reason(list[0]) is .Some(reason) { return .Some(terminal(reason, p.output || frame_has_output(v))) }
+    }
+    p.pending_end
+}
+
+pub fn Parser.done(p: Parser) -> Option<ir.End> { p.pending_end }
+pub fn Parser.failed(p: Parser, v: json.Value) -> bool { v.at("error").is_object() || invalid_candidate(v, p.output || frame_has_output(v)).is_some() }
+pub fn Parser.holdable(_p: Parser, v: json.Value) -> bool { bufferable(v) }
+
+/// Antigravity may close a completed tool turn without finishReason. Proxi keeps a continuation as a cut-short answer.
+/// Reference: CLIProxyAPI antigravityNoFinishReasonSSE, 9717e325.
+pub fn Parser.eof(p: Parser) -> Option<ir.End> {
+    if p.pending_end.is_some() { return p.pending_end }
+    if p.next_tool > 0 && !p.active { return .Some(.Completed) }
+    if p.continued && p.output { return .Some(.Incomplete) }
+    .None
+}
+
+/// Reference: CLIProxyAPI GeminiZeroOutputStreamGuard.Finalize.
+pub fn Parser.empty_eof(p: Parser) -> Option<json.Value> {
+    if !p.shell || p.output { return .None }
+    .Some(json.object().with("error", zero_output(502, "upstream stream closed with zero output")))
+}
+
+priv fn carry(signature: view str, mut out: Vec<ir.Event>) {
+    out.push(.ReasoningEnd)
+    out.push(.ReasoningSig(.Gemini(signature.to_owned())))
+    out.push(.ReasoningEnd)
+}
+
+priv fn finish_tool(mut p: Parser, mut out: Vec<ir.Event>) {
+    if !p.active { return }
+    let key = p.next_tool.saturating_sub(1)
+    out.push(.ToolArgs { key, delta: p.args.encode() })
+    out.push(.ToolEnd { key })
+    p.active = false
+    p.args = json.null()
+}
+
+/// Keep paths within the same depth as JSON inputs. A partial can otherwise manufacture an arbitrarily deep document.
+priv fn set_partial(mut root: json.Value, path: str, start: u64, value: json.Value, depth: u64) {
+    if start == path.len() {
+        if root.kind == .String && value.kind == .String { root.text.push(value.text) }
+        else { root = value.clone() }
+        return
+    }
+    if depth >= 127 || start > path.len() { return }
+    let from = start + 1
+    if path.byte(start) == '.' {
+        let end = from
+        while end < path.len() && path.byte(end) != '.' && path.byte(end) != '[' { end += 1 }
+        if end == from { return }
+        if !root.is_object() { root = json.object() }
+        let index = root.ensure(path[from..end])
+        set_partial(mut root.kids[index], path, end, value, depth + 1)
+    } else if path.byte(start) == '[' {
+        let .Ok(end) = try path.find_from("]", from) else { return }
+        let first = if from < end && path.byte(from) == '+' { from + 1 } else { from }
+        if first == end { return }
+        for i in first..end { if !std.text.is_ascii_digit(path.byte(i)) { return } }
+        let index = std.num.parse_u64(path[first..end]) ?? 1025
+        if index > 1024 { return }
+        if !root.is_array() { root = json.array([]) }
+        while root.kids.len() <= index { root.kids.push(json.null()) }
+        set_partial(mut root.kids[index], path, end + 1, value, depth + 1)
+    }
+}
+
+priv fn either(v: json.Value, camel: str, snake: str) -> json.Ref {
+    if v.has(camel) { v.at(camel) } else { v.at(snake) }
+}
+
+priv fn call(mut p: Parser, v: json.Value, signature: Option<view str>, mut out: Vec<ir.Event>) {
+    let name = v.at("name").text()
+    let id = v.at("id").text()
+    // A nameless continuation can bring a late ID that differs from our generated one. Reference: CLIProxyAPI 6f8aa9ca.
+    let continues = p.active && (name.is_empty() || (name == p.name && (id.is_empty() || id == p.id)))
+    if !continues {
+        finish_tool(mut p, mut out)
+        if name.is_empty() { return }
+        if signature is .Some(s) { carry(s, mut out) }
+        let key = p.next_tool
+        p.next_tool = key.saturating_add(1)
+        p.active = true
+        p.id = if id.is_empty() { p.ids.next("call_") } else { id.to_owned() }
+        p.name = name.to_owned()
+        p.args = json.object()
+        out.push(.ToolStart { key, id: p.id.clone(), name: p.name.clone() })
+    }
+    if v.at("args").is_object() { p.args = v.at("args").to_value() }
+    for partial in either(v, "partialArgs", "partial_args").items() {
+        let path = partial.at("jsonPath").owned() ?? partial.at("json_path").owned() ?? ""
+        if !path.starts_with("$$") { continue }
+        for field in ["stringValue", "string_value", "numberValue", "number_value", "boolValue", "bool_value", "nullValue", "null_value"] {
+            if partial.find(field) is .Some(value) {
+                set_partial(mut p.args, path, 1, value, 0)
+                break
+            }
+        }
+    }
+    if !v.at("willContinue").is_true() && !v.at("will_continue").is_true() { finish_tool(mut p, mut out) }
+}
+
+priv fn flush_carrier(mut p: Parser, mut out: Vec<ir.Event>) {
+    if std.mem.replace(mut p.carrier, .None) is .Some(s) { carry(s, mut out) }
+}
+
+priv fn feed_part(mut p: Parser, part: json.Value, mut out: Vec<ir.Event>) {
+    let sig = if part.at("thoughtSignature").str().is_some() { part.at("thoughtSignature").str() } else { part.at("thought_signature").str() }
+    let function = either(part, "functionCall", "function_call")
+    // Google rejects a function call bearing the signature of a server-side tool. Reference: CLIProxyAPI 3fd0027d.
+    for field in ["toolCall", "tool_call", "toolResponse", "tool_response"] {
+        if part.at(field).is_object() {
+            p.carrier = .None
+            p.server_tool = true
+            if sig is .Some(s) { let _ = p.server_signatures.insert(s.to_owned()) }
+            return
+        }
+    }
+    flush_carrier(mut p, mut out)
+    let text = part.at("text")
+    let thought = part.at("thought").is_true()
+    p.server_tool = p.server_tool && text.is("") && !function.is_object()
+    // Keep answer signatures ahead of their parts. Reference: CLIProxyAPI 9176cb22 and 4a9effcb.
+    if sig is .Some(s) && !thought && text.kind() == .String && !function.is_object() {
+        if !text.is("") { carry(s, mut out) }
+        else if !p.server_tool && !p.server_signatures.contains(s) { p.carrier = .Some(s.to_owned()) }
+    }
+    if !text.text().is_empty() {
+        if thought { out.push(.Reasoning(text.text().to_owned())) } else { out.push(.Text(text.text().to_owned())) }
+    }
+    if sig is .Some(s) && thought { out.push(.ReasoningSig(.Gemini(s.to_owned()))) }
+    if function.v is .Some(f) && f.is_object() { call(mut p, f, sig, mut out) }
+    // Thought images are drafts. Reference: CLIProxyAPI 6684f3b5.
+    if !thought {
+        let media = either(part, "inlineData", "inline_data")
+        let mime = if media.at("mimeType").str().is_some() { media.at("mimeType") } else { media.at("mime_type") }
+        if mime.str() is .Some(m) && media.at("data").str() is .Some(data) {
+            out.push(.Image { mime: m.to_owned(), data: data.to_owned() })
+        }
+    }
+}
+
+/// Reference: CLIProxyAPI webSearchQueryFromGrounding and webSearchResultsFromGrounding, 9717e325.
+priv fn grounding(mut p: Parser, meta: json.Ref, mut out: Vec<ir.Event>) {
+    if p.grounded { return }
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let results: Vec<ir.WebPage> = []
+    for chunk in meta.at("groundingChunks").items() {
+        let web = chunk.at("web")
+        let url = web.at("uri").text()
+        if url.is_empty() || !seen.insert(url.to_owned()) { continue }
+        results.push(ir.WebPage { url: url.to_owned(), title: web.at("title").owned() ?? url.to_owned() })
+    }
+    if results.is_empty() { return }
+    p.grounded = true
+    let queries = meta.at("webSearchQueries").items()
+    let query = if queries.is_empty() { "" } else { queries[0].ref().owned() ?? "" }
+    out.push(.WebSearch(ir.WebSearch { id: p.ids.next("search_"), query, results }))
+}
+
+pub fn Parser.feed(mut p: Parser, v: json.Value, mut out: Vec<ir.Event>) {
+    p.output = p.output || frame_has_output(v)
+    let error = v.at("error")
+    if error.is_object() {
+        // Even a body carrying code 200 must fail. Reference: CLIProxyAPI ec25cc83.
+        let code = error.at("code").u64() ?? 502
+        out.push(.Error { status: if code >= 400 && code <= 599 { code.to_u16() } else { 502 },
+            message: error.at("message").owned() ?? "Gemini request failed" })
+        return
+    }
+    for c in v.at("candidates").items() {
+        for part in c.at("content").at("parts").items() { feed_part(mut p, part, mut out) }
+        grounding(mut p, c.at("groundingMetadata"), mut out)
+        let ended = finish_reason(c)
+        if ended.is_some() || p.pending_end.is_some() { flush_carrier(mut p, mut out) }
+        if ended is .Some(reason) {
+            finish_tool(mut p, mut out)
+            p.pending_end = .Some(terminal(reason, p.output))
+            if invalid_finish(reason, p.output) { out.push(.Error { status: ABNORMAL_FINISH, message: abnormal(c, reason) }) }
+            else { out.push(.Finish(finish(reason, p.next_tool > 0))) }
+        }
+        break
+    }
+    if v.at("promptFeedback").at("blockReason").str() is .Some(reason) {
+        p.pending_end = .Some(.Completed)
+        out.push(.Refusal("Gemini blocked the prompt: $reason"))
+        out.push(.Finish(.Filter))
+    }
+    if usage(v) is .Some(u) { out.push(.Usage(u)) }
+}
+
+/// Reference: CLIProxyAPI ConvertGeminiResponseToClaude and ConvertGeminiResponseToOpenAI, 9717e325.
+pub fn full_seeded(v: json.Value, seed: str) -> Vec<ir.Event> {
+    let p = Parser {}
+    p.seed(seed)
+    let event = v.clone()
+    let _ = p.normalize(mut event)
+    let out: Vec<ir.Event> = []
+    p.feed(event, mut out)
+    out
+}
+
+pub fn full_to_events(v: json.Value) -> Vec<ir.Event> { full_seeded(v, "gemini") }

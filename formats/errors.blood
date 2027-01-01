@@ -1,0 +1,86 @@
+/// Error bodies in each client's dialect. Ported from src/formats/mod.rs.
+namespace formats
+
+/// An input too long for the model is reported the way each client recognizes: Codex by the `context_length_exceeded`
+/// code, which it does not retry, and Claude Code by a message starting "prompt is too long". References: CLIProxyAPI
+/// 43f27e3a, ff9339fe, and LiteLLM exception_mapping_utils.
+pub fn error_body(format: ir.Format, status: u16, message: str) -> json.Value {
+    let overflow = (status == 400 || status == 413 || status == 415 || status == 422) && context_overflow(message)
+    match format {
+        .Claude => {
+            let text = if overflow && !std.text.ascii_lower_str(message).starts_with("prompt is too long") { "prompt is too long: $message" } else { "$message" }
+            json.typed("error").with("error", json.typed(claude_error_type(status)).with("message", json.take(text)))
+        },
+        .Chat | .Responses => {
+            let code = if overflow { json.string("context_length_exceeded") }
+                else if status == 403 && message == "error code: 1010" { json.string("unauthorized_client") }
+                else { json.uint(status.to_u64()) }
+            json.object().with("error", json.object().with_str("message", message).with_str("type", openai_error_type(status)).with("code", move code))
+        },
+        .Gemini => json.object().with("error", json.object().with("code", json.uint(status.to_u64())).with_str("message", message).with_str("status", google_status(status))),
+    }
+}
+
+/// The error body for an account refusal no retry fixes, such as a terms-of-service suspension: `code` names it,
+/// `retryable` is false, and the appeal link rides in the message as well as its own field. Gemini clients get it as
+/// Google's ErrorInfo. Reference: CLIProxyAPI BuildErrorResponseBodyWithError and
+/// applyResponsesWebsocketTOSViolationDoc, commit 7d3e9b88.
+pub fn denial_body(format: ir.Format, d: failure.Denied) -> json.Value {
+    let message: str = if d.appeal_url is .Some(url) { if d.message.contains(url) { d.message.clone() } else { "${d.message} (appeal: $url)" } } else { d.message.clone() }
+    if format == .Gemini {
+        let info = json.object().with_str("@type", "type.googleapis.com/google.rpc.ErrorInfo").with_str("reason", d.reason)
+        if d.appeal_url is .Some(url) { info.set("metadata", json.object().with_str("appeal_url", url)) }
+        let error = json.object().with("code", json.uint(d.status.to_u64())).with_str("message", message).with_str("status", google_status(d.status))
+        return json.object().with("error", error.with("details", json.array([move info])))
+    }
+    let error = if format == .Claude { json.typed("permission_error").with_str("message", message) }
+        else { json.object().with_str("message", message).with_str("type", "permission_error") }
+    error.set("code", json.string(d.code))
+    error.set("retryable", json.bool(false))
+    if d.appeal_url is .Some(url) { error.set("appeal_url", json.string(url)) }
+    if format == .Claude { json.typed("error").with("error", move error) } else { json.object().with("error", move error) }
+}
+
+/// Whether an upstream error says the input does not fit the model's context window, in Claude's, OpenAI's, or Google's
+/// words. Reference: CLIProxyAPI ff9339fe, isGoogleInputTokenExceededMessage.
+pub fn context_overflow(text: str) -> bool {
+    let message = std.text.ascii_lower_str(text)
+    if message.starts_with("prompt is too long") { return true }
+    for phrase in ["context_length_exceeded", "exceeds the context window", "maximum context length"] { if message.contains(phrase) { return true } }
+    google_input_token_exceeded(message)
+}
+
+const PHRASE: str = "input token count"
+
+priv fn google_input_token_exceeded(lower: str) -> bool {
+    let at: u64 = 0
+    while (try std.text.find_from(lower, PHRASE, at)).ok() is .Some(found) {
+        at = found + PHRASE.len()
+        let rest: view str = trim.start(lower[at..])
+        if rest.starts_with("(") {
+            if (try std.text.find(rest, ")")).ok() is .Some(end) { if trim.start(rest[end + 1..]).starts_with("exceeds the maximum") { return true }; continue }
+        }
+        if rest.starts_with("exceeds the maximum") { return true }
+    }
+    false
+}
+
+priv fn claude_error_type(status: u16) -> str {
+    match status {
+        400 | 415 | 422 => "invalid_request_error", 401 => "authentication_error", 403 => "permission_error", 404 => "not_found_error",
+        413 => "request_too_large", 429 => "rate_limit_error", 529 => "overloaded_error", _ => "api_error",
+    }
+}
+
+/// The google.rpc status name Gemini clients read beside the HTTP code.
+priv fn google_status(status: u16) -> str {
+    match status {
+        400 | 413 | 415 | 422 => "INVALID_ARGUMENT", 401 => "UNAUTHENTICATED", 403 => "PERMISSION_DENIED", 404 => "NOT_FOUND",
+        409 => "ABORTED", 429 => "RESOURCE_EXHAUSTED", 499 => "CANCELLED", 501 => "UNIMPLEMENTED", 503 | 529 => "UNAVAILABLE",
+        504 => "DEADLINE_EXCEEDED", _ => "INTERNAL",
+    }
+}
+
+priv fn openai_error_type(status: u16) -> str {
+    match status { 400 | 404 | 413 | 415 | 422 => "invalid_request_error", 401 | 403 => "authentication_error", 429 => "rate_limit_exceeded", _ => "server_error" }
+}

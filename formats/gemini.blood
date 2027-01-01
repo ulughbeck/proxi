@@ -1,0 +1,65 @@
+/// Native generateContent requests. Gemini clients can be served only by Gemini upstreams.
+namespace formats.gemini
+
+pub const CLIENT_ONLY: str = "the Gemini API route serves only Gemini models"
+pub fn idle_parser() -> Parser { Parser {} }
+pub fn idle_renderer() -> Renderer { Renderer {} }
+
+/// Reference: CLIProxyAPI ConvertClaudeRequestToGemini and convertOpenAIResponsesRequestToGemini, 9717e325.
+pub fn build_request(req: ir.Request, model: str, entry: json.Ref) -> json.Value {
+    let safety: Vec<json.Value> = []
+    for category in ["HARASSMENT", "HATE_SPEECH", "SEXUALLY_EXPLICIT", "DANGEROUS_CONTENT", "CIVIC_INTEGRITY"] {
+        let threshold = if category == "CIVIC_INTEGRITY" { "BLOCK_NONE" } else { "OFF" }
+        safety.push(json.object().with_str("category", "HARM_CATEGORY_$category").with_str("threshold", threshold))
+    }
+    let out = json.object().with("contents", contents(req.messages)).with("safetySettings", json.array(move safety))
+    if !req.system.is_empty() {
+        let parts: Vec<json.Value> = []
+        for text in req.system { if !text.is_empty() { parts.push(text_part(text)) } }
+        out.set_in("systemInstruction", "parts", json.array(move parts))
+    }
+    let tools: Vec<json.Value> = []
+    if req.web_search is .Some(search) {
+        let google = json.object()
+        if search.allowed_domains is .Some(list) { google.set("includedDomains", list.clone()) }
+        tools.push(json.object().with("googleSearch", move google))
+    }
+    if !req.tools.is_empty() {
+        let declarations: Vec<json.Value> = []
+        for tool in req.tools {
+            let schema = tool.parameters.clone()
+            if tool.strict { schema.set("additionalProperties", json.bool(false)) }
+            declarations.push(json.object().with_str("name", tool.name).with_str("description", tool.description).with("parametersJsonSchema", move schema))
+        }
+        tools.push(json.object().with("functionDeclarations", json.array(move declarations)))
+    }
+    if !tools.is_empty() { out.set("tools", json.array(move tools)) }
+    if !req.tools.is_empty() {
+        // Gemini cannot limit a turn to a single call. Reference: CLIProxyAPI ConvertOpenAIResponsesRequestToGemini.
+        let mode = match req.tool_choice {
+            .Auto => if req.tools.any({ t => t.strict }) { "VALIDATED" } else { "AUTO" },
+            .None => "NONE", .Required | .Tool(_) => "ANY",
+        }
+        let config = json.object().with_str("mode", mode)
+        if req.tool_choice is .Tool(name) { config.set("allowedFunctionNames", json.array([json.string(name)])) }
+        out.set_in("toolConfig", "functionCallingConfig", move config)
+        if req.web_search.is_some() { out.set_in("toolConfig", "includeServerSideToolInvocations", json.bool(true)) }
+    }
+    let config = json.object()
+    if req.max_tokens is .Some(n) { config.set("maxOutputTokens", json.uint(n)) }
+    if req.temperature is .Some(t) { config.set("temperature", json.float(t)) }
+    if req.top_p is .Some(t) { config.set("topP", json.float(t)) }
+    if !req.stop.is_empty() { config.set("stopSequences", json.array([json.string(s) for s in req.stop])) }
+    if req.response_format is .Some(f) {
+        config.set("responseMimeType", json.string("application/json"))
+        if f is .JsonSchema { schema, .. } { config.set("responseJsonSchema", schema.clone()) }
+    }
+    if !config.keys.is_empty() { out.set("generationConfig", move config) }
+    if req.thinking is .Some(t) {
+        formats.thinking.write(.Gemini, mut out, t, model, entry)
+        if req.summary is .Some(summary) && t != .Off {
+            out.edit("generationConfig") { generation => generation.set_in("thinkingConfig", "includeThoughts", json.bool(summary)) }
+        }
+    }
+    out
+}

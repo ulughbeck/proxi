@@ -1,0 +1,224 @@
+/// Reads config.toml into `config.Config`. What is refused, and at which line and column, is what serde does with Rust's
+/// config types on toml_edit 0.25.17; no message repeats the line, which can hold a client key. Ported from src/config.rs.
+namespace home
+
+/// Settings text as values, checked. The message has a place but no file name.
+pub fn parse_config(text: str) -> config.Config fails { failure.Error } {
+    let c = try { read_config(tomledit.parse(text)?)? } catch { tomledit.Bad { at } => fail .Configuration("invalid TOML${place(text, at)}") }
+    log_filter(c.server.log)?
+    c.validate()?
+    c
+}
+
+/// ` at line L, column C`, counted in characters, or nothing when the error has no place.
+pub fn place(text: str, at: Option<u64>) -> str {
+    let .Some(end) = at else { return "" }
+    if end > text.len() || !text.is_char_boundary(end) { return "" }
+    let line: u64 = 1
+    let column: u64 = 1
+    for i in 0..end {
+        let b = text.byte(i)
+        if b == '\n' { line += 1; column = 1 } else if (b & 0xC0) != 0x80 { column += 1 }
+    }
+    " at line $line, column $column"
+}
+
+// ---------------------------------------------------------------- entries
+
+/// The place of a wrong value.
+priv fn wrong(d: tomledit.Document, id: u64) -> tomledit.Bad { tomledit.Bad { at: .Some(d.nodes[id].from) } }
+
+/// One field of a struct: its place in the struct's names, and its node. `owner` is where an error without a place of its
+/// own is reported, which for a struct written as an array is the array.
+@derive(Copy)
+struct Field { which: u64, id: u64, owner: u64 }
+
+/// How many entries a struct's value has. A table names its fields; serde also takes an array, in field order, and
+/// ignores what it has too much of.
+priv fn count(d: tomledit.Document, id: u64, names: [str]) -> u64 fails { tomledit.Bad } {
+    match d.nodes[id].shape {
+        .Table | .Inline => d.nodes[id].kids.len(),
+        .Array | .Tables => std.num.min<u64>(d.nodes[id].kids.len(), names.len()),
+        _ => fail wrong(d, id),
+    }
+}
+
+priv fn entry(d: tomledit.Document, id: u64, i: u64, names: [str]) -> Field fails { tomledit.Bad } {
+    let kid = d.nodes[id].kids[i]
+    if d.nodes[id].shape == .Array || d.nodes[id].shape == .Tables { return Field { which: i, id: kid, owner: id } }
+    for n in 0..names.len() { if names[n] == d.nodes[id].keys[i].name { return Field { which: n, id: kid, owner: kid } } }
+    fail tomledit.Bad { at: .Some(tomledit.key_from(d.nodes[id].keys[i])) }
+}
+
+// ---------------------------------------------------------------- scalars
+
+priv fn text(d: tomledit.Document, id: u64) -> str fails { tomledit.Bad } {
+    if d.nodes[id].shape != .Text { fail wrong(d, id) }
+    d.nodes[id].text.clone()
+}
+priv fn flag(d: tomledit.Document, id: u64) -> bool fails { tomledit.Bad } {
+    if d.nodes[id].shape != .Bool { fail wrong(d, id) }
+    d.nodes[id].flag
+}
+priv fn whole(d: tomledit.Document, id: u64, least: i64, most: i64) -> i64 fails { tomledit.Bad } {
+    let n = d.nodes[id].int
+    if d.nodes[id].shape != .Int || n < least || n > most { fail wrong(d, id) }
+    n
+}
+priv fn number(d: tomledit.Document, id: u64) -> f64 fails { tomledit.Bad } {
+    match d.nodes[id].shape { .Float => d.nodes[id].float, .Int => d.nodes[id].int.to_f64(), _ => fail wrong(d, id) }
+}
+
+priv fn among(s: str, names: [str]) -> bool { for n in names { if n == s { return true } }; false }
+
+/// One of a fixed set of names. serde also reads `{ name = {} }`, a table with the name and nothing in it.
+priv fn name(d: tomledit.Document, id: u64, names: [str]) -> str fails { tomledit.Bad } {
+    let shape = d.nodes[id].shape
+    if shape == .Text {
+        if !among(d.nodes[id].text, names) { fail wrong(d, id) }
+        return d.nodes[id].text.clone()
+    }
+    if !(shape == .Table || shape == .Inline) || d.nodes[id].kids.len() != 1 { fail wrong(d, id) }
+    let key: str = d.nodes[id].keys[0].name.clone()
+    if !among(key, names) { fail tomledit.Bad { at: .Some(tomledit.key_from(d.nodes[id].keys[0])) } }
+    let kid = d.nodes[id].kids[0]
+    let hollow = match d.nodes[kid].shape { .Table | .Inline | .Array | .Tables => d.nodes[kid].kids.is_empty(), _ => false }
+    if !hollow { fail wrong(d, kid) }
+    key
+}
+
+// ---------------------------------------------------------------- sections
+
+priv fn read_config(d: tomledit.Document) -> config.Config fails { tomledit.Bad } {
+    let names: [str; 8] = ["dashboard", "server", "routing", "banked-resets", "claude", "keys", "observability", "accounts"]
+    let c = config.Config {}
+    for i in 0..count(d, tomledit.ROOT, names)? {
+        let f = entry(d, tomledit.ROOT, i, names)?
+        match f.which {
+            0 => c.dashboard = dashboard(d, f.id)?,
+            1 => c.server = server(d, f.id)?,
+            2 => c.routing = routing(d, f.id)?,
+            3 => c.banked_resets = banked_resets(d, f.id)?,
+            4 => c.claude = claude(d, f.id)?,
+            5 => c.keys = keys(d, f.id)?,
+            6 => c.observability = observability(d, f.id)?,
+            _ => c.accounts = accounts(d, f.id)?,
+        }
+    }
+    c
+}
+
+priv fn dashboard(d: tomledit.Document, id: u64) -> config.Dashboard fails { tomledit.Bad } {
+    let names: [str; 1] = ["password"]
+    let c = config.Dashboard {}
+    for i in 0..count(d, id, names)? {
+        let password = text(d, entry(d, id, i, names)?.id)?
+        c.password = if password.is_empty() { .None } else { .Some(std.Redacted.new(password)) }
+    }
+    c
+}
+
+priv fn server(d: tomledit.Document, id: u64) -> config.Server fails { tomledit.Bad } {
+    let names: [str; 2] = ["listen", "log"]
+    let c = config.Server {}
+    for i in 0..count(d, id, names)? {
+        let f = entry(d, id, i, names)?
+        if f.which == 0 { c.listen = config.listen(text(d, f.id)?) ?? fail wrong(d, f.id) } else { c.log = text(d, f.id)? }
+    }
+    c
+}
+
+priv fn routing(d: tomledit.Document, id: u64) -> config.Routing fails { tomledit.Bad } {
+    let names: [str; 6] = ["strategy", "avoid-above", "weekly-pacing", "extra-usage", "api-keys", "max-attempts"]
+    let c = config.Routing {}
+    for i in 0..count(d, id, names)? {
+        let f = entry(d, id, i, names)?
+        match f.which {
+            0 => c.strategy = config.strategy(name(d, f.id, ["round-robin", "balanced", "use-expiring", "fill-first"])?) ?? c.strategy,
+            1 => c.avoid_above = number(d, f.id)?,
+            2 => c.weekly_pacing = flag(d, f.id)?,
+            3 => c.extra_usage = config.extra_usage(name(d, f.id, ["never", "fallback"])?) ?? c.extra_usage,
+            4 => c.api_keys = config.api_keys(name(d, f.id, ["fallback", "off"])?) ?? c.api_keys,
+            _ => c.max_attempts = whole(d, f.id, 0, std.i64.MAX)?.to_u64(),
+        }
+    }
+    c
+}
+
+priv fn banked_resets(d: tomledit.Document, id: u64) -> config.BankedResets fails { tomledit.Bad } {
+    let names: [str; 4] = ["when-usage-exhausted", "redeem-if-reset-farther-than", "when-reset-expiring", "before-expiry-above"]
+    let c = config.BankedResets {}
+    for i in 0..count(d, id, names)? {
+        let f = entry(d, id, i, names)?
+        match f.which {
+            0 => c.when_usage_exhausted = flag(d, f.id)?,
+            1 => {
+                let input = text(d, f.id)?
+                c.redeem_if_reset_farther_than = config.duration(input) catch { _ => fail wrong(d, f.owner) }
+            },
+            2 => c.when_reset_expiring = flag(d, f.id)?,
+            _ => c.before_expiry_above = number(d, f.id)?,
+        }
+    }
+    c
+}
+
+priv fn claude(d: tomledit.Document, id: u64) -> config.Claude fails { tomledit.Bad } {
+    let names: [str; 1] = ["compress-requests"]
+    let c = config.Claude {}
+    for i in 0..count(d, id, names)? { c.compress_requests = flag(d, entry(d, id, i, names)?.id)? }
+    c
+}
+
+priv fn keys(d: tomledit.Document, id: u64) -> std.BTreeMap<str, std.Redacted<str>> fails { tomledit.Bad } {
+    let out: std.BTreeMap<str, std.Redacted<str>> = std.BTreeMap.new()
+    match d.nodes[id].shape {
+        .Table | .Inline => for i in 0..d.nodes[id].kids.len() {
+            out.insert(d.nodes[id].keys[i].name.clone(), std.Redacted.new(text(d, d.nodes[id].kids[i])?))
+        },
+        // serde shows a date as a map with this one key.
+        .Date => out.insert("$$__toml_private_datetime", std.Redacted.new(d.nodes[id].text.clone())),
+        _ => fail wrong(d, id),
+    }
+    out
+}
+
+priv fn observability(d: tomledit.Document, id: u64) -> config.Observability fails { tomledit.Bad } {
+    let names: [str; 4] = ["capture-content", "retention-days", "max-requests", "trusted-proxies"]
+    let c = config.Observability {}
+    for i in 0..count(d, id, names)? {
+        let f = entry(d, id, i, names)?
+        match f.which {
+            0 => c.capture_content = flag(d, f.id)?,
+            1 => c.retention_days = whole(d, f.id, 0, 4_294_967_295)?.to_u32(),
+            2 => c.max_requests = whole(d, f.id, 0, 4_294_967_295)?.to_u32(),
+            _ => {
+                if !(d.nodes[f.id].shape == .Array || d.nodes[f.id].shape == .Tables) { fail wrong(d, f.id) }
+                c.trusted_proxies = []
+                for kid in d.nodes[f.id].kids { c.trusted_proxies.push(config.cidr(text(d, kid)?) ?? fail wrong(d, kid)) }
+            },
+        }
+    }
+    c
+}
+
+priv fn accounts(d: tomledit.Document, id: u64) -> Map<str, config.Account> fails { tomledit.Bad } {
+    if !(d.nodes[id].shape == .Table || d.nodes[id].shape == .Inline) { fail wrong(d, id) }
+    let names: [str; 4] = ["weight", "order", "disabled", "image-generation"]
+    let out: Map<str, config.Account> = Map.new()
+    for a in 0..d.nodes[id].kids.len() {
+        let kid = d.nodes[id].kids[a]
+        let c = config.Account {}
+        for i in 0..count(d, kid, names)? {
+            let f = entry(d, kid, i, names)?
+            match f.which {
+                0 => c.weight = number(d, f.id)?,
+                1 => c.order = .Some(whole(d, f.id, std.i64.MIN, std.i64.MAX)?),
+                2 => c.disabled = flag(d, f.id)?,
+                _ => c.image_generation = config.image_generation(name(d, f.id, ["auto", "client", "off"])?) ?? c.image_generation,
+            }
+        }
+        out.insert(d.nodes[id].keys[a].name.clone(), c)
+    }
+    out
+}

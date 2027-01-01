@@ -1,0 +1,91 @@
+/// Cross-format conversion refuses input that would lose conversation content. Hosted tools and items with no counterpart in
+/// the target format are dropped. Ported from src/formats/translate.rs.
+namespace formats
+
+/// The body for `to`'s public API, and the request it was made from, which rendering needs.
+pub struct Translated { pub body: json.Value, pub request: ir.Request }
+
+/// Translates a client's request. `wanted` overrides its own reasoning settings, as a model suffix does. The result is the
+/// request for `to`'s public API; the provider applies its upstream's own rules when it prepares the request.
+pub fn translate(
+    from_format: ir.Format, to: ir.Upstream, body: json.Value, model: str, wanted: Option<thinking.Thinking>,
+    known: catalog.Catalog, mut ids: ir.Fresh, mut notes: Vec<record.Note>,
+) -> Translated fails { failure.Error } {
+    if !body.is_object() { fail refuse("body must be a JSON object") }
+    if from_format == .Gemini { fail refuse(formats.gemini.CLIENT_ONLY) }
+    let none = json.null()
+    let entry = if known.models.get_view(known.key(model) ?? "") is .Some(e) { e.ref() } else { none.ref() }
+    if from_format != .Responses {
+        check_tools(body)?
+        validate(from_format, to, body, mut notes)?
+        let req = if from_format == .Chat { formats.chat.parse_request(body)? } else { formats.claude.parse_request(body)? }
+        return finish(from_format, to, body, model, wanted, entry, move req, mut ids, mut notes)?
+    }
+    if own_items(body) {
+        let plain = body.clone()
+        agent_messages(mut plain)
+        formats.compaction.expand(mut plain)?
+        return from_responses(to, plain, model, wanted, entry, mut ids, mut notes)?
+    }
+    from_responses(to, body, model, wanted, entry, mut ids, mut notes)?
+}
+
+priv fn check_tools(body: json.Value) fails { failure.Error } {
+    let tools = body.at("tools")
+    if !tools.is_null() && !tools.is_array() { fail refuse("tools must be an array") }
+}
+
+priv fn from_responses(
+    to: ir.Upstream, body: json.Value, model: str, wanted: Option<thinking.Thinking>, entry: json.Ref, mut ids: ir.Fresh,
+    mut notes: Vec<record.Note>,
+) -> Translated fails { failure.Error } {
+    check_tools(body)?
+    let plain = body.clone()
+    let identities = normalize_responses(mut plain, to)?
+    validate(.Responses, to, plain, mut notes)?
+    let req = formats.responses.parse_with_notes(plain, mut notes)?
+    req.responses_tools.identities = move identities
+    if to == .Claude && body.at("tool_choice").at("type").is("allowed_tools") { drop_refused_additions(mut req) }
+    finish(.Responses, to, body, model, wanted, entry, move req, mut ids, mut notes)?
+}
+
+/// A tool excluded by allowed_tools must not reappear in a later system message.
+priv fn drop_refused_additions(mut req: ir.Request) {
+    let offered: std.BTreeSet<str> = std.BTreeSet.new()
+    for t in req.tools { let _ = offered.insert(t.name.clone()) }
+    let kept: Vec<ir.Message> = Vec.with_capacity(req.messages.len())
+    for m in move std.mem.take(mut req.messages) {
+        let before = m.parts.len()
+        m.parts.retain { p => if p is .ToolAddition(tool) { offered.contains(tool.name) } else { true } }
+        if before == 0 || !m.parts.is_empty() { kept.push(move m) }
+    }
+    req.messages = move kept
+}
+
+/// `body` is what the client sent, after proxi's own Codex items were expanded.
+priv fn finish(
+    from_format: ir.Format, to: ir.Upstream, body: json.Value, model: str, wanted: Option<thinking.Thinking>, entry: json.Ref,
+    move req: ir.Request, mut ids: ir.Fresh, mut notes: Vec<record.Note>,
+) -> Translated fails { failure.Error } {
+    if to == .Gemini { formats.gemini.validate_request(req)? }
+    shorten_tool_names(mut req)
+    ir.pair_tool_calls(mut req.messages, to == .Responses)
+    // Anthropic's structured output needs a closed schema, so JSON mode becomes an instruction. Reference: CLIProxyAPI
+    // BuildClaudeStructuredOutputInstruction.
+    if to == .Claude && req.response_format is .Some(format) && format is .JsonObject { req.json_text = true }
+    if req.json_text {
+        req.response_format = .None
+        req.system.push("You must format your entire response as a valid JSON object. Do not include any explanations, markdown code blocks (such as ```json), or any text outside of the JSON object.")
+    }
+    let asked = if wanted.is_some() { wanted } else { req.thinking }
+    req.thinking = if asked is .Some(t) { formats.thinking.resolve(to, t, entry) } else { .None }
+    if from_format == .Responses && req.responses_tools.searches() { note_searches(body, mut req, mut ids) }
+    let out = match to {
+        .Chat => formats.chat.build_request(req, model, entry),
+        .Claude => formats.claude.build_request(req, model, entry, mut ids),
+        .Responses => formats.responses.build_request(req, model, entry),
+        .Gemini => formats.gemini.build_request(req, model, entry),
+    }
+    formats.openai.preserve_cache_hints(from_format, to, body, mut out, mut notes)?
+    Translated { body: move out, request: move req }
+}

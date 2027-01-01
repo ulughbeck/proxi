@@ -1,0 +1,4 @@
+/// The version `--version` prints, which was Cargo.toml's.
+namespace build
+
+pub const VERSION: str = "0.0.1"

@@ -1,0 +1,322 @@
+/// The requests of tests/gemini.rs, tests/gemini_compatibility.rs, tests/gemini_oauth.rs and the in-source tests.
+namespace providers.google.request_tests
+
+const NOW: stamp.At = stamp.At { secs: 1_800_000_000 }
+
+priv fn google(account_id: str) -> account.Credentials {
+    account.Credentials { access_token: std.Redacted.new("access"), project_id: .Some("project"), account_id: .Some(account_id.clone()) }
+}
+
+priv fn ask(body: json.Value) -> provider.Prepare {
+    provider.Prepare { model: "gemini-3-flash", headers: wire.Headers {}, body: body.clone(), stream: false, operation: .Generate, session_id: "client-session", client_session: true, native: false }
+}
+
+priv fn send(p: provider.Id, r: provider.Prepare, c: account.Credentials, seed: str) -> provider.Prepared fails { failure.Error } {
+    let now = provider.Now { at: NOW, local_date: "2027-01-15", ids: ir.Fresh { seed: seed.clone() } }
+    provide { provider.Recall.Own } { providers.prepare(p, providers.endpoints(p), r.clone(), c, mut now)? }
+}
+
+/// The body for a model and operation, without the provider's envelope.
+priv fn inner(p: provider.Id, model: str, body: json.Value, op: provider.Operation) -> json.Value fails { failure.Error } {
+    let sent = send(p, provider.Prepare { model: model.clone(), operation: op, ..ask(body) }, google("a@example.test"), "s")?.body
+    if sent.find("request") is .Some(v) { return v.to_owned() }
+    if sent.find("generateContentRequest") is .Some(v) { return v.to_owned() }
+    sent
+}
+
+priv fn private(body: json.Value) -> json.Value fails { failure.Error } { send(.GeminiOAuth, ask(body), google("a@example.test"), "s")?.body }
+
+test "api key prepares native generate stream and count requests" {
+    let key = account.api_key("test-key")?
+    let body = json.parse(r#"{"contents":[{"role":"user","parts":[{"text":"Hello"}]}]}"#)?
+    for case in [(false, false, "generateContent"), (false, true, "streamGenerateContent?alt=sse"), (true, false, "countTokens")] {
+        let op: provider.Operation = if case.0 { .CountTokens } else { .Generate }
+        let sent = send(.GeminiApi, provider.Prepare { operation: op, stream: case.1, ..ask(body) }, key, "s")?
+        assert sent.request.url == "https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash:${case.2}"
+        if case.0 {
+            assert sent.body.at("generateContentRequest").at("model").is("models/gemini-3-flash")
+            assert json.same(sent.body.at("generateContentRequest").at("contents").to_value(), body.at("contents").to_value())
+        } else { assert json.same(sent.body, body) }
+        assert sent.request.headers.text("x-goog-api-key") == .Some("test-key") && !sent.request.headers.has("authorization")
+        assert sent.request.headers.text("accept") == .Some(if case.1 { "text/event-stream" } else { "application/json" })
+    }
+    assert !providers.handles(.GeminiApi, .Compact)
+    let bad: Option<provider.Prepared> = try send(.GeminiApi, provider.Prepare { model: "../bad", ..ask(body) }, key, "s")
+    assert bad.is_none()
+}
+
+test "public count includes system instruction and tools" {
+    let body = json.parse(r#"{"contents":[{"role":"user","parts":[{"text":"Hello"}]}],"systemInstruction":{"parts":[{"text":"Be concise"}]},"tools":[{"functionDeclarations":[{"name":"lookup","parametersJsonSchema":{"type":"object"}}]}]}"#)?
+    let sent = send(.GeminiApi, provider.Prepare { operation: .CountTokens, ..ask(body) }, account.api_key("k")?, "s")?.body
+    let counted = sent.at("generateContentRequest")
+    assert json.same(counted.at("systemInstruction").to_value(), body.at("systemInstruction").to_value()) && json.same(counted.at("tools").to_value(), body.at("tools").to_value())
+    assert !sent.has("contents")
+}
+
+test "api key output is capped at the listed model limit" {
+    for case in [(1_048_576u64, 65_536u64), (1024, 1024)] {
+        let body = json.object().with("contents", json.array([])).with("generationConfig", json.object().with("maxOutputTokens", json.uint(case.0)))
+        let entry = json.object().with("max_completion_tokens", json.uint(65_536))
+        let sent = send(.GeminiApi, provider.Prepare { entry, ..ask(body) }, account.api_key("k")?, "s")?.body
+        assert sent.at("generationConfig").at("maxOutputTokens").u64() == .Some(case.1)
+    }
+}
+
+test "both providers enforce generation boundaries without changing token count history" {
+    let history = json.parse(r#"{"contents":[{"role":"model","parts":[{"functionCall":{"name":"lookup","args":{}},"thoughtSignature":"sig"}]}]}"#)?
+    let thoughts = json.parse(r#"{"contents":[{"role":"user","parts":[{"text":"question"}]},{"role":"model","parts":[{"text":"private","thought":true,"thoughtSignature":"sig"}]}]}"#)?
+    for p in [provider.Id.GeminiApi, .GeminiOAuth] {
+        let generate = inner(p, "gemini-3-flash", history, .Generate)?.at("contents").to_value()
+        assert generate.kids.len() == 3 && generate.kids[0].encode() == r#"{"role":"user","parts":[{"text":""}]}"# && generate.kids[2].at("role").is("user")
+        assert generate.kids[1].at("parts").items()[0].at("thoughtSignature").is("sig")
+        let count = inner(p, "gemini-3-flash", history, .CountTokens)?.at("contents").to_value()
+        assert count.kids.len() == 2 && count.kids[1].at("role").is("model")
+        assert inner(p, "gemini-3-flash", thoughts, .Generate)?.at("contents").items().len() == 1
+        assert inner(p, "gemini-3-flash", thoughts, .CountTokens)?.at("contents").items().len() == 2
+    }
+}
+
+test "claude code search controls do not poison mixed tool requests" {
+    let wire_body = json.parse(r#"{"contents":[{"role":"user","parts":[{"text":"latest rust release"}]}],"tools":[{"functionDeclarations":[{"name":"read","parametersJsonSchema":{"type":"object"}}]},{"googleSearch":{}}],"toolConfig":{"functionCallingConfig":{"mode":"AUTO"},"includeServerSideToolInvocations":true}}"#)?
+    assert inner(.GeminiApi, "gemini-3-flash", wire_body, .Generate)?.at("toolConfig").at("includeServerSideToolInvocations").is_true()
+    let sent = private(wire_body)?
+    assert sent.at("request").at("toolConfig").to_value().encode() == r#"{"functionCallingConfig":{"mode":"AUTO"}}"#
+    // Antigravity refuses Google Search beside function tools, so only the functions remain.
+    assert sent.at("requestType").is("agent") && sent.at("request").at("tools").items().len() == 1
+    assert sent.at("request").at("tools").items()[0].at("functionDeclarations").is_array()
+}
+
+test "a search only request becomes an antigravity web search" {
+    let body = json.parse(r#"{"systemInstruction":{"parts":[{"text":"be brief"}]},"contents":[{"role":"user","parts":[{"text":"news"}]}],"tools":[{"googleSearch":{"includedDomains":["rust-lang.org"]}}],"sessionId":"client"}"#)?
+    let sent = private(body)?
+    assert sent.at("requestType").is("web_search") && !sent.has("requestId")
+    let request = sent.at("request")
+    assert request.at("tools").to_value().encode() == r#"[{"googleSearch":{"enhancedContent":{"imageSearch":{"maxResultCount":5}},"includedDomains":["rust-lang.org"]}}]"#
+    assert request.at("generationConfig").at("candidateCount").u64() == .Some(1)
+    let parts = request.at("systemInstruction").at("parts").items()
+    assert request.at("systemInstruction").at("role").is("user") && parts.len() == 1
+    assert parts[0].at("text").text().starts_with("be brief\n\nYou are a search engine bot.")
+    assert std.num.parse_i64(request.at("sessionId").text())? != 0
+    // Without a client session ID, a search request sends none.
+    let _ = body.swap_remove("sessionId")
+    assert !(private(body)?.at("request").to_value().has("sessionId"))
+    assert inner(.GeminiApi, "gemini-3-flash", body, .Generate)?.at("tools").items()[0].at("googleSearch").is_object()
+}
+
+test "antigravity thinking levels use the enum names" {
+    let body = json.parse(r#"{"contents":[{"role":"user","parts":[{"text":"q"}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":"high","includeThoughts":true}}}"#)?
+    for case in [(provider.Id.GeminiOAuth, "HIGH"), (.GeminiApi, "high")] {
+        assert inner(case.0, "gemini-3-flash", body, .Generate)?.at("generationConfig").at("thinkingConfig").at("thinkingLevel").is(case.1)
+    }
+}
+
+test "private count tokens normalizes tool schemas and pro models get placeholders" {
+    let body = json.parse(r##"{"contents":[],"tools":[{"functionDeclarations":[{"name":"lookup","parametersJsonSchema":{"title":"Parameters","type":"object","~defs":{"text":{"type":"string","const":"fixed"}},"properties":{"literal":{"~ref":"#/~defs/text"},"empty":{"type":"object"},"optional":{"type":"object","properties":{"value":{"type":"string"}}}}}}]}]}"##.replace("~", "$$"))?
+    let declaration = inner(.GeminiOAuth, "gemini-3-pro", body, .CountTokens)?.at("tools").items()[0].at("functionDeclarations").items()[0].clone()
+    assert !declaration.has("parametersJsonSchema")
+    let parameters = declaration.at("parameters").to_value()
+    assert !parameters.has("$$defs") && !parameters.has("required") && parameters.at("title").is("Parameters")
+    let properties = parameters.at("properties")
+    assert properties.at("literal").at("type").is("string")
+    assert properties.at("empty").at("required").to_value().encode() == r#"["reason"]"# && properties.at("optional").at("required").to_value().encode() == r#"["_"]"#
+}
+
+test "large mcp schemas are not limited to five hundred nodes" {
+    let properties = json.object()
+    for i in 0..1000 { properties.set("field$i", json.typed("string")) }
+    let declaration = json.object().with_str("name", "large").with("parametersJsonSchema", json.typed("object").with("properties", properties))
+    let body = json.object().with("contents", json.array([])).with("tools", json.array([json.object().with("functionDeclarations", json.array([declaration]))]))
+    let sent = inner(.GeminiOAuth, "gemini-3-flash", body, .Generate)?
+    assert sent.at("tools").items()[0].at("functionDeclarations").items()[0].at("parameters").at("properties").to_value().keys.len() == 1000
+}
+
+test "private tool and response schemas are cleaned without changing literal data" {
+    let body = json.parse(r##"{"contents":[{"role":"user","parts":[{"functionResponse":{"name":"lookup","response":{"title":"literal title","default":"literal default"}}}]}],"tools":[{"functionDeclarations":[{"name":"lookup","parametersJsonSchema":{"~defs":{"Choice":{"type":"string","enum":["red","blue"],"minLength":2}},"type":"object","properties":{"title":{"~ref":"#/~defs/Choice"},"default":{"type":["integer","null"],"default":4},"settings":{"type":"object","properties":{"~defs":{"type":"string"}},"additionalProperties":false}},"required":["title","default"]}}]}],"generationConfig":{"responseJsonSchema":{"type":"object","properties":{"score":{"type":"number","enum":[1,2]},"label":{"type":["string","null"],"pattern":"[a-z]+"}},"additionalProperties":false}}}"##.replace("~", "$$"))?
+    let request = inner(.GeminiOAuth, "gemini-3-flash", body, .Generate)?
+    assert request.at("contents").items()[0].at("parts").items()[0].at("functionResponse").at("response").to_value().encode() == r#"{"title":"literal title","default":"literal default"}"#
+    let parameters = request.at("tools").items()[0].at("functionDeclarations").items()[0].at("parameters")
+    let properties = parameters.at("properties")
+    assert properties.at("title").at("type").is("string") && properties.at("title").at("description").text().contains("Allowed: red, blue")
+    assert properties.at("default").at("type").is("integer") && properties.at("default").at("nullable").is_true() && properties.at("default").at("description").text().contains("default: 4")
+    assert properties.at("settings").at("properties").at("$$defs").at("type").is("string") && properties.at("settings").at("description").text().contains("No extra properties")
+    assert parameters.at("required").to_value().encode() == r#"["title","default"]"#
+    let output = request.at("generationConfig").at("responseSchema")
+    assert output.at("additionalProperties").bool() == .Some(false) && output.at("properties").at("score").at("enum").to_value().encode() == r#"["1","2"]"#
+    assert output.at("properties").at("label").at("nullable").is_true() && output.at("properties").at("label").at("description").text().contains("pattern: [a-z]+")
+}
+
+test "private count drops generation only fields" {
+    let body = json.parse(r#"{"contents":[{"role":"user","parts":[{"text":"hello"}]}],"systemInstruction":{"parts":[{"text":"be brief"}]},"tools":[{"functionDeclarations":[]}],"safetySettings":[],"toolConfig":{},"labels":{"a":"b"},"sessionId":"old"}"#)?
+    let sent = send(.GeminiOAuth, provider.Prepare { operation: .CountTokens, ..ask(body) }, google("a"), "s")?.body
+    let request = sent.at("request").to_value()
+    for key in ["safetySettings", "toolConfig", "labels", "sessionId"] { assert !request.has(key) }
+    assert request.at("systemInstruction").at("parts").items()[0].at("text").is("be brief") && request.at("tools").is_array()
+    assert !sent.has("project") && !sent.has("model") && request.at("model").is("models/gemini-3-flash")
+}
+
+test "private image models use the image generation envelope" {
+    let body = json.parse(r#"{"contents":[{"role":"user","parts":[{"text":"a mountain"}]}]}"#)?
+    let sent = send(.GeminiOAuth, provider.Prepare { model: "gemini-2.5-flash-image", stream: true, ..ask(body) }, google("a"), "s")?.body
+    let id = sent.at("requestId").text()
+    assert sent.at("requestType").is("image_gen") && id.starts_with("image_gen/1800000000000/") && id.ends_with("/12")
+    // An image request carries a session only when the client sent one.
+    assert !sent.at("request").to_value().has("sessionId")
+}
+
+priv fn turn(text: str) -> json.Value fails { json.Bad } {
+    json.parse(r#"{"contents":[{"role":"user","parts":[{"inlineData":{"mimeType":"image/png","data":"AA=="}},{"text":"Describe"}]},{"role":"model","parts":[{"text":"A cat"}]},{"role":"user","parts":[{"text":"NEXT"}]}]}"#.replace("NEXT", text))?
+}
+
+priv fn session(body: json.Value, client: bool, who: str) -> str fails { failure.Error } {
+    let sent = send(.GeminiOAuth, provider.Prepare { client_session: client, native: true, ..ask(body) }, google(who), "s")?
+    sent.body.at("request").at("sessionId").text().to_owned()
+}
+
+test "private session ids are scoped to the account" {
+    // A client session keeps its ID on one account and gets a new one on another.
+    let named = session(turn("next")?, true, "a@example.test")?
+    assert std.num.parse_i64(named)? != 0
+    assert named == session(turn("later")?, true, "a@example.test")? && named != session(turn("next")?, true, "b@example.test")?
+    // Without one, the first user text, past any image, keeps the ID stable across turns.
+    let derived = session(turn("next")?, false, "a@example.test")?
+    assert derived == session(turn("later")?, false, "a@example.test")? && derived != session(turn("next")?, false, "b@example.test")? && derived != named
+    // A session the client set in the Gemini request is scoped to the account too.
+    let with_id = turn("next")?.with_str("sessionId", "-42")
+    let explicit = session(with_id, false, "a@example.test")?
+    assert explicit != "-42" && explicit != derived && explicit == session(with_id, false, "a@example.test")? && explicit != session(with_id, false, "b@example.test")?
+    // IDs use the whole signed range, as the Hub's do.
+    let below: u64 = 0
+    for n in 0..32 { if session(turn("next")?.with_str("sessionId", "$n"), false, "a@example.test")?.starts_with("-") { below += 1 } }
+    assert below > 0 && below < 32
+}
+
+test "content session ids read roleless turns as the users and skip thoughts" {
+    // Reference: CLIProxyAPI 957ac8f3 and 6c779d14.
+    let first = ""
+    for contents in [
+        r#"[{"role":"user","parts":[{"text":"first question"}]}]"#, r#"[{"parts":[{"text":"first question"}]}]"#, r#"[{"role":null,"parts":[{"text":"first question"}]}]"#
+        r#"[{"role":"User","parts":[{"text":"first question"}]}]"#, r#"[{"role":"user","parts":[{"text":"a thought","thought":true},{"text":"first question"}]}]"#
+    ] {
+        let id = session(json.object().with("contents", json.parse(contents)?), false, "a@example.test")?
+        if first.is_empty() { first = id.clone() }
+        assert id == first
+    }
+}
+
+test "the antigravity user agent names the release and its changelist" {
+    let sent = send(.GeminiOAuth, ask(turn("x")?), google("a"), "s")?
+    assert sent.request.headers.text("user-agent") == .Some("antigravity/hub/2.43.1 (aidev_client; os_type=darwin; arch=arm64; cl=1051944599)")
+    assert providers.client_version(.GeminiOAuth) == .Some("2.43.1+1051944599")
+    assert sent.request.profile == .Http1 && sent.request.headers.text("authorization") == .Some("Bearer access")
+}
+
+test "antigravity normalizes system instruction and function response output" {
+    let body = json.parse(r#"{"systemInstruction":{"parts":[{"text":"first"},{"text":""},{"text":"second"}]},"contents":[{"role":"user","parts":[{"functionResponse":{"name":"read","response":{"result":"hello"}}},{"functionResponse":{"name":"fail","response":{"error":"boom"}}},{"functionResponse":{"name":"multi","response":{"result":"a","extra":1}}}]}]}"#)?
+    let request = inner(.GeminiOAuth, "gemini-3-flash", body, .Generate)?
+    assert json.same(request.at("systemInstruction").to_value(), json.parse(r#"{"role":"user","parts":[{"text":"first\n\nsecond"}]}"#)?)
+    let parts = request.at("contents").items()[0].at("parts").items()
+    for case in [(0u64, r#"{"output":"hello"}"#), (1, r#"{"error":"boom"}"#), (2, r#"{"result":"a","extra":1}"#)] { assert parts[case.0].at("functionResponse").at("response").to_value().encode() == case.1 }
+    // An empty text-only systemInstruction is dropped.
+    assert !inner(.GeminiOAuth, "gemini-3-flash", json.parse(r#"{"systemInstruction":{"parts":[{"text":""}]},"contents":[]}"#)?, .Generate)?.has("systemInstruction")
+}
+
+test "antigravity guards null system instruction snake case configs and split native tool turns" {
+    let body = json.parse(r#"{"systemInstruction":null,"system_instruction":null,"generation_config":{"max_output_tokens":4096,"response_schema":{"type":6,"properties":{"status":{"type":1,"enum":["ok","","  ",null]},"blank_only":{"enum":["",null]}}},"responseJsonSchema":{"type":"object"}},"tool_config":{"include_server_side_tool_invocations":true},"contents":[{"role":"assistant","parts":[{"text":"earlier"}]},{"role":"model","parts":[{"function_call":{"id":"c1","name":"first","args":{}}},{"function_call":{"id":"c2","name":"second","args":{}}}]},{"role":"user","parts":[{"function_response":{"id":"c2","name":"second","response":{"result":"two"}}}]},{"role":"user","parts":[{"function_response":{"id":"c1","name":"first","response":{"result":"one"}}}]}]}"#)?
+    let request = send(.GeminiOAuth, provider.Prepare { native: true, ..ask(body) }, google("a"), "s")?.body.at("request").to_value()
+    for key in ["systemInstruction", "system_instruction", "tool_config", "generation_config"] { assert !request.has(key) }
+    // A snake_case config moves under its camelCase name; the schema keeps the spelling it came with.
+    let config = request.at("generationConfig").to_value()
+    for key in ["max_output_tokens", "responseSchema", "responseJsonSchema"] { assert !config.has(key) }
+    let status = config.at("response_schema").at("properties").at("status")
+    assert config.at("response_schema").at("type").is("object") && status.at("type").is("string") && status.at("enum").to_value().encode() == r#"["ok"]"# && status.at("nullable").is_true()
+    assert status.at("description").text().contains("Empty string \"\" allowed")
+    let blank = config.at("response_schema").at("properties").at("blank_only").to_value()
+    assert !blank.has("enum") && blank.at("type").is("string") && blank.at("nullable").is_true()
+    // Leading assistant turn gets a leading empty user turn, and split function_response turns merge in call order.
+    let contents = request.at("contents").items()
+    assert contents.len() == 4 && contents[0].encode() == r#"{"role":"user","parts":[{"text":""}]}"# && contents[1].at("role").is("assistant")
+    assert contents[3].at("parts").to_value().encode() == r#"[{"function_response":{"id":"c1","name":"first","response":{"output":"one"}}},{"function_response":{"id":"c2","name":"second","response":{"output":"two"}}}]"#
+}
+
+test "thinking aliases merge and normalize for generation and token counts" {
+    // A blank camelCase level must not hide the snake_case one, nor drop its flags. Reference: CLIProxyAPI 0d88003c, 69a29897,
+    // and 42436825.
+    let body = json.parse(r#"{"contents":[],"generationConfig":{"temperature":0.5,"thinkingConfig":{"thinkingLevel":"  ","includeThoughts":null}},"generation_config":{"temperature":0.1,"thinking_config":{"thinking_level":"high","include_thoughts":true}}}"#)?
+    for op in [provider.Operation.Generate, .CountTokens] {
+        let request = inner(.GeminiOAuth, "gemini-prepare-test", body, op)?
+        assert !request.has("generation_config") && request.at("generationConfig").at("temperature").f64() == .Some(0.5)
+        assert json.same(request.at("generationConfig").at("thinkingConfig").to_value(), json.parse(r#"{"thinkingLevel":"HIGH","includeThoughts":true}"#)?)
+    }
+}
+
+test "a numeric or mixed alias none tool mode keeps search off" {
+    // Reference: CLIProxyAPI 42436825, antigravityToolChoiceModeIsNoneDoc.
+    let base = r#""contents":[{"role":"user","parts":[{"text":"news"}]}],"tools":[{"googleSearch":{}}]"#
+    assert private(json.parse("{$base}")?)?.at("requestType").is("web_search")
+    for config in [r#""tool_config":{"function_calling_config":{"mode":3}}"#, r#""toolConfig":{"function_calling_config":{"mode":" none "}}"#, r#""tool_config":{"functionCallingConfig":{"mode":"3"}}"#] {
+        let sent = private(json.parse("{$base,$config}")?)?
+        assert sent.at("requestType").is("agent") && !sent.at("request").to_value().has("tools") && sent.encode().contains(r#""mode":"NONE""#)
+    }
+}
+
+test "drop search preserves function declarations and classify reads array errors" {
+    let body = json.parse(r#"{"tools":[{"googleSearch":{},"functionDeclarations":[{"name":"lookup"}]},{"google_search":{}}]}"#)?
+    providers.google.drop_search(mut body)
+    assert body.encode() == r#"{"tools":[{"functionDeclarations":[{"name":"lookup"}]}]}"#
+    let quota = providers.classify(.GeminiOAuth, 429, wire.Headers {}, json.parse(r#"[{"error":{"status":"RESOURCE_EXHAUSTED"}}]"#)?, NOW)
+    assert quota.scope == .Model
+    let bad_key = providers.classify(.GeminiApi, 400, wire.Headers {}, json.parse(r#"[{"error":{"details":[{"reason":"API_KEY_INVALID"}]}}]"#)?, NOW)
+    assert bad_key.status == 401 && bad_key.scope == .Account
+}
+
+test "a unified grant names its track" {
+    let c = account.Credentials { client_id: .Some(providers.google.UNIFIED_ID), ..google("a") }
+    assert send(.GeminiOAuth, ask(turn("x")?), c, "s")?.request.headers.text("x-aicode-account-track") == .Some("consumer")
+    c.account_track = .Some("business")
+    assert send(.GeminiOAuth, ask(turn("x")?), c, "s")?.request.headers.text("x-aicode-account-track") == .Some("business")
+    c.client_id = .None
+    assert !send(.GeminiOAuth, ask(turn("x")?), c, "s")?.request.headers.has("x-aicode-account-track")
+}
+
+test "damaged contents of a native request are passed over" {
+    let sent = send(.GeminiOAuth, ask(json.parse(r#"{"contents":["text",7,[],{"role":"user","parts":[{"text":"hi"}]}]}"#)?), google("a"), "s")?
+    assert sent.body.encode().contains("\"hi\"")
+}
+
+test "no input makes preparing or reading an answer trap" {
+    let seeds = [
+        r##"{"contents":[{"role":"model","parts":[{"functionCall":{"id":"a","name":"f"},"thoughtSignature":"s"},{"text":"é"}]},{"role":"user","parts":[{"functionResponse":{"id":"a","response":{"result":"x"},"parts":[{"thoughtSignature":"t"}]}}]}],"tools":[{"functionDeclarations":[{"parameters":{"type":[1,"null"],"allOf":[{"required":["a"]}],"items":[{}],"anyOf":[{"enum":[""]}],"~ref":"#/items/0"}}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":"3"},"responseSchema":{"const":1}},"toolConfig":{"functionCallingConfig":{"mode":3}},"systemInstruction":{"parts":[{"text":"x"}]},"sessionId":"s"}"##.replace("~", "$$")
+        r#"[{"error":{"code":404,"status":"NOT_FOUND","message":"retry in 5s after 1.5h é","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION","metadata":{"appeal_url":"https://x.test/?plt=é","quotaResetDelay":"1h2m3.4s"}},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"9s"}],"errors":[{"reason":"notFound"}]}}]"#
+        r#"{"models":{"gemini-4-neon-high":{"displayName":"é (High)","thinking":true}},"groupedModels":{"gemini-4-neon":{"supportedThinkingLevels":[{"thinkingSuffix":"high"}]}},"webSearchModelIds":["x"],"groups":[{"displayName":"Gemini","buckets":[{"window":"5h","remainingFraction":"40%","resetTime":"2030-01-01T00:00:00Z"}]}]}"#
+    ]
+    let r = std.rand.seeded(7)
+    let pieces = "{}[]\",:0123456789.-+esmh%#/~ antx"
+    let read: u64 = 0
+    for _ in 0..6000 {
+        let text: str = seeds[r.below(seeds.len())].clone()
+        for _ in 0..r.below(5) {
+            let at = text.floor_char_boundary(r.below(text.len()))
+            let end = text.floor_char_boundary(std.num.min<u64>(at + r.below(30), text.len()))
+            let put = r.below(pieces.len())
+            text = if r.below(3) == 0 { "${text[..at]}${text[end..]}" } else if r.below(2) == 0 { "${text[..at]}${pieces[put..put + 1]}${text[at..]}" } else { "${text[..at]}${text[at..end]}${text[at..]}" }
+        }
+        let .Ok(v) = try json.parse(text) else { continue }
+        read += 1
+        for p in [provider.Id.GeminiApi, .GeminiOAuth] {
+            for op in [provider.Operation.Generate, .CountTokens] {
+                let asked = provider.Prepare { operation: op, native: true, client_session: false, model: "gemini-4-neon", listed: ["gemini-4-neon-high"], ..ask(v) }
+                let _ = try send(p, asked, google("a"), "s")
+                let ids = ir.Fresh { seed: "s" }
+                let _ = try providers.output(p, op, v.clone(), "m", v, 0, mut ids)
+            }
+            for status in [400u16, 404, 429] { let _ = providers.classify(p, status, wire.Headers {}, v, NOW) }
+            let _ = providers.repair(p, 400, json.string("thoughtSignature"), v)
+            let _ = providers.denied(p, 403, v)
+            let _ = transient.in_band(p, v, NOW)
+        }
+        let _ = providers.google.catalog.entries(v)
+        let _ = providers.google.account.quota_windows(v, NOW)
+        let _ = providers.models.list([v.clone()], wire.Headers {}, .Some("0.1"))
+    }
+    assert read > 1000
+}

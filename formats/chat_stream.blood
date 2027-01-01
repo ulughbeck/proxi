@@ -1,0 +1,509 @@
+/// OpenAI Chat Completions, the answer direction: upstream events in, client chunks out. Ported from src/formats/chat.rs.
+namespace formats.chat
+
+const PATCH: str = "apply_patch"
+
+pub struct Parser {
+    /// The client declared `apply_patch` as a custom tool, so bare patch text can stand in for its JSON arguments.
+    priv custom_patch: bool = false
+    priv terminal: Option<ir.End> = .None
+    priv broken: bool = false
+    /// By index, in order.
+    priv tools: Vec<Call> = []
+    priv details: Vec<json.Value> = []
+    priv details_sent: bool = false
+}
+
+priv struct Call {
+    key: u64
+    id: str = ""
+    name: str = ""
+    arguments: str = ""
+    sent: u64 = 0
+    started: bool = false
+    ended: bool = false
+    conflict: bool = false
+}
+
+/// For a `formats.Parser` or `formats.Renderer` of another format.
+pub fn idle_parser() -> Parser { Parser {} }
+pub fn idle_renderer() -> Renderer { Renderer {} }
+
+pub fn parser(request: ir.Request) -> Parser {
+    let declared = request.tools.count { t => t.name == PATCH }
+    Parser { custom_patch: request.custom_tools.contains(PATCH) && declared == 1 }
+}
+
+priv fn upstream_error(message: view str) -> ir.Event { .Error { status: 502, message: message.to_owned() } }
+
+/// Decodes one event's JSON.
+pub fn Parser.feed(mut p: Parser, value: json.Value, mut out: Vec<ir.Event>) { p.read(value, false, mut out) }
+
+pub fn Parser.invalid(mut p: Parser, mut out: Vec<ir.Event>) {
+    p.broken = true
+    out.push(upstream_error("Invalid Chat upstream event"))
+}
+
+/// Takes `[DONE]`.
+pub fn Parser.finish(mut p: Parser, mut out: Vec<ir.Event>, mut notes: Vec<record.Note>) {
+    p.finish_patches(mut out, mut notes)
+    if p.broken { return }
+    if p.terminal.is_none() || p.tools.any({ c => !c.ended }) {
+        p.broken = true
+        out.push(upstream_error("Incomplete Chat upstream response"))
+    }
+    p.flush_details(mut out)
+}
+
+/// `numbered` gives each call its place as its index, since complete answers leave the index out.
+priv fn Parser.read(mut p: Parser, value: json.Value, numbered: bool, mut out: Vec<ir.Event>) {
+    let error = value.at("error")
+    if !error.is_null() {
+        p.broken = true
+        let code = error.at("code").u64() ?? 0
+        let status: u16 = if code >= 400 && code < 600 { code.to_u16() } else { 502 }
+        out.push(.Error { status, message: error.at("message").owned() ?? "Chat upstream error" })
+        return
+    }
+    if value.at("usage").is_object() { out.push(.Usage(read_usage(value.at("usage")))) }
+    let choices = value.at("choices").items()
+    if choices.len() == 0 { return }
+    let choice = choices[0]
+    let delta = if choice.has("delta") { choice.at("delta") } else { choice.at("message") }
+    for image in delta.at("images").items() {
+        if image.at("image_url").at("url").str() is .Some(url) {
+            match ir.image_from_url(url) {
+                .Base64 { mime, data } => out.push(.Image { mime: mime.clone(), data: data.clone() }),
+                .Url(_) => { p.broken = true; out.push(upstream_error("Chat upstream returned an unsupported remote image")) },
+            }
+        }
+    }
+    let content = delta.at("content")
+    if !content.text().is_empty() { out.push(.Text(content.text().to_owned())) }
+    response_parts(content.items(), mut out)
+    if !delta.at("refusal").text().is_empty() { out.push(.Refusal(delta.at("refusal").text().to_owned())) }
+    let reasoning = delta.at("reasoning_content")
+    if !reasoning.text().is_empty() { out.push(.Reasoning(reasoning.text().to_owned())) }
+    if reasoning.is_null() && !delta.at("reasoning").text().is_empty() { out.push(.Reasoning(delta.at("reasoning").text().to_owned())) }
+    let silent = reasoning.is_null() && delta.at("reasoning").is_null()
+    for detail in delta.at("reasoning_details").items() {
+        if silent {
+            let text = detail.at("text")
+            let shown = if text.str().is_some() { text } else { detail.at("summary") }
+            if shown.owned() is .Some(t) { out.push(.Reasoning(t.clone())) }
+        }
+        p.detail(detail)
+    }
+    let calls = delta.at("tool_calls").items()
+    for i in 0..calls.len() { p.call(if numbered { i } else { calls[i].at("index").u64() ?? 0 }, calls[i], mut out) }
+    p.stop(choice.at("finish_reason").text(), mut out)
+}
+
+/// Joins a reasoning detail to the one with its index: text grows, other fields are replaced.
+priv fn Parser.detail(mut p: Parser, detail: json.Value) {
+    let index = detail.at("index").u64()
+    if index.is_some() {
+        for i in 0..p.details.len() {
+            if p.details[i].at("index").u64() != index { continue }
+            for k in 0..detail.keys.len() {
+                let key: str = detail.keys[k].clone()
+                let grows = key == "text" || key == "summary" || key == "data" || key == "signature"
+                let at = p.details[i].index(key)
+                if grows && detail.kids[k].kind == .String {
+                    if at is .Some(n) {
+                        if p.details[i].kids[n].kind == .String { p.details[i].kids[n].text.push(detail.kids[k].text); continue }
+                    }
+                }
+                p.details[i].set(key, detail.kids[k].clone())
+            }
+            return
+        }
+    }
+    p.details.push(detail.clone())
+}
+
+priv fn Parser.slot(mut p: Parser, key: u64) -> u64 {
+    let at = p.tools.len()
+    for i in 0..p.tools.len() {
+        if p.tools[i].key == key { return i }
+        if p.tools[i].key > key { at = i; break }
+    }
+    p.tools.push(Call { key })
+    let i = p.tools.len() - 1
+    while i > at { p.tools.swap(i, i - 1); i -= 1 }
+    at
+}
+
+priv fn differs(value: json.Ref, prior: str) -> bool { !value.text().is_empty() && value.text() != prior }
+
+/// Whether these arguments are patch text rather than JSON, to be checked when the answer ends.
+priv fn Parser.bare(p: Parser, c: Call) -> bool { p.custom_patch && c.name == PATCH && !trim.start(c.arguments).starts_with("{") }
+
+priv fn Parser.call(mut p: Parser, key: u64, tool: json.Value, mut out: Vec<ir.Event>) {
+    let i = p.slot(key)
+    if p.tools[i].ended { return }
+    let function = tool.at("function")
+    if p.tools[i].started {
+        if p.custom_patch && (differs(tool.at("id"), p.tools[i].id) || differs(function.at("name"), p.tools[i].name)) { p.tools[i].conflict = true }
+    } else {
+        p.tools[i].id.push(tool.at("id").text())
+        p.tools[i].name.push(function.at("name").text())
+        if !p.tools[i].id.is_empty() && !p.tools[i].name.is_empty() {
+            out.push(.ToolStart { key, id: p.tools[i].id.clone(), name: p.tools[i].name.clone() })
+            p.tools[i].started = true
+        }
+    }
+    p.tools[i].arguments.push(function.at("arguments").text())
+    if p.bare(p.tools[i]) { return }
+    let size = p.tools[i].arguments.len()
+    if p.tools[i].started && p.tools[i].sent < size {
+        out.push(.ToolArgs { key, delta: p.tools[i].arguments[p.tools[i].sent..].clone() })
+        p.tools[i].sent = size
+    }
+}
+
+priv fn Parser.stop(mut p: Parser, reason: str, mut out: Vec<ir.Event>) {
+    let incomplete: Option<ir.End> = .Some(.Incomplete)
+    if !reason.is_empty() && p.terminal != incomplete {
+        if p.tools.any({ c => !c.started }) {
+            p.broken = true
+            out.push(upstream_error("Incomplete Chat upstream tool call"))
+        }
+        p.terminal = .Some(if reason == "length" || reason == "content_filter" { .Incomplete } else { .Completed })
+        p.flush_details(mut out)
+        out.push(.Finish(finish_of(reason)))
+    }
+    // Reference: CLIProxyAPI d65cad05. Some Chat streams finish before the last argument fragment.
+    let .Some(end) = p.terminal else { return }
+    for i in 0..p.tools.len() {
+        if p.bare(p.tools[i]) || !p.tools[i].started || p.tools[i].ended { continue }
+        if end == .Incomplete || trim.both(p.tools[i].arguments).is_empty() || json.valid(p.tools[i].arguments) {
+            p.tools[i].ended = true
+            p.tools[i].arguments = ""
+            out.push(.ToolEnd { key: p.tools[i].key })
+        }
+    }
+}
+
+/// Reference: CLIProxyAPI eaa49395. Only a complete response can establish that the patch has no trailing fragments.
+priv fn Parser.finish_patches(mut p: Parser, mut out: Vec<ir.Event>, mut notes: Vec<record.Note>) {
+    if !p.custom_patch || p.broken { return }
+    let completed: Option<ir.End> = .Some(.Completed)
+    for c in p.tools {
+        if c.name != PATCH || c.ended { continue }
+        let args = trim.both(c.arguments)
+        let reason = if p.terminal != completed { "incomplete response" }
+            else if !c.started || c.conflict || p.tools.count({ other => other.id == c.id }) != 1 { "conflicting call identity" }
+            else if bare_patch(args) { continue }
+            else { "invalid patch" }
+        let fields = json.object().with_str("reason", reason).with("bytes", json.uint(args.len()))
+        notes.push(record.note("WARN", "proxi::formats::chat", "Rejected upstream apply_patch arguments", fields))
+        p.broken = true
+        out.push(upstream_error("Invalid apply_patch tool arguments received from upstream."))
+        return
+    }
+    for i in 0..p.tools.len() {
+        if p.tools[i].name != PATCH || p.tools[i].ended { continue }
+        let key = p.tools[i].key
+        out.push(.ToolArgs { key, delta: json.object().with_str("input", trim.both(p.tools[i].arguments)).encode() })
+        out.push(.ToolEnd { key })
+        p.tools[i].ended = true
+    }
+}
+
+priv fn Parser.flush_details(mut p: Parser, mut out: Vec<ir.Event>) {
+    if p.details_sent || p.details.is_empty() { return }
+    out.push(.ReasoningSig(.Chat(p.details.clone())))
+    p.details_sent = true
+}
+
+/// How `[DONE]` ends the stream.
+pub fn Parser.done(p: Parser) -> ir.End {
+    let open = p.tools.any { c => !c.ended && !(p.custom_patch && c.name == PATCH && !c.conflict && bare_patch(trim.both(c.arguments))) }
+    if p.broken || open { .Failed } else { p.terminal ?? .Failed }
+}
+
+pub fn Parser.eof(p: Parser) -> Option<ir.End> { if p.broken || p.tools.any({ c => !c.ended }) { .None } else { p.terminal } }
+
+pub fn end(value: json.Value) -> Option<ir.End> { if failed(value) { .Some(.Failed) } else { .None } }
+
+/// Only this event counts. An error found earlier already produced its own error event.
+pub fn failed(value: json.Value) -> bool { !value.at("error").is_null() }
+
+pub fn holdable(value: json.Value) -> bool {
+    if !value.at("choices").is_array() { return false }
+    for choice in value.at("choices").items() {
+        let .Some(delta) = choice.find("delta") else { return false }
+        if !delta.is_object() { return false }
+        for i in 0..delta.keys.len() { if delta.keys[i] != "role" && !delta.kids[i].is_null() && !delta.kids[i].is("") { return false } }
+    }
+    true
+}
+
+/// Typed content parts in order. Unknown part types are dropped.
+/// Reference: CLIProxyAPI 6044c5d1, `extractOpenAIContentPartThinkingText` and `appendOpenAINonStreamingMessageContent`.
+priv fn response_parts(parts: [json.Value], mut out: Vec<ir.Event>) {
+    for part in parts {
+        if part.kind == .String { if !part.text.is_empty() { out.push(.Text(part.text.clone())) }; continue }
+        match part.at("type").text() {
+            "text" => if !part.at("text").text().is_empty() { out.push(.Text(part.at("text").text().to_owned())) },
+            "thinking" | "reasoning" => for field in ["thinking", "reasoning", "reasoning_content", "text"] {
+                if reasoning_text(part.at(field), 128) is .Some(text) { out.push(.Reasoning(text.clone())); break }
+            },
+            _ => (),
+        }
+    }
+}
+
+/// A reasoning field is a string, or an object with a nested `text` or `summary`. Documents nest at most 128 deep.
+priv fn reasoning_text(value: json.Ref, depth: u64) -> Option<str> {
+    if !value.text().is_empty() { return value.owned() }
+    if !value.is_object() || depth == 0 { return .None }
+    for key in ["text", "summary", "thinking"] { if reasoning_text(value.at(key), depth - 1) is .Some(text) { return .Some(text.clone()) } }
+    .None
+}
+
+/// The lines Rust's `str::lines` gives: ended by a line feed, without a carriage return before it.
+priv fn lines(text: str) -> Vec<str> {
+    let out = text.split("\n")
+    if out.len() > 0 && out[out.len() - 1].is_empty() { out.truncate(out.len() - 1) }
+    for i in 0..out.len() { if out[i].ends_with("\r") && (i + 1 < out.len() || text.ends_with("\n")) { out[i] = out[i][0..out[i].len() - 1].clone() } }
+    out
+}
+
+priv fn names_file(line: str, prefix: str) -> bool { line.starts_with(prefix) && !trim.both(line[prefix.len()..]).is_empty() }
+priv fn hunk_head(line: str) -> bool { line == "@@" || line.starts_with("@@ ") }
+priv fn hunk_line(line: str) -> bool { line.starts_with("+") || line.starts_with("-") || line.starts_with(" ") }
+
+/// Whether `input` is a whole patch: each file and each update hunk must be complete.
+/// Reference: CLIProxyAPI recoverBareApplyPatch.
+priv fn bare_patch(input: str) -> bool {
+    let all = lines(input)
+    let n = all.len()
+    if n == 0 || all[0] != "*** Begin Patch" { return false }
+    let i: u64 = 1
+    if i < n && names_file(all[i], "*** Environment ID: ") { i += 1 }
+    let files = false
+    while i < n {
+        let line: str = all[i].clone()
+        i += 1
+        if line == "*** End Patch" { return files && i == n }
+        files = true
+        if names_file(line, "*** Delete File: ") { continue }
+        if names_file(line, "*** Add File: ") {
+            let from = i
+            while i < n && all[i].starts_with("+") { i += 1 }
+            if i == from { return false }
+            continue
+        }
+        if !names_file(line, "*** Update File: ") { return false }
+        if i < n && names_file(all[i], "*** Move to: ") { i += 1 }
+        loop {
+            if i < n && hunk_head(all[i]) { i += 1 }
+            let from = i
+            while i < n && hunk_line(all[i]) { i += 1 }
+            if i == from { return false }
+            if i >= n || !hunk_head(all[i]) { break }
+        }
+        if i < n && all[i] == "*** End of File" { i += 1 }
+    }
+    false
+}
+
+priv fn finish_of(value: str) -> ir.Finish {
+    match value { "length" => .Length, "tool_calls" | "function_call" => .ToolCalls, "content_filter" => .Filter, _ => .Stop }
+}
+
+priv fn read_usage(value: json.Ref) -> ir.Usage {
+    let read = value.at("prompt_tokens_details").at("cached_tokens").u64() ?? 0
+    let write = value.at("prompt_tokens_details").at("cache_write_tokens").u64() ?? 0
+    ir.Usage {
+        input: (value.at("prompt_tokens").u64() ?? 0).saturating_sub(read).saturating_sub(write)
+        output: value.at("completion_tokens").u64() ?? 0
+        cache_read: read
+        cache_write: write
+        reasoning: value.at("completion_tokens_details").at("reasoning_tokens").u64() ?? 0
+    }
+}
+
+/// A complete answer as the events a stream of it would give.
+pub fn full_to_events(value: json.Value, request: ir.Request, mut notes: Vec<record.Note>) -> Vec<ir.Event> {
+    let p = parser(request)
+    let out: Vec<ir.Event> = []
+    let choices = value.at("choices").items()
+    let numbered = choices.len() > 0 && choices[0].at("message").at("tool_calls").items().len() > 0
+    p.read(value, numbered, mut out)
+    p.finish_patches(mut out, mut notes)
+    p.flush_details(mut out)
+    if !p.broken && (p.terminal.is_none() || p.tools.any({ c => !c.ended })) { out.push(upstream_error("Incomplete Chat upstream response")) }
+    out
+}
+
+// ---------------------------------------------------------------- client chunks
+
+/// Writes chunks as text, since most of a stream is one small delta after another.
+pub struct Renderer {
+    /// Every chunk up to its `choices`.
+    priv head: str = ""
+    priv include_usage: bool = false
+    priv sent_role: bool = false
+    /// Calls by event key, with whether any arguments were sent. A call's place is its index.
+    priv calls: Vec<Sent> = []
+    priv usage: ir.Usage = ir.Usage {}
+    priv finish_reason: Option<ir.Finish> = .None
+    priv errored: bool = false
+}
+
+@derive(Copy)
+priv struct Sent { key: u64, index: u64, args: bool }
+
+pub fn renderer(model: str, include_usage: bool, move ids: ir.Fresh, created: i64) -> Renderer {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"id\":")
+    json.write_string(mut out, ids.next("chatcmpl-"))
+    out.push_str(",\"object\":\"chat.completion.chunk\",\"created\":")
+    out.push_i64(created)
+    out.push_str(",\"model\":")
+    json.write_string(mut out, model)
+    Renderer { head: std.bytes.Bytes.into_str(move out) ?? "", include_usage }
+}
+
+/// `delta` is the members of the delta object, as JSON text.
+priv fn Renderer.chunk(mut r: Renderer, delta: [u8], finish: str) -> ir.Frame {
+    let out = std.bytes.Bytes.with_capacity(r.head.len() + delta.len() + 96)
+    out.push_str(r.head)
+    out.push_str(",\"choices\":[{\"index\":0,\"delta\":{")
+    out.push_bytes(delta)
+    if !r.sent_role {
+        r.sent_role = true
+        out.push_str(if delta.len() > 0 { ",\"role\":\"assistant\"" } else { "\"role\":\"assistant\"" })
+    }
+    out.push_str("},\"finish_reason\":")
+    if finish.is_empty() { out.push_str("null") } else { json.write_string(mut out, finish) }
+    out.push_str("}]}")
+    ir.Frame { data: std.bytes.Bytes.into_str(move out) ?? "" }
+}
+
+/// A delta with one member whose value is text.
+priv fn Renderer.text(mut r: Renderer, key: str, text: str, mut out: Vec<ir.Frame>) {
+    let delta = std.bytes.Bytes.with_capacity(key.len() + text.len() + 8)
+    json.write_string(mut delta, key)
+    delta.push_byte(':')
+    json.write_string(mut delta, text)
+    out.push(r.chunk(delta.view_of(), ""))
+}
+
+priv fn Renderer.member(mut r: Renderer, key: str, value: json.Value, mut out: Vec<ir.Frame>) {
+    let delta = std.bytes.Bytes.new()
+    json.write_string(mut delta, key)
+    delta.push_byte(':')
+    value.write(mut delta)
+    out.push(r.chunk(delta.view_of(), ""))
+}
+
+priv fn Renderer.arguments(mut r: Renderer, index: u64, text: str, mut out: Vec<ir.Frame>) {
+    let delta = std.bytes.Bytes.with_capacity(text.len() + 64)
+    delta.push_str("\"tool_calls\":[{\"index\":")
+    delta.push_u64(index)
+    delta.push_str(",\"function\":{\"arguments\":")
+    json.write_string(mut delta, text)
+    delta.push_str("}}]")
+    out.push(r.chunk(delta.view_of(), ""))
+}
+
+priv fn Renderer.find(r: Renderer, key: u64) -> Option<u64> { r.calls.find_index { c => c.key == key } }
+
+/// A call that ends without arguments takes none; Chat clients expect `{}` rather than an empty string.
+priv fn Renderer.end_call(mut r: Renderer, i: u64, mut out: Vec<ir.Frame>) {
+    if r.calls[i].args { return }
+    r.calls[i].args = true
+    r.arguments(r.calls[i].index, "{}", mut out)
+}
+
+pub fn Renderer.push(mut r: Renderer, e: ir.Event, mut out: Vec<ir.Frame>) {
+    match e {
+        .Text(t) => r.text("content", t, mut out),
+        .Refusal(t) => r.text("refusal", t, mut out),
+        .Reasoning(t) => r.text("reasoning_content", t, mut out),
+        .ToolStart { key, id, name } => {
+            let index = r.calls.len()
+            if r.find(key) is .Some(i) { r.calls[i] = Sent { key, index, args: false } } else { r.calls.push(Sent { key, index, args: false }) }
+            let function = json.object().with_str("name", name).with_str("arguments", "")
+            let call = json.object().with("index", json.uint(index)).with_str("id", id).with_str("type", "function").with("function", move function)
+            r.member("tool_calls", json.array([move call]), mut out)
+        },
+        .ToolArgs { key, delta } => if !delta.is_empty() {
+            if r.find(key) is .Some(i) { r.calls[i].args = true; r.arguments(r.calls[i].index, delta, mut out) }
+        },
+        .ToolEnd { key } => if r.find(key) is .Some(i) { r.end_call(i, mut out) },
+        // OpenRouter-style image output.
+        .Image { mime, data } => {
+            let url = json.object().with("url", json.take("data:$mime;base64,$data"))
+            r.member("images", json.array([json.typed("image_url").with("image_url", move url)]), mut out)
+        },
+        .Usage(u) => r.usage.merge(u),
+        .Finish(f) => r.finish_reason = .Some(f),
+        .Error { status, message } => {
+            r.errored = true
+            out.push(ir.Frame { data: formats.error_body(.Chat, status, message).encode() })
+        },
+        .ReasoningSig(sig) => if sig is .Chat(details) { r.member("reasoning_details", json.array(details.clone()), mut out) },
+        .ReasoningEnd | .RedactedReasoning(_) | .WebSearch(_) => (),
+    }
+}
+
+pub fn Renderer.finish(mut r: Renderer, mut out: Vec<ir.Frame>) {
+    if r.errored { out.push(ir.Frame { data: "[DONE]" }); return }
+    let order: Vec<u64> = Vec.from_fn(r.calls.len()) { i => i }
+    let calls = r.calls.clone()
+    order.sort_by_key { i => calls[i].key }
+    for i in order { r.end_call(i, mut out) }
+    out.push(r.chunk([], finish_name(ir.settle(r.finish_reason, !r.calls.is_empty()))))
+    if r.include_usage {
+        out.push(ir.Frame { data: "${r.head},\"choices\":[],\"usage\":${usage(r.usage).encode()}}" })
+    }
+    out.push(ir.Frame { data: "[DONE]" })
+}
+
+priv fn finish_name(f: ir.Finish) -> str {
+    match f { .Stop | .Pause => "stop", .Length | .ContextExceeded => "length", .ToolCalls => "tool_calls", .Filter => "content_filter" }
+}
+
+priv fn usage(u: ir.Usage) -> json.Value {
+    json.object().with("prompt_tokens", json.uint(u.prompt_total())).with("completion_tokens", json.uint(u.output))
+        .with("total_tokens", json.uint(u.prompt_total().wrapping_add(u.output)))
+        .with("prompt_tokens_details", json.object().with("cached_tokens", json.uint(u.cache_read)))
+        .with("completion_tokens_details", json.object().with("reasoning_tokens", json.uint(u.reasoning)))
+}
+
+pub fn render_full(answer: ir.Answer, model: str, request: ir.Request, mut ids: ir.Fresh, created: i64) -> json.Value {
+    let message = json.object().with_str("role", "assistant").with("content", json.null())
+    for (key, text) in [("content", answer.text()), ("refusal", answer.refusal_text()), ("reasoning_content", answer.reasoning_text())] {
+        if !text.is_empty() { message.set(key, json.string(text)) }
+    }
+    let details: Vec<json.Value> = []
+    let calls: Vec<json.Value> = []
+    let images: Vec<json.Value> = []
+    for p in answer.parts {
+        match p {
+            .Reasoning { sig, .. } => if sig is .Some(s) { if s is .Chat(more) { for d in more { details.push(d.clone()) } } },
+            .ToolCall { id, name, args } => calls.push(if request.custom_tools.contains(name) {
+                // A custom tool takes raw input. A streamed chunk has no shape for one, so the stream keeps `function`.
+                // CLIProxyAPI answers with `function` in both.
+                let custom = json.object().with_str("name", name).with("input", json.take(formats.custom_input(args)))
+                json.object().with_str("id", id).with_str("type", "custom").with("custom", move custom)
+            } else {
+                let function = json.object().with_str("name", name).with_str("arguments", if args.is_empty() { "{}" } else { args })
+                json.object().with_str("id", id).with_str("type", "function").with("function", move function)
+            }),
+            .Image(image) => images.push(json.typed("image_url").with("image_url", json.object().with("url", json.take(image.to_url())))),
+            _ => (),
+        }
+    }
+    if !details.is_empty() { message.set("reasoning_details", json.array(move details)) }
+    if !calls.is_empty() { message.set("tool_calls", json.array(move calls)) }
+    if !images.is_empty() { message.set("images", json.array(move images)) }
+    let choice = json.object().with("index", json.uint(0)).with("message", move message).with_str("finish_reason", finish_name(answer.finish_reason()))
+    json.object().with("id", json.take(ids.next("chatcmpl-"))).with_str("object", "chat.completion").with("created", json.int(created))
+        .with_str("model", model).with("choices", json.array([move choice])).with("usage", usage(answer.usage))
+}

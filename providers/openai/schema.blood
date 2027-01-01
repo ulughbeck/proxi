@@ -1,0 +1,78 @@
+/// Only schema keywords are visited. Defaults, enums and property names are client data.
+/// Reference: CLIProxyAPI codex_tool_schema.go, codex_claude_request.go and 6faa8d20.
+namespace providers.openai.schema
+
+priv fn unsupported(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        i += 1
+        if b != '\\' || i == s.len() { continue }
+        let escape = s.byte(i)
+        i += 1
+        if escape == '0' || ((escape == 'p' || escape == 'P') && i < s.len() && s.byte(i) == '{') { return true }
+    }
+    false
+}
+
+priv fn outside(v: json.Ref) -> bool {
+    if v.u64().is_some() { return v.i64().is_none() }
+    let .Some(n) = v.f64() else { return false }
+    n < -9223372036854775808.0 || n >= 9223372036854775808.0
+}
+
+priv fn clean(mut v: json.Value) {
+    if !v.is_object() { return }
+    for key in ["$$schema", "$$id", "uniqueItems"] { let _ = v.swap_remove(key) }
+    if unsupported(v.at("pattern").text()) { let _ = v.swap_remove("pattern") }
+    for key in ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"] {
+        if outside(v.at(key)) { let _ = v.swap_remove(key) }
+    }
+    for key in ["patternProperties", "properties", "$$defs", "definitions", "dependentSchemas", "dependencies"] {
+        v.edit_if(key) { mut map =>
+            if map.is_object() {
+                if key == "patternProperties" {
+                    let keys = map.keys.filter { k => unsupported(k) }
+                    for k in keys { let _ = map.shift_remove(k) }
+                }
+                for child in mut map.kids { clean(mut child) }
+            }
+        }
+    }
+    for key in ["items", "prefixItems", "contains", "additionalProperties", "propertyNames", "unevaluatedProperties",
+                "unevaluatedItems", "additionalItems", "contentSchema", "anyOf", "oneOf", "allOf", "not", "if", "then", "else"] {
+        v.edit_if(key) { mut child =>
+            if child.is_array() { for item in mut child.kids { clean(mut item) } }
+            else { clean(mut child) }
+        }
+    }
+}
+
+pub fn tools(mut v: json.Value) {
+    if !v.is_array() { return }
+    for tool in mut v.kids {
+        match tool.at("type").text() {
+            "namespace" => tool.edit("tools") { mut nested => tools(mut nested) },
+            "function" | "custom" => tool.edit_if("parameters") { mut params =>
+                if params.is_object() {
+                    clean(mut params)
+                    let object = params.at("type").is("object")
+                    for t in params.at("type").items() { if t.is("object") { object = true } }
+                    if object && !params.at("properties").is_object() { params.set("properties", json.object()) }
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+pub fn body(mut v: json.Value) {
+    v.edit("tools") { mut t => tools(mut t) }
+    v.edit("input") { mut items =>
+        if items.is_array() {
+            for item in mut items.kids {
+                if item.at("type").is("additional_tools") { item.edit("tools") { mut t => tools(mut t) } }
+            }
+        }
+    }
+}

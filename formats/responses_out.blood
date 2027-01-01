@@ -1,0 +1,185 @@
+/// The public Responses request. Subscription backends adjust it during preparation.
+namespace formats.responses
+
+pub fn build_request(req: ir.Request, model: str, entry: json.Ref) -> json.Value {
+    let out = json.object().with_str("model", model).with_str("instructions", "")
+        .with("input", input_items(req, phased(model))).with("stream", json.bool(true)).with("store", json.bool(false))
+        .with("parallel_tool_calls", json.bool(req.parallel_tool_calls ?? true))
+    let support = thinking.model_of(entry)
+    let include: Vec<json.Value> = []
+    if !(support is .Unsupported) { include.push(json.string("reasoning.encrypted_content")) }
+    let tools: Vec<json.Value> = []
+    for t in req.tools {
+        if req.custom_tools.get_view(t.name) is .Some(declared) {
+            let value = json.typed("custom").with_str("name", t.name)
+            if declared.at("description").str() is .Some(s) { value.set("description", json.string(s)) }
+            if custom_format(declared) is .Some(f) { value.set("format", f.clone()) }
+            tools.push(move value)
+        } else {
+            tools.push(json.typed("function").with_str("name", t.name).with_str("description", t.description)
+                .with("parameters", t.parameters.clone()).with("strict", json.bool(t.strict)))
+        }
+    }
+    if req.web_search is .Some(search) {
+        let value = json.typed("web_search")
+        if search.allowed_domains is .Some(domains) { value.set_in("filters", "allowed_domains", domains.clone()) }
+        if search.user_location is .Some(location) { value.set("user_location", location.clone()) }
+        tools.push(move value)
+        include.push(json.string("web_search_call.action.sources"))
+    }
+    if !include.is_empty() { out.set("include", json.array(move include)) }
+    if !tools.is_empty() {
+        out.set("tools", json.array(move tools))
+        out.set("tool_choice", tool_choice(req))
+    }
+    if req.response_format is .Some(f) {
+        let format = match f {
+            .JsonObject => json.typed("json_object"),
+            .JsonSchema { name, schema, strict } => json.typed("json_schema").with_str("name", name)
+                .with("schema", schema.clone()).with("strict", json.bool(strict)),
+        }
+        out.set_in("text", "format", move format)
+    }
+    // Claude Code fast mode maps to priority processing. Reference: CLIProxyAPI codex_claude_request.go.
+    if req.fast { out.set("service_tier", json.string("priority")) }
+    if req.max_tokens is .Some(n) { out.set("max_output_tokens", json.uint(std.num.max<u64>(n, 16))) }
+    // Known reasoning models refuse sampling settings. Reference: CLIProxyAPI codex_executor.go.
+    if !(support is .Known(_)) {
+        if req.temperature is .Some(t) { out.set("temperature", json.float(t)) }
+        if req.top_p is .Some(t) { out.set("top_p", json.float(t)) }
+    }
+    if req.thinking is .Some(t) {
+        if t != .Off { out.set_in("reasoning", "summary", json.string("auto")) }
+        formats.thinking.write(.Responses, mut out, t, model, entry)
+    }
+    out
+}
+
+/// Reference: CLIProxyAPI shouldEmitCodexAssistantPhase, 3d444a02.
+priv fn phased(model: str) -> bool {
+    let start = if (try model.rfind("/")) is .Ok(i) { i + 1 } else { 0 }
+    let name = std.text.ascii_lower_str(model[start..].clone())
+    name.starts_with("gpt") || name.contains("codex")
+}
+
+/// A call and its result must get the same shorter ID. Reference: CLIProxyAPI issue #6501.
+priv fn call_id(id: str) -> str {
+    if id.len() <= 64 { return id.clone() }
+    let hex = std.enc.hex_str(std.crypto.sha256(id))
+    "call_${hex[0..59]}"
+}
+
+priv struct Input {
+    items: Vec<json.Value> = []
+    content: Vec<json.Value> = []
+    pending: Option<u64> = .None
+    phases: bool
+    role: ir.Role = .User
+}
+
+priv fn settle(mut input: Input, phase: str) {
+    if std.mem.replace(mut input.pending, .None) is .Some(i) && i < input.items.len() {
+        input.items[i].set("phase", json.string(phase))
+    }
+}
+
+priv fn flush(mut input: Input) {
+    if input.content.is_empty() { return }
+    let role = match input.role { .Assistant => "assistant", .System => "developer", .User => "user" }
+    if input.role == .Assistant && input.phases {
+        settle(mut input, "commentary")
+        input.pending = .Some(input.items.len())
+    }
+    input.items.push(json.typed("message").with_str("role", role).with("content", json.array(std.mem.take(mut input.content))))
+}
+
+priv fn image_part(i: ir.Image) -> json.Value { json.typed("input_image").with("image_url", json.take(i.to_url())) }
+
+/// A result stays a string unless media or cache boundaries need their own parts.
+priv fn tool_output(parts: Vec<ir.Part>) -> json.Value {
+    let content: Vec<json.Value> = []
+    if formats.openai.has_breakpoints(parts) || parts.any({ p => p is .Document(_) }) {
+        for p in parts {
+            match p {
+                .Text(t) => content.push(json.typed("input_text").with_str("text", t)),
+                .Image(i) => content.push(image_part(i)),
+                .Document(d) => content.push(d.openai()),
+                .CacheBreakpoint => formats.openai.mark_breakpoint(mut content),
+                _ => (),
+            }
+        }
+    } else {
+        let text = json.take(ir.parts_text(parts))
+        if !parts.any({ p => p is .Image(_) }) { return text }
+        content.push(json.typed("input_text").with("text", move text))
+        for p in parts { if p is .Image(i) { content.push(image_part(i)) } }
+    }
+    json.array(move content)
+}
+
+/// Delay assigning an assistant message's phase until its next item is known.
+/// Reference: CLIProxyAPI convertClaudeRequestToCodex, 3d444a02 and appendCommentaryContent.
+priv fn input_items(req: ir.Request, phases: bool) -> json.Value {
+    let input = Input { phases }
+    if !req.system.is_empty() {
+        if req.system_cache_blocks.is_empty() {
+            input.items.push(formats.history.message("developer", std.text.join(req.system, "\n\n")))
+        } else {
+            for i in 0..req.system.len() {
+                input.items.push(json.typed("message").with_str("role", "developer").with("content", formats.openai.system_blocks(req, i, "input_text")))
+            }
+        }
+    }
+    let custom: std.BTreeSet<str> = std.BTreeSet.new()
+    for m in req.messages {
+        input.role = m.role
+        if m.role != .Assistant { settle(mut input, "final_answer") }
+        let kind = if m.role == .Assistant { "output_text" } else { "input_text" }
+        for p in m.parts {
+            match p {
+                .Text(t) => input.content.push(json.typed(kind).with_str("text", t)),
+                .WebSearch(s) => input.content.push(json.typed(kind).with("text", json.take(s.text()))),
+                .Document(d) => input.content.push(d.openai()),
+                .Audio { data, format } => if m.role == .User { input.content.push(formats.openai.audio_part(data, format)) },
+                .Image(i) => if m.role == .User { input.content.push(image_part(i)) },
+                .CacheBreakpoint => formats.openai.mark_breakpoint(mut input.content),
+                .Reasoning { text, sig: .Some(.Commentary) } => if m.role == .Assistant && !text.is_empty() {
+                    flush(mut input)
+                    settle(mut input, "commentary")
+                    input.items.push(json.typed("message").with_str("role", "assistant").with_str("phase", "commentary")
+                        .with("content", json.array([json.typed("output_text").with_str("text", text)])))
+                },
+                .Reasoning { text, sig: .Some(.Codex(enc)) } => {
+                    flush(mut input)
+                    settle(mut input, "commentary")
+                    let summary: Vec<json.Value> = []
+                    if !text.is_empty() { summary.push(json.typed("summary_text").with_str("text", text)) }
+                    input.items.push(json.typed("reasoning").with("summary", json.array(move summary)).with_str("encrypted_content", enc))
+                },
+                .ToolCall { id, name, args } => {
+                    flush(mut input)
+                    settle(mut input, "commentary")
+                    if req.custom_tools.contains(name) {
+                        let _ = custom.insert(id.clone())
+                        let raw = ir.parse_args(args)
+                        let text = raw.at("input").owned() ?? args.clone()
+                        input.items.push(json.typed("custom_tool_call").with("call_id", json.take(call_id(id))).with_str("name", name).with("input", json.take(move text)))
+                    } else {
+                        input.items.push(json.typed("function_call").with("call_id", json.take(call_id(id))).with_str("name", name)
+                            .with_str("arguments", if args.is_empty() { "{}" } else { args }))
+                    }
+                },
+                .ToolResult { id, content, .. } => {
+                    flush(mut input)
+                    settle(mut input, "final_answer")
+                    let ty = if custom.contains(id) { "custom_tool_call_output" } else { "function_call_output" }
+                    input.items.push(json.typed(ty).with("call_id", json.take(call_id(id))).with("output", tool_output(content)))
+                },
+                _ => (),
+            }
+        }
+        flush(mut input)
+    }
+    settle(mut input, "final_answer")
+    json.array(move input.items)
+}

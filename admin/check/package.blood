@@ -1,0 +1,10 @@
+/// Tests of `/admin` that need more than `admin` may depend on: the gateway and the log database. Never shipped.
+Package {
+    name: "admincheck"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "gateway", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "contract" }, Dep { name: "home" }, Dep { name: "auth" }, Dep { name: "providers" }, Dep { name: "admin" }, Dep { name: "assets" }
+        Dep { name: "logs", caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}

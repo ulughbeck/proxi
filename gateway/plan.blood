@@ -1,0 +1,85 @@
+/// One provider's upstream request, built once and reused for each of its accounts. Ported from src/gateway/attempt.rs.
+namespace gateway
+
+/// The client's request after authentication and parsing.
+pub struct Call {
+    pub source: ir.Format
+    pub operation: provider.Operation
+    pub headers: wire.Headers
+    /// The client body, after continuation history is resolved.
+    pub body: json.Value
+    /// The model without a provider prefix, and as the client routed it.
+    pub model: str
+    pub route: str
+    /// The reasoning a suffix of the model name asked for.
+    pub thinking: Option<thinking.Thinking>
+    pub stream: bool
+    /// The client's session by hash, or one made up for this request alone.
+    pub session: str
+    /// The session's key in the routing table, when the client named one.
+    pub binding: Option<str>
+    /// The one account that can read the conversation, if it was compacted on one.
+    pub writer: Option<str>
+    /// A Responses request whose input asks for the conversation to be compacted.
+    pub trigger: bool
+    /// The conversation so far, saved with the answer so a later turn can continue from it.
+    pub capture: Option<Capture>
+}
+
+pub struct Capture { pub owner: str, pub model: str, pub items: Vec<json.Value> }
+
+pub fn Call.asking(c: Call) -> Asking { Asking { route: c.route.clone(), writer: c.writer.clone(), operation: c.operation } }
+
+pub struct Plan {
+    pub provider: provider.Id
+    pub target: ir.Upstream
+    /// What this provider is asked to do. A compaction trigger becomes `Compact` on an upstream that does not compact
+    /// by itself.
+    pub requested: provider.Operation
+    /// The provider answers a trigger with a separate compaction instead of a generated turn.
+    pub separate: bool
+    /// What is sent upstream for it.
+    pub operation: provider.Operation
+    pub native: bool
+    pub body: json.Value
+    pub request: ir.Request
+    pub stream: bool
+}
+
+/// `known` need hold no more than the model's own entry.
+pub fn plan(p: provider.Id, c: Call, known: catalog.Catalog, mut ids: ir.Fresh, mut said: Vec<record.Note>) -> Plan fails { failure.Error } {
+    let target = providers.format(p)
+    let separate = c.trigger && !providers.compacts_inline(p)
+    let requested: provider.Operation = if separate { .Compact } else { c.operation }
+    let operation = providers.upstream_operation(p, requested)
+    // Share the original until a rewrite is needed. Reference: CLIProxyAPI bdfbde68 and b50ad772.
+    let rewritten = providers.input(p, c.source, requested, c.body)?
+    let native = target.format() == c.source
+    let body = json.null()
+    let request = ir.Request {}
+    if native || !(operation == .Generate || operation == .CountTokens) {
+        // Native fields pass through. Only a model suffix replaces their reasoning settings.
+        body = rewritten ?? c.body.clone()
+        // A Gemini client names the model and streaming in its URL. The route carries them in the body for
+        // the gateway, and Gemini refuses them there as unknown fields.
+        if c.source == .Gemini {
+            let _ = body.swap_remove("model")
+            let _ = body.swap_remove("stream")
+        }
+        if c.thinking is .Some(wanted) { let entry = known.entry(c.model); formats.thinking.apply(target, mut body, wanted, c.model, entry.ref()) }
+    } else {
+        let done = if rewritten is .Some(input) { formats.translate(c.source, target, input, c.model, c.thinking, known, mut ids, mut said)? }
+            else { formats.translate(c.source, target, c.body, c.model, c.thinking, known, mut ids, mut said)? }
+        let formats.Translated { body: translated, request: made } = move done
+        body = move translated
+        request = move made
+    }
+    if !native && target == .Responses && operation == .Generate && body.at("prompt_cache_key").is_null() {
+        if prompt_cache_key(c.source, c.headers, c.body, c.model) is .Some(key) { body.set("prompt_cache_key", json.string(key)) }
+    }
+    let relay = c.stream && !separate
+    let stream = streams(operation) && (relay || !native || providers.requires_stream(p, operation))
+    Plan { provider: p, target, requested, separate, operation, native, body: move body, request: move request, stream }
+}
+
+pub fn streams(op: provider.Operation) -> bool { op == .Generate }

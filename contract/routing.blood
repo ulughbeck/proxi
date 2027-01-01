@@ -1,0 +1,109 @@
+/// What routing remembers. The decisions over it are pure functions in `gateway`; instants are `std.sys.Clock.now()`
+/// nanoseconds. Ported from the types of src/gateway/routing.rs.
+namespace routing
+
+/// Which account a session is on, and when it was last used.
+pub struct Binding { pub account: str, pub used: u64 }
+
+/// One upstream request in the order they are sent, with the login it was sent on. Late answers are judged by it.
+@derive(Copy)
+pub struct Dispatch { pub login: u64, pub sequence: u64, pub started: u64 }
+
+pub struct Cooldown {
+    pub recovered: Option<u64> = .None
+    pub until: Option<u64> = .None
+    pub strikes: u32 = 0
+    pub status: u16 = 0
+    /// The last dispatch sent before this cooldown began. A success from it or an earlier one proves nothing.
+    pub after: u64 = 0
+    /// The account's credential generation, when its own credentials failed and nothing else did since.
+    pub credentials: Option<u64> = .None
+    /// The provider's description of the plan limit that set `until`.
+    pub plan_limit: Vec<wire.Header> = []
+}
+
+pub struct Cooldowns {
+    pub reset: Option<u64> = .None
+    pub account: Cooldown = Cooldown {}
+    pub models: Map<str, Cooldown> = Map.new()
+    /// When the account last failed or was checked for an early end of a long cooldown.
+    pub probed: Option<u64> = .None
+}
+
+pub struct State {
+    pub cursor: u64 = 0
+    /// The wall clock at the latest decision. Quota reset times are absolute, cooldowns monotonic.
+    pub wall: stamp.At = stamp.At { secs: 0 }
+    pub readings: Map<str, usage.Usage> = Map.new()
+    pub listed: Map<str, catalog.Listed> = Map.new()
+    /// The latest login and the last dispatch before a removed account's name was reused.
+    pub logins: Map<str, u64> = Map.new()
+    pub retired: Map<str, u64> = Map.new()
+    /// At most 2048 each, for an hour. Clients choose these keys, so the maps are seeded; `cli` draws the seed.
+    pub bindings: std.SecureMap<str, Binding>
+    pub threads: std.SecureMap<str, Binding>
+    /// Keyed by a hash. At most 2048, for 30 days, and kept in compactions.json.
+    pub compactions: Map<str, Binding> = Map.new()
+    /// By account. Entries outlive their expiry so repeated failures back off further. Success clears them.
+    pub cooldowns: Map<str, Cooldowns> = Map.new()
+    /// Accounts out of rotation until their login changes, each with the login that failed.
+    pub unauthorized: Map<str, u64> = Map.new()
+    pub suspended: Map<str, u64> = Map.new()
+    pub renewals: Map<str, u64> = Map.new()
+    pub reminded: Map<str, u64> = Map.new()
+    pub reset_checked: Map<str, u64> = Map.new()
+    /// The last banked reset asked for on each account, kept in resets.json.
+    pub claims: Map<str, Claim> = Map.new()
+    pub lapse_noted: Set<str> = Set.new()
+    /// Requests in flight on each account.
+    pub busy: Map<str, u64> = Map.new()
+    pub dispatches: u64 = 0
+}
+
+pub fn state(seed: std.crypto.SipKey) -> State {
+    State { bindings: std.SecureMap.with_key<str, Binding>(seed), threads: std.SecureMap.with_key<str, Binding>(seed) }
+}
+
+/// A banked reset that proxi asked an upstream to spend. Until `until`, no other is spent on the account.
+pub struct Claim {
+    pub reset: usage.BankedReset
+    /// The request ID. A second request under it is the same spend.
+    pub request: str
+    /// Until then the same reset may be asked for again, because the answer never came. 0 once the spend is confirmed.
+    pub retry: u64
+    pub until: u64
+}
+
+/// What a request asks routing for.
+pub struct Want {
+    pub model: str
+    pub operation: provider.Operation
+    /// `<model>:<session>`, when the client named a session.
+    pub binding: Option<str> = .None
+    /// The account that wrote the ChatGPT compaction in the input.
+    pub writer: Option<str> = .None
+    pub images: bool = false
+    /// Accounts this request already went to.
+    pub tried: Vec<str> = []
+}
+
+/// One request in flight on an account. `Settle` gives it back, exactly once.
+pub struct Lease { pub account: account.Loaded, pub dispatch: Dispatch, pub model: str, pub binding: Option<str> = .None }
+
+pub enum Choice {
+    Take(Lease)
+    /// No account can take it until `wait` ends; `headers` describe a plan limit behind it.
+    Recovers { wait: std.time.Duration, headers: Vec<wire.Header>, summary: str }
+    /// No account serves the model, or no wait helps.
+    None(failure.Error)
+}
+
+/// How a lease ended.
+pub enum Result {
+    Succeeded
+    Failed(failure.Failure)
+    /// The upstream refused the token. A second refusal suspends or rests the account.
+    TokenRejected
+    /// Nothing was learned about the account, as when the client left.
+    Released
+}

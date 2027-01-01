@@ -1,0 +1,178 @@
+/// The shared spend path for HTTP, WebSockets and the expiry job.
+namespace gateway
+
+/// Whether the request that asked for the spend lost its client. A background spend has no asker.
+priv fn departed(asker: str) -> bool needs { Hub } {
+    let gone = false
+    if !asker.is_empty() { Hub.core { mut core => gone = core.jobs.departed.contains(asker) } }
+    gone
+}
+
+priv fn issue_reset(a: account.Loaded, revision: u64, reset: usage.BankedReset, why: Spend, u: usage.Usage, asker: str) -> bool
+    needs { Hub, auth.Sessions, px.Upstream, px.Ids, px.Settings, px.Journal, std.sys.Clock, std.sys.Fs, std.Log } fails { failure.Error } {
+    let credentials = auth.Sessions.credentials(a.id, .None, .None)?
+    // Loading credentials can block. Check membership and settings again before the irreversible call.
+    if !present(a, revision) { return false }
+    let .Some(due) = live_due(a, revision, u, why) else { return false }
+    if due.id != reset.id || departed(asker) { return false }
+    let (request, again) = begin_claim(a, revision, reset)
+    if request.is_empty() { return false }
+    let result = try providers.redeem(a.provider, job_endpoints(a.provider), credentials, reset.id, request, wall_now())
+    match move result {
+        .Ok(.Confirmed) => { end_claim(a, revision, .Confirmed); true },
+        // A refusal the second time does not say whether the first request spent it, so the claim stays.
+        .Ok(.Refused(e)) => { end_claim(a, revision, if again { .Unknown } else { .Unspent }); fail e },
+        .Ok(.Unknown(e)) => {
+            end_claim(a, revision, .Unknown)
+            job_line(.Warn, RESET_LOG, a.id, "it is unknown whether a banked reset was spent, so no other is spent for now")
+            fail e
+        },
+        .Err(e) => { end_claim(a, revision, if again { .Unknown } else { .Unspent }); fail e },
+    }
+}
+
+priv fn live_due(a: account.Loaded, revision: u64, u: usage.Usage, why: Spend) -> Option<usage.BankedReset>
+    needs { Hub, px.Settings, std.sys.Clock } {
+    let c = px.Settings.current()
+    let wall = wall_now()
+    let now = std.sys.Clock.now()
+    let due: Option<usage.BankedReset> = .None
+    Hub.core { mut core =>
+        core.state.wall = wall
+        if (core.jobs.revision.lookup(a.id) ?? 0) == revision { due = reset_due(core.state, c, a, u, why, now) }
+    }
+    due
+}
+
+priv fn spend_locked(a: account.Loaded, revision: u64, why: Spend, asker: str) -> bool
+    needs { Hub, auth.Sessions, px.Settings, px.Upstream, px.Ids, px.Journal, std.sys.Clock, std.sys.Fs, std.Log } {
+    if !present(a, revision) || departed(asker) { return false }
+    let now = std.sys.Clock.now()
+    let start = false
+    Hub.core { mut core =>
+        if (core.jobs.revision.lookup(a.id) ?? 0) == revision { start = begin_check(mut core.state, a.id, now) }
+    }
+    if !start { return false }
+    let u = poll_usage(a, revision, true, false) catch { e => {
+        job_line(.Warn, RESET_LOG, a.id, "keeping banked resets, since usage could not be read: ${e.message()}")
+        return false
+    } }
+    if !present(a, revision) { return false }
+    let .Some(reset) = live_due(a, revision, u, why) else {
+        if u.redeemable == .Some(0) && !u.resets.is_empty() {
+            job_line(.Info, RESET_LOG, a.id, "a banked reset would refresh nothing now; keeping it")
+        }
+        return false
+    }
+    let confirmed = issue_reset(a, revision, reset, why, u, asker) catch { e => {
+        job_line(.Warn, RESET_LOG, a.id, "could not spend a banked reset: ${e.message()}")
+        return false
+    } }
+    if !confirmed { return false }
+    // A login replaced during the call does not undo the spend: forgetting it here would let the next check, a minute later,
+    // spend another reset on a reading that lags.
+    if !present(a, revision) { return true }
+    let exhausted = true
+    let reason = spend_reason(why)
+    let result = try poll_usage(a, revision, true, false)
+    let wall = wall_now()
+    match result {
+        .Ok(read) => {
+            job_line(.Warn, RESET_LOG, a.id, "spent a banked reset, as $reason; now ${read.summary(wall)}")
+            exhausted = read.exhausted(wall)
+        },
+        .Err(_) => {
+            Hub.core { mut core =>
+                if (core.jobs.revision.lookup(a.id) ?? 0) == revision && core.state.readings.contains(a.id) {
+                    let i = core.state.readings.ensure_str(a.id, usage.Usage {})
+                    core.state.readings.with_value_mut(i) { mut old => exhausted = after_spend(mut old, reset, wall) }
+                }
+            }
+            job_line(.Warn, RESET_LOG, a.id, "spent a banked reset, as $reason")
+        },
+    }
+    let end = std.sys.Clock.now()
+    Hub.core { mut core =>
+        if (core.jobs.revision.lookup(a.id) ?? 0) == revision {
+            lift_after_reset(mut core.state, a.id, reset.kind, exhausted, end)
+        }
+    }
+    true
+}
+
+/// One mutex covers the fresh read, the single redeem call, and the follow-up read. Never hold the
+/// routing mutex across I/O. The check interval starts even on a read failure.
+priv fn spend_reset(a: account.Loaded, revision: u64, why: Spend, asker: str = "") -> bool
+    needs { Hub, auth.Sessions, px.Settings, px.Upstream, px.Ids, px.Journal, std.sys.Clock, std.sys.Fs, std.Log } {
+    let gate = Hub.gate("redeeming")
+    defer Shared.release_mutex(move gate)
+    Shared.with_mutex(gate) { mut _locked => spend_locked(a, revision, why, asker) }
+}
+
+/// Rank again after waiting for any spend, including another request's, or an updated usage reading. `asker` is the ID of the
+/// request that waits, when its client can leave meanwhile.
+pub fn select(want: routing.Want, mut notes: Vec<Note>, asker: str = "") -> Vec<account.Loaded>
+    needs { Hub, auth.Sessions, px.Settings, px.Upstream, px.Ids, px.Journal, std.sys.Clock, std.sys.Fs, std.Log } fails { failure.Error } {
+    for attempt in 0..2 {
+        let c = px.Settings.current()
+        let accounts = auth.Sessions.loaded()
+        let wall = wall_now()
+        let now = std.sys.Clock.now()
+        let result: Result<Vec<account.Loaded>, failure.Error> = .Ok([])
+        let waiting: Option<account.Loaded> = .None
+        let revision: u64 = 0
+        Hub.core { mut core =>
+            core.state.wall = wall
+            result = try candidates(mut core.state, c, accounts, want, now, mut notes)
+            if attempt == 0 && needs_reset(core.state, c, result) {
+                waiting = waiting_for_reset(core.state, c, accounts, want, now)
+                if waiting is .Some(a) { revision = core.jobs.revision.lookup(a.id) ?? 0 }
+            }
+        }
+        if waiting is .Some(a) { let _ = spend_reset(a, revision, .UsedUp, asker); continue }
+        return result?
+    }
+    []
+}
+
+priv fn lapsing_grant(u: usage.Usage, wall: stamp.At) -> Option<usage.BankedReset> {
+    let first: Option<usage.BankedReset> = .None
+    for r in u.resets {
+        if !soon(r, wall) { continue }
+        if first is .Some(old) { if (r.expires_at ?? wall) >= (old.expires_at ?? wall) { continue } }
+        first = .Some(r.clone())
+    }
+    first
+}
+
+pub fn tend_resets() needs { Hub, auth.Sessions, px.Settings, px.Upstream, px.Ids, px.Journal, std.sys.Clock, std.sys.Fs, std.Log } {
+    let wall = wall_now()
+    let lapsing: Set<str> = Set.new()
+    for a in auth.Sessions.loaded() {
+        let revision = current_revision(a.id)
+        let .Some(u) = reading(a.id) else { continue }
+        let c = px.Settings.current()
+        // One whose answer was lost may be gone from the list and still has to be asked for.
+        if live_due(a, revision, u, .Expiring).is_some() && spend_reset(a, revision, .Expiring) { continue }
+        if u.resets.is_empty() { continue }
+        if c.banked_resets.when_reset_expiring && routable(c, a) {
+            if lapsing_grant(u, wall) is .Some(r) {
+                let _ = lapsing.insert(r.id.clone())
+                let warn = false
+                Hub.core { mut core => warn = core.state.lapse_noted.insert(r.id.clone()) }
+                if warn {
+                    let at = usage.local_reset(r.expires_at ?? wall, true)
+                    job_line(.Warn, RESET_LOG, a.id, "a banked reset expires at $at and is not being spent")
+                }
+            }
+        }
+        let now = std.sys.Clock.now()
+        let remind = true
+        Hub.core { mut core =>
+            if core.state.reminded.lookup(a.id) is .Some(at) { remind = now.saturating_sub(at) >= 86_400 * SECOND }
+            if remind { core.state.reminded.insert(a.id.clone(), now) }
+        }
+        if remind { job_line(.Info, RESET_LOG, a.id, u.summary(wall)) }
+    }
+    Hub.core { mut core => core.state.lapse_noted.retain { id => lapsing.contains(id) } }
+}

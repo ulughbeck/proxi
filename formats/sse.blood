@@ -1,0 +1,81 @@
+/// Split lines at the byte boundary first, so a UTF-8 character can span chunks. Only unfinished lines need buffering.
+namespace formats
+
+pub struct Decoder {
+    priv buffered: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv after_cr: bool = false
+    priv started: bool = false
+    priv event: Option<str> = .None
+    priv data: str = ""
+    priv lines: u64 = 0
+}
+
+pub fn decoder() -> Decoder { Decoder {} }
+
+pub fn Decoder.pending(d: Decoder) -> u64 {
+    d.buffered.len().saturating_add(d.data.len().saturating_sub(d.lines.saturating_sub(1)))
+}
+
+priv fn dispatch(mut d: Decoder, mut out: Vec<ir.Sse>) {
+    let event = std.mem.replace(mut d.event, .None)
+    if d.lines == 0 { return }
+    out.push(ir.Sse { event, data: std.mem.take(mut d.data) })
+    d.lines = 0
+}
+
+priv fn process_line(mut d: Decoder, line: str, mut out: Vec<ir.Sse>) {
+    let start: u64 = 0
+    if !d.started {
+        d.started = true
+        while line[start..].starts_with("\u{feff}") { start += 3 }
+    }
+    if start == line.len() { dispatch(mut d, mut out); return }
+    let end = line.find_from(":", start) ?? line.len()
+    let value = end
+    if value < line.len() { value += 1 }
+    if value < line.len() && line.byte(value) == ' ' { value += 1 }
+    match line[start..end] {
+        "event" => d.event = .Some(line[value..].clone()),
+        "data" => {
+            if d.lines > 0 { d.data.push("\n") }
+            d.data.push(line[value..])
+            d.lines = d.lines.saturating_add(1)
+        },
+        _ => (),
+    }
+}
+
+pub fn Decoder.push(mut d: Decoder, chunk: [u8], mut out: Vec<ir.Sse>) {
+    let start: u64 = 0
+    for i in 0..chunk.len() {
+        let b = chunk[i]
+        let skip = d.after_cr && b == '\n'
+        d.after_cr = b == '\r'
+        if skip { start = i + 1; continue }
+        if b != '\n' && b != '\r' { continue }
+        if d.buffered.is_empty() {
+            process_line(mut d, std.text.from_utf8_lossy(chunk[start..i]), mut out)
+        } else {
+            d.buffered.push_bytes(chunk[start..i])
+            let buf = std.mem.replace(mut d.buffered, std.bytes.Bytes.new())
+            process_line(mut d, std.bytes.Bytes.into_str_lossy(move buf), mut out)
+        }
+        start = i + 1
+    }
+    if start < chunk.len() { d.buffered.push_bytes(chunk[start..]) }
+}
+
+pub fn Decoder.finish(mut d: Decoder, mut out: Vec<ir.Sse>) {
+    if !d.buffered.is_empty() {
+        let buf = std.mem.replace(mut d.buffered, std.bytes.Bytes.new())
+        process_line(mut d, std.bytes.Bytes.into_str_lossy(move buf), mut out)
+    }
+    dispatch(mut d, mut out)
+}
+
+pub fn sse_frame(f: ir.Frame) -> str {
+    let out = if f.event is .Some(name) { "event: $name\n" } else { "" }
+    for line in f.data.split("\n") { out.push("data: $line\n") }
+    out.push("\n")
+    out
+}

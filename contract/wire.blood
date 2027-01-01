@@ -1,0 +1,85 @@
+/// HTTP as proxi's own code sees it. Header order is kept, because upstreams see it.
+namespace wire
+
+/// A TLS and HTTP fingerprint. `net` builds them. Ported from src/transport.rs.
+@derive(Copy, Eq, Show)
+pub enum Profile { Standard, Chrome, Node, Http1 }
+
+/// `name` is lowercase. A value that is not visible ASCII is dropped at ingress, as `to_str` drops it in Rust.
+@derive(Eq)
+pub struct Header { pub name: str, pub value: str }
+
+pub struct Headers { pub entries: Vec<Header> = [] }
+
+pub fn Headers.get(h: Headers, name: str) -> Option<view str> {
+    for e in h.entries { if e.name == name { return .Some(e.value) } }
+    .None
+}
+
+/// The trimmed value, or `None` when missing or blank, as `providers::header` reads one.
+pub fn Headers.text(h: Headers, name: str) -> Option<str> {
+    let .Some(value) = h.get(name) else { return .None }
+    let text = trim.both(value)
+    if text.is_empty() { .None } else { .Some(text.to_owned()) }
+}
+
+pub fn Headers.has(h: Headers, name: str) -> bool { h.get(name).is_some() }
+
+/// Replaces the first value in place and drops the others, or appends, as `HeaderMap::insert` does.
+pub fn Headers.set(mut h: Headers, name: str, value: str) {
+    let found = false
+    let kept: Vec<Header> = Vec.with_capacity(h.entries.len() + 1)
+    for e in move std.mem.take(mut h.entries) {
+        if e.name != name { kept.push(move e) }
+        else if !found { found = true; kept.push(Header { name: name.clone(), value: value.clone() }) }
+    }
+    if !found { kept.push(Header { name: name.clone(), value: value.clone() }) }
+    h.entries = move kept
+}
+
+pub fn Headers.append(mut h: Headers, name: str, value: str) {
+    h.entries.push(Header { name: name.clone(), value: value.clone() })
+}
+
+pub fn Headers.remove(mut h: Headers, name: str) { h.entries.retain { e => e.name != name } }
+
+@derive(Copy, Eq, Show)
+pub enum Method { Get, Post, Delete, Put, Patch }
+
+pub struct Request {
+    pub method: Method = .Post
+    pub url: str
+    pub headers: Headers = Headers {}
+    pub body: Vec<u8> = []
+    pub profile: Profile = .Standard
+    /// Keeps no idle connection, so the request opens its own.
+    pub unpooled: bool = false
+    /// The most a buffered response may hold.
+    pub limit: u64 = 67_108_864
+    /// The whole exchange, for buffered calls. Streams have their own rules in `turn`.
+    pub timeout: Option<std.time.Duration> = .None
+}
+
+pub struct Response { pub status: u16, pub headers: Headers = Headers {}, pub body: Vec<u8> = [] }
+
+/// Why an exchange failed. `sent` decides whether another account may take the request: once any of it may have
+/// reached the upstream, it is never replayed.
+@derive(Copy, Eq, Show)
+pub enum Phase { Resolve, Connect, Tls, Sent, Body, TooLarge, Timeout }
+
+@derive(Eq, Show)
+pub struct Broken { pub phase: Phase, pub detail: str }
+
+pub fn Broken.sent(b: Broken) -> bool { !(b.phase == .Resolve || b.phase == .Connect || b.phase == .Tls) }
+
+/// A `Retry-After` value: seconds, possibly fractional, or an HTTP date in any form chrono reads.
+pub fn retry_after(text: str, now: stamp.At) -> Option<std.time.Duration> {
+    let value = trim.both(text)
+    if (try std.num.parse_f64(value)).ok() is .Some(s) {
+        // Rust refuses negative, NaN and overlong durations. 292 years is the most a `Duration` holds here.
+        if s >= 0.0 && s < 1.8446744073709552e19 { return .Some(std.time.Duration { ns: std.num.min<f64>(s * 1e9, 9.2e18).to_i64() }) }
+        return .None
+    }
+    let .Some(at) = stamp.rfc2822(value) else { return .None }
+    if at.before(now) { .None } else { .Some(at.since(now)) }
+}

@@ -1,0 +1,117 @@
+/// Which upstreams exist and what crosses between them and the gateway. Rust's `Provider` trait becomes functions over
+/// `Id` in `providers`, each an exhaustive match. Ported from src/providers/mod.rs.
+namespace provider
+
+@derive(Copy, Eq, Show)
+pub enum Id { AnthropicApi, AnthropicOAuth, GeminiApi, GeminiOAuth, OpenAiApi, OpenAiOAuth, OpenAiSiwc, OpenRouter }
+
+/// Every provider, in the order Rust's registry iterates: by ID.
+pub const ALL: [Id; 8] = [.AnthropicApi, .AnthropicOAuth, .GeminiApi, .GeminiOAuth, .OpenAiApi, .OpenAiOAuth, .OpenAiSiwc, .OpenRouter]
+
+/// The ID in account files, logs and the CLI.
+pub fn Id.name(p: Id) -> str {
+    match p {
+        .AnthropicApi => "anthropic-api", .AnthropicOAuth => "anthropic-oauth", .GeminiApi => "gemini-api", .GeminiOAuth => "gemini-oauth",
+        .OpenAiApi => "openai-api", .OpenAiOAuth => "openai-oauth", .OpenAiSiwc => "openai-siwc", .OpenRouter => "openrouter",
+    }
+}
+
+pub fn find(name: str) -> Option<Id> {
+    for p in ALL { if p.name() == name { return .Some(p) } }
+    .None
+}
+
+/// Name shown in sign-in menus.
+pub fn Id.label(p: Id) -> str {
+    match p {
+        .AnthropicApi => "Anthropic", .AnthropicOAuth => "Anthropic (Claude Pro/Max)", .GeminiApi => "Google Gemini",
+        .GeminiOAuth => "Google Gemini (Antigravity)", .OpenAiApi => "OpenAI", .OpenAiOAuth => "OpenAI (ChatGPT Plus/Pro)",
+        .OpenAiSiwc => "OpenAI (Sign in with ChatGPT)", .OpenRouter => "OpenRouter",
+    }
+}
+
+/// How an account is paid for.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// An OAuth sign-in to a flat-rate plan.
+    Subscription
+    /// An API key billed per token, used only after subscriptions.
+    ApiKey
+}
+
+/// Routing tier. Lower tiers are tried first.
+pub fn Kind.tier(k: Kind) -> u64 { match k { .Subscription => 0, .ApiKey => 1 } }
+
+@derive(Copy, Eq, Show)
+pub enum Operation { Generate, WebSocket, Search, CountTokens, Compact }
+
+/// Where a provider sends requests. The release has one constant set; tests use their own.
+pub struct Endpoints { pub base: str, pub token: str, pub extra: Vec<str> = [] }
+
+pub struct Prepare {
+    pub model: str
+    pub headers: wire.Headers
+    pub body: json.Value
+    pub stream: bool
+    pub operation: Operation
+    pub session_id: str
+    /// Whether `session_id` names the client's session, rather than being made up for this request alone.
+    pub client_session: bool
+    /// The client already speaks the upstream's format.
+    pub native: bool
+    /// The variants this account lists for the requested model. Empty for a concrete model.
+    pub listed: Vec<str> = []
+    /// Whether each of `listed` serves dedicated search, from its own entry's `web_search`. `None` when it does not say.
+    pub listed_search: Vec<Option<bool>> = []
+    /// Catalog metadata for reasoning levels and the Codex Persistent instructions.
+    pub entry: json.Value = json.null()
+    pub image_generation: config.ImageGeneration = .Auto
+}
+
+pub struct Prepared {
+    pub request: wire.Request
+    /// The body before `finalize` and compression, which the request log records.
+    pub body: json.Value
+    pub restore: Restore = .None
+    /// What the log should say about preparing it.
+    pub notes: Vec<record.Note> = []
+}
+
+/// Gives an upstream response, or one of its events, back the names the client knows. Data, because Blood can't store a
+/// capturing closure. `providers.restore(r, mut value, mut memory, now)` applies it and says whether anything changed.
+pub enum Restore {
+    None
+    /// Tools sent under Claude Code's MCP names, by the name sent. `providers/anthropic/alias.rs`.
+    ClaudeTools(std.BTreeMap<str, str>)
+    /// Codex collaboration namespaces were renamed, and a Persistent turn may have to be remembered.
+    Codex { collaboration: bool, remember: Option<Remember> }
+}
+
+/// Where a Persistent turn started, kept under the first tool call the answer makes, so a replay keeps its deadline.
+/// `providers/openai/persistent.rs`.
+pub struct Remember { pub caller: str, pub start: stamp.At }
+
+/// What preparing requests remembers between them. Rust hides these in mutexes inside two providers. The gateway owns
+/// one and loses it on restart.
+pub struct Memory {
+    /// When each Persistent turn started, by a hash of caller and turn. At most 4096, for 48 hours.
+    pub persistent: Map<str, stamp.At> = Map.new()
+    /// The date each Claude session began with and when it was last used. At most 4096, for 24 hours.
+    pub session_dates: Map<str, (str, stamp.At)> = Map.new()
+}
+
+/// The memory while a request is prepared. All requests share one lock, so `f` only looks something up and notes it down.
+pub shareable service Recall {
+    fn memory(f: (mut Memory) -> ());
+}
+
+priv fn memory_cell() -> Shared<Mutex<Memory>> { Shared.new_mutex<Memory>(Memory {}) }
+
+/// A memory of its own, for a request that shares nothing with others.
+pub layer Recall.Own: Recall {
+    let cell: Shared<Mutex<Memory>> = memory_cell()
+    fn memory(f: (mut Memory) -> ()) { Shared.with_mutex(cell) { mut m => f(mut m) } }
+}
+
+/// What stays outside a pure `prepare`: the clock, the machine's date, and fresh IDs.
+pub struct Now { pub at: stamp.At, pub local_date: str, pub ids: ir.Fresh }

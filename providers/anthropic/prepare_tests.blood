@@ -1,0 +1,341 @@
+/// The Anthropic cases of tests/provider_features.rs about bodies and headers, with the same names and assertions.
+namespace providers.anthropic.prepare_tests
+
+const DEVICE: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const CLOCK: stamp.At = stamp.At { secs: 1_900_000_000 }
+
+/// A client's headers and how the gateway would describe the request.
+priv struct Ask { p: provider.Id = .AnthropicOAuth, headers: wire.Headers = wire.Headers {}, op: provider.Operation = .Generate, native: bool = true, session: str = "session", account: str = "account" }
+
+priv fn header_list(pairs: [(str, str)]) -> wire.Headers {
+    let out = wire.Headers {}
+    for pair in pairs { out.append(pair.0, pair.1) }
+    out
+}
+
+/// Claude Code's own request, with `list` as its betas unless that is empty.
+priv fn claude_code(list: str) -> Ask {
+    let headers = header_list([("user-agent", "claude-cli/2.1.280")])
+    if !list.is_empty() { headers.append("anthropic-beta", list) }
+    Ask { headers }
+}
+
+priv fn prepared(body: json.Value, ask: Ask, mut now: provider.Now) -> provider.Prepared fails { failure.Error } {
+    let c = account.Credentials { access_token: std.Redacted.new("subscription"), account_id: .Some(ask.account.clone()), device_id: .Some(DEVICE) }
+    let request = provider.Prepare {
+        model: body.at("model").text().to_owned(), headers: ask.headers.clone(), body: body.clone(), stream: true, operation: ask.op
+        session_id: ask.session.clone(), client_session: true, native: ask.native
+    }
+    provide { provider.Recall.Own } { providers.prepare(ask.p, providers.endpoints(ask.p), move request, c, mut now)? }
+}
+
+priv fn send(body: str, ask: Ask) -> provider.Prepared fails { failure.Error, json.Bad } {
+    let now = provider.Now { at: CLOCK, local_date: "2030-03-17", ids: ir.Fresh { seed: "test" } }
+    prepared(json.parse(body)?, ask, mut now)?
+}
+
+priv fn header(p: provider.Prepared, name: str) -> str { if p.request.headers.get(name) is .Some(v) { v.to_owned() } else { "" } }
+priv fn betas(body: str, ask: Ask) -> str fails { failure.Error, json.Bad } { header(send(body, ask)?, "anthropic-beta") }
+priv fn is_json(v: json.Ref, want: str) -> bool fails { json.Bad } { json.same(v.to_value(), json.parse(want)?) }
+priv fn message(p: provider.Prepared, i: u64) -> json.Value { p.body.at("messages").items()[i].clone() }
+priv fn block(v: json.Value, i: u64) -> json.Value { v.at("content").items()[i].clone() }
+
+const PLAIN: str = r#"{"model":"claude-sonnet-4-6","max_tokens":1024,"messages":[{"role":"user","content":"question"}]}"#
+
+test "claude_count_tokens_uses_the_minimal_wire_contract" {
+    let ask = Ask { op: .CountTokens }
+    let p = send(r#"{"model":"claude-sonnet-4-6","system":"Count this too","max_tokens":123,"metadata":{"user_id":"client"},"context_management":{"edits":[]},"messages":[{"role":"user","content":"question"}]}"#, ask)?
+    for field in ["system", "metadata", "context_management", "max_tokens", "stream"] { assert !p.body.has(field) }
+    let sent = p.body.encode()
+    assert sent.contains("Count this too") && !sent.contains("billing-header")
+    assert header(p, "anthropic-beta") == "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,token-counting-2024-11-01"
+    assert p.request.url == "https://api.anthropic.com/v1/messages/count_tokens?beta=true"
+    let empty: Option<provider.Prepared> = try send(r#"{"model":"claude-sonnet-4-6","messages":[]}"#, ask)
+    assert empty.is_none()
+}
+
+test "claude_betas_follow_tools_fast_mode_and_thinking_display" {
+    let p = send(r#"{"model":"claude-opus-5-5","max_tokens":1024,"speed":"fast","thinking":{"type":"adaptive","display":"summarized"},"tools":[{"name":"lookup","input_schema":{"type":"object"},"defer_loading":true}],"messages":[{"role":"user","content":"question"}],"betas":["future-beta"]}"#, Ask {})?
+    let list = header(p, "anthropic-beta")
+    for beta in ["advanced-tool-use-2025-11-20", "fast-mode-2026-02-01", "future-beta", "mid-conversation-tool-changes-2026-07-01"] { assert list.contains(beta) }
+    assert !list.contains("redact-thinking") && !p.body.has("betas")
+}
+
+test "translated_requests_to_the_newest_claude_models_show_their_thinking" {
+    // The Responses half is a formats corpus. A client that did not say gets the progress Claude Code shows.
+    let p = send(r#"{"model":"claude-opus-5-5","max_tokens":1024,"thinking":{"type":"adaptive"},"output_config":{"effort":"high"},"messages":[{"role":"user","content":"question"}]}"#, Ask {})?
+    assert p.body.at("thinking").at("display").is("updates")
+    let list = header(p, "anthropic-beta")
+    assert list.contains("thinking-display-updates-2026-08-18") && !list.contains("redact-thinking")
+}
+
+test "an_agent_sdk_identity_line_is_replaced_by_claude_codes_own" {
+    for line in ["You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.", "You are a Claude agent, built on Anthropic's Claude Agent SDK."] {
+        let system = json.array([json.typed("text").with_str("text", line), json.typed("text").with_str("text", "Answer in French.")])
+        let p = send(json.parse(PLAIN)?.with("system", system).encode(), Ask {})?
+        let sent = p.body.encode()
+        assert !sent.contains(line) && sent.contains("Answer in French.")
+        assert p.body.at("system").items()[1].at("text").is("You are Claude Code, Anthropic's official CLI for Claude.")
+    }
+}
+
+test "modern_claude_instructions_use_mid_conversation_system_turns" {
+    let p = send(r#"{"model":"claude-opus-5-5","system":"Caller instructions","max_tokens":1024,"messages":[{"role":"user","content":"Question"},{"role":"assistant","content":"Previous answer"}]}"#, Ask {})?
+    assert message(p, 1).at("role").is("system") && block(message(p, 1), 0).at("text").is("Caller instructions")
+    assert message(p, 2).at("role").is("assistant")
+    assert block(message(p, 0), 0).at("text").text().contains("# currentDate") && block(message(p, 0), 1).at("text").is("Question")
+}
+
+test "cloaked_claude_requests_with_thinking_carry_claude_code_context_management" {
+    let p = send(r#"{"model":"claude-opus-5-5","max_tokens":1024,"thinking":{"type":"adaptive"},"messages":[{"role":"user","content":"Question"}]}"#, Ask {})?
+    assert is_json(p.body.at("context_management"), r#"{"edits":[{"type":"clear_thinking_20251015","keep":"all"}]}"#)?
+    // Anthropic rejects the edit without thinking.
+    let off = send(r#"{"model":"claude-sonnet-4-6","max_tokens":1024,"thinking":{"type":"disabled"},"messages":[{"role":"user","content":"Question"}]}"#, Ask {})?
+    assert !off.body.has("context_management")
+}
+
+test "claude_cache_limit_preserves_final_tool_and_system_boundaries" {
+    let p = send(r#"{"model":"claude-sonnet-4-6","max_tokens":1024,"tools":[{"name":"one","input_schema":{"type":"object"},"cache_control":{"type":"ephemeral"}},{"name":"two","input_schema":{"type":"object"},"cache_control":{"type":"ephemeral"}}],"system":[{"type":"text","text":"first","cache_control":{"type":"ephemeral"}},{"type":"text","text":"last","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":[{"type":"text","text":"old","cache_control":{"type":"ephemeral"}},{"type":"text","text":"recent","cache_control":{"type":"ephemeral"}}]}]}"#, claude_code(""))?
+    let system = p.body.at("system").items()
+    let tools = p.body.at("tools").items()
+    // A system prompt without Claude Code's billing block gets one first, marked for signing.
+    assert system[0].at("text").text().ends_with("cch=proxi;")
+    assert !system[1].has("cache_control") && !tools[0].has("cache_control")
+    assert system[2].has("cache_control") && tools[1].has("cache_control") && block(message(p, 0), 1).has("cache_control")
+    // What is sent carries the signature in the marker's place.
+    let sent = std.text.from_utf8(providers.finalize(.AnthropicOAuth, .Generate, std.bytes.of_str(p.body.encode()))?)?
+    assert !sent.contains("cch=proxi;") && providers.anthropic.cch.signature(sent).is_some()
+}
+
+test "claude_subscription_requests_carry_a_request_id" {
+    let now = provider.Now { at: CLOCK, local_date: "2030-03-17", ids: ir.Fresh { seed: "test" } }
+    let first = prepared(json.parse(PLAIN)?, Ask {}, mut now)?
+    let second = prepared(json.parse(PLAIN)?, Ask {}, mut now)?
+    assert header(first, "x-client-request-id") != header(second, "x-client-request-id")
+    // Claude Code's own ID passes through.
+    let own = claude_code("")
+    own.headers.append("x-client-request-id", "client-id")
+    assert header(send(PLAIN, own)?, "x-client-request-id") == "client-id"
+}
+
+test "thinking_from_another_account_is_dropped_after_a_signature_error" {
+    let body = json.parse(r#"{"messages":[{"role":"user","content":"question"},{"role":"assistant","content":[{"type":"thinking","thinking":"t","signature":"other"},{"type":"text","text":"answer"}]},{"role":"user","content":"next"}]}"#)?
+    let error = json.parse(r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid `signature` in `thinking` block"}}"#)?
+    let .Some(fixed) = providers.repair(.AnthropicOAuth, 400, error, body) else { assert false; return }
+    assert is_json(fixed.at("messages").items()[1].at("content"), r#"[{"type":"text","text":"answer"}]"#)?
+    assert providers.repair(.AnthropicOAuth, 400, json.parse(r#"{"error":{"message":"bad"}}"#)?, body).is_none()
+}
+
+priv fn history(model: str, thinking: str) -> json.Value fails { json.Bad } {
+    let body = json.parse(r#"{"max_tokens":1024,"messages":[{"role":"user","content":"question"},{"role":"assistant","content":[{"type":"thinking","thinking":"t","signature":"sig"},{"type":"text","text":"answer"}]},{"role":"user","content":"again"}]}"#)?
+    body.set("model", json.string(model))
+    if !thinking.is_empty() { body.set("thinking", json.parse(thinking)?) }
+    body
+}
+
+test "signed_thinking_on_newer_claude_models_is_dropped_on_a_prefix_change" {
+    let binding = "thinking-binding-controls-2026-08-01"
+    // A native Claude Code request without thinking settings runs adaptive, so it gets the binding and its beta.
+    let p = send(history("claude-opus-5-5", "")?.encode(), claude_code(""))?
+    assert is_json(p.body.at("thinking"), r#"{"type":"adaptive","block_binding":{"prefix_mismatch_behavior":"drop_block"}}"#)?
+    assert header(p, "anthropic-beta").contains(binding)
+    // Sonnet 5.5 takes the binding only with adaptive thinking; older models and forced tools never get it. Opus 5.5 refuses
+    // forced tools, which become a choice, so the forced case is Haiku 5.5's.
+    let forced = history("claude-haiku-5-5", "")?.with("tool_choice", json.typed("any"))
+    for body in [history("claude-sonnet-5-5", r#"{"type":"enabled","budget_tokens":2048}"#)?, history("claude-sonnet-4-6", "")?, forced] {
+        assert send(body.encode(), claude_code(""))?.body.at("thinking").at("block_binding").is_null()
+    }
+    // A caller's own choice stays.
+    let own = send(history("claude-opus-5-5", r#"{"type":"adaptive","block_binding":{"prefix_mismatch_behavior":"error"}}"#)?.encode(), claude_code(""))?
+    assert own.body.at("thinking").at("block_binding").at("prefix_mismatch_behavior").is("error")
+    // An API key gets the binding too: a failover from a subscription changes the prefix.
+    let key = send(history("claude-opus-5-5", "")?.encode(), Ask { p: .AnthropicApi })?
+    assert key.body.at("thinking").at("block_binding").at("prefix_mismatch_behavior").is("drop_block")
+    assert header(key, "anthropic-beta").contains(binding)
+}
+
+test "sonnet_5_5_turns_thinking_off_between_tools" {
+    for p in [provider.Id.AnthropicOAuth, provider.Id.AnthropicApi] {
+        let ask = Ask { p, ..claude_code("") }
+        let sent = send(r#"{"model":"claude-sonnet-5-5","max_tokens":1024,"thinking":{"type":"disabled"},"output_config":{"effort":"low"},"messages":[{"role":"user","content":"hi"}]}"#, ask)?
+        assert is_json(sent.body.at("thinking"), r#"{"type":"between_tools"}"#)?
+        assert sent.body.at("output_config").at("effort").is_null()
+    }
+}
+
+test "a_replaced_date_reminder_keeps_the_users_text_and_the_callers_date" {
+    let reminder = "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# currentDate\nToday's date is 2026-01-02.\n</system-reminder>\n\nfix the bug"
+    let turn = json.object().with_str("role", "user").with_str("content", reminder)
+    let body = json.parse(PLAIN)?.with_str("system", "be brief").with("messages", json.array([move turn]))
+    let sent = send(body.encode(), Ask { native: false, session: "date-session" })?.body.at("messages").to_value().encode()
+    assert sent.contains("fix the bug") && sent.contains("Today's date is 2026-01-02.")
+    assert std.text.count(sent, "currentDate") == 1
+}
+
+test "built_in_client_versions_reach_the_upstream_identity" {
+    let version = providers.client_version(.AnthropicOAuth) ?? ""
+    let p = send(r#"{"model":"claude-sonnet-4-6","max_tokens":64,"system":"s","messages":[{"role":"user","content":"hi"}]}"#, Ask { native: false, session: "s" })?
+    assert header(p, "user-agent") == "claude-cli/$version (external, cli)"
+    assert p.body.at("system").items()[0].at("text").text().contains("cc_version=$version.")
+}
+
+test "translated_cache_breakpoints_stay_within_anthropic_limit_after_cloaking" {
+    let chat = json.parse(r#"{"model":"claude-sonnet-4-6","messages":[{"role":"system","content":"house rules"},{"role":"user","content":"question"}],"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]}"#)?
+    let ids = ir.Fresh { seed: "test" }
+    let notes: Vec<record.Note> = []
+    let claude = formats.translate(.Chat, .Claude, chat, "claude-sonnet-4-6", .None, catalog.Catalog {}, mut ids, mut notes)?.body
+    let p = send(claude.encode(), Ask {})?
+    assert p.body.at("tools").items()[0].at("cache_control").at("type").is("ephemeral")
+    assert std.text.count(p.body.encode(), "\"cache_control\"") == 3
+}
+
+test "cloaked_claude_requests_drop_sampling_the_model_or_thinking_rejects" {
+    let newest = send(r#"{"model":"claude-opus-5-5","max_tokens":64,"temperature":0.2,"messages":[{"role":"user","content":"question"}]}"#, Ask {})?
+    assert !newest.body.has("temperature")
+    // An older model keeps the temperature, but not both settings.
+    let older = send(r#"{"model":"claude-sonnet-4-6","max_tokens":64,"temperature":0.2,"top_p":0.5,"messages":[{"role":"user","content":"question"}]}"#, Ask {})?
+    assert older.body.at("temperature").f64() == .Some(0.2) && !older.body.has("top_p")
+    let thinking = send(r#"{"model":"claude-sonnet-4-6","max_tokens":4096,"thinking":{"type":"enabled","budget_tokens":2048},"temperature":0.5,"top_p":0.97,"top_k":5,"messages":[{"role":"user","content":"question"}]}"#, Ask {})?
+    assert !thinking.body.has("temperature") && !thinking.body.has("top_k") && thinking.body.at("top_p").f64() == .Some(0.97)
+    // Claude Code's own requests are its to shape.
+    let native = send(r#"{"model":"claude-opus-5-5","max_tokens":64,"temperature":1,"messages":[{"role":"user","content":"question"}]}"#, claude_code(""))?
+    assert native.body.at("temperature").u64() == .Some(1)
+}
+
+test "claude_code_requests_name_the_account_they_use_not_the_callers_login" {
+    let caller = json.object().with_str("device_id", "b").with_str("account_uuid", "callers-own").with_str("session_id", "s1").encode()
+    let body = json.parse(PLAIN)?.with("metadata", json.object().with_str("user_id", caller)).encode()
+    // Claude Code keeps the session it names.
+    let native = json.parse(send(body, claude_code(""))?.body.at("metadata").at("user_id").text().to_owned())?
+    assert native.encode() == json.object().with_str("device_id", DEVICE).with_str("account_uuid", "account").with_str("session_id", "s1").encode()
+    // Any other caller's session becomes a UUIDv4 scoped to the account, the same in the header and the body.
+    let p = send(body, Ask {})?
+    let user = json.parse(p.body.at("metadata").at("user_id").text().to_owned())?
+    let session = user.at("session_id").text().to_owned()
+    assert session == header(p, "x-claude-code-session-id")
+    assert providers.shared.parse_uuid(session) == .Some(session.clone()) && session.byte(14) == '4'
+    assert user.at("device_id").is(DEVICE) && user.at("account_uuid").is("account")
+}
+
+test "requests_proxi_sends_as_claude_code_cache_like_claude_code" {
+    // A client without breakpoints of its own on a subscription: Claude Code's breakpoints, for an hour.
+    let p = send(r#"{"model":"claude-sonnet-4-6","max_tokens":1024,"system":"be brief","tools":[{"name":"read","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"question"}]}"#, Ask {})?
+    let hour = r#"{"type":"ephemeral","ttl":"1h"}"#
+    assert is_json(p.body.at("tools").items()[0].at("cache_control"), hour)?
+    let turns = p.body.at("messages").items()
+    let blocks = turns[turns.len() - 1].at("content").items()
+    assert is_json(blocks[blocks.len() - 1].at("cache_control"), hour)?
+    assert header(p, "anthropic-beta").contains("extended-cache-ttl-2025-04-11")
+    // A client's own breakpoints and Claude Code's own requests are left as they are.
+    for ask in [Ask {}, claude_code("")] {
+        let own = send(r#"{"model":"claude-sonnet-4-6","max_tokens":1024,"messages":[{"role":"user","content":[{"type":"text","text":"q","cache_control":{"type":"ephemeral"}}]}]}"#, ask)?
+        let kept = own.body.at("messages").items()[0].at("content").items()
+        assert is_json(kept[kept.len() - 1].at("cache_control"), r#"{"type":"ephemeral"}"#)?
+    }
+}
+
+test "gpt_commentary_a_claude_client_sends_back_reaches_anthropic_as_text" {
+    for id in [provider.Id.AnthropicOAuth, provider.Id.AnthropicApi] {
+        let p = send(r#"{"model":"claude-sonnet-4-6","max_tokens":100,"messages":[{"role":"user","content":"fix it"},{"role":"assistant","content":[{"type":"thinking","thinking":"I'll check the tests first.","signature":"cpx-commentary:"},{"type":"thinking","thinking":"","signature":"cpx-commentary:"},{"type":"thinking","thinking":"private","signature":"cpx-codex:ENC"},{"type":"text","text":"Done."}]},{"role":"user","content":"and now?"}]}"#, Ask { p: id })?
+        assert is_json(message(p, 1).at("content"), r#"[{"type":"text","text":"I'll check the tests first."},{"type":"text","text":"Done."}]"#)?
+        assert !p.body.encode().contains("cpx-")
+    }
+}
+
+test "a_global_cache_scope_after_a_narrower_breakpoint_falls_back_to_the_default_scope" {
+    let hour = r#"{"type":"ephemeral","ttl":"1h"}"#
+    // Cloaking keeps the identity's breakpoint and moves the globally scoped rules after it.
+    let p = send(r#"{"model":"claude-opus-5-5","max_tokens":64,"system":[{"type":"text","text":"You are Claude Code, Anthropic's official CLI for Claude.","cache_control":{"type":"ephemeral","ttl":"1h"}},{"type":"text","text":"house rules","cache_control":{"type":"ephemeral","ttl":"1h","scope":"global"}}],"messages":[{"role":"user","content":[{"type":"text","text":"question"}]}]}"#, Ask {})?
+    assert is_json(p.body.at("system").items()[1].at("cache_control"), hour)?
+    assert block(message(p, 1), 0).at("text").is("house rules") && is_json(block(message(p, 1), 0).at("cache_control"), hour)?
+    // A layout Anthropic accepts keeps its scope.
+    let ask = Ask { headers: header_list([("user-agent", "claude-cli/2.1.341 (external, cli)")]) }
+    let kept = send(r#"{"model":"claude-opus-5-5","max_tokens":64,"system":[{"type":"text","text":"house rules","cache_control":{"type":"ephemeral","ttl":"1h","scope":"global"}}],"messages":[{"role":"user","content":[{"type":"text","text":"question","cache_control":{"type":"ephemeral"}}]}]}"#, ask)?
+    assert is_json(kept.body.at("system").items()[1].at("cache_control"), r#"{"type":"ephemeral","ttl":"1h","scope":"global"}"#)?
+}
+
+test "a_top_level_cache_control_moves_to_the_last_block_before_the_cache_limits" {
+    let p = send(r#"{"model":"claude-opus-5-5","max_tokens":64,"cache_control":{"type":"ephemeral","ttl":"1h"},"system":[{"type":"text","text":"You are helpful.","cache_control":{"type":"ephemeral"}}],"tools":[{"name":"get_time","input_schema":{"type":"object"},"cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":[{"type":"text","text":"What time is it?"}]},{"role":"assistant","content":[{"type":"text","text":"Let me look."}]},{"role":"user","content":[{"type":"text","text":"Go on"}]}]}"#, Ask {})?
+    assert !p.body.has("cache_control")
+    let turns = p.body.at("messages").items()
+    assert is_json(turns[turns.len() - 1].at("content").items()[0].at("cache_control"), r#"{"type":"ephemeral","ttl":"1h"}"#)?
+    assert std.text.count(p.body.encode(), "cache_control") <= 4
+}
+
+test "an_advisor_tool_names_the_base_model_without_its_thinking_suffix" {
+    let p = send(r#"{"model":"claude-opus-5-5","max_tokens":1024,"tools":[{"type":"advisor_20260301","name":"advisor","model":"claude-opus-5-5(high)"},{"name":"lookup","model":"keep(me)","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"question"}]}"#, Ask {})?
+    assert p.body.at("tools").items()[0].at("model").is("claude-opus-5-5") && p.body.at("tools").items()[1].at("model").is("keep(me)")
+}
+
+test "a_caller_that_asks_for_five_minute_caching_keeps_it" {
+    let p = send(r#"{"model":"claude-sonnet-4-6","max_tokens":1024,"system":[{"type":"text","text":"prompt","cache_control":{"type":"ephemeral","ttl":"5m"}}],"messages":[{"role":"user","content":[{"type":"text","text":"question","cache_control":{"type":"ephemeral"}}]}]}"#, Ask {})?
+    assert !p.body.encode().contains("\"1h\"") && !header(p, "anthropic-beta").contains("extended-cache-ttl")
+}
+
+test "a_main_loop_request_names_its_class_and_a_subagent_does_not" {
+    let main = send(PLAIN, Ask {})?
+    assert header(main, "x-claude-code-request-class") == "main" && header(main, "x-claude-code-sandy-plover") == "[]"
+    let ask = claude_code("claude-code-20250219")
+    ask.headers.append("x-claude-code-agent-id", "agent-1")
+    let sub = send(PLAIN, ask)?
+    assert !sub.request.headers.has("x-claude-code-request-class") && header(sub, "x-claude-code-sandy-plover") == "[]"
+}
+
+/// The prompt ID sent with these messages.
+priv fn prompt_id(messages: str, ask: Ask) -> str fails { failure.Error, json.Bad } {
+    let body = json.parse(r#"{"model":"claude-sonnet-4-6","max_tokens":1024,"tools":[{"name":"read","input_schema":{"type":"object"}}]}"#)?.with("messages", json.parse("[$messages]")?)
+    let p = send(body.encode(), ask)?
+    // The billing block is ahead of the cached prefix, so a new ID there would cost a cache miss.
+    if p.body.at("system").to_value().encode().contains("cc_prompt_id") { return "in the billing block" }
+    header(p, "x-claude-code-prompt-id")
+}
+
+/// Reference: CLIProxyAPI de9cd278. One prompt keeps its ID through its tool loop, on one account and session only.
+test "a_prompt_id_covers_one_prompt_of_one_session_on_one_account" {
+    let first = r#"{"role":"user","content":"go"}"#
+    let call = r#"{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"read","input":{}}]}"#
+    let result = r#"{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"ok"}]}"#
+    let answer = r#"{"role":"assistant","content":[{"type":"text","text":"done"}]}"#
+    for ask in [Ask {}, claude_code("claude-code-20250219")] {
+        let id = prompt_id(first, ask)?
+        assert providers.shared.parse_uuid(id).is_some() && id.byte(14) == '4'
+        assert prompt_id("$first,$call,$result", ask)? == id
+        // The same words again are still another prompt.
+        assert prompt_id("$first,$call,$result,$answer,$first", ask)? != id
+        assert prompt_id(first, Ask { session: "other", ..ask.clone() })? != id
+        assert prompt_id(first, Ask { account: "b", ..ask.clone() })? != id
+        // Tool results alone, as a Threads continuation sends, do not say which prompt they serve.
+        assert prompt_id(result, ask)?.is_empty()
+    }
+    let own = claude_code("claude-code-20250219")
+    own.headers.append("x-claude-code-prompt-id", "the-clients-own")
+    assert prompt_id(first, own)? == "the-clients-own"
+}
+
+test "cloaked_claude_requests_write_their_keys_in_claude_codes_order" {
+    let body = r#"{"stream":true,"max_tokens":1024,"diagnostics":{},"thinking":{"type":"adaptive"},"stop_sequences":["END"],"output_config":{"effort":"high"},"system":"Rules","tools":[{"name":"one","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"Question"}],"model":"claude-opus-5-5"}"#
+    let keys = std.text.join(send(body, Ask {})?.body.keys, " ")
+    assert keys == "model messages system tools metadata max_tokens thinking context_management output_config stop_sequences diagnostics stream"
+    // Claude Code's own request keeps the order it came in.
+    let native = send(body, Ask { headers: header_list([("user-agent", "claude-cli/2.1.280 (external, cli)")]) })?
+    assert native.body.keys[0] == "stream"
+}
+
+test "a_session_keeps_the_date_it_began_with" {
+    provide { provider.Recall.Own } {
+        let now = provider.Now { at: CLOCK, local_date: "2030-03-17", ids: ir.Fresh { seed: "test" } }
+        for day in ["2030-03-17", "2030-03-18"] {
+            now.local_date = day.clone()
+            let body = json.parse(PLAIN)?
+            providers.anthropic.cloak.cloak_body(mut body, "s", "2.1.354", now)
+            assert body.encode().contains("Today's date is 2030-03-17.")
+        }
+        // The table is bounded: a full one forgets sessions unused for a day, and all of them when none is.
+        provider.Recall.memory { mut m => for i in 0..4096 { m.session_dates.insert("old $i", ("2030-01-01", stamp.seconds(1_800_000_000))) } }
+        let body = json.parse(PLAIN)?
+        providers.anthropic.cloak.cloak_body(mut body, "t", "2.1.354", now)
+        let left: u64 = 0
+        provider.Recall.memory { mut m => left = m.session_dates.len() }
+        assert left == 2
+    }
+}

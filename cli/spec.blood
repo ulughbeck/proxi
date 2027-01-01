@@ -1,0 +1,110 @@
+/// What `proxi` accepts: every command with its options and help text. `args` parses against this and `usage` renders it,
+/// so a flag is stated once. The texts are Rust's doc comments as clap prints them.
+namespace spec
+
+/// What an option's value must be.
+@derive(Copy, Eq)
+pub enum Reads { Nothing, Text, Path, Socket, Ip, Count, Rows, Since, Group }
+
+pub struct Flag {
+    /// Without the dashes. Empty for a positional.
+    pub long: str = ""
+    pub short: str = ""
+    /// As written between angle brackets.
+    pub value: str = ""
+    pub help: str
+    pub reads: Reads = .Nothing
+    /// The value may be left out, as in `--import`.
+    pub bare: bool = false
+    pub default: str = ""
+    pub conflicts: Vec<str> = []
+    /// Not one of the options clap groups together, whose names a usage line then joins with `|`.
+    pub apart: bool = false
+}
+
+pub struct Command {
+    /// Empty for `proxi` itself.
+    pub name: str
+    pub about: str
+    pub options: Vec<Flag>
+}
+
+/// What `--group-by` takes.
+pub const GROUPS: [str; 5] = ["ip", "client", "model", "agent", "account"]
+
+priv fn help() -> Flag { Flag { long: "help", short: "h", help: "Print help", apart: true } }
+
+pub fn root() -> Command {
+    Command {
+        name: "", about: "A local proxy for all your AI providers"
+        options: [help(), Flag { long: "version", short: "V", help: "Print version" }]
+    }
+}
+
+/// In the order help lists them.
+pub fn commands() -> Vec<Command> {
+    [
+        Command {
+            name: "up", about: "Start the proxy"
+            options: [
+                Flag { long: "listen", value: "LISTEN", reads: .Socket, help: "Listen address for this run, instead of `server.listen`" }
+                Flag { long: "detach", short: "d", help: "Run in the background until stopped", conflicts: ["keep-alive"] }
+                Flag { long: "keep-alive", help: "Install as a launchd or systemd service that starts at login and restarts on exit" }
+                help()
+            ]
+        }
+        Command { name: "down", about: "Stop the proxy and remove its service", options: [help()] }
+        Command { name: "web", about: "Open the proxy's web page in your browser", options: [help()] }
+        Command {
+            name: "logs", about: "Show the proxy's log"
+            options: [
+                Flag { long: "lines", value: "LINES", reads: .Count, default: "50", help: "How many recent lines to show" }
+                Flag { long: "no-follow", help: "Exit instead of following new lines" }
+                help()
+            ]
+        }
+        Command {
+            name: "login", about: "Sign in to a provider"
+            options: [
+                Flag { value: "PROVIDER", reads: .Text, help: "Provider ID. Without one, shows a menu" }
+                Flag { long: "name", value: "NAME", reads: .Text, help: "Account name. A saved one signs in to that account again" }
+                Flag { long: "manual", help: "Paste the redirect URL, for a browser on another machine" }
+                Flag { long: "device", help: "Sign in to ChatGPT with a device code", conflicts: ["manual"] }
+                Flag { long: "import", value: "FILE", reads: .Path, bare: true, help: "Import a credential file, or pick from the logins found here", conflicts: ["manual", "device"] }
+                help()
+            ]
+        }
+        Command {
+            name: "logout", about: "Sign out of a provider"
+            options: [Flag { value: "NAME", reads: .Text, help: "Account name. Without one, shows a menu" }, help()]
+        }
+        Command {
+            name: "doctor", about: "Check the proxy and every account"
+            options: [Flag { long: "listen", value: "LISTEN", reads: .Socket, help: "Address of the proxy, instead of `server.listen`" }, help()]
+        }
+        Command {
+            name: "requests", about: "List recent requests"
+            options: filters([Flag { value: "ID", reads: .Text, help: "Show this request in full, as JSON", apart: true }], [])
+        }
+        Command {
+            name: "stats", about: "Show usage statistics"
+            options: filters([], [Flag { long: "group-by", value: "GROUP_BY", reads: .Group, default: "ip", help: "What to group requests by", apart: true }])
+        }
+    ]
+}
+
+/// The filter options `requests` and `stats` share, between a command's own.
+priv fn filters(move before: Vec<Flag>, move after: Vec<Flag>) -> Vec<Flag> {
+    let out = move before
+    out.append_move([
+        Flag { long: "since", value: "SINCE", reads: .Since, default: "24h", help: "How far back to look, as in 30m, 1h, or 7d" }
+        Flag { long: "client", value: "CLIENT", reads: .Text, help: "Only this client key's requests" }
+        Flag { long: "ip", value: "IP", reads: .Ip, help: "Only requests from this IP" }
+        Flag { long: "model", value: "MODEL", reads: .Text, help: "Only this model's requests" }
+        Flag { long: "limit", value: "LIMIT", reads: .Rows, default: "100", help: "Most rows to show" }
+        Flag { long: "json", help: "Print JSON" }
+    ])
+    out.append_move(move after)
+    out.push(help())
+    out
+}

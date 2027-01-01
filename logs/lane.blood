@@ -1,0 +1,165 @@
+namespace logs
+
+/// The worker owns both file descriptors until shutdown. Start it in a fork and wait for ready before serving.
+pub shareable service Writer {
+    fn run();
+    fn ready() fails { failure.Error };
+    fn stop();
+    fn filter(directives: str);
+    fn latest_price() -> Option<i64>;
+}
+
+priv struct State {
+    started: bool = false
+    stopped: bool = false
+    error: Option<str> = .None
+    filter: str = "info"
+    lost: u64 = 0
+    prefixes: record.Prefixes = record.Prefixes.new()
+    samples: std.BTreeMap<str, i64> = std.BTreeMap.new()
+    prices: std.BTreeMap<str, catalog.Price> = std.BTreeMap.new()
+    ticket: u64 = 0
+    waiting: Map<u64, bool> = Map.new()
+    done: Map<u64, Option<str>> = Map.new()
+}
+
+priv fn state() -> Shared<Mutex<State>> { Shared.new_mutex<State>(State {}) }
+priv fn queue() -> std.sync.Channel<Write> { std.sync.Channel.new<Write>(1024) }
+priv fn release(move q: std.sync.Channel<Write>) { q.release() }
+priv fn lines() -> std.sync.Channel<str> { std.sync.Channel.new<str>(1024) }
+priv fn release_lines(move q: std.sync.Channel<str>) { q.release() }
+
+/// Writes the server log, so the thread that serves requests never waits for the terminal. Lines go out together when more come
+/// within two milliseconds: on a busy server that costs one write for many, and nobody has to wake this thread for each.
+priv fn speak(spoken: std.sync.Channel<str>) needs { std.sys.Clock, std.sys.Stdio } {
+    loop {
+        let text = spoken.recv() catch { std.sync.ChannelClosed { .. } => return }
+        std.time.sleep(std.time.millis(2))
+        for _ in 0..255 {
+            let .Ok(next) = spoken.try_recv() else { break }
+            text.push("\n")
+            text.push(next)
+        }
+        std.sys.Stdio.eprintln(text)
+    }
+}
+
+priv fn loss(s: Shared<Mutex<State>>, error: str) needs { std.sys.Stdio } {
+    let n = Shared.with_mutex(s) { mut st => st.lost = st.lost.saturating_add(1); st.lost }
+    if n == 1 || n % 128 == 0 { std.sys.Stdio.eprintln("proxi: log storage lost $n updates ($error); check disk space and writer load") }
+}
+
+priv fn sample_key(account: str, provider: str) -> str { "${account.len()}:$account$provider" }
+
+priv fn quota(s: Shared<Mutex<State>>, q: std.sync.Channel<Write>, move sample: usage.Sample) needs { std.sys.Stdio } {
+    for w in sample.windows { if !std.f64.is_finite(w.used) || w.used < 0.0 || w.length_seconds == 0 { return } }
+    let key = sample_key(sample.account, sample.provider)
+    let ok = Shared.with_mutex(s) { mut st =>
+        if st.samples.get_cloned(key) is .Some(last) {
+            if sample.at.saturating_sub(last) < 300000 { return true }
+        } else if st.samples.len() >= 4096 {
+            let oldest = ""
+            let t: i64 = std.i64.MAX
+            st.samples.for_each { k, at => if at <= t { oldest = k.clone(); t = at } }
+            st.samples.remove(oldest)
+        }
+        if q.try_send(.Sample(sample.clone())).is_err() { return false }
+        st.samples.insert(key.clone(), sample.at)
+        true
+    }
+    if !ok { loss(s, "the log queue is full") }
+}
+
+priv fn flush(s: Shared<Mutex<State>>, q: std.sync.Channel<Write>) needs { std.sys.Clock } fails { failure.Error } {
+    let timer = std.time.Timer.start()
+    let ticket = Shared.with_mutex(s) { mut st =>
+        st.ticket = st.ticket.saturating_add(1)
+        st.waiting.insert(st.ticket, true)
+        st.ticket
+    }
+    defer { Shared.with_mutex(s) { mut st => st.waiting.remove(ticket); st.done.remove(ticket); () } }
+    loop {
+        match q.try_send(.Flush(ticket)) {
+            .Ok(_) => break,
+            .Err(.Closed { .. }) => fail .Configuration("log writer stopped"),
+            .Err(.Full { .. }) => (),
+        }
+        if timer.elapsed_ms() >= 5000 { fail .Configuration("log writer queue did not drain") }
+        std.time.sleep(std.time.millis(10))
+    }
+    loop {
+        let (done, stopped) = Shared.with_mutex(s) { mut st => (st.done.remove(ticket), st.stopped) }
+        if done is .Some(error) {
+            if error is .Some(message) { fail .Configuration(message.clone()) }
+            return
+        }
+        if stopped { fail .Configuration("log writer stopped") }
+        if timer.elapsed_ms() >= 5000 { fail .Configuration("log writer flush timed out") }
+        std.time.sleep(std.time.millis(1))
+    }
+}
+
+pub layer Live(path: str, options: config.Observability, retention: bool): px.Journal, Writer needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let s: Shared<Mutex<State>> = state()
+    let q: std.sync.Channel<Write> = queue()
+    defer release(move q)
+    let spoken: std.sync.Channel<str> = lines()
+    defer release_lines(move spoken)
+    fn run() {
+        let error: Option<str> = scope {
+            let printer = fork { speak(spoken) }
+            let error: Option<str> = try { provide { Fs.AsSqlite } { run(path, options, retention, s, q)? }; .None } catch { e => .Some(e.message()) }
+            spoken.close()
+            printer.join_ok()
+            error
+        }
+        q.close()
+        Shared.with_mutex(s) { mut st => st.stopped = true; st.error = error.clone() }
+    }
+    fn ready() fails { failure.Error } {
+        loop {
+            let (started, error) = Shared.with_mutex(s) { mut st => (st.started, st.error.clone()) }
+            if error is .Some(e) { fail .Configuration(e.clone()) }
+            if started { return }
+            std.time.sleep(std.time.millis(1))
+        }
+    }
+    fn filter(directives: str) { Shared.with_mutex(s) { mut st => st.filter = directives.clone() } }
+    fn stop() { q.close() }
+    fn enabled() -> bool { true }
+    fn capture_content() -> bool { options.capture_content }
+    fn prefix(key: str, segments: Vec<(str, u64)>) -> Option<record.Prefix> {
+        Shared.with_mutex(s) { mut st => st.prefixes.compare(key, segments) }
+    }
+    fn record(move r: record.Snapshot) { if q.try_send(.Record(move r)).is_err() { loss(s, "the log queue is full") } }
+    fn line(move l: record.Line) {
+        let filter = Shared.with_mutex(s) { mut st => st.filter.clone() }
+        if !retention || enabled(filter, l.level, l.target) {
+            l.fields = fields(l.fields)
+            if retention {
+                let text = display(l)
+                if spoken.try_send(text.clone()).is_err() { std.sys.Stdio.eprintln(text) }
+            }
+            if q.try_send(.Line(move l)).is_err() { loss(s, "the log queue is full") }
+        }
+    }
+    fn quota(move sample: usage.Sample) { quota(s, q, move sample) }
+    fn price(provider: str, model: str) -> Option<catalog.Price> {
+        let n = provider.find("-") ?? provider.len()
+        let vendor = if provider[0..n] == "gemini" { "google" } else { provider[0..n].clone() }
+        Shared.with_mutex(s) { mut st => st.prices.get_cloned("$vendor/$model") }
+    }
+    fn latest_price() -> Option<i64> {
+        Shared.with_mutex(s) { mut st =>
+            let last: Option<i64> = .None
+            st.prices.for_each { _, p => last = .Some(std.num.max<i64>(last ?? std.i64.MIN, p.fetched_at)) }
+            last
+        }
+    }
+    fn set_prices(move prices: std.BTreeMap<str, catalog.Price>) {
+        Shared.with_mutex(s) { mut st => st.prices = prices.clone() }
+        if q.try_send(.Prices(move prices)).is_err() { loss(s, "the log queue is full") }
+    }
+    fn lost() -> u64 { Shared.with_mutex(s) { mut st => st.lost } }
+    fn flush() fails { failure.Error } { flush(s, q)? }
+}

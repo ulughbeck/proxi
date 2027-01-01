@@ -1,0 +1,90 @@
+/// The programs and sockets a command reaches on this machine. `Live` runs them; tests answer from a table, so nothing
+/// touches launchd or systemd.
+namespace machine
+
+pub struct Ran { pub ok: bool, pub out: str = "", pub err: str = "" }
+
+pub shareable service Machine {
+    fn system() -> std.os.Os;
+    /// Runs a program with nothing on standard input and waits for it.
+    fn run(words: Vec<str>) -> Ran fails { std.sys.IoError };
+    /// Runs a program that prints to the terminal itself, and gives whether it succeeded.
+    fn show(words: Vec<str>) -> bool fails { std.sys.IoError };
+    /// Whether something accepts connections there.
+    fn listening(at: config.Listen) -> bool;
+}
+
+pub layer Machine.Live: Machine needs { std.sys.Net, std.sys.Process } {
+    fn system() -> std.os.Os { std.os.target() }
+    fn run(words: Vec<str>) -> Ran fails { std.sys.IoError } {
+        let command = std.sys.Command { args: words[1..].to_vec(), ..std.sys.command(words[0]) }
+        let done = std.sys.Process.run_status(command)?
+        Ran { ok: done.status is .Code(0), out: done.stdout.clone(), err: done.stderr.clone() }
+    }
+    fn show(words: Vec<str>) -> bool fails { std.sys.IoError } {
+        let command = std.sys.Command { args: words[1..].to_vec(), stdout: .Inherit, stderr: .Inherit, ..std.sys.command(words[0]) }
+        std.sys.Process.run_status(command)?.status is .Code(0)
+    }
+    fn listening(at: config.Listen) -> bool {
+        try {
+            let fd = std.sys.Net.connect(at.local().socket(), .Some(std.os.Timespec { sec: 0, nsec: 500_000_000 }))?
+            std.sys.Net.close_quiet(move fd)
+            true
+        } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+/// Runs a program and gives its output, failing with its error message when it fails.
+pub fn output(words: Vec<str>) -> str needs { Machine } fails { stop.Stop } {
+    let line = std.text.join(words, " ")
+    let done = Machine.run(words) catch { e => fail stop.io("running `$line`", e) }
+    if !done.ok { fail stop.of("`$line` failed: ${trim.both(done.err)}") }
+    done.out.clone()
+}
+
+/// Runs a program and gives whether it succeeded. Its output and its failure do not matter.
+pub fn works(words: Vec<str>) -> bool needs { Machine } {
+    try { Machine.run(words)?.ok } catch { std.sys.IoError { .. } => false }
+}
+
+/// What a fake machine was asked to run, one line each.
+pub shareable service Asked { fn lines() -> Vec<str>; }
+
+/// An answer for each command line that starts with `line`. The first match answers, and an answer with `times` is used up.
+pub struct Answer { pub line: str, pub ran: Ran, pub times: u64 = std.u64.MAX }
+
+priv struct Fake { answers: Vec<Answer>, asked: Vec<str> = [], ports: Vec<bool> }
+
+priv fn fake(move answers: Vec<Answer>, move ports: Vec<bool>) -> Shared<Mutex<Fake>> {
+    Shared.new_mutex<Fake>(Fake { answers: move answers, ports: move ports })
+}
+
+priv fn answer(state: Shared<Mutex<Fake>>, words: Vec<str>) -> Ran {
+    let line = std.text.join(words, " ")
+    Shared.with_mutex(state) { mut s =>
+        s.asked.push(line.clone())
+        for a in mut s.answers {
+            if a.times > 0 && line.starts_with(a.line) {
+                a.times -= 1
+                return Ran { ok: a.ran.ok, out: a.ran.out.clone(), err: a.ran.err.clone() }
+            }
+        }
+        Ran { ok: true }
+    }
+}
+
+/// Commands without an answer succeed and print nothing. `ports` says in turn whether something listens; the last one stays.
+pub layer Machine.Table(on: std.os.Os, move answers: Vec<Answer>, move ports: Vec<bool>): Machine, Asked {
+    let state: Shared<Mutex<Fake>> = fake(move answers, move ports)
+    fn system() -> std.os.Os { on }
+    fn run(words: Vec<str>) -> Ran fails { std.sys.IoError } { answer(state, words) }
+    fn show(words: Vec<str>) -> bool fails { std.sys.IoError } { answer(state, words).ok }
+    fn listening(_at: config.Listen) -> bool {
+        Shared.with_mutex(state) { mut s =>
+            let now = s.ports.get_cloned(0) ?? false
+            if s.ports.len() > 1 { let _ = s.ports.try_remove(0) }
+            now
+        }
+    }
+    fn lines() -> Vec<str> { Shared.with_mutex(state) { mut s => s.asked.clone() } }
+}

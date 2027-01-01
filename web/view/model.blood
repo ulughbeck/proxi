@@ -1,0 +1,358 @@
+namespace web.view
+
+// The dashboard's whole state, what can happen to it, and what it asks the browser to do.
+// `update` in update.blood is the only code that changes a Model.
+
+@derive(Copy, Eq)
+pub enum Tab { Dashboard, Providers, Logs, Settings }
+
+pub fn Tab.name(t: Tab) -> str {
+    match t {
+        .Dashboard => "dashboard",
+        .Providers => "providers",
+        .Logs => "logs",
+        .Settings => "settings",
+    }
+}
+
+/// The dashboard is at the root and every other tab at its own name. The server answers each with this page.
+pub fn Tab.path(t: Tab) -> str {
+    match t {
+        .Dashboard => "/",
+        .Providers => "/providers",
+        .Logs => "/logs",
+        .Settings => "/settings",
+    }
+}
+
+pub fn Tab.label(t: Tab) -> str {
+    match t {
+        .Dashboard => "Dashboard",
+        .Providers => "Providers",
+        .Logs => "Logs",
+        .Settings => "Settings",
+    }
+}
+
+pub const TABS: [Tab; 4] = [Tab.Dashboard, Tab.Providers, Tab.Logs, Tab.Settings]
+
+pub fn tab_at(path: str) -> Option<Tab> {
+    for t in TABS { if t.path() == path { return .Some(t) } }
+    .None
+}
+
+pub fn tab_named(name: str) -> Option<Tab> {
+    for t in TABS { if t.name() == name { return .Some(t) } }
+    .None
+}
+
+/// A part of the page that is drawn and patched on its own. Each names the element it fills.
+@derive(Copy, Eq)
+pub enum Region { Shell, Dashboard, Providers, Wizard, Requests, Detail, Logs, Checks, Settings }
+
+pub fn Region.target(r: Region) -> str {
+    match r {
+        .Shell => "app",
+        .Dashboard => "dashboard",
+        .Providers => "providers",
+        .Wizard => "wizard-form",
+        .Requests => "requests-rows",
+        .Detail => "request-detail",
+        .Logs => "logs-output",
+        .Checks => "config-checks",
+        .Settings => "config-content",
+    }
+}
+
+/// Timers. The number is the token the loader echoes back.
+pub const T_OVERVIEW: u32 = 1
+pub const T_REQUESTS: u32 = 2
+pub const T_DETAIL: u32 = 3
+pub const T_LOGS: u32 = 4
+pub const T_LOGIN: u32 = 5
+pub const T_REQUEST_SEARCH: u32 = 6
+pub const T_LOG_SEARCH: u32 = 7
+
+/// What a request in flight was for, so its answer finds its way. A request that is no longer
+/// listed was dropped, and its answer is ignored.
+pub enum Req {
+    Bootstrap,
+    SignIn,
+    SignOut,
+    Overview,
+    QuotaHistory,
+    ProviderNames,
+    Providers,
+    Quota,
+    QuotaRefresh,
+    TimelineHistory { key: str, window: str },
+    Doctor,
+    Config,
+    SaveConfig,
+    AccountEnable { id: str },
+    AccountRemove { id: str },
+    WizardOpen,
+    LoginStart,
+    LoginPoll { id: str },
+    LoginCancel { id: str, after: str },
+    LoginRecheck { id: str, after: str },
+    LoginComplete,
+    SaveAccount { verb: str },
+    Requests { kind: str },
+    RequestUpdates,
+    RequestDetail { id: str },
+    Logs { kind: str },
+}
+
+pub struct Pending {
+    pub token: u32
+    pub req: Req
+}
+
+pub enum Effect {
+    Patch(Region),
+    Fetch { token: u32, method: str, path: str, body: str },
+    Abort(u32),
+    After { ms: u32, timer: u32 },
+    Every { ms: u32, timer: u32 },
+    Cancel(u32),
+    /// Puts a tab's path in the address bar.
+    Push(str),
+    /// Scrolls the window to the top.
+    Top,
+    /// Applies the theme in the model to the page.
+    Theme,
+    Store { key: str, value: str },
+    Dialog { id: str, open: bool },
+    Focus(str),
+    /// Scrolls an element into view without focusing it.
+    Reveal(str),
+    Scroll { id: str, bottom: bool },
+    /// Asks the person, then sends `Dom { kind: "confirmed", .. }` when they agree.
+    Confirm { message: str, verb: str, subject: str, value: str },
+    /// Measures the page again once it is patched, then sends `Event.Settled`.
+    Settle,
+}
+
+pub enum Event {
+    Start { path: str, theme: str },
+    Fetched { token: u32, status: u32, body: str },
+    Tick(u32),
+    /// A click, input, change, submit, keydown, move, leave, scroll, cancel or close on an element
+    /// that names `verb:subject`. `x` and `y` place a pointer inside it, from 0 to 1.
+    Dom { kind: str, verb: str, subject: str, value: str, x: f64, y: f64 },
+    /// popstate, resize, visible, hidden, storage, scheme or unload. `detail` is the path or the stored theme.
+    World { what: str, detail: str },
+    Settled,
+}
+
+/// Where the two scrolling lists stand, read from the page before each event.
+@derive(Copy)
+pub struct Scrolls {
+    pub requests_top: f64 = 0.0
+    pub requests_gap: f64 = 0.0
+    pub logs_top: f64 = 0.0
+    pub logs_gap: f64 = 0.0
+}
+
+/// The chart point under the pointer.
+pub struct Hover {
+    pub provider: str
+    pub at: f64
+}
+
+pub struct ServerFacts {
+    pub uptime: f64
+    pub listen: str
+}
+
+pub struct TimelineState {
+    pub scale: str = "week"
+    pub measure: str = "used"
+    pub view: str = "timeline"
+    pub offset: i64 = 0
+    pub history: Option<History> = .None
+    pub history_window: str = ""
+    pub history_key: str = ""
+}
+
+pub struct WizardResult {
+    pub account: Account
+    pub config_error: str = ""
+    pub error: str = ""
+    pub verb: str
+}
+
+/// The add-provider dialog. It covers what `proxi login` does: connection type, provider, then
+/// the account name with the sign-in, key, or import details.
+pub struct Wizard {
+    pub open: bool = false
+    pub step: str = "kind"
+    pub history: Vec<str> = []
+    pub providers: Vec<Provider> = []
+    pub accounts: Vec<Account> = []
+    pub kind: str = ""
+    pub provider: Option<Provider> = .None
+    pub name: str = ""
+    pub method: str = ""
+    pub source: str = ""
+    pub path: str = ""
+    pub import_provider: str = ""
+    pub key: str = ""
+    pub redirect: str = ""
+    pub login: Option<Login> = .None
+    pub result: Option<WizardResult> = .None
+    pub busy: bool = false
+    pub polling: bool = false
+    pub settled: bool = false
+    pub feedback: str = ""
+    pub feedback_kind: str = ""
+    /// Bumped when the dialog's fields must take the values in the model again.
+    pub rev: u64 = 0
+}
+
+pub struct RequestRow {
+    pub data: Request
+    /// The row as JSON, to tell whether an update changed it.
+    pub raw: str
+}
+
+pub struct RequestsState {
+    pub busy: bool = false
+    pub loaded: bool = false
+    pub available: bool = true
+    pub rows: Vec<RequestRow> = []
+    pub older: bool = false
+    pub head: bool = true
+    pub search: str = ""
+    pub failed: bool = false
+    pub burst: u64 = 0
+    pub error: str = ""
+    /// What the two controls above the list hold.
+    pub search_box: str = ""
+    pub status_box: str = ""
+}
+
+pub struct DetailState {
+    pub id: str = ""
+    pub loading: bool = false
+    pub snapshot: str = ""
+    pub request: Option<Request> = .None
+    pub detail: Option<RequestDetail> = .None
+    pub error: str = ""
+    pub following: bool = false
+}
+
+pub struct LogsState {
+    pub busy: bool = false
+    pub loaded: bool = false
+    pub available: bool = true
+    pub rows: Vec<LogLine> = []
+    pub older: bool = false
+    pub tail: bool = true
+    pub level: str = ""
+    pub search: str = ""
+    pub burst: u64 = 0
+    pub error: str = ""
+    pub level_box: str = "all"
+    pub search_box: str = ""
+    pub wrap: bool = false
+}
+
+pub struct KeyRow {
+    pub id: u64
+    pub name: str
+    pub existing: bool
+}
+
+pub struct Model {
+    pub screen: Screen = Screen {}
+    pub scrolls: Scrolls = Scrolls {}
+    pub booted: bool = false
+    pub connecting: bool = true
+    pub configured: bool = false
+    pub signing_in: bool = false
+    pub signin_message: str = "Connecting…"
+    pub signin_kind: str = ""
+    pub signing_out: bool = false
+    pub admin: str = ""
+    pub tab: Option<Tab> = .None
+    pub path: str = "/"
+    pub theme: str = "system"
+    pub error: str = ""
+    /// Bumped when controls outside the forms must take the model's values again.
+    pub rev: u64 = 0
+    pub pending: Vec<Pending> = []
+    pub next_token: u32 = 1
+    /// Whether the check after the next patch may also poll for new lines.
+    pub settle_live: bool = false
+
+    pub overview: Option<Overview> = .None
+    pub overview_loading: bool = false
+    pub overview_silent: bool = false
+    /// The loading line is put up by a first load and stays until an overview arrives, also when that load fails.
+    pub overview_waited: bool = false
+    pub history: Option<History> = .None
+    pub quota_window: str = "week"
+    pub quota_hours: u64 = 24
+    pub quota_weeks: i64 = 0
+    pub closed_pools: Vec<str> = []
+    pub hover: Option<Hover> = .None
+    /// Bumped when the pools are built anew, so what was focused inside them is not kept.
+    pub pools_built: u64 = 0
+
+    pub providers: Vec<Provider> = []
+    pub accounts: Vec<Account> = []
+    pub accounts_loaded: bool = false
+    pub toggling: Vec<str> = []
+    pub removing: Vec<str> = []
+    pub adding: bool = false
+    pub quota: Quota = Quota {}
+    pub quota_loaded: bool = false
+    pub timeline: TimelineState = TimelineState {}
+    pub wizard: Wizard = Wizard {}
+
+    pub log_view: str = "requests"
+    pub requests: RequestsState = RequestsState {}
+    pub detail: DetailState = DetailState {}
+    pub logs: LogsState = LogsState {}
+
+    pub server: Option<ServerFacts> = .None
+    pub checks: Option<Vec<Check>> = .None
+    pub checks_at: f64 = 0.0
+    pub checks_loading: bool = false
+    pub doctor_running: bool = false
+    pub config: Config = Config {}
+    pub config_loaded: bool = false
+    pub config_dirty: bool = false
+    pub config_feedback: str = ""
+    pub config_feedback_kind: str = ""
+    pub saving: bool = false
+    pub key_rows: Vec<KeyRow> = []
+    pub next_key: u64 = 1
+    pub config_rev: u64 = 0
+}
+
+/// Provider labels come from /providers. Until they load, the raw ID shows.
+pub fn Model.provider_name(m: Model, id: str) -> str {
+    for p in m.providers { if p.id == id { return p.label.clone() } }
+    if id.is_empty() { "—" } else { "$id" }
+}
+
+pub fn Model.provider_kind(m: Model, id: str) -> str {
+    for p in m.providers { if p.id == id { return p.kind.clone() } }
+    ""
+}
+
+/// The theme the page shows: the chosen one, or the system's.
+pub fn Model.dark(m: Model) -> bool {
+    m.theme == "dark" || (m.theme == "system" && m.screen.dark)
+}
+
+pub fn next_theme(mode: str) -> str {
+    match mode {
+        "system" => "light",
+        "light" => "dark",
+        _ => "system",
+    }
+}

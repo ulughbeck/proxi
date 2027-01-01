@@ -1,0 +1,20 @@
+/// How the built dashboard enters the binary. The web build writes `generated.blood`, which defines one function,
+/// `assets.built() -> Vec<assets.Packed>`. `admin.site` decodes a file when it is asked for.
+namespace assets
+
+/// One served file. The three bodies are standard base64, because Blood has no byte literals of this size; an empty
+/// `gzip` or `brotli` means the file is only served plain.
+pub struct Packed {
+    /// `/`, `/index.js`, `/style.css`, or a path that holds the content hash, such as `/dash.1f2e3d4c.wasm`. The page
+    /// at `/` is also served at `/index.html`, `/providers`, `/logs` and `/settings`.
+    pub path: str
+    /// The whole `content-type`.
+    pub mime: str
+    /// SHA-256 of the plain body, in hex.
+    pub hash: str
+    /// Whether `path` changes with the content, so a browser may keep the file for good.
+    pub hashed: bool = false
+    pub plain: str
+    pub gzip: str = ""
+    pub brotli: str = ""
+}

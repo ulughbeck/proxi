@@ -1,0 +1,327 @@
+/// Requests to Anthropic: the Claude subscription, sent as Claude Code, and the API key. Ported from
+/// src/providers/anthropic/mod.rs. Reference: CLIProxyAPI's Claude executor and CLI fingerprint.
+namespace providers.anthropic
+
+/// The Claude Code version proxi presents as. Anthropic refuses Opus and Sonnet 5.6 to older ones with
+/// `claude_code_version_too_old`. Reference: CLIProxyAPI afd38521.
+pub const CLAUDE_CODE_VERSION: str = "2.1.354"
+
+pub fn user_agent() -> str { "claude-cli/$CLAUDE_CODE_VERSION (external, cli)" }
+
+priv fn path(op: provider.Operation) -> str fails { failure.Error } {
+    match op {
+        .Generate => "/v1/messages",
+        .CountTokens => "/v1/messages/count_tokens",
+        .WebSocket | .Search | .Compact => fail .Invalid("this operation is not supported by Anthropic"),
+    }
+}
+
+/// The base URL without trailing slashes.
+pub fn base(at: provider.Endpoints) -> str {
+    let end = at.base.len()
+    while end > 0 && at.base.byte(end - 1) == '/' { end -= 1 }
+    at.base[0..end].clone()
+}
+
+/// What each request of the subscription carries besides the client's own headers.
+const FINGERPRINT: [(str, str); 10] = [
+    ("x-app", "cli"), ("x-stainless-lang", "js"), ("x-stainless-package-version", "0.128.0"), ("x-stainless-os", "MacOS"),
+    ("x-stainless-arch", "arm64"), ("x-stainless-runtime", "node"), ("x-stainless-runtime-version", "v26.12.1"),
+    ("x-stainless-retry-count", "0"), ("x-stainless-timeout", "600"), ("anthropic-dangerous-direct-browser-access", "true"),
+]
+
+/// The headers Claude Code's own requests keep. Proxy credentials and hop-by-hop headers never pass through.
+priv fn protocol_header(name: str) -> bool {
+    match name {
+        "user-agent" | "accept" | "x-app" | "x-claude-code-session-id" | "x-claude-code-agent-id" | "x-claude-code-parent-agent-id"
+        | "x-claude-code-request-class" | "x-claude-1p-request-class" | "x-claude-code-prompt-id" | "x-claude-code-sandy-plover"
+        | "x-claude-code-agent-type" | "x-claude-code-prev-tool-durations" | "x-claude-code-compaction" | "x-claude-code-context-compacted"
+        | "x-claude-remote-container-id" | "x-claude-remote-session-id" | "x-client-app" | "x-anthropic-additional-protection"
+        | "x-client-request-id" | "anthropic-version" | "anthropic-dangerous-direct-browser-access" => true,
+        _ => name.starts_with("x-stainless-"),
+    }
+}
+
+/// A subscription request. The body in `request` is signed and ready to send.
+pub fn prepare_oauth(
+    at: provider.Endpoints, move r: provider.Prepare, c: account.Credentials, mut now: provider.Now,
+) -> provider.Prepared needs { provider.Recall } fails { failure.Error } {
+    let count = r.operation == .CountTokens
+    let url = "${base(at)}${path(r.operation)?}?beta=true"
+    let body = std.mem.take(mut r.body)
+    let explicit_cache = messages_body(mut body, r, true)?
+    let native = r.native && (r.headers.text("user-agent") ?? "").starts_with("claude-cli/")
+    let session = if native { r.session_id.clone() } else { providers.anthropic.cloak.account_session(r.session_id, c) }
+    if count { providers.anthropic.policy.count_body(mut body) } else {
+        if !native {
+            providers.anthropic.policy.sampling(mut body)
+            providers.anthropic.policy.progress_display(mut body)
+            providers.anthropic.cloak.cloak_body(mut body, r.session_id, CLAUDE_CODE_VERSION, now)
+        }
+        providers.anthropic.cloak.identify(mut body, c, session, native)
+        if !native {
+            providers.anthropic.caching.materialize_cache_control(mut body)
+            if !explicit_cache { providers.anthropic.caching.default_breakpoints(mut body) }
+            // Proxi placed the breakpoints, as it does for every translated request and a client without any.
+            let owned = !r.native || !explicit_cache
+            if owned && !providers.anthropic.betas.probe_or_helper(body) && !providers.anthropic.betas.subagent(body) {
+                providers.anthropic.caching.long_cache(mut body)
+            }
+        }
+    }
+    providers.anthropic.caching.cache_limits(mut body, !explicit_cache)
+
+    let headers = wire.Headers { entries: Vec.with_capacity(28) }
+    if native {
+        for e in r.headers.entries { if protocol_header(e.name) { headers.set(e.name, e.value) } }
+    } else {
+        providers.shared.insert(mut headers, "user-agent", user_agent())?
+        for pair in FINGERPRINT { headers.append(pair.0, pair.1) }
+    }
+    // Claude Code sends a new ID with every request.
+    if !headers.has("x-client-request-id") { providers.shared.insert(mut headers, "x-client-request-id", providers.shared.uuid(mut now.ids))? }
+    if !headers.has("x-claude-code-session-id") { providers.shared.insert(mut headers, "x-claude-code-session-id", session)? }
+    if !count { name_turn(mut headers, body, r.headers, c, session, native)? }
+
+    // Reference: CLIProxyAPI 1fb379b7. Native clients keep their own version and entrypoint.
+    let agent = headers.text("user-agent") ?? ""
+    let version = client_version(agent)
+    if !sends_first_party_class(version ?? "") { providers.shared.swap_remove(mut headers, "x-claude-1p-request-class") }
+    if !headers.has("anthropic-version") { providers.shared.insert(mut headers, "anthropic-version", "2023-06-01")? }
+    providers.shared.insert(mut headers, "authorization", "Bearer ${c.access_token.expose()}")?
+    providers.shared.insert(mut headers, "content-type", "application/json")?
+    // Claude Code's SDK asks for JSON even when it streams; the body's `stream` decides. Reference: CLIProxyAPI
+    // claude_executor_request.go.
+    if !headers.has("accept") { providers.shared.insert(mut headers, "accept", "application/json")? }
+
+    // A request sent as Claude Code names the client's tools as Claude Code's MCP tools are named.
+    let restore: provider.Restore = .None
+    let notes: Vec<record.Note> = []
+    if !native {
+        let names = providers.anthropic.alias.alias_tools(mut body, client_key(r.headers), mut notes)
+        if !names.is_empty() { restore = .ClaudeTools(move names) }
+    }
+    bind_preserved_thinking(mut body)
+    if !count { providers.anthropic.cch.mark(mut body, version ?? CLAUDE_CODE_VERSION, entrypoint(agent)) }
+    let betas = providers.anthropic.betas.betas(mut body, r.headers, native, count)
+    providers.shared.insert(mut headers, "anthropic-beta", betas)?
+    if !native && !count { providers.anthropic.cloak.order_keys(mut body) }
+    // `finalize` signs the bytes, so they are printed there, once.
+    provider.Prepared { request: wire.Request { url, headers, profile: .Node }, body, restore, notes }
+}
+
+/// Claude Code's main-loop requests name their class and carry the `sandy-plover` list, which subagents and its Haiku
+/// helpers leave out. Reference: CLIProxyAPI 704d76b3.
+priv fn name_turn(
+    mut headers: wire.Headers, body: json.Value, client: wire.Headers, c: account.Credentials, session: str, native: bool,
+) fails { failure.Error } {
+    if providers.anthropic.betas.probe_or_helper(body) { return }
+    if native && client.text("anthropic-beta") is .Some(betas) { if !betas.contains("claude-code-") { return } }
+    let subagent = providers.anthropic.betas.subagent(body) || client.text("x-claude-code-agent-id").is_some()
+        || client.text("x-claude-code-parent-agent-id").is_some()
+    if !subagent {
+        for name in ["x-claude-code-request-class", "x-claude-1p-request-class"] { if !headers.has(name) { headers.append(name, "main") } }
+    }
+    if !headers.has("x-claude-code-sandy-plover") { headers.append("x-claude-code-sandy-plover", "[]") }
+    if !headers.has("x-claude-code-prompt-id") {
+        if providers.anthropic.cloak.prompt_id(body, session, c) is .Some(prompt) { providers.shared.insert(mut headers, "x-claude-code-prompt-id", prompt)? }
+    }
+}
+
+/// The version in `claude-cli/<version> (...)`.
+priv fn client_version(agent: str) -> Option<str> {
+    if !agent.starts_with("claude-cli/") { return .None }
+    let words = std.text.split_whitespace(agent[11..])
+    words.get_cloned(0)
+}
+
+/// Claude Code 2.1.345 and later sends `x-claude-1p-request-class`.
+priv fn sends_first_party_class(version: str) -> bool {
+    if !version.starts_with("2.1.") { return false }
+    let from: u64 = if version.len() > 4 && version.byte(4) == '+' { 5 } else { 4 }
+    if version.len() == from { return false }
+    for i in from..version.len() { if !std.text.is_ascii_digit(version.byte(i)) { return false } }
+    let patch = std.num.parse_u64(version[from..]) ?? return false
+    patch >= 345 && patch <= 4_294_967_295
+}
+
+/// The name in `(external, <name>)`, or Claude Code's own.
+priv fn entrypoint(agent: str) -> str {
+    let from = (agent.find("(external, ") ?? return "cli") + 11
+    let to = agent.find_from(")", from) ?? return "cli"
+    if from == to { return "cli" }
+    for i in from..to { let b = agent.byte(i); if !std.text.is_ascii_alnum(b) && b != '-' { return "cli" } }
+    agent[from..to].clone()
+}
+
+/// A request to the Messages API with an API key, without Claude Code identity or subscription betas.
+pub fn prepare_api(at: provider.Endpoints, move r: provider.Prepare, c: account.Credentials) -> provider.Prepared fails { failure.Error } {
+    let url = "${base(at)}${path(r.operation)?}"
+    let body = std.mem.take(mut r.body)
+    let explicit_cache = messages_body(mut body, r, false)?
+    if r.operation != .CountTokens && !explicit_cache { providers.anthropic.caching.default_breakpoints(mut body) }
+    providers.anthropic.caching.cache_limits(mut body, !explicit_cache)
+    // A failover from a subscription changes the prefix an API key's thinking was signed under, too.
+    bind_preserved_thinking(mut body)
+    let headers = wire.Headers {}
+    providers.shared.insert(mut headers, "x-api-key", c.access_token.expose().to_owned())?
+    providers.shared.insert(mut headers, "anthropic-version", r.headers.text("anthropic-version") ?? "2023-06-01")?
+    providers.shared.insert(mut headers, "content-type", "application/json")?
+    providers.shared.insert(mut headers, "accept", if r.stream { "text/event-stream" } else { "application/json" })?
+    let betas = providers.anthropic.betas.api_betas(mut body, r.headers, r.native)
+    if !betas.is_empty() { providers.shared.insert(mut headers, "anthropic-beta", betas)? }
+    provider.Prepared { request: wire.Request { url, headers, body: std.bytes.of_str(body.encode()) }, body }
+}
+
+/// What both Anthropic providers do to a Messages body first: set the model and streaming, leave out what the model refuses
+/// in a translated request, drop thinking that another provider made or a disabled setting left behind, and refuse what
+/// Anthropic would reject. Returns whether the caller placed cache breakpoints of its own. `inline_tools` says whether the
+/// request goes out as Claude Code, whose betas let a tool be declared mid-conversation.
+priv fn messages_body(mut body: json.Value, r: provider.Prepare, inline_tools: bool) -> bool fails { failure.Error } {
+    let count = r.operation == .CountTokens
+    drop_empty_text(mut body)
+    let explicit_cache = providers.anthropic.policy.has_cache_control(body)
+    body.set("model", json.string(r.model))
+    if count {
+        let _ = body.shift_remove("stream")
+        let _ = body.shift_remove("max_tokens")
+    } else { body.set("stream", json.bool(r.stream)) }
+    if !r.native {
+        providers.anthropic.policy.translated(mut body, r.model)
+        // Token counting takes no system turns.
+        if !inline_tools || count || !providers.anthropic.family.inline_tools(r.model) { providers.anthropic.policy.tool_additions_in_tools(mut body) }
+    }
+    if !count { providers.anthropic.policy.forced_tools(mut body, r.model) }
+    providers.anthropic.policy.web_search_domains(mut body)
+    providers.anthropic.policy.advisor_models(mut body)
+    providers.anthropic.policy.tool_property_names(mut body)
+    strip_foreign_thinking(mut body)
+    // Reference: CLIProxyAPI 0a50e349. Both 5.6 models accept only adaptive thinking.
+    if providers.anthropic.family.claude_5_6(r.model) {
+        match body.at("thinking").at("type").text() {
+            "disabled" | "between_tools" => formats.thinking.disable_claude_thinking(mut body, []),
+            "enabled" => body.edit("thinking") { t => t.set("type", json.string("adaptive")); let _ = t.swap_remove("budget_tokens") },
+            _ => (),
+        }
+    } else { formats.thinking.normalize_disabled_claude(mut body, r.entry.ref(), providers.anthropic.family.sonnet_5_5(r.model)) }
+    providers.anthropic.policy.validate_messages(body, count)?
+    explicit_cache
+}
+
+/// Reference: CLIProxyAPI ffbb016c. Whitespace and already empty turns belong to the caller.
+priv fn drop_empty_text(mut body: json.Value) {
+    body.edit_if("messages") { messages =>
+        if !messages.is_array() { return }
+        let gone = false
+        for message in mut messages.kids {
+            let assistant = message.at("role").is("assistant")
+            message.edit_if("content") { content =>
+                if !content.is_array() || content.kids.is_empty() { return }
+                content.kids.retain { part => !(part.at("type").is("text") && part.at("text").is("")) }
+                // Marked with a kind no content has, and dropped below.
+                if assistant && content.kids.is_empty() { content.kind = .False; gone = true }
+            }
+        }
+        if gone { messages.kids.retain { m => !(m.at("role").is("assistant") && m.at("content").kind() == .False) } }
+    }
+}
+
+/// The key the client called proxi with, which keeps one caller's tool aliases the same on every account. Reference:
+/// CLIProxyAPI resolveClaudeMCPAliasOptions.
+priv fn client_key(headers: wire.Headers) -> str {
+    let key = ""
+    let bearer = false
+    if headers.get("authorization") is .Some(value) {
+        if value.starts_with("Bearer ") || value.starts_with("bearer ") { key = value[7..].clone(); bearer = true }
+    }
+    if !bearer { if headers.get("x-api-key") is .Some(value) { key = value.to_owned() } }
+    if trim.both(key).is_empty() { "proxi-claude-mcp-default-caller" } else { key }
+}
+
+/// Newer models bind signed thinking blocks to the request prefix that produced them. Proxi can change that prefix:
+/// cloaking, translation, compaction, or a failover to another account. With `drop_block`, Anthropic drops a block whose
+/// prefix changed instead of rejecting the request. Reference: CLIProxyAPI applyClaudePreservedThinkingBinding.
+priv fn bind_preserved_thinking(mut body: json.Value) {
+    let model: str = body.at("model").text().to_owned()
+    let choice = body.at("tool_choice").at("type")
+    if !providers.anthropic.family.preserved_thinking(model) || choice.is("any") || choice.is("tool") { return }
+    let thinking = body.at("thinking")
+    let silent = thinking.is_null()
+    if !silent {
+        // Haiku 5.5 and Sonnet 5.5 take the binding only with adaptive thinking.
+        let accepts = match trim.both(thinking.at("type").text()) {
+            "adaptive" => true,
+            "enabled" => !providers.anthropic.family.haiku_5_5(model) && !providers.anthropic.family.sonnet_5_5(model) && !providers.anthropic.family.claude_5_6(model),
+            _ => false,
+        }
+        if !accepts || !thinking.at("block_binding").at("prefix_mismatch_behavior").is_null() { return }
+    }
+    if !signed_thinking(body) { return }
+    // These models think adaptively when the request says nothing.
+    if silent { body.set("thinking", json.typed("adaptive")) }
+    body.edit("thinking") { t => t.set_in("block_binding", "prefix_mismatch_behavior", json.string("drop_block")) }
+}
+
+priv fn signed_thinking(body: json.Value) -> bool {
+    for message in body.at("messages").items() {
+        for block in message.at("content").items() {
+            let field = if block.at("type").is("thinking") { "signature" } else if block.at("type").is("redacted_thinking") { "data" } else { continue }
+            if !trim.both(block.at(field).text()).is_empty() { return true }
+        }
+    }
+    false
+}
+
+/// Thinking blocks that carried another provider's reasoning through a Claude client would fail Anthropic's signature check.
+/// GPT's commentary is not reasoning, so it stays as text. Reference: CLIProxyAPI 531721bf, RestoreCodexCommentaryMarkers.
+priv fn strip_foreign_thinking(mut body: json.Value) {
+    body.edit_if("messages") { messages =>
+        if !messages.is_array() { return }
+        for m in mut messages.kids {
+            m.edit_if("content") { content =>
+                if !content.is_array() { return }
+                let drop = false
+                for b in mut content.kids {
+                    if !b.at("type").is("thinking") { continue }
+                    let signature = b.at("signature").text()
+                    if trim.both(signature) == formats.claude.COMMENTARY_SIG {
+                        let text = b.at("thinking").text().to_owned()
+                        if trim.both(text).is_empty() { drop = true } else { b = json.typed("text").with("text", json.take(move text)) }
+                    } else if signature.starts_with("cpx-") { drop = true }
+                }
+                if drop { content.kids.retain { b => !foreign(b) } }
+            }
+        }
+    }
+}
+
+priv fn foreign(b: json.Value) -> bool {
+    if !b.at("type").is("thinking") { return false }
+    let signature = b.at("signature").text()
+    signature.starts_with("cpx-") || trim.both(signature) == formats.claude.COMMENTARY_SIG
+}
+
+/// Thinking signatures only verify for the account that produced them. After a failover, the conversation continues without
+/// the earlier thinking.
+pub fn without_foreign_thinking(status: u16, error: json.Value, body: json.Value) -> Option<json.Value> {
+    if status != 400 { return .None }
+    let text = std.text.ascii_lower_str(error.encode())
+    if !text.contains("signature") || !text.contains("thinking") { return .None }
+    let messages = body.at("messages").items()
+    let foreign: Vec<u64> = []
+    for i in 0..messages.len() {
+        if !messages[i].at("role").is("assistant") { continue }
+        let thinks = false
+        let rest = false
+        for block in messages[i].at("content").items() { if providers.anthropic.policy.thinking_block(block) { thinks = true } else { rest = true } }
+        // A message of only thinking would become empty, which Anthropic rejects.
+        if thinks && rest { foreign.push(i) }
+    }
+    if foreign.is_empty() { return .None }
+    let out = body.clone()
+    let list = out.ensure("messages")
+    for i in foreign {
+        out.kids[list].kids[i].edit("content") { content => content.kids.retain { b => !providers.anthropic.policy.thinking_block(b) } }
+    }
+    .Some(out)
+}

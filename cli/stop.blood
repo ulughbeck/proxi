@@ -1,0 +1,45 @@
+/// Why a command stopped, with the causes behind it. Prints as `anyhow` does from Rust's `main`.
+namespace stop
+
+pub struct Stop { pub text: str, pub causes: Vec<str> = [] }
+
+pub fn of(text: str) -> Stop { Stop { text: text.clone() } }
+
+/// `text` with what the operating system said under it.
+pub fn io(text: str, e: std.sys.IoError) -> Stop { Stop { text: text.clone(), causes: [failure.os_error(e.kind)] } }
+
+/// An error of proxi's own. Rust's storage and JSON errors name their source, which prints again as the cause.
+pub fn from(e: failure.Error) -> Stop {
+    let causes: Vec<str> = match e {
+        .Storage(m) | .Json(m) => [m.clone()],
+        .Transport(b) => [line.clone() for line in b.detail.split("\n")],
+        _ => [],
+    }
+    Stop { text: e.message(), causes }
+}
+
+pub fn Stop.under(move s: Stop, text: str) -> Stop {
+    let causes: Vec<str> = [s.text.clone()]
+    for c in s.causes { causes.push(c.clone()) }
+    Stop { text: text.clone(), causes }
+}
+
+/// On one line, as Rust's `{:#}`.
+pub fn Stop.line(s: Stop) -> str {
+    let out: str = s.text.clone()
+    for c in s.causes { out.push(": $c") }
+    out
+}
+
+pub fn Stop.page(s: Stop) -> str {
+    let out = "Error: ${s.text}\n"
+    if s.causes.is_empty() { return out }
+    out.push("\nCaused by:\n")
+    let several = s.causes.len() > 1
+    for i in 0..s.causes.len() {
+        let indent = if several { "       " } else { "    " }
+        out.push(if several { "${std.text.repeat(" ", if i < 10 { 4 } else { 3 })}$i: " } else { indent })
+        out.push("${s.causes[i].replace("\n", "\n$indent")}\n")
+    }
+    out
+}

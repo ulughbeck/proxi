@@ -1,0 +1,205 @@
+/// Antigravity's generic 404. Now and then Google answers a model it serves with a bare "Requested entity was not found.", and
+/// asking the same account again a moment later works. Everything here is pure; `gateway` applies it. docs/ports.md item 3.
+/// Reference: CLIProxyAPI 49b2593c, IsAntigravityTransientNotFoundError.
+namespace transient
+
+/// A generic 404, and the wait it states, if it does.
+@derive(Copy, Eq, Show)
+pub struct Missing { pub stated: Option<std.time.Duration> = .None }
+
+/// How often the same account is asked again. Reference: CLIProxyAPI AntigravityMaxTPURetries.
+pub const TRIES: u64 = 3
+
+/// The pause before the same account is asked again, after `tried` such retries, or `None` when another account should
+/// take the request. An answer that states a wait is not retried here. Reference: CLIProxyAPI AntigravityTPURetryBackoff
+/// and shouldAntigravitySameAuthMicroRetry.
+pub fn Missing.again(m: Missing, tried: u64) -> Option<std.time.Duration> {
+    if m.stated.is_some() || tried >= TRIES { return .None }
+    .Some(std.time.Duration { ns: 100_000_000 << tried.to_i64() })
+}
+
+/// Reads an HTTP answer. Only Antigravity sends these.
+pub fn read(p: provider.Id, status: u16, headers: wire.Headers, body: json.Value, now: stamp.At) -> Option<Missing> {
+    if p != .GeminiOAuth { return .None }
+    missing(status, headers, body, now)
+}
+
+/// Reads an error inside a 200, from an event or a whole body. Its code, or its status, must say what an HTTP 404 would.
+pub fn in_band(p: provider.Id, data: json.Value, now: stamp.At) -> Option<Missing> {
+    if p != .GeminiOAuth || !generic(data, true) { return .None }
+    .Some(Missing { stated: stated(wire.Headers {}, data, now) })
+}
+
+pub fn missing(status: u16, headers: wire.Headers, body: json.Value, now: stamp.At) -> Option<Missing> {
+    if status != 404 || !generic(body, false) { return .None }
+    .Some(Missing { stated: stated(headers, body, now) })
+}
+
+priv fn generic_message(text: view str) -> bool {
+    let said = trim.both(text)
+    let bare: view str = if said.ends_with(".") { said[..said.len() - 1] } else { said }
+    std.text.eq_ignore_ascii_case(bare, "Requested entity was not found")
+}
+
+/// Anything but null and blank text.
+priv fn present(r: json.Ref) -> bool { !r.is_null() && !(r.kind() == .String && trim.both(r.text()).is_empty()) }
+
+/// An integer written as a number or as a string holding one, `404.0` included. Reference: CLIProxyAPI ParseExactJSONInt64.
+priv fn exact(r: json.Ref) -> Option<i64> {
+    let text: str = if r.v is .Some(v) { v.text.clone() } else { "" }
+    if r.kind() == .String {
+        let n = json.parse(text) ?? return .None
+        if n.kind != .Number || trim.both(text).len() != text.len() { return .None }
+        return exact(n.ref())
+    }
+    if r.i64() is .Some(n) { return .Some(n) }
+    let .Some(f) = r.f64() else { return .None }
+    if std.f64.trunc(f) == f && std.f64.abs(f) < 9e18 { .Some(f.to_i64()) } else { .None }
+}
+
+/// Whether an error object says anything at all. A code of 0 does not. Reference: CLIProxyAPI HasNonEmptyGoogleRPCErrorFields.
+priv fn says(error: json.Ref) -> bool {
+    let .Some(v) = error.v else { return false }
+    if v.kind != .Object { return false }
+    for i in 0..v.keys.len() {
+        let field = v.kids[i].ref()
+        let zero = v.keys[i] == "code" && exact(field) is .Some(0)
+        if !zero && present(field) && !(field.is_array() && field.items().is_empty()) { return true }
+    }
+    false
+}
+
+/// Details with a reason describe a real refusal, and so does any ErrorInfo.
+priv fn explained(details: json.Ref) -> bool {
+    for detail in details.items() {
+        if detail.at("@type").is("type.googleapis.com/google.rpc.ErrorInfo") { return true }
+        if !trim.both(detail.at("reason").text()).is_empty() { return true }
+    }
+    false
+}
+
+@derive(Copy, Eq)
+priv enum Reading { Silent, Generic, Coded, Refused }
+
+/// Reads one error object. Reference: CLIProxyAPI inspectAntigravityNotFoundRPCEnvelope.
+priv fn read_error(error: json.Ref) -> Reading {
+    if !says(error) { return .Silent }
+    if explained(error.at("details")) || present(error.at("type")) { return .Refused }
+    for entry in error.at("errors").items() {
+        let reason = trim.both(entry.at("reason").text())
+        if !reason.is_empty() && !std.text.eq_ignore_ascii_case(reason, "notFound") { return .Refused }
+        if present(entry.at("message")) && entry.at("message").str().is_some() && !generic_message(entry.at("message").text()) { return .Refused }
+    }
+    let message = error.at("message")
+    if message.str().is_some() && present(message) && !generic_message(message.text()) { return .Refused }
+    let status = error.at("status")
+    let named = std.text.eq_ignore_ascii_case(trim.both(status.text()), "NOT_FOUND")
+    if present(status) && !named { return .Refused }
+    let code = error.at("code")
+    if !present(code) { return if named { .Coded } else { .Generic } }
+    if exact(code) is .Some(n) { return if n == 5 || n == 404 { .Coded } else { .Refused } }
+    if std.text.eq_ignore_ascii_case(trim.both(code.text()), "NOT_FOUND") { .Coded } else { .Refused }
+}
+
+/// Whether a body holds the generic error and nothing else that would explain it. `coded` also asks for its code or status.
+priv fn generic(body: json.Value, coded: bool) -> bool {
+    let n = if body.is_array() { body.kids.len() } else { 1 }
+    let first: Option<Reading> = .None
+    let any_coded = false
+    for i in 0..n {
+        let root = if body.is_array() { body.kids[i].ref() } else { body.ref() }
+        if !root.is_object() { continue }
+        let response = root.at("response")
+        if present(root.at("type")) || explained(root.at("details")) || present(response.at("type")) || explained(response.at("details")) { return false }
+        // The element's error is the one it carries itself, or else its response's.
+        let own = if root.at("error").is_null() { response.at("error") } else { root.at("error") }
+        for error in [root.at("error"), response.at("error")] {
+            let reading = read_error(error)
+            if reading == .Refused { return false }
+            if reading == .Coded { any_coded = true }
+        }
+        if first.is_none() && !own.is_null() {
+            // The first error that says anything must be the generic one. An error that is not an object never is.
+            if !own.is_object() && present(own) { return false }
+            let reading = read_error(own)
+            if reading != .Silent {
+                if !generic_message(own.at("message").text()) { return false }
+                first = .Some(reading)
+            }
+        }
+    }
+    first.is_some() && (!coded || any_coded)
+}
+
+/// The longest wait the headers or any detail state. Zero is none. Reference: CLIProxyAPI
+/// MaxAntigravityNotFoundRetryDelayWithHeaders, and `retry-after-ms` before `retry-after` as parseRetryAfterHeaderDuration
+/// reads them.
+priv fn stated(headers: wire.Headers, body: json.Value, now: stamp.At) -> Option<std.time.Duration> {
+    let most: i64 = 0
+    let millis = std.num.parse_i64(headers.text("retry-after-ms") ?? "") ?? -1
+    if millis >= 0 { most = millis.checked_mul(1_000_000) ?? std.i64.MAX }
+    else if providers.google.errors.stated_by_header(headers, now) is .Some(d) { most = d.ns }
+    let n = if body.is_array() { body.kids.len() } else { 1 }
+    for i in 0..n {
+        let root = if body.is_array() { body.kids[i].ref() } else { body.ref() }
+        let response = root.at("response")
+        for details in [root.at("details"), root.at("error").at("details"), response.at("details"), response.at("error").at("details")] {
+            for detail in details.items() {
+                if providers.google.errors.detail_delay(detail) is .Some(d) { most = std.num.max<i64>(most, d.ns) }
+                if detail.at("@type").is("type.googleapis.com/google.rpc.LocalizedMessage") {
+                    for d in providers.google.errors.worded(detail.at("message").text()) { most = std.num.max<i64>(most, d.ns) }
+                }
+            }
+        }
+    }
+    if most > 0 { .Some(std.time.Duration { ns: most }) } else { .None }
+}
+
+// ---------------------------------------------------------------- the rest ladder
+
+/// How long a model rests after its first, second and later generic 404s in a row, in seconds. Reference: CLIProxyAPI
+/// antigravityTransientNotFoundBackoffSteps.
+const STEPS: [i64; 7] = [30, 60, 120, 240, 900, 3600, 43_200]
+/// A rest this long past counts no more. Reference: CLIProxyAPI antigravityTransientNotFoundBackoffIdleReset.
+const IDLE: i64 = 1_800_000_000_000
+
+@derive(Copy)
+priv struct Rest { until: stamp.At, next: u64 }
+
+/// The rests of every account and model that answered so. Ordered, because clients choose the model names.
+pub struct Ladder { priv rests: std.BTreeMap<str, Rest> = std.BTreeMap.new(), priv pruned: stamp.At = stamp.At { secs: 0 } }
+
+pub fn ladder() -> Ladder { Ladder {} }
+
+priv fn place(account: str, model: str) -> str { "$account\u{0}${providers.google.words.lower(model)}" }
+
+/// How long to rest the model on this account. A rest still running is kept, so a burst of failures counts once.
+/// Reference: CLIProxyAPI recordAntigravityTransientNotFoundBackoff.
+pub fn Ladder.rest(mut l: Ladder, account: str, model: str, now: stamp.At) -> std.time.Duration {
+    let key = place(account, model)
+    l.prune(now, key)
+    let level: u64 = 0
+    if l.rests.get_cloned(key) is .Some(old) {
+        if now.before(old.until) { return old.until.since(now) }
+        if now.since(old.until).ns < IDLE { level = old.next }
+    }
+    let wait = std.time.seconds(STEPS[level])
+    l.rests.insert(move key, Rest { until: now.plus(wait), next: std.num.min<u64>(level + 1, 6) })
+    wait
+}
+
+/// The model answered, so its next failure starts from the bottom.
+pub fn Ladder.clear(mut l: Ladder, account: str, model: str) { if !l.rests.is_empty() { let _ = l.rests.remove(place(account, model)) } }
+
+/// The account's login changed, so what its old one ran into counts no more.
+pub fn Ladder.forget(mut l: Ladder, account: str) {
+    let prefix = "$account\u{0}"
+    for key in l.rests.keys_cloned() { if key.starts_with(prefix) { let _ = l.rests.remove(key) } }
+}
+
+/// Drops the rests that count no more, at most once every half hour.
+priv fn Ladder.prune(mut l: Ladder, now: stamp.At, keep: str) {
+    if !now.before(l.pruned) && now.since(l.pruned).ns < IDLE { return }
+    l.pruned = now
+    for (key, rest) in l.rests.entries_cloned() { if key != keep && now.since(rest.until).ns >= IDLE { let _ = l.rests.remove(key) } }
+}

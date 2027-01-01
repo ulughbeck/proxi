@@ -1,0 +1,107 @@
+/// The line a prompt is typed into, edited by grapheme. Ported from inquire 0.9.4, src/input/mod.rs.
+namespace typed
+
+pub struct Line {
+    pub text: str = ""
+    /// Both count graphemes.
+    pub cursor: u64 = 0
+    pub length: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub enum Change { Text, Position, Nothing }
+
+/// The byte where grapheme `n` starts, or the end.
+priv fn offset(s: str, n: u64) -> u64 {
+    let at: u64 = 0
+    for _ in 0..n { if at >= s.len() { return at }; at = std.text.next_grapheme(s, at) }
+    at
+}
+
+/// The text before the cursor.
+pub fn Line.before(l: Line) -> view str { l.text[..offset(l.text, l.cursor)] }
+
+/// Applies an editing key. Keys that edit nothing change nothing.
+pub fn Line.press(mut l: Line, k: keys.Key) -> Change {
+    let word = k.mods & keys.CONTROL != 0
+    match k.code {
+        .Backspace => cut_back(mut l),
+        .Delete => cut_ahead(mut l, word),
+        .Home => move_to(mut l, 0),
+        .End => { let end = l.length; move_to(mut l, end) }
+        .Left => { let to = if word { word_before(l) } else { l.cursor.saturating_sub(1) }; move_to(mut l, to) }
+        .Right => { let to = if word { word_after(l) } else { std.num.min<u64>(l.cursor + 1, l.length) }; move_to(mut l, to) }
+        // Terminals send Ctrl+H for Ctrl+Backspace, which must not type an h.
+        .Char => if k.char == 'h' && word { .Nothing } else { insert(mut l, k.char) },
+        _ => .Nothing,
+    }
+}
+
+priv fn move_to(mut l: Line, to: u64) -> Change {
+    if to == l.cursor { return .Nothing }
+    l.cursor = to
+    .Position
+}
+
+priv fn insert(mut l: Line, char: u32) -> Change {
+    let at = offset(l.text, l.cursor)
+    let text: str = l.text[..at].clone()
+    std.text.push_char(mut text, std.text.Char.check(char) ?? return .Nothing)
+    text.push(l.text[at..])
+    l.text = text
+    let length = std.text.grapheme_count(l.text)
+    // A combining mark joins the grapheme before it, and the cursor stays.
+    if length != l.length { l.cursor += 1 }
+    l.length = length
+    .Text
+}
+
+priv fn cut(mut l: Line, from: u64, to: u64) -> Change {
+    if from >= to || from >= l.length { return .Nothing }
+    let a = offset(l.text, from)
+    let b = offset(l.text, to)
+    l.text = "${l.text[..a]}${l.text[b..]}"
+    l.cursor = from
+    l.length -= std.num.min<u64>(to, l.length) - from
+    .Text
+}
+
+priv fn cut_back(mut l: Line) -> Change { let to = l.cursor; cut(mut l, to.saturating_sub(1), to) }
+
+priv fn cut_ahead(mut l: Line, word: bool) -> Change {
+    let from = l.cursor
+    let to = if word { word_after(l) } else { from + 1 }
+    cut(mut l, from, to)
+}
+
+/// Whether each grapheme holds a letter or a digit.
+priv fn wordy(s: str) -> Vec<bool> {
+    let out: Vec<bool> = []
+    let at: u64 = 0
+    while at < s.len() {
+        let end = std.text.next_grapheme(s, at)
+        let any = false
+        for c in s[at..end].chars() { if std.text.is_alphanumeric(c) { any = true } }
+        out.push(any)
+        at = end
+    }
+    out
+}
+
+priv fn word_after(l: Line) -> u64 {
+    let kinds = wordy(l.text)
+    let seen = false
+    for i in l.cursor..kinds.len() { if kinds[i] { seen = true } else if seen { return i } }
+    l.length
+}
+
+priv fn word_before(l: Line) -> u64 {
+    let kinds = wordy(l.text)
+    let seen = false
+    let i = std.num.min<u64>(l.cursor, kinds.len())
+    while i > 0 {
+        if kinds[i - 1] { seen = true } else if seen { return i }
+        i -= 1
+    }
+    0
+}

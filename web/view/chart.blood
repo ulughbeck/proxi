@@ -1,0 +1,369 @@
+namespace web.view
+
+// The quota pool chart: a port of quotaChart and poolReadout in web/index.js, with the same
+// element classes so web/style.css applies unchanged.
+
+@derive(Copy)
+pub struct Pt {
+    pub at: f64
+    pub value: f64
+}
+
+/// Splits points into runs of known values. A null reading ends a run.
+pub fn runs(points: [Point]) -> Vec<Vec<Pt>> {
+    let out: Vec<Vec<Pt>> = []
+    let run: Vec<Pt> = []
+    for p in points {
+        if p.remaining is .Some(v) {
+            run.push(Pt { at: p.at, value: v })
+        } else if !run.is_empty() {
+            out.push(std.mem.take(mut run))
+        }
+    }
+    if !run.is_empty() { out.push(move run) }
+    out
+}
+
+/// Cuts out the stretches at zero, and keeps the fall to it and the rise from it.
+priv fn above_zero(run: [Pt]) -> Vec<Vec<Pt>> {
+    let parts: Vec<Vec<Pt>> = []
+    let part: Vec<Pt> = []
+    for i in 0..run.len {
+        if i > 0 && run[i].value <= 0.0 && run[i - 1].value <= 0.0 {
+            parts.push(std.mem.take(mut part))
+        }
+        part.push(run[i])
+    }
+    parts.push(move part)
+    parts.retain { p => p.any { q => q.value > 0.0 } }
+    parts
+}
+
+/// The value at a time, between the two points around it. None inside a gap.
+pub fn value_at(all: [Vec<Pt>], at: f64) -> Option<f64> {
+    for run in all {
+        if run.is_empty() || at < run[0].at || at > run[run.len() - 1].at { continue }
+        let next = run.find_index { p => p.at >= at } ?? 0
+        let to = run[next]
+        let from = run[if next > 0 { next - 1 } else { 0 }]
+        let share = if to.at > from.at { (at - from.at) / (to.at - from.at) } else { 1.0 }
+        return .Some(from.value + (to.value - from.value) * share)
+    }
+    .None
+}
+
+const READOUT_HOURS: f64 = 3.0
+
+/// Use per hour over the hours before a time. Rises are resets, not use.
+priv fn burn_at(all: [Vec<Pt>], at: f64) -> Option<f64> {
+    for run in all {
+        if run.is_empty() || at < run[0].at || at > run[run.len() - 1].at { continue }
+        let since = std.f64.max(run[0].at, at - READOUT_HOURS * HOUR_MS)
+        if at - since < HOUR_MS / 2.0 { return .None }
+        let one: Vec<Vec<Pt>> = [run.clone()]
+        let last = value_at(one.view_of(), since) ?? 0.0
+        let used = 0.0
+        for p in run {
+            if p.at <= since || p.at > at { continue }
+            used += std.f64.max(0.0, last - p.value)
+            last = p.value
+        }
+        used += std.f64.max(0.0, last - (value_at(one.view_of(), at) ?? last))
+        return .Some(used / ((at - since) / HOUR_MS))
+    }
+    .None
+}
+
+@derive(Copy)
+pub struct Frame {
+    pub left: f64
+    pub right: f64
+    pub top: f64
+    pub bottom: f64
+    pub width: f64
+    pub height: f64
+    pub start: f64
+    pub end: f64
+    pub capacity: f64
+}
+
+pub fn Frame.x(f: Frame, at: f64) -> f64 {
+    f.left + (at - f.start) / (f.end - f.start) * (f.right - f.left)
+}
+
+pub fn Frame.y(f: Frame, value: f64) -> f64 {
+    let share = if f.capacity > 0.0 { std.f64.clamp(value / f.capacity, 0.0, 1.0) } else { 0.0 }
+    f.bottom - share * (f.bottom - f.top)
+}
+
+/// The time under a pointer at `share` of the chart's width.
+pub fn Frame.at(f: Frame, share: f64) -> f64 {
+    f.start + (share * f.width - f.left) / (f.right - f.left) * (f.end - f.start)
+}
+
+const POOL_RANGE_MS: f64 = 14.0 * DAY_MS
+
+pub fn frame(g: Group, h: History, s: Screen) -> Frame needs { Locale } {
+    let mobile = s.narrow
+    let tile = if s.width >= 1140.0 { (s.width - 16.0) / 2.0 } else { s.width }
+    let width = std.f64.max(260.0, tile - (if mobile { 32.0 } else { 48.0 }))
+    let height = if mobile { 170.0 } else { 210.0 }
+    let label = tenth_percent(.Some(g.capacity))
+    let from = h.from
+    let end = from + POOL_RANGE_MS
+    let now = h.generated_at
+    // Days before the first reading would be blank, so the current week starts there.
+    let first = g.recorded.find_index { p => p.remaining.is_some() }
+    let start = if now >= from && now <= end && first is .Some(i) {
+        std.f64.max(from, std.f64.min(g.recorded[i].at, now - DAY_MS))
+    } else {
+        from
+    }
+    Frame {
+        left: std.f64.round(std.num.max(2, label.len()).to_f64() * 6.6 + 14.0),
+        right: width - 10.0,
+        top: 26.0,
+        bottom: height - 26.0,
+        width,
+        height,
+        start,
+        end,
+        capacity: g.capacity,
+    }
+}
+
+priv fn n(x: f64) -> str { plain(x) }
+
+/// A coordinate with at most `decimals` fraction digits and no separators.
+priv fn num(x: f64, decimals: u8) -> str {
+    let text = ""
+    std.text.push_f64_trimmed(mut text, x, decimals)
+    text
+}
+
+priv fn line(mut b: html.Buffer, x1: f64, y1: f64, x2: f64, y2: f64, cls: str) {
+    b.void_element("line", [("x1", n(x1)), ("y1", n(y1)), ("x2", n(x2)), ("y2", n(y2)), ("class", cls.clone())])
+}
+
+priv fn circle(mut b: html.Buffer, cx: f64, cy: f64, r: f64, cls: str) {
+    b.void_element("circle", [("cx", n(cx)), ("cy", n(cy)), ("r", n(r)), ("class", cls.clone())])
+}
+
+priv fn label(mut b: html.Buffer, cls: str, text: str, x: f64, y: f64, anchor: str) {
+    b.element("text", [("class", cls.clone()), ("x", n(x)), ("y", n(y)), ("text-anchor", anchor.clone())], text)
+}
+
+priv fn path(f: Frame, run: [Pt]) -> str {
+    let d = ""
+    for i in 0..run.len {
+        d.push(if i == 0 { "M" } else { " L" })
+        d.push(num(f.x(run[i].at), 1))
+        d.push(",")
+        d.push(num(f.y(run[i].value), 1))
+    }
+    d
+}
+
+priv fn draw(mut b: html.Buffer, f: Frame, all: [Vec<Pt>], cls: str) {
+    for run in all {
+        if run.len() == 1 { circle(mut b, f.x(run[0].at), f.y(run[0].value), 2.5, "pool-dot $cls") }
+        if run.len() < 2 { continue }
+        let d = path(f, run.view_of())
+        // Only measured quota is filled, so a forecast never looks like a reading.
+        if cls == "recorded" {
+            let area = "$d L${num(f.x(run[run.len() - 1].at), 1)},${n(f.bottom)} L${num(f.x(run[0].at), 1)},${n(f.bottom)}Z"
+            b.void_element("path", [("d", area), ("class", "pool-area")])
+        }
+        b.void_element("path", [("d", d), ("class", "pool-line $cls")])
+    }
+}
+
+/// Axis labels on local boundaries: hours for short ranges, midnights for long ones.
+priv fn ticks(mut b: html.Buffer, f: Frame, s: Screen, max: f64) {
+    let steps: [f64; 8] = [1.0, 2.0, 3.0, 6.0, 12.0, 24.0, 48.0, 96.0]
+    let step = steps.find_index { s => (f.end - f.start) / (s * HOUR_MS) <= max } ?? 7
+    let hours = steps[step].to_i64()
+    // The first local hour at or before the start. A range is two weeks at most, whatever the server says.
+    let zone = s.zone(f.start)
+    let first = std.f64.floor((f.start + zone) / HOUR_MS) * HOUR_MS - zone
+    let count = std.num.min(whole_of((f.end - first) / HOUR_MS), 400)
+    let day0 = local(f.start, s).days
+    let labelled = std.f64.NEG_INFINITY
+    for k in 0..=count {
+        let at = first + k.to_f64() * HOUR_MS
+        if at < f.start || at > f.end { continue }
+        let here = local(at, s)
+        let of_day = here.hour
+        let aligned = if hours >= 24 { of_day == 0 && (here.days - day0) % (hours / 24) == 0 } else { of_day % hours == 0 }
+        if !aligned { continue }
+        let xx = f.x(at)
+        if xx - labelled < (if of_day == 0 { 84.0 } else { 60.0 }) || xx > f.right - 22.0 { continue }
+        labelled = xx
+        let text = if of_day == 0 { day(at, s) } else { "${pad(of_day)}:00" }
+        label(mut b, "pool-axis", text, xx, f.height - 8.0, "middle")
+    }
+}
+
+@derive(Copy)
+priv struct Jump {
+    priv at: f64
+    priv rise: f64
+    priv to: f64
+}
+
+/// Resets show as upward jumps. A jump of a single millisecond is the projection's reset step.
+priv fn jumps(mut out: Vec<Jump>, all: [Vec<Pt>], min: f64, exact: bool) {
+    for run in all {
+        for i in 1..run.len() {
+            let rise = run[i].value - run[i - 1].value
+            if rise >= min && (!exact || run[i].at - run[i - 1].at <= 1.0) {
+                out.push(Jump { at: run[i].at, rise, to: run[i].value })
+            }
+        }
+    }
+}
+
+/// The reading under the pointer: a cursor in the chart, and its values beside it.
+priv fn readout(mut b: html.Buffer, f: Frame, recorded: [Vec<Pt>], projected: [Vec<Pt>], s: Screen, hover: Option<f64>) needs { Locale } {
+    let measured: Option<f64> = if hover is .Some(at) { value_at(recorded, at) } else { .None }
+    let value: Option<f64> = if measured.is_some() { measured } else if hover is .Some(at) { value_at(projected, at) } else { .None }
+    let at = hover ?? 0.0
+    let xx = f.x(at)
+    let before = xx > f.width / 2.0
+    b.element_with("div", { mut t =>
+        t.attr("class", if before && value.is_some() { "pool-tip before" } else { "pool-tip" })
+        t.flag("hidden", value.is_none())
+        if value.is_some() {
+            t.attr("data-style", "left:${num(xx / f.width * 100.0, 2)}%")
+        }
+    }, { mut b =>
+        let .Some(v) = value else { return }
+        b.element("span", [], day_time(at, s))
+        b.element("strong", [], "${tenth_percent(.Some(v))} left")
+        if measured.is_none() {
+            b.element("span", [], "Forecast")
+        } else if burn_at(recorded, at) is .Some(burn) {
+            b.element("span", [], "${tenth(.Some(burn))}%/h over 3 h")
+        }
+    })
+}
+
+pub fn pool_chart(mut b: html.Buffer, g: Group, h: History, s: Screen, hover: Option<f64>, seq: u64) needs { Locale } {
+    let missing = g.missing_accounts ?? 0.0
+    let f = frame(g, h, s)
+    let now = h.generated_at
+    let recorded = runs(g.recorded.view_of())
+    let projected = runs(g.projected.view_of())
+    let known = !recorded.is_empty()
+    let in_range = now >= h.from && now <= f.end
+    let clip = "pool-clip-$seq"
+    let shown: Option<f64> = if hover is .Some(at) {
+        if value_at(recorded.view_of(), at).is_some() { value_at(recorded.view_of(), at) } else { value_at(projected.view_of(), at) }
+    } else {
+        .None
+    }
+    b.open("div", [("class", "pool-plot")])
+    b.element_with("svg", { mut t =>
+        t.attr("class", "pool-chart")
+        t.attr("viewBox", "0 0 ${n(f.width)} ${n(f.height)}")
+        t.attr("role", "img")
+        t.attr("aria-label", "${g.label} quota remaining over time")
+        t.attr("data-move", "pool:${g.provider}")
+    }, { mut b =>
+        b.element_with("defs", { mut _t => () }, { mut b =>
+            b.element_with("pattern", { mut t =>
+                t.attr("id", "$clip-dry")
+                t.attr("width", "7")
+                t.attr("height", "7")
+                t.attr("patternUnits", "userSpaceOnUse")
+                t.attr("patternTransform", "rotate(45)")
+            }, { mut b => line(mut b, 0.0, 0.0, 0.0, 7.0, "pool-dry-line") })
+            b.element_with("clipPath", { mut t => t.attr("id", clip) }, { mut b =>
+                b.void_element("rect", [("x", n(f.left)), ("y", "0"), ("width", n(f.right - f.left)), ("height", n(f.bottom))])
+            })
+        })
+        let ratios: [f64; 3] = [1.0, 0.5, 0.0]
+        for ratio in ratios {
+            let yy = f.y(f.capacity * ratio)
+            line(mut b, f.left, yy, f.right, yy, if ratio > 0.0 { "pool-grid" } else { "pool-grid base" })
+            label(mut b, "pool-axis", tenth_percent(.Some(f.capacity * ratio)), f.left - 8.0, yy + 4.0, "end")
+        }
+        ticks(mut b, f, s, if s.narrow { 5.0 } else { 15.0 })
+        let empty = g.empty_at ?? std.f64.NAN
+        let reset = g.next_reset ?? std.f64.NAN
+        let dry = empty >= f.start && empty < f.end
+        let dry_to = std.f64.min(f.end, if reset > empty { reset } else { f.end })
+        b.element_with("g", { mut t => t.attr("clip-path", "url(#$clip)") }, { mut b =>
+            draw(mut b, f, recorded.view_of(), "recorded")
+            // The time without quota is hatched, so the forecast line stops where it runs out.
+            if dry {
+                b.void_element("rect", [("x", n(f.x(empty))), ("y", n(f.top)), ("width", n(f.x(dry_to) - f.x(empty))), ("height", n(f.bottom - f.top)), ("fill", "url(#$clip-dry)")])
+            }
+            for run in projected {
+                let parts = above_zero(run.view_of())
+                draw(mut b, f, parts.view_of(), "projected")
+            }
+        })
+        if dry && f.x(dry_to) - f.x(empty) > 120.0 {
+            let text = if reset > empty && reset <= f.end { "No quota for ${span(reset - empty)}" } else { "No quota" }
+            label(mut b, "pool-dry-label", text, (f.x(empty) + f.x(dry_to)) / 2.0, (f.top + f.bottom) / 2.0 + 4.0, "middle")
+        }
+        // Annotated jumps: the projection's reported resets, and recorded rises.
+        let marks: Vec<Jump> = []
+        jumps(mut marks, recorded.view_of(), f.capacity * 0.1, false)
+        jumps(mut marks, projected.view_of(), f.capacity * 0.05, true)
+        marks.retain { j => j.at >= f.start && j.at <= f.end }
+        let times: Vec<f64> = []
+        for j in marks { times.push(j.at) }
+        let unsorted = std.mem.take(mut marks)
+        for i in order(times.view_of()) { marks.push(unsorted[i]) }
+        let near_reset = marks.any { j => std.f64.abs(j.at - reset) < 300000.0 }
+        if reset >= f.start && reset <= f.end && !near_reset {
+            let xx = f.x(reset)
+            line(mut b, xx, f.top, xx, f.bottom, "pool-reset")
+            let crowded = marks.any { j => std.f64.abs(f.x(j.at) - xx) < 110.0 }
+            if !crowded {
+                let late = xx > f.right - 100.0
+                label(mut b, "pool-note", "Reset ${date_time_short(reset, s)}", if late { xx - 6.0 } else { xx + 6.0 }, f.top + 12.0, if late { "end" } else { "start" })
+            }
+        }
+        let now_x = f.x(now)
+        let last_mark = std.f64.NEG_INFINITY
+        for j in marks {
+            let xx = f.x(j.at)
+            if xx - last_mark < 46.0 || std.f64.abs(xx - now_x) < 26.0 { continue }
+            last_mark = xx
+            label(mut b, "pool-note", "+${tenth(.Some(j.rise))}%", xx, std.f64.max(f.top - 6.0, f.y(j.to) - 6.0), "middle")
+        }
+        if dry { circle(mut b, f.x(empty), f.bottom, 4.5, "pool-empty-point") }
+        if in_range {
+            line(mut b, now_x, f.top - 6.0, now_x, f.bottom, "pool-now")
+            label(mut b, "pool-axis", "Now", now_x, f.top - 12.0, "middle")
+            if g.remaining is .Some(left) { circle(mut b, now_x, f.y(left), 5.0, "pool-now-point") }
+        }
+        let shown_any = recorded.any { run => run.any { p => p.at >= f.start && p.at <= f.end } }
+        if (!shown_any && !in_range) || (in_range && (!known || (projected.is_empty() && g.remaining.is_some()))) {
+            let message = if !in_range {
+                "No readings in this range"
+            } else if !known {
+                if missing > 0.0 { "${count(.Some(missing))} of ${count(.Some(g.accounts.len().to_f64()))} accounts have no recent reading" } else { "No readings yet" }
+            } else {
+                "Forecast needs more readings"
+            }
+            let placed = known && in_range
+            let anchor_right = now_x > (f.left + f.right) / 2.0
+            label(mut b, "pool-note", message, if placed { now_x + (if anchor_right { -12.0 } else { 12.0 }) } else { (f.left + f.right) / 2.0 }, if placed { f.y(g.remaining ?? 0.0) - 14.0 } else { (f.top + f.bottom) / 2.0 }, if placed { if anchor_right { "end" } else { "start" } } else { "middle" })
+        }
+        // The cursor under the pointer.
+        b.element_with("g", { mut t =>
+            t.attr("class", "pool-marker")
+            t.attr("visibility", if shown.is_some() { "visible" } else { "hidden" })
+        }, { mut b =>
+            let xx = f.x(hover ?? f.start)
+            line(mut b, xx, f.top, xx, f.bottom, "pool-cursor")
+            circle(mut b, xx, f.y(shown ?? 0.0), 4.0, "pool-now-point")
+        })
+    })
+    readout(mut b, f, recorded.view_of(), projected.view_of(), s, hover)
+    b.close("div")
+}

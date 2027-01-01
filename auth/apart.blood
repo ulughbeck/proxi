@@ -1,0 +1,164 @@
+/// A refresh in a process of its own. A refresh token works once, so between the provider's answer and the save nothing may
+/// stop the program, or the login is lost for proxi and for the client that shares it. A trap ends a whole Blood process,
+/// with every refresh in it. So the server starts itself again for each refresh: the helper takes the account's lock,
+/// refreshes, saves and writes the client's file as the server would, and is done when the server is gone, too. Rust has no
+/// such helper, because its panics end one request.
+///
+/// The two speak over the helper's standard streams, which nobody else can read: no secret is in its arguments or its
+/// environment. The helper greets, is told its task, says what it is about to send, and answers, a line of JSON each. So one
+/// that ends before it says so has sent nothing, and the server refreshes by itself.
+namespace auth
+
+/// The argument that starts proxi as a helper. Another version of proxi, installed while the server runs, does not know this word.
+pub const HELPER: str = "refresh-helper-1"
+const GREETING: str = "ready"
+/// Longer than every wait in a refresh together. A helper that takes longer hangs.
+pub const PATIENCE: u64 = 300_000_000_000
+
+/// How a helper's work ended.
+pub enum Ended {
+    /// It sent nothing.
+    Unable(str)
+    Said(json.Value)
+    /// It went away without an answer. Whether the refresh token arrived is unknown. This is the account as it was when the
+    /// helper sent its token, unless nobody could read whether it did.
+    Silent(Option<json.Value>)
+}
+
+pub shareable service Apart {
+    /// Whether refreshes run in helpers here. Commands that only tests and tools use refresh in their own process.
+    fn used() -> bool;
+    fn run(task: json.Value) -> Ended;
+    /// Says that the refresh token of this account goes out next.
+    fn sending(before: account.Record);
+}
+
+pub layer Apart.Never: Apart {
+    fn used() -> bool { false }
+    fn run(_task: json.Value) -> Ended { .Unable("there are no helpers") }
+    fn sending(_before: account.Record) {}
+}
+
+/// Helpers are `program`, started in a session of their own, so that no signal to this process or its terminal reaches them.
+pub layer Apart.Process(move program: Vec<str>, patience: u64): Apart needs { std.sys.Clock, std.sys.Process } {
+    fn used() -> bool { !program.is_empty() }
+    fn run(task: json.Value) -> Ended { converse(program, patience, task) catch { e => .Unable(failure.os_error(e.kind)) } }
+    fn sending(_before: account.Record) {}
+}
+
+/// Inside a helper, which starts none itself. The server may be gone, and the refresh goes on all the same.
+pub layer Apart.Helper: Apart needs { std.sys.Stdio } {
+    fn used() -> bool { false }
+    fn run(_task: json.Value) -> Ended { .Unable("there are no helpers") }
+    fn sending(before: account.Record) { let _ = try std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str("${json.object().with("sending", before.encode()).encode()}\n")) }
+}
+
+priv fn converse(program: Vec<str>, patience: u64, task: json.Value) -> Ended needs { std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.Command { args: program[1..].to_vec(), ..std.sys.command(program[0]) }
+    // It gets nothing of this process to hold open: a supervisor waits until the server's standard error is closed.
+    let helper = std.sys.spawn_io(command, std.sys.SpawnOptions { stderr: .Null, detached: true, ..std.sys.SpawnOptions.piped() })?
+    let end = std.sys.Clock.now().saturating_add(patience)
+    let gone = false
+    let unread = std.bytes.Bytes.new()
+    if next(mut helper, mut unread, end, mut gone) != .Some(GREETING.clone()) || (try helper.write_all(std.bytes.of_str("${task.encode()}\n"))).is_err() {
+        helper.abort()
+        return .Unable("it did not start")
+    }
+    let sent: Option<json.Value> = .None
+    let ended = false
+    loop {
+        let .Some(said) = next(mut helper, mut unread, end, mut gone) else {
+            if gone || ended { break }
+            // It hangs. Once it is ended nothing more is sent, and what it wrote until then is still there to read.
+            ended = true
+            let _ = try std.sys.Process.kill(helper.pid().to_u64(), 9)
+            end = std.sys.Clock.now().saturating_add(1_000_000_000)
+            continue
+        }
+        let v = json.parse(said) ?? json.null()
+        if v.find("sending") is .Some(before) { sent = .Some(before.to_owned()); continue }
+        // Anything else on the stream is no answer, and the token may be on its way.
+        if v.find("log").is_none() { continue }
+        // One that has answered is about to end.
+        let _ = try helper.close_exit()
+        return .Said(v)
+    }
+    helper.abort()
+    if gone && sent.is_none() { .Unable(if ended { "it hung" } else { "it ended too early" }) } else { .Silent(move sent) }
+}
+
+/// `gone` is set once the helper has ended, as opposed to one that says nothing.
+priv fn next(mut helper: std.sys.IoChild, mut unread: std.bytes.Bytes, end: u64, mut gone: bool) -> Option<str> needs { std.sys.Clock } {
+    line(mut unread) { mut into =>
+        let got = try helper.read_stdout_within(mut into, end.saturating_sub(std.sys.Clock.now()))
+        if got is .Ok(0) { gone = true }
+        got.ok() ?? 0
+    }
+}
+
+/// The line that comes next, or none when there is no more to read. What was read beyond it stays in `unread`.
+priv fn line(mut unread: std.bytes.Bytes, read: (mut std.bytes.Bytes) -> u64) -> Option<str> {
+    while unread.view_of().find_index({ b => b == 10 }).is_none() { if read(mut unread) == 0 { return .None } }
+    let all = unread.view_of().to_vec()
+    let end = all.find_index { b => b == 10 } ?? 0
+    unread.clear()
+    unread.push_bytes(all[end + 1..])
+    .Some(std.text.from_utf8_lossy(all[..end]))
+}
+
+/// The whole life of a helper: one task. What it logs is in `px.JournalLog` and goes with the answer.
+pub fn help(at: [provider.Endpoints])
+    needs { Apart, px.Accounts, px.Upstream, px.Ids, px.Journal, px.JournalLog, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.Log } fails { std.sys.IoError }
+{
+    // A service manager that stops the server asks every process of it to end. This one ends when it is done.
+    let deaf = std.sys.Signals.open([.Int, .Term, .Hup])?
+    let _ = try std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str("$GREETING\n"))
+    let unread = std.bytes.Bytes.new()
+    let order = line(mut unread) { mut into => (try std.sys.Stdio.read_in(mut into)).ok() ?? 0 }
+    if order is .Some(task) {
+        let done = std.sync.WaitFlag.new()
+        scope {
+            // Nobody else stops a helper that hangs when its server is gone, and it holds the account's lock.
+            let limit = fork { if !done.wait_timeout(PATIENCE) { std.sys.Process.exit(1) } }
+            let answer = perform(at, json.parse(task) ?? json.null())
+            // The server may be gone. The work is done all the same.
+            let _ = try std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str("${answer.encode()}\n"))
+            done.notify_all()
+            limit.join_ok()
+        }
+        std.sync.WaitFlag.close(move done)
+    }
+    std.sys.Signals.close(move deaf)?
+}
+
+// ---------------------------------------------------------------- errors on the way
+
+fn told(e: failure.Error) -> json.Value {
+    let (kind, text) = match e {
+        .Invalid(m) => ("invalid", m.clone()), .Authentication(m) => ("authentication", m.clone()), .Storage(m) => ("storage", m.clone()), .Json(m) => ("json", m.clone()),
+        .Transport(b) => ("${b.phase}", b.detail.clone()), .Upstream { message, .. } => ("upstream", message.clone()), _ => ("configuration", e.message()),
+    }
+    let v = json.object().with_str("kind", kind).with_str("text", text).with("status", json.uint(e.status().to_u64()))
+    if e.retry_after() is .Some(wait) { v.set("wait", json.int(wait.ns)) }
+    v
+}
+
+fn heard(v: json.Ref) -> failure.Error {
+    let text: str = v.at("text").text().to_owned()
+    match v.at("kind").text() {
+        "invalid" => .Invalid(text), "authentication" => .Authentication(text), "storage" => .Storage(text), "json" => .Json(text), "configuration" => .Configuration(text),
+        "upstream" => .Upstream { status: (v.at("status").u64() ?? 502).to_u16(), message: text, retry_after: if v.at("wait").i64() is .Some(ns) { .Some(std.time.Duration { ns }) } else { .None } },
+        name => {
+            for phase in [wire.Phase.Resolve, .Connect, .Tls, .Sent, .Body, .TooLarge, .Timeout] { if name == "$phase" { return .Transport(wire.Broken { phase, detail: text }) } }
+            .Configuration(text)
+        },
+    }
+}
+
+fn told_line(l: record.Line) -> json.Value {
+    json.object().with("at", json.int(l.at)).with_str("level", l.level).with_str("target", l.target).with("request", if l.request_id is .Some(id) { json.string(id) } else { json.null() }).with("fields", l.fields.clone())
+}
+
+fn heard_line(v: json.Ref) -> record.Line {
+    record.Line { at: v.at("at").i64() ?? 0, level: v.at("level").text().to_owned(), target: v.at("target").text().to_owned(), request_id: v.at("request").owned(), fields: v.at("fields").to_value() }
+}

@@ -1,0 +1,163 @@
+namespace evidence
+
+pub fn usage(value: json.Value) -> json.Ref {
+    if value.at("usageMetadata").is_object() { return value.at("usageMetadata") }
+    if value.at("usage").is_object() { return value.at("usage") }
+    if value.find("response") is .Some(r) { if r.at("usage").is_object() { return r.at("usage") } }
+    if value.find("message") is .Some(m) { return m.at("usage") }
+    value.at("usage")
+}
+
+priv fn count(u: json.Ref, key: str) -> Option<u64> {
+    let passes = u.at("iterations").items()
+    if passes.is_empty() { return u.at(key).u64() }
+    let n: u64 = 0
+    for pass in passes { n = n.saturating_add(pass.at(key).u64() ?? 0) }
+    .Some(n)
+}
+
+/// Claude's compaction and tool passes supersede the partial top-level counts.
+priv fn claude(u: json.Ref) -> catalog.Tokens {
+    let read = count(u, "cache_read_input_tokens")
+    let write = count(u, "cache_creation_input_tokens")
+    let input = count(u, "input_tokens").map { move n => n.saturating_add(read ?? 0).saturating_add(write ?? 0) }
+    let thinking = u.at("output_tokens_details").at("thinking_tokens").u64()
+    let hour = u.at("cache_creation").at("ephemeral_1h_input_tokens").u64()
+    let passes = u.at("iterations").items()
+    if !passes.is_empty() {
+        thinking = .Some(0)
+        let known = false
+        let total: u64 = 0
+        for pass in passes {
+            let part = pass.at("output_tokens_details").at("thinking_tokens").u64()
+            if part is .Some(n) { thinking = thinking.map { move prev => prev.saturating_add(n) } } else { thinking = .None }
+            if pass.at("cache_creation").is_object() { known = true }
+            total = total.saturating_add(pass.at("cache_creation").at("ephemeral_1h_input_tokens").u64() ?? 0)
+        }
+        if known { hour = .Some(total) }
+    }
+    catalog.Tokens { input, output: count(u, "output_tokens"), cache_read: read, cache_write: write, reasoning: thinking, cache_write_1h: hour }
+}
+
+/// Reference: CLIProxyAPI 82deffb9, applyResponsesOutputItemSliceUsage. Each finished search ID counts once.
+priv fn searches(v: json.Value) -> Option<u64> {
+    let out = if v.at("response").at("output").is_array() { v.at("response").at("output") } else { v.at("output") }
+    if !out.is_array() { return .None }
+    let seen = std.BTreeMap.new<str, bool>()
+    let n: u64 = 0
+    for item in out.items() {
+        if !item.at("type").is("web_search_call") || item.at("status").is("failed") || item.at("status").is("in_progress") { continue }
+        if item.at("id").owned() is .Some(id) {
+            if seen.contains(id) { continue }
+            seen.insert(id.clone(), true)
+        }
+        n += 1
+    }
+    .Some(n)
+}
+
+priv fn higher(mut old: Option<u64>, next: Option<u64>) {
+    if next is .Some(n) { old = .Some(std.num.max<u64>(old ?? 0, n)) }
+}
+
+pub fn observe(mut tokens: catalog.Tokens, format: ir.Upstream, value: json.Value) {
+    let u = usage(value)
+    let t = match format {
+        .Claude => claude(u),
+        .Chat => catalog.Tokens {
+            input: u.at("prompt_tokens").u64(), output: u.at("completion_tokens").u64(),
+            cache_read: u.at("prompt_tokens_details").at("cached_tokens").u64(),
+            cache_write: u.at("prompt_tokens_details").at("cache_write_tokens").u64(),
+            reasoning: u.at("completion_tokens_details").at("reasoning_tokens").u64(),
+        },
+        .Responses => catalog.Tokens {
+            input: u.at("input_tokens").u64(), output: u.at("output_tokens").u64(),
+            cache_read: u.at("input_tokens_details").at("cached_tokens").u64(),
+            reasoning: u.at("output_tokens_details").at("reasoning_tokens").u64(),
+        },
+        .Gemini => {
+            // Tool results are input. Reference: CLIProxyAPI bd5ec531.
+            let input = u.at("promptTokenCount").u64().map { move n => n.saturating_add(u.at("toolUsePromptTokenCount").u64() ?? 0) }
+            let reasoning = u.at("thoughtsTokenCount").u64()
+            let output = u.at("candidatesTokenCount").u64().map { move n => n.saturating_add(reasoning ?? 0) }
+            if output.is_none() {
+                if input is .Some(n) { output = u.at("totalTokenCount").u64().map { move total => total.saturating_sub(n) } }
+            }
+            catalog.Tokens { input, output, cache_read: u.at("cachedContentTokenCount").u64(), reasoning }
+        },
+    }
+    higher(mut tokens.input, t.input)
+    higher(mut tokens.output, t.output)
+    higher(mut tokens.cache_read, t.cache_read)
+    higher(mut tokens.cache_write, t.cache_write)
+    higher(mut tokens.cache_write_1h, t.cache_write_1h)
+    higher(mut tokens.reasoning, t.reasoning)
+    higher(mut tokens.web_search, if format == .Responses { searches(value) } else { u.at("server_tool_use").at("web_search_requests").u64() })
+}
+
+priv fn normal(v: Option<str>, allowed: [str]) -> bool {
+    let .Some(x) = v else { return true }
+    let lower = std.text.ascii_lower_str(x)
+    for name in allowed { if name == lower { return true } }
+    false
+}
+
+priv fn tier(base: json.Value, input: u64) -> json.Ref {
+    let best: u64 = 0
+    let selected: Option<u64> = .None
+    if base.at("tiers").is_array() {
+        let rows = base.at("tiers").items()
+        for i in 0..rows.len() {
+            let row = rows[i]
+            if !row.at("tier").at("type").is("context") { continue }
+            let .Some(size) = row.at("tier").at("size").u64() else { continue }
+            if size < input && size >= best { best = size; selected = .Some(i) }
+        }
+    } else if input > 200000 && base.at("context_over_200k").is_object() { return base.at("context_over_200k") }
+    if selected is .Some(i) {
+        if base.find("tiers") is .Some(ts) { if ts.kids.get_view(i) is .Some(t) { return t.ref() } }
+    }
+    base.ref()
+}
+
+/// Do not show an artificially low estimate when a charge has no published rate.
+pub fn estimate(price: catalog.Price, tokens: catalog.Tokens, served: catalog.Served) -> Option<f64> {
+    if !normal(served.service_tier, ["auto", "default", "standard"]) || !normal(served.speed, ["standard"]) ||
+        !normal(served.inference_geo, ["global", "not_available"]) || (tokens.cache_write_1h ?? 0) > 0 || (tokens.web_search ?? 0) > 0 { return .None }
+    let .Some(input) = tokens.input else { return .None }
+    let .Some(output) = tokens.output else { return .None }
+    let cost = tier(price.cost, input)
+    let read = tokens.cache_read ?? 0
+    let write = tokens.cache_write ?? 0
+    if read > input || write > input - read { return .None }
+    let reasoning: u64 = 0
+    let rate = cost.at("reasoning").f64()
+    if rate.is_some() && rate != cost.at("output").f64() && output != 0 {
+        let .Some(n) = tokens.reasoning else { return .None }
+        if n > output { return .None }
+        reasoning = n
+    }
+    let total: f64 = 0.0
+    for (n, name) in [(input - read - write, "input"), (output - reasoning, "output"), (reasoning, "reasoning"), (read, "cache_read"), (write, "cache_write")] {
+        if n == 0 { continue }
+        let .Some(r) = cost.at(name).f64() else { return .None }
+        if !std.f64.is_finite(r) || r < 0.0 { return .None }
+        total += n.to_f64() * r / 1000000.0
+    }
+    if std.f64.is_finite(total) { .Some(total) } else { .None }
+}
+
+pub fn prices(value: json.Value, fetched_at: i64) -> std.BTreeMap<str, catalog.Price> {
+    let out = std.BTreeMap.new<str, catalog.Price>()
+    for provider in ["openai", "anthropic", "google", "openrouter"] {
+        let .Some(models) = value.at(provider).at("models").v else { continue }
+        for i in 0..models.keys.len() {
+            let model = models.keys[i]
+            let cost = models.kids[i].at("cost")
+            if cost.is_object() {
+                out.insert("$provider/$model", catalog.Price { provider: provider.clone(), model: model.clone(), fetched_at, cost: cost.to_value() })
+            }
+        }
+    }
+    out
+}

@@ -1,0 +1,148 @@
+namespace gateway
+
+priv fn grant(id: str, kind: usage.ResetKind, expiry: i64) -> usage.BankedReset {
+    usage.BankedReset { id: id.clone(), kind, expires_at: .Some(stamp.seconds(expiry)) }
+}
+
+priv fn windows(session: f64, week: f64) -> usage.Usage {
+    usage.Usage {
+        windows: [
+            usage.Window { used: session, length: std.time.seconds(18_000), resets_at: stamp.seconds(10_000) },
+            usage.Window { used: week, length: std.time.seconds(604_800), resets_at: stamp.seconds(432_000) },
+        ]
+        observed: .Some(stamp.seconds(0))
+        resets: [grant("spare", .Any, 300)]
+    }
+}
+
+test "a_spend_keeps_the_account_from_another_for_the_settle_period" {
+    let s = router()
+    let u = windows(0.3, 1.0)
+    let c = config.Config {}
+    let reasons: Vec<Spend> = [.UsedUp, .Expiring]
+    for why in reasons { assert reset_due(s, c, sub("a"), u, why, 0).is_some() }
+    s.claims.insert("a", routing.Claim { reset: usage.BankedReset { id: "spent" }, request: "r", retry: 0, until: RESET_SETTLE })
+    for why in reasons {
+        assert reset_due(s, c, sub("a"), u, why, RESET_SETTLE - 1).is_none()
+        assert reset_due(s, c, sub("a"), u, why, RESET_SETTLE).is_some()
+    }
+}
+
+test "a_used_up_week_spends_the_narrowest_grant_that_clears_it" {
+    let u = windows(0.5, 1.0)
+    u.resets = [grant("full", .Full, 1), grant("week", .Weekly, 60), grant("early", .Weekly, 45)]
+    let .Some(r) = reset_due(router(), config.Config {}, sub("a"), u, .UsedUp, 0) else { assert false; return }
+    assert r.id == "early"
+}
+
+test "a_used_up_week_is_reset_by_a_grant_that_can_clear_it" {
+    let u = windows(0.5, 1.0)
+    u.resets = [grant("session", .Session, 1), grant("week", .Weekly, 60)]
+    let .Some(r) = reset_due(router(), config.Config {}, sub("a"), u, .UsedUp, 0) else { assert false; return }
+    assert r.id == "week"
+}
+
+test "no_grant_is_spent_when_none_can_clear_the_used_up_week" {
+    let u = windows(0.5, 1.0)
+    u.resets = [grant("session", .Session, 1), grant("model", .ModelWeekly, 60)]
+    assert reset_due(router(), config.Config {}, sub("a"), u, .UsedUp, 0).is_none()
+}
+
+test "an_expiring_grant_must_refresh_a_limit_that_is_full_enough_and_the_one_about_to_lapse_goes_first" {
+    let u = windows(0.5, 0.9)
+    u.resets = [grant("session", .Session, 1), grant("week", .Weekly, 60), grant("full", .Full, 45)]
+    let c = config.Config {}
+    c.banked_resets.before_expiry_above = 0.9
+    let .Some(r) = reset_due(router(), c, sub("a"), u, .Expiring, 0) else { assert false; return }
+    assert r.id == "full"
+}
+
+test "a_weekly_grant_leaves_a_used_up_session_in_place_even_when_the_next_reading_fails" {
+    let u = windows(1.0, 1.0)
+    assert after_spend(mut u, grant("spare", .Weekly, 300), stamp.seconds(0))
+    assert u.windows.len() == 1 && u.resets.is_empty()
+    assert !u.windows.get(0)?.weekly()
+}
+
+test "a_full_grant_clears_every_window_when_the_next_reading_fails" {
+    let u = windows(1.0, 1.0)
+    u.limited = true
+    assert !after_spend(mut u, grant("spare", .Full, 300), stamp.seconds(0))
+    assert u.windows.is_empty() && !u.limited && u.resets.is_empty()
+}
+
+test "a_grant_without_a_type_lifts_nothing_when_the_next_reading_fails" {
+    let u = windows(0.25, 0.5)
+    assert after_spend(mut u, grant("spare", .Any, 300), stamp.seconds(0))
+    assert u.windows.len() == 2 && u.resets.is_empty()
+}
+
+test "a_failed_usage_reading_keeps_the_reset_and_is_not_repeated_on_every_request" {
+    let s = router()
+    s.readings.insert("a", windows(0.2, 1.0))
+    assert begin_check(mut s, "a", 0)
+    assert !begin_check(mut s, "a", RESET_CHECK_INTERVAL - 1)
+    assert s.readings.get("a")?.resets.len() == 1
+    assert begin_check(mut s, "a", RESET_CHECK_INTERVAL)
+}
+
+test "an_expiring_reset_is_not_spent_on_a_disabled_account" {
+    let c = config.Config {}
+    c.accounts.insert("a", config.Account { disabled: true })
+    assert reset_due(router(), c, sub("a"), windows(0.5, 1.0), .Expiring, 0).is_none()
+}
+
+test "expiry_and_exhaustion_switches_work_independently" {
+    let c = config.Config {}
+    let u = windows(0.5, 1.0)
+    for enabled in [true, false] {
+        c.banked_resets.when_usage_exhausted = enabled
+        c.banked_resets.when_reset_expiring = !enabled
+        assert reset_due(router(), c, sub("a"), u, .UsedUp, 0).is_some() == enabled
+        assert reset_due(router(), c, sub("a"), u, .Expiring, 0).is_some() != enabled
+    }
+}
+
+test "a_reset_is_never_spent_while_spending_is_off" {
+    let c = config.Config {}
+    c.banked_resets.when_usage_exhausted = false
+    c.banked_resets.when_reset_expiring = false
+    let u = windows(0.5, 1.0)
+    assert reset_due(router(), c, sub("a"), u, .UsedUp, 0).is_none()
+    assert reset_due(router(), c, sub("a"), u, .Expiring, 0).is_none()
+}
+
+test "reset locks leave other accounts and routing available" {
+    let touched = false
+    let core = Core { state: router(), at: [] }
+    provide { std.sys.MemFs(), Hub.Live(move core) } {
+        let one = Hub.gate("usage:a")
+        defer Shared.release_mutex(move one)
+        let two = Hub.gate("usage:b")
+        defer Shared.release_mutex(move two)
+        Shared.with_mutex(one) { mut _locked =>
+            Shared.with_mutex(two) { mut _other =>
+                Hub.core { mut c => touched = begin_check(mut c.state, "a", 1) }
+            }
+        }
+    }
+    assert touched
+}
+
+test "a_confirmed_spend_settles_even_when_the_next_reading_fails" {
+    let replies = reset_script()
+    let _ = replies.try_pop()
+    replies.push(throttled())
+    provide { std.sys.MemFs(), Hub.Live(scripted_core()), auth.Sessions.Fixed([sub("a")], Map.new()), px.Settings.Fixed(config.Config {}),
+        px.Upstream.Script(move replies), px.Ids.Counting, px.Journal.Memory, std.Log.Null, std.sys.Clock.Test } {
+        assert spend_reset(sub("a"), 0, .UsedUp)
+        let .Some(u) = reading("a") else { assert false; return }
+        assert u.resets.is_empty() && u.redeemable.is_none() && u.report.is_none()
+        assert u.exhausted(wall_now())
+        std.sys.Clock.Test.advance(std.time.seconds(61))
+        Hub.core { mut c =>
+            assert reset_due(c.state, config.Config {}, sub("a"), windows(0.2, 1.0), .UsedUp, 61 * SECOND).is_none()
+        }
+        assert px.UpstreamLog.asked().filter({ req => req.method == .Post }).len() == 1
+    }
+}

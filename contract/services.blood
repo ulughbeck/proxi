@@ -1,0 +1,85 @@
+/// Everything outside the process that a lane may reach, and the running gateway as `admin` sees it. `proxi.main` wires the
+/// live layers; tests wire the ones in `layers.blood`. Time is `std.sys.Clock`. Pure code takes values instead.
+namespace px
+
+/// Buffered upstream calls: sign-in, refresh, model lists, usage, prices. Streams and WebSockets do not go through here;
+/// `net.Transport` carries those out on the reactor.
+pub shareable service Upstream {
+    /// Follows no redirect and never retries.
+    fn call(req: wire.Request) -> wire.Response fails { wire.Broken };
+}
+
+/// Randomness.
+pub shareable service Ids {
+    /// A lowercase version 4 UUID.
+    fn uuid() -> str;
+    /// `n` random bytes.
+    fn bytes(n: u64) -> Vec<u8>;
+}
+
+/// The credential store under `auth/`, shared with the Rust version and with other processes.
+pub shareable service Accounts {
+    /// Names from the file names, sorted.
+    fn names() -> Vec<str> fails { failure.Error };
+    fn read(id: str) -> account.Record fails { failure.Error };
+    /// Fails when the file exists.
+    fn create(record: account.Record) fails { failure.Error };
+    /// Atomic replace. Does nothing when the account was removed meanwhile.
+    fn replace(record: account.Record) fails { failure.Error };
+    fn remove(id: str) fails { failure.Error };
+    /// Takes `auth/<id>.lock` and waits for it. Hold it over a refresh and its write.
+    fn lock(id: str) -> u64 fails { failure.Error };
+    fn unlock(token: u64);
+}
+
+/// `config.toml`. Reads give the last valid contents.
+pub shareable service Settings {
+    fn current() -> config.Config;
+    /// The file's text, or "" when there is none.
+    fn text() -> str fails { failure.Error };
+    /// Replaces the file atomically if its text is still `expected`, keeps its permissions, and applies it.
+    fn replace(expected: str, text: str) -> bool fails { failure.Error };
+}
+
+/// The log writer. Nothing here waits: a full queue counts a loss.
+pub shareable service Journal {
+    /// Whether requests are recorded at all.
+    fn enabled() -> bool;
+    fn capture_content() -> bool;
+    fn prefix(key: str, segments: Vec<(str, u64)>) -> Option<record.Prefix>;
+    fn record(move r: record.Snapshot);
+    fn line(move l: record.Line);
+    fn quota(move s: usage.Sample);
+    fn price(provider: str, model: str) -> Option<catalog.Price>;
+    fn set_prices(move prices: std.BTreeMap<str, catalog.Price>);
+    fn lost() -> u64;
+    /// Waits until everything queued so far is written and retention has run.
+    fn flush() fails { failure.Error };
+}
+
+/// Read-only queries over the log database, for `admin` and the CLI.
+pub shareable service Reports {
+    fn requests(filter: admin.RequestFilter) -> admin.RequestList fails { failure.Error };
+    fn updates(ids: Vec<str>) -> admin.Updates fails { failure.Error };
+    fn detail(id: str) -> Option<admin.RequestDetail> fails { failure.Error };
+    fn lines(filter: admin.LogFilter) -> admin.LogPage fails { failure.Error };
+    fn stats(filter: admin.StatsFilter, group: admin.GroupBy) -> admin.Stats fails { failure.Error };
+    fn samples(since: i64) -> Vec<usage.Sample> fails { failure.Error };
+    fn earliest_sample() -> Option<i64> fails { failure.Error };
+    /// The names of the devices behind these addresses, by address: `this machine`, or what Tailscale calls them.
+    fn devices(ips: Vec<str>) -> Map<str, str>;
+}
+
+/// The running gateway, for `admin` and `cli`. It breaks the cycle Rust has between `gateway` and `management`.
+pub shareable service Control {
+    fn accounts() -> Vec<account.Loaded>;
+    fn usage(id: str) -> Option<usage.Usage>;
+    /// Reads every subscription's usage now, sharing readings in flight.
+    fn read_usage();
+    fn quota_report(id: str) -> usage.QuotaReport fails { failure.Error };
+    /// Loads accounts added or removed in the store, without waiting for the next poll.
+    fn reload() fails { failure.Error };
+    /// The address the server listens on, once it does.
+    fn listening() -> Option<config.Listen>;
+    fn uptime() -> std.time.Duration;
+}

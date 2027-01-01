@@ -1,0 +1,122 @@
+namespace logs
+
+priv fn private_file(path: str) -> std.os.Fd needs { std.sys.Fs } fails { failure.Error } {
+    std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 384) catch { _ => fail .Configuration("open log database") }
+}
+
+/// Opening can itself be busy, before a connection has a busy handler: `up --detach` reads the log while its server starts.
+/// Check the file before the first write. A damaged attempts tree can otherwise leave the request half stored.
+priv fn opened(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { failure.Error } {
+    let timer = std.time.Timer.start()
+    loop {
+        return bsqlite.Database.open_rw(path) catch { e => {
+            if e == .Busy && timer.elapsed_ms() < 2000 { std.time.sleep(std.time.millis(10)); continue }
+            fail .Configuration("open log database")
+        } }
+    }
+}
+
+priv fn run(path: str, options: config.Observability, retention: bool, s: Shared<Mutex<State>>, q: std.sync.Channel<Write>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { failure.Error } {
+    if (try std.path.parent(path)) is .Ok(dir) {
+        if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) catch { _ => fail .Configuration("open log database") } }
+    }
+    let lock = private_file("$path.lock")?
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch { _ => fail .Configuration("another proxi owns this log database") }
+    let file = private_file(path)?
+    std.sys.Fs.close_quiet(move file)
+    let db = opened(path)?
+    defer db.close()
+    // WAL recovery depends on the schema and directory entry even on the first start.
+    prepare(mut db, s)?
+    Shared.with_mutex(s) { mut st => st.started = true }
+    writer(mut db, options, retention, s, q)
+    if (try db.exec("PRAGMA wal_checkpoint(TRUNCATE)")) is .Err(_) { return }
+}
+
+/// SQLite does not ask the drive to empty its cache unless checkpoint_fullfsync is enabled. Keep the
+/// write barrier between the WAL and main file on macOS. Reference: sqlite3.c full_fsync.
+layer Fs.AsSqlite: std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        std.sys.Fs.sync(fd, if std.os.target() is .MacOs { .Ordered } else { how })?
+    }
+    ..
+}
+
+/// Makes the tables of a new database, or brings an older one up to date.
+priv fn prepare(mut db: bsqlite.Database, s: Shared<Mutex<State>>) needs { std.sys.Fs } fails { failure.Error } {
+    db.set_busy_timeout(std.time.seconds(2))
+    let info = db.query("PRAGMA user_version") catch { e => fail .Configuration(bsqlite.error_text(e)) }
+    let version = num(info, 0, 0) ?? 0
+    if version > 1 { fail .Configuration("log database uses a newer schema ($version)") }
+    // SQLite's default. bsqlite would keep up to 21 MB of pages.
+    db.exec("PRAGMA cache_size=-2000") catch { e => fail .Configuration(bsqlite.error_text(e)) }
+    initialize(mut db, s) catch { e => fail .Configuration(bsqlite.error_text(e)) }
+}
+
+priv fn initialize(mut db: bsqlite.Database, s: Shared<Mutex<State>>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.exec(record.SCHEMA)?
+    let recent = db.query("SELECT account,provider,MAX(at) AS latest FROM quota_samples GROUP BY account,provider ORDER BY latest DESC LIMIT 4096")?
+    // Looked up first, since an `UPDATE` with a condition reads the whole table, and the server waits for it.
+    let unfinished = first_column(mut db, "SELECT id FROM requests WHERE outcome='in_progress'", [])?
+    db.transaction { mut tx =>
+        for id in unfinished { tx.exec_params("UPDATE requests SET outcome='interrupted',detail=json_set(detail,'$$.outcome','interrupted') WHERE id=?1", [text(id)])? }
+    }?
+    let cached = db.query("SELECT data FROM prices WHERE id=1")?
+    Shared.with_mutex(s) { mut st =>
+        for i in 0..recent.len() {
+            st.samples.insert(sample_key(col(recent, i, 0) ?? "", col(recent, i, 1) ?? ""), num(recent, i, 2) ?? 0)
+        }
+        if col(cached, 0, 0) is .Some(data) { st.prices = std.json.decode<std.BTreeMap<str, catalog.Price>>(data) ?? std.BTreeMap.new() }
+    }
+}
+
+priv fn retention_error(mut db: bsqlite.Database, options: config.Observability) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if (try prune(mut db, options)) is .Err(e) {
+        let message = bsqlite.error_text(e)
+        std.sys.Stdio.eprintln("proxi: log retention failed: $message")
+        return .Some(message)
+    }
+    .None
+}
+
+/// Drain a burst in one transaction and keep only the newest snapshot of each request.
+priv fn writer(mut db: bsqlite.Database, options: config.Observability, retention: bool, s: Shared<Mutex<State>>, q: std.sync.Channel<Write>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let pruned = std.time.Timer.start()
+    if retention { retention_error(mut db, options) }
+    loop {
+        let batch: Vec<Write> = []
+        match q.recv_timeout(3600000000000) {
+            .Ok(w) => batch.push(w.clone()),
+            .Err(.Closed) => break,
+            .Err(.Timeout) => (),
+        }
+        while batch.len() < 256 {
+            let .Ok(w) = q.try_recv() else { break }
+            batch.push(move w)
+        }
+        let flushes: Vec<u64> = []
+        let latest = std.BTreeMap.new<str, u64>()
+        for i in 0..batch.len() {
+            if batch[i] is .Record(r) { latest.insert(r.request.id.clone(), i) }
+            if batch[i] is .Flush(n) { flushes.push(n) }
+        }
+        try {
+            db.transaction { mut tx =>
+                for i in 0..batch.len() {
+                    if batch[i] is .Record(r) { if latest.get_cloned(r.request.id) != .Some(i) { continue } }
+                    if (try insert(mut tx, batch[i])) is .Err(e) { loss(s, bsqlite.error_text(e)) }
+                }
+            }?
+        } catch { e => loss(s, bsqlite.error_text(e)) }
+        if !flushes.is_empty() || (retention && pruned.elapsed_ms() >= 3600000) {
+            pruned = std.time.Timer.start()
+            let error: Option<str> = if retention { retention_error(mut db, options) } else { .None }
+            Shared.with_mutex(s) { mut st =>
+                for ticket in flushes { if st.waiting.contains(ticket) { st.done.insert(ticket, error.clone()) } }
+            }
+        }
+    }
+}

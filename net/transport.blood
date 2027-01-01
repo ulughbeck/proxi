@@ -1,0 +1,76 @@
+namespace net
+
+@derive(Copy, Eq, Show, Hash)
+pub struct Ticket { pub request: u64, pub attempt: u64 }
+
+pub enum Event { Head(u16, wire.Headers), Data(Vec<u8>), End, Fault(wire.Broken) }
+pub struct Delivery { pub id: Ticket, pub event: Event }
+
+/// Open grants the first event. Each nonterminal delivery spends one credit.
+/// A switched WebSocket carries raw RFC 6455 frames in Data, parsed by WebSocket.
+pub service Transport {
+    fn open(mut poll: std.sys.Poller, id: Ticket, move req: Request, now_ns: u64) fails { wire.Broken };
+    fn step(mut poll: std.sys.Poller, ready: [std.sys.PollEvent], now_ns: u64, mut out: Vec<Delivery>) -> bool;
+    fn refill(mut poll: std.sys.Poller, id: Ticket) fails { wire.Broken };
+    fn cancel(mut poll: std.sys.Poller, id: Ticket);
+    fn next_deadline_ns() -> Option<u64>;
+    fn close(mut poll: std.sys.Poller);
+    fn send(id: Ticket, move frames: Vec<u8>) fails { wire.Broken };
+}
+
+pub struct Script { pub events: Vec<Event> }
+priv struct ScriptedStream { id: Ticket, events: Vec<Event>, credit: bool = true }
+priv struct Tape { scripts: Vec<Script>, active: Vec<ScriptedStream> = [] }
+
+priv fn tape_new(scripts: Vec<Script>) -> std.sync.Mutex<Tape> from {} {
+    let work = scripts.clone()
+    work.reverse()
+    for i in 0..work.len() { work[i].events.reverse() }
+    std.sync.Mutex.new<Tape>(Tape { scripts: move work })
+}
+
+priv fn drop_tape(move cell: std.sync.Mutex<Tape>) { let _ = cell.into_inner() }
+
+pub layer Transport.Scripted(scripts: Vec<Script>): Transport {
+    let cell: std.sync.Mutex<Tape> = tape_new(scripts)
+    defer drop_tape(move cell)
+    fn open(mut _poll: std.sys.Poller, id: Ticket, move _req: Request, _now_ns: u64) fails { wire.Broken } {
+        let ok = cell.with { mut s =>
+            if (try s.scripts.pop()) is .Ok(script) {
+                s.active.push(ScriptedStream { id, events: move script.events })
+                true
+            } else { false }
+        }
+        if !ok { fail broken(.Connect, "no scripted response") }
+    }
+    fn step(mut _poll: std.sys.Poller, _ready: [std.sys.PollEvent], _now_ns: u64, mut out: Vec<Delivery>) -> bool {
+        cell.with { mut s =>
+            for i in 0..s.active.len() {
+                if !s.active[i].credit { continue }
+                let event = s.active[i].events.pop() ?? Event.End
+                if event is .End | .Fault(_) { s.active[i].events.clear() }
+                else if s.active[i].events.is_empty() { s.active[i].events.push(.End) }
+                s.active[i].credit = false
+                out.push(Delivery { id: s.active[i].id, event: move event })
+            }
+            s.active.retain { x => !x.events.is_empty() }
+        }
+        false
+    }
+    fn refill(mut _poll: std.sys.Poller, id: Ticket) fails { wire.Broken } {
+        cell.with { mut s =>
+            for i in 0..s.active.len() { if s.active[i].id == id { s.active[i].credit = true } }
+        }
+    }
+    fn cancel(mut _poll: std.sys.Poller, id: Ticket) { cell.with { mut s => s.active.retain { x => x.id != id } } }
+    fn next_deadline_ns() -> Option<u64> {
+        cell.with { s =>
+            if (s.active.any { x => x.credit }) { Option.Some(0u64) } else { Option<u64>.None }
+        }
+    }
+    fn close(mut _poll: std.sys.Poller) { cell.with { mut s => s.active.clear() } }
+    fn send(id: Ticket, move frames: Vec<u8>) fails { wire.Broken } {
+        let active = cell.with { s => s.active.any { x => x.id == id } }
+        if !active || frames.len() > BODY_LIMIT + 14 { fail ws_error() }
+    }
+}

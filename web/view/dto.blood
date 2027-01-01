@@ -1,0 +1,341 @@
+namespace web.view
+
+// What /admin answers, field for field as src/management serializes it. A value the server may
+// leave out or send as null is an Option, and every number is an f64, as it is in a browser.
+
+@derive(std.Json)
+pub struct ErrorBody {
+    pub error: Option<str> = .None
+    pub password_configured: Option<bool> = .None
+}
+
+@derive(std.Json)
+pub struct Session {
+    pub token: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct StatGroup {
+    pub group: Option<str> = .None
+    pub requests: Option<f64> = .None
+    pub failed: Option<f64> = .None
+    pub input_tokens: Option<f64> = .None
+    pub output_tokens: Option<f64> = .None
+    pub cache_read_tokens: Option<f64> = .None
+    pub cache_write_tokens: Option<f64> = .None
+    pub cache_hit_rate: Option<f64> = .None
+    pub p50_duration_ms: Option<f64> = .None
+    pub cost_usd: Option<f64> = .None
+}
+
+@derive(std.Json)
+pub struct Stats {
+    pub groups: Vec<StatGroup> = []
+}
+
+@derive(std.Json)
+pub struct Overview {
+    pub uptime_seconds: Option<f64> = .None
+    pub listen: Option<str> = .None
+    pub account_count: Option<f64> = .None
+    pub enabled_count: Option<f64> = .None
+    pub signed_out: Vec<str> = []
+    pub stats: Option<Stats> = .None
+}
+
+@derive(std.Json)
+pub struct Provider {
+    pub id: str
+    pub label: str
+    pub kind: str = ""
+    pub oauth: bool = false
+    pub device: bool = false
+}
+
+@derive(std.Json)
+pub struct Account {
+    pub id: str = ""
+    pub provider: str = ""
+    pub email: Option<str> = .None
+    pub expires_at: Option<str> = .None
+    pub shared_with: Option<str> = .None
+    pub disabled: bool = false
+}
+
+@derive(std.Json)
+pub struct Providers {
+    pub providers: Vec<Provider> = []
+    pub accounts: Vec<Account> = []
+}
+
+@derive(std.Json)
+pub struct Window {
+    pub label: Option<str> = .None
+    pub remaining_percent: Option<f64> = .None
+    pub used: Option<f64> = .None
+    pub length_seconds: Option<f64> = .None
+    pub resets_at: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct Usage {
+    pub polled: Option<str> = .None
+    pub observed: Option<str> = .None
+    pub windows: Vec<Window> = []
+    pub banked_resets: Option<f64> = .None
+    pub reset_expires_at: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct QuotaAccount {
+    pub id: str
+    pub provider: str = ""
+    pub email: Option<str> = .None
+    pub disabled: bool = false
+    pub usage: Option<Usage> = .None
+}
+
+@derive(std.Json)
+pub struct Quota {
+    pub accounts: Vec<QuotaAccount> = []
+}
+
+@derive(Copy, std.Json)
+pub struct Point {
+    pub at: f64
+    pub remaining: Option<f64> = .None
+}
+
+@derive(std.Json)
+pub struct Member {
+    pub id: str
+    pub name: str
+    pub remaining: Option<f64> = .None
+    pub resets_at: Option<f64> = .None
+}
+
+@derive(std.Json)
+pub struct Group {
+    pub provider: str
+    pub label: str
+    pub accounts: Vec<Member> = []
+    pub missing_accounts: Option<f64> = .None
+    pub capacity: f64 = 0.0
+    pub remaining: Option<f64> = .None
+    pub burn_per_hour: Option<f64> = .None
+    pub next_reset: Option<f64> = .None
+    pub empty_at: Option<f64> = .None
+    pub recorded: Vec<Point> = []
+    pub projected: Vec<Point> = []
+}
+
+@derive(std.Json)
+pub struct Ended {
+    pub account: str
+    pub length_seconds: f64 = 0.0
+    pub resets_at: f64 = 0.0
+    pub used: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct History {
+    pub available: bool = false
+    pub earliest: Option<f64> = .None
+    pub generated_at: f64 = 0.0
+    pub from: f64 = 0.0
+    pub hours: f64 = 24.0
+    pub groups: Vec<Group> = []
+    pub ended: Vec<Ended> = []
+}
+
+@derive(std.Json)
+pub struct Routing {
+    pub strategy: str = ""
+    pub avoid_above: Option<f64> = .None
+    pub weekly_pacing: bool = false
+    pub extra_usage: str = ""
+    pub api_keys: str = ""
+    pub max_attempts: Option<f64> = .None
+}
+
+@derive(std.Json)
+pub struct Banked {
+    pub when_usage_exhausted: bool = false
+    pub redeem_if_reset_farther_than: str = ""
+    pub when_reset_expiring: bool = false
+    pub before_expiry_above: Option<f64> = .None
+}
+
+@derive(std.Json)
+pub struct ConfigAccount {
+    pub id: str
+    pub provider: str = ""
+    pub email: Option<str> = .None
+    pub weight: Option<f64> = .None
+    pub order: Option<f64> = .None
+}
+
+@derive(std.Json)
+pub struct ServerConfig {
+    pub listen: str = ""
+    pub log: str = ""
+}
+
+@derive(std.Json)
+pub struct KeyName {
+    pub name: str
+}
+
+@derive(std.Json)
+pub struct Observability {
+    pub capture_content: bool = false
+    pub retention_days: Option<f64> = .None
+    pub max_requests: Option<f64> = .None
+    pub trusted_proxies: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct Config {
+    pub revision: str = ""
+    pub routing: Option<Routing> = .None
+    pub banked_resets: Option<Banked> = .None
+    pub accounts: Vec<ConfigAccount> = []
+    pub server: Option<ServerConfig> = .None
+    pub keys: Vec<KeyName> = []
+    pub observability: Option<Observability> = .None
+    pub restart_required: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct ConfigNote {
+    pub error: Option<str> = .None
+}
+
+/// The answer to changing, adding or removing an account.
+@derive(std.Json)
+pub struct AccountResult {
+    pub account: Option<Account> = .None
+    pub config: Option<ConfigNote> = .None
+    pub disabled: Option<bool> = .None
+    pub revision: Option<str> = .None
+    pub previous_revision: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct Login {
+    pub id: Option<str> = .None
+    pub status: Option<str> = .None
+    pub method: Option<str> = .None
+    pub url: Option<str> = .None
+    pub user_code: Option<str> = .None
+    pub error: Option<str> = .None
+    pub cancellable: Option<bool> = .None
+    pub account: Option<Account> = .None
+}
+
+@derive(std.Json)
+pub struct Check {
+    pub name: str = ""
+    pub label: Option<str> = .None
+    pub lines: Vec<str> = []
+    pub problem: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct Doctor {
+    pub checks: Vec<Check> = []
+}
+
+@derive(std.Json)
+pub struct Attempt {
+    pub number: Option<f64> = .None
+    pub provider: Option<str> = .None
+    pub account: Option<str> = .None
+    pub model: Option<str> = .None
+    pub outcome: Option<str> = .None
+    pub status: Option<f64> = .None
+    pub error: Option<str> = .None
+    pub started_at: Option<f64> = .None
+    pub first_output_ms: Option<f64> = .None
+    pub upstream_request_id: Option<str> = .None
+    pub duration_ms: Option<f64> = .None
+    pub cache_write_tokens: Option<f64> = .None
+    pub prefix_reused: Option<f64> = .None
+    pub prefix_changed: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct Affinity {
+    pub reason: Option<str> = .None
+    pub previous_account: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct Request {
+    pub id: str
+    pub cursor: str = ""
+    pub started_at: Option<f64> = .None
+    pub client: Option<str> = .None
+    pub client_ip: Option<str> = .None
+    pub device: Option<str> = .None
+    pub user_agent: Option<str> = .None
+    pub tailscale_user: Option<str> = .None
+    pub model: Option<str> = .None
+    pub path: Option<str> = .None
+    pub transport: Option<str> = .None
+    pub operation: Option<str> = .None
+    pub stream: Option<bool> = .None
+    pub status: Option<f64> = .None
+    pub outcome: Option<str> = .None
+    pub duration_ms: Option<f64> = .None
+    pub first_output_ms: Option<f64> = .None
+    pub input_tokens: Option<f64> = .None
+    pub output_tokens: Option<f64> = .None
+    pub cache_read_tokens: Option<f64> = .None
+    pub cache_write_tokens: Option<f64> = .None
+    pub session_id: Option<str> = .None
+    pub affinity: Option<Affinity> = .None
+    pub estimated_usd: Option<f64> = .None
+    pub attempts: Vec<Attempt> = []
+}
+
+@derive(std.Json)
+pub struct RequestPage {
+    pub available: bool = false
+    pub requests: Vec<Request> = []
+    pub has_older: bool = false
+    pub has_more: bool = false
+}
+
+@derive(std.Json)
+pub struct TraceEvent {
+    pub kind: str = ""
+    pub elapsed_ms: Option<f64> = .None
+    pub data: std.json.Value = std.json.Value.Null
+}
+
+@derive(std.Json)
+pub struct LogLine {
+    pub id: f64 = 0.0
+    pub at: std.json.Value = std.json.Value.Null
+    pub level: Option<str> = .None
+    pub request_id: Option<str> = .None
+    pub target: Option<str> = .None
+    pub fields: std.json.Value = std.json.Value.Null
+}
+
+@derive(std.Json)
+pub struct RequestDetail {
+    pub request: Request
+    pub events: Vec<TraceEvent> = []
+    pub logs: Vec<LogLine> = []
+    pub logs_truncated: bool = false
+}
+
+@derive(std.Json)
+pub struct LogPage {
+    pub available: bool = false
+    pub has_more: bool = false
+    pub has_older: bool = false
+    pub lines: Vec<LogLine> = []
+}

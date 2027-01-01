@@ -1,0 +1,120 @@
+namespace logs
+
+test "unknown_cache_write_counts_stay_null" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/logs.sqlite"
+        provide { Live(path, config.Observability {}, false), ReadOnly(path) } { scope {
+            let t = fork { Writer.run() }
+            defer { Writer.stop(); t.join_ok() }
+            Writer.ready()?
+            for i in 0..2 {
+                let r = row("r$i", i.to_i64(), .Completed)
+                r.attempts[0].tokens = catalog.Tokens { input: .Some(100), output: .Some(4), cache_read: if i == 0 { .None } else { .Some(50) } }
+                px.Journal.record(move r)
+            }
+            px.Journal.flush()?
+            let page = px.Reports.requests(admin.RequestFilter { limit: 1 })?
+            assert page.requests[0].cache_write_tokens.is_none()
+            let stats = px.Reports.stats(admin.StatsFilter { since: 0 }, .Model)?
+            assert stats.groups[0].at("cache_write_tokens").is_null()
+            assert stats.groups[0].at("cache_hit_rate").f64() == .Some(0.5)
+        } }
+    }
+}
+
+test "account_reports_count_a_request_once_when_the_same_account_was_retried" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/logs.sqlite"
+        provide { Live(path, config.Observability {}, false), ReadOnly(path) } { scope {
+            let t = fork { Writer.run() }
+            defer { Writer.stop(); t.join_ok() }
+            Writer.ready()?
+            let r = row("retry", now(), .Completed)
+            r.attempts.push(record.Attempt { number: 2, tokens: catalog.Tokens { input: .Some(20), output: .Some(4) }, estimated_usd: .Some(0.001), ..r.attempts[0].clone() })
+            r.attempts[0].outcome = .Repair
+            px.Journal.record(move r)
+            px.Journal.flush()?
+            let groups = px.Reports.stats(admin.StatsFilter { since: 0 }, .Account)?.groups
+            assert groups.len() == 1 && groups[0].at("requests").u64() == .Some(1)
+            assert groups[0].at("completed").u64() == .Some(1)
+            assert groups[0].at("input_tokens").u64() == .Some(20)
+            assert groups[0].at("unpriced_attempts").u64() == .Some(1)
+        } }
+    }
+}
+
+test "output_speed_counts_only_the_time_spent_writing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/logs.sqlite"
+        provide { Live(path, config.Observability {}, false), ReadOnly(path) } { scope {
+            let t = fork { Writer.run() }
+            defer { Writer.stop(); t.join_ok() }
+            Writer.ready()?
+            let r = row("timed", now(), .Completed)
+            r.request.first_output_ms = .Some(1000)
+            r.request.duration_ms = .Some(1200)
+            r.attempts[0].tokens.output = .Some(100)
+            px.Journal.record(move r)
+            px.Journal.flush()?
+            let stats = px.Reports.stats(admin.StatsFilter { since: 0 }, .Model)?
+            assert stats.groups[0].at("output_tokens_per_second").f64() == .Some(500.0)
+        } }
+    }
+}
+
+test "prompt_prefix_changes_are_located_within_a_session" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/logs.sqlite"
+        provide { Live(path, config.Observability {}, false) } { scope {
+            let t = fork { Writer.run() }
+            defer { Writer.stop(); t.join_ok() }
+            Writer.ready()?
+            let inputs = [r#"[{"a":1},{"b":2}]"#, r#"[{"a":1},{"b":2},{"c":3}]"#, r#"[{"a":1},{"x":9},{"c":3}]"#]
+            for i in 0..inputs.len() {
+                let r = row("r$i", now(), .Completed)
+                r.request.session_id = .Some("session")
+                let (fields, parts) = evidence.digest(json.object().with("tools", json.array([])).with("input", json.parse(inputs[i])?), false)
+                r.attempts[0].request = move fields
+                r.attempts[0].prefix = px.Journal.prefix("session", parts)
+                px.Journal.record(move r)
+            }
+            px.Journal.flush()?
+            let expected = ["null", r#"{"segments":4,"previous":3,"reused":3,"changed":null}"#, r#"{"segments":4,"previous":4,"reused":2,"changed":"input[1]"}"#]
+            for i in 0..expected.len() {
+                let saved = trace(path, "r$i")?
+                assert !saved.encode().contains("\"x\"")
+                assert json.same(saved.at("request").at("attempts").items()[0].at("prefix").to_value(), json.parse(expected[i])?)
+            }
+        } }
+    }
+}
+
+test "a later price list leaves a saved estimate alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/logs.sqlite"
+        provide { Live(path, config.Observability {}, false) } { scope {
+            let t = fork { Writer.run() }
+            defer { Writer.stop(); t.join_ok() }
+            Writer.ready()?
+            let r = row("priced", now(), .Completed)
+            r.attempts[0].price = .Some(catalog.Price { provider: "openai", model: "m", fetched_at: 123, cost: json.parse(r#"{"input":2,"output":10}"#)? })
+            r.attempts[0].estimated_usd = .Some(0.5)
+            px.Journal.record(move r)
+            px.Journal.set_prices(evidence.prices(json.parse(r#"{"openai":{"models":{"m":{"cost":{"input":999,"output":999}}}}}"#)?, 456))
+            px.Journal.flush()?
+            let saved = trace(path, "priced")?
+            let a = saved.at("request").at("attempts").items()[0]
+            assert a.at("price").at("fetched_at").u64() == .Some(123) && a.at("estimated_usd").f64() == .Some(0.5)
+        } }
+    }
+}

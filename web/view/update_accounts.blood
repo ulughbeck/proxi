@@ -1,0 +1,374 @@
+namespace web.view
+
+// Events of the Providers tab and the Settings tab: accounts, quota, the timeline, system checks
+// and the settings form. The add-provider dialog is in update_wizard.blood.
+
+// ---------------------------------------------------------------- providers and quota
+
+pub fn load_providers(mut m: Model, mut out: Vec<Effect>) {
+    patch(mut out, .Providers)
+    drop_requests(mut m, mut out, "providers")
+    ask(mut m, mut out, .Providers, "GET", "/providers", "")
+    load_quota(mut m, mut out)
+}
+
+pub fn on_providers(mut m: Model, mut out: Vec<Effect>, ok: bool, status: u32, body: str) {
+    let data: Option<Providers> = if ok { try std.json.decode<Providers>(body) } else { .None }
+    if data is .Some(d) {
+        m.providers = d.providers.clone()
+        m.accounts = d.accounts.clone()
+        m.accounts_loaded = true
+        m.rev += 1
+        patch(mut out, .Providers)
+    } else {
+        show_error(mut m, mut out, error_text(status, body))
+    }
+}
+
+/// Rows drawn before provider labels arrive show raw provider IDs.
+pub fn load_provider_names(mut m: Model, mut out: Vec<Effect>) {
+    if !m.providers.is_empty() || waiting(m, "provider-names") || waiting(m, "providers") { return }
+    ask(mut m, mut out, .ProviderNames, "GET", "/providers", "")
+}
+
+pub fn on_provider_names(mut m: Model, mut out: Vec<Effect>, ok: bool, body: str) {
+    let data: Option<Providers> = if ok { try std.json.decode<Providers>(body) } else { .None }
+    let .Some(d) = data else { return }
+    m.providers = d.providers.clone()
+    if m.tab is .Some(tab) {
+        match tab {
+            .Providers => patch(mut out, .Providers),
+            .Logs => {
+                patch(mut out, .Requests)
+                if !m.detail.id.is_empty() { patch(mut out, .Detail) }
+            },
+            .Settings => patch(mut out, .Settings),
+            .Dashboard => (),
+        }
+    }
+}
+
+priv fn load_quota(mut m: Model, mut out: Vec<Effect>) {
+    // Windows may have ended since the last visit.
+    m.timeline.history_key = ""
+    drop_requests(mut m, mut out, "quota")
+    ask(mut m, mut out, .Quota, "GET", "/quota", "")
+    load_provider_names(mut m, mut out)
+}
+
+pub fn on_quota(mut m: Model, mut out: Vec<Effect>, ok: bool, status: u32, body: str) {
+    let data: Option<Quota> = if ok { try std.json.decode<Quota>(body) } else { .None }
+    if data is .Some(d) {
+        m.quota = Quota { accounts: d.accounts.clone() }
+        m.quota_loaded = true
+        patch(mut out, .Providers)
+        sync_timeline(mut m, mut out)
+    } else {
+        show_error(mut m, mut out, error_text(status, body))
+    }
+}
+
+/// Ended windows come from recorded readings, so the timeline needs the quota history of its range.
+priv fn sync_timeline(mut m: Model, mut out: Vec<Effect>) {
+    if !m.quota_loaded || m.timeline.view != "timeline" { return }
+    let window = if m.timeline.scale == "hours" { "session" } else { "week" }
+    let start = timeline_range(m.timeline, m.screen).0
+    let key = "$window:${num0(start)}"
+    if m.timeline.history_key == key { return }
+    m.timeline.history_key = key.clone()
+    drop_requests(mut m, mut out, "timeline-history")
+    let query = ""
+    push_query(mut query, "window", window)
+    push_query(mut query, "from", num0(start))
+    ask(mut m, mut out, .TimelineHistory { key: move key, window: "$window" }, "GET", "/quota/history?$query", "")
+}
+
+pub fn on_timeline_history(mut m: Model, mut out: Vec<Effect>, ok: bool, body: str, key: str, window: str) {
+    if m.timeline.history_key != key { return }
+    let data: Option<History> = if ok { try std.json.decode<History>(body) } else { .None }
+    if data.is_some() {
+        m.timeline.history = move data
+        m.timeline.history_window = "$window"
+        patch(mut out, .Providers)
+    } else {
+        m.timeline.history_key = ""
+    }
+}
+
+pub fn timeline_click(mut m: Model, mut out: Vec<Effect>, verb: str, subject: str) {
+    match verb {
+        "tl-scale" => {
+            m.timeline.scale = if subject == "hours" { "hours" } else { "week" }
+            m.timeline.offset = 0
+        },
+        "tl-measure" => m.timeline.measure = if subject == "left" { "left" } else { "used" },
+        "tl-view" => m.timeline.view = if subject == "table" { "table" } else { "timeline" },
+        _ => {
+            m.timeline.offset = if subject == "today" { 0 } else if subject == "previous" { m.timeline.offset - 1 } else { m.timeline.offset + 1 }
+        },
+    }
+    patch(mut out, .Providers)
+    sync_timeline(mut m, mut out)
+}
+
+pub fn account_enable(mut m: Model, mut out: Vec<Effect>, id: str, enabled: bool) {
+    if m.toggling.contains(id) { return }
+    m.toggling.push("$id")
+    patch(mut out, .Providers)
+    ask(mut m, mut out, .AccountEnable { id: "$id" }, "PATCH", "/accounts/${segment(id)}", "{\"disabled\":${if enabled { "false" } else { "true" }}}")
+}
+
+pub fn on_account_enable(mut m: Model, mut out: Vec<Effect>, ok: bool, status: u32, body: str, id: str) {
+    m.toggling.retain { t => t != id }
+    let data: Option<AccountResult> = if ok { try std.json.decode<AccountResult>(body) } else { .None }
+    if data is .Some(d) && d.disabled is .Some(disabled) {
+        for i in 0..m.accounts.len() { if m.accounts[i].id == id { m.accounts[i].disabled = disabled } }
+        for i in 0..m.quota.accounts.len() { if m.quota.accounts[i].id == id { m.quota.accounts[i].disabled = disabled } }
+        // Unsaved settings stay valid, since this switch is not one of them.
+        if m.config_dirty && d.previous_revision is .Some(previous) && d.revision is .Some(revision) && m.config.revision == previous {
+            m.config.revision = "$revision"
+        }
+    } else {
+        show_error(mut m, mut out, error_text(status, body))
+    }
+    // The switch shows what the model holds again, whichever way the request went.
+    m.rev += 1
+    patch(mut out, .Providers)
+}
+
+priv fn account_label(m: Model, id: str) -> str {
+    for a in m.accounts {
+        if a.id == id { return if a.email is .Some(e) && !e.is_empty() { "$e" } else { "$id" } }
+    }
+    "$id"
+}
+
+pub fn account_remove(mut m: Model, mut out: Vec<Effect>, id: str) {
+    if m.removing.contains(id) { return }
+    out.push(Effect.Confirm { message: "Remove ${account_label(m, id)} from proxi?", verb: "account-remove", subject: "$id", value: "" })
+}
+
+pub fn account_remove_confirmed(mut m: Model, mut out: Vec<Effect>, id: str) {
+    if m.removing.contains(id) { return }
+    m.removing.push("$id")
+    ask(mut m, mut out, .AccountRemove { id: "$id" }, "DELETE", "/accounts/${segment(id)}", "")
+}
+
+pub fn on_account_remove(mut m: Model, mut out: Vec<Effect>, ok: bool, status: u32, body: str, id: str) {
+    m.removing.retain { r => r != id }
+    if !ok {
+        show_error(mut m, mut out, error_text(status, body))
+        return
+    }
+    load_providers(mut m, mut out)
+    let data: Option<AccountResult> = try std.json.decode<AccountResult>(body)
+    if data is .Some(d) && d.config is .Some(note) && note.error is .Some(error) && !error.is_empty() {
+        show_error(mut m, mut out, "Account removed. $error")
+    }
+}
+
+// ---------------------------------------------------------------- system checks
+
+pub fn run_checks(mut m: Model, mut out: Vec<Effect>) {
+    if m.doctor_running { return }
+    m.doctor_running = true
+    patch(mut out, .Checks)
+    ask(mut m, mut out, .Doctor, "POST", "/doctor", "")
+}
+
+pub fn on_doctor(mut m: Model, mut out: Vec<Effect>, ok: bool, status: u32, body: str) {
+    let report: Option<Doctor> = if ok { try std.json.decode<Doctor>(body) } else { .None }
+    if report is .Some(r) {
+        m.checks = .Some(r.checks.clone())
+        m.checks_at = m.screen.now_ms
+    } else if m.tab is .Some(tab) && tab == Tab.Settings {
+        show_error(mut m, mut out, error_text(status, body))
+    }
+    m.doctor_running = false
+    patch(mut out, .Checks)
+}
+
+pub fn load_checks(mut m: Model, mut out: Vec<Effect>) {
+    patch(mut out, .Checks)
+    if m.checks_loading { return }
+    m.checks_loading = true
+    if !waiting(m, "overview") { ask(mut m, mut out, .Overview, "GET", "/overview?since=24h", "") }
+}
+
+/// One action for "is everything fine right now": system checks and fresh account usage, which Providers shows.
+pub fn check_now(mut m: Model, mut out: Vec<Effect>) {
+    run_checks(mut m, mut out)
+    if !waiting(m, "quota-refresh") { ask(mut m, mut out, .QuotaRefresh, "POST", "/quota/refresh", "") }
+}
+
+// ---------------------------------------------------------------- settings
+
+pub fn load_config(mut m: Model, mut out: Vec<Effect>) {
+    patch(mut out, .Settings)
+    drop_requests(mut m, mut out, "config")
+    ask(mut m, mut out, .Config, "GET", "/config", "")
+}
+
+priv fn show_config(mut m: Model, mut out: Vec<Effect>, move data: Config) {
+    m.key_rows = []
+    for k in data.keys {
+        m.key_rows.push(KeyRow { id: m.next_key, name: k.name.clone(), existing: true })
+        m.next_key += 1
+    }
+    m.config = move data
+    m.config_loaded = true
+    m.config_dirty = false
+    m.config_feedback = ""
+    m.config_feedback_kind = ""
+    // Every field takes the saved value again.
+    m.config_rev += 1
+    patch(mut out, .Settings)
+    patch(mut out, .Shell)
+}
+
+pub fn on_config(mut m: Model, mut out: Vec<Effect>, ok: bool, status: u32, body: str) {
+    let data: Option<Config> = if ok { try std.json.decode<Config>(body) } else { .None }
+    let .Some(config) = move data else {
+        show_error(mut m, mut out, error_text(status, body))
+        return
+    }
+    // Edits keep the revision they started from, so saving over a newer file is refused.
+    if m.config_dirty { return }
+    show_config(mut m, mut out, move config)
+}
+
+pub fn config_touched(mut m: Model, mut out: Vec<Effect>, typed: bool) {
+    let changed = !m.config_dirty || (typed && !m.config_feedback.is_empty())
+    m.config_dirty = true
+    if typed {
+        m.config_feedback = ""
+        m.config_feedback_kind = ""
+    }
+    if changed { patch(mut out, .Shell) }
+}
+
+pub fn add_key(mut m: Model, mut out: Vec<Effect>) {
+    let id = m.next_key
+    m.next_key += 1
+    m.key_rows.push(KeyRow { id, name: "", existing: false })
+    patch(mut out, .Settings)
+    out.push(Effect.Focus(".key-row[data-key=\"$id\"] input"))
+}
+
+pub fn remove_key(mut m: Model, mut out: Vec<Effect>, subject: str) {
+    let id = std.num.parse_u64(subject) ?? 0
+    m.key_rows.retain { row => row.id != id }
+    m.config_dirty = true
+    patch(mut out, .Settings)
+    patch(mut out, .Shell)
+}
+
+/// A form field as text. A repeated name gives its first value.
+priv fn field(form: std.json.Value, name: str) -> str {
+    let .Some(v) = form.get_view(name) else { return "" }
+    if v.as_str() is .Some(text) { return text }
+    if v.at_view(0) is .Some(first) { return first.as_str() ?? "" }
+    ""
+}
+
+/// Whether a checkbox was on: only a checked box is in the form at all.
+priv fn checked(form: std.json.Value, name: str) -> bool { form.get_view(name).is_some() }
+
+/// Every value of a repeated field, in the order of the page.
+priv fn fields(form: std.json.Value, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(v) = form.get_view(name) else { return out }
+    if v.as_str() is .Some(text) {
+        out.push(text)
+        return out
+    }
+    for i in 0..v.len() { if v.at_view(i) is .Some(item) { out.push(item.as_str() ?? "") } }
+    out
+}
+
+/// A number field as JSON: what `Number(value)` gives, and null when it is not a number.
+priv fn number_json(text: str, scale: f64) -> str {
+    let cut = trim.both(text)
+    if cut.is_empty() { return "0" }
+    let parsed: Option<f64> = try std.num.parse_f64(cut)
+    if parsed is .Some(v) && std.f64.is_finite(v) { plain(v / scale) } else { "null" }
+}
+
+priv fn bool_json(on: bool) -> str { if on { "true" } else { "false" } }
+
+pub fn submit_config(mut m: Model, mut out: Vec<Effect>, form_text: str, agreed: bool) {
+    if m.saving || !m.config_loaded { return }
+    let form = std.json.Value.parse(form_text) ?? .Null
+    let before = if m.config.banked_resets is .Some(b) { (b.when_usage_exhausted, b.when_reset_expiring) } else { (false, false) }
+    let exhausted = checked(form, "banked_resets.when_usage_exhausted")
+    let expiring = checked(form, "banked_resets.when_reset_expiring")
+    if !agreed && ((exhausted && !before.0) || (expiring && !before.1)) {
+        out.push(Effect.Confirm { message: "Automatic banked reset spending is irreversible once used. Save this setting?", verb: "config", subject: "", value: "$form_text" })
+        return
+    }
+    let body = "{\"revision\":${quoted(m.config.revision)}"
+    body.push(",\"routing\":{\"strategy\":${quoted(field(form, "routing.strategy"))}")
+    body.push(",\"avoid_above\":${number_json(field(form, "routing.avoid_above"), 100.0)}")
+    body.push(",\"weekly_pacing\":${bool_json(checked(form, "routing.weekly_pacing"))}")
+    body.push(",\"extra_usage\":${quoted(field(form, "routing.extra_usage"))}")
+    body.push(",\"api_keys\":${quoted(field(form, "routing.api_keys"))}")
+    body.push(",\"max_attempts\":${number_json(field(form, "routing.max_attempts"), 1.0)}}")
+    body.push(",\"banked_resets\":{\"when_usage_exhausted\":${bool_json(exhausted)}")
+    body.push(",\"redeem_if_reset_farther_than\":${quoted(field(form, "banked_resets.redeem_if_reset_farther_than"))}")
+    body.push(",\"when_reset_expiring\":${bool_json(expiring)}")
+    body.push(",\"before_expiry_above\":${number_json(field(form, "banked_resets.before_expiry_above"), 100.0)}}")
+    body.push(",\"accounts\":[")
+    for i in 0..m.config.accounts.len() {
+        let id: view str = m.config.accounts[i].id
+        if i > 0 { body.push(",") }
+        let order = field(form, "account.$id.order")
+        body.push("{\"id\":${quoted(id)},\"weight\":${number_json(field(form, "account.$id.weight"), 1.0)},\"order\":${if order.is_empty() { "null" } else { number_json(order, 1.0) }}}")
+    }
+    body.push("],\"server\":{\"listen\":${quoted(field(form, "server.listen"))},\"log\":${quoted(field(form, "server.log"))}}")
+    body.push(",\"keys\":[")
+    let names = fields(form, "client-key-name")
+    let values = fields(form, "client-key-value")
+    let first = true
+    for i in 0..names.len() {
+        let name = trim.both(names[i])
+        let key: view str = if i < values.len() { values[i] } else { "" }
+        if name.is_empty() && key.is_empty() { continue }
+        if !first { body.push(",") }
+        first = false
+        // A blank value keeps the saved key.
+        body.push("{\"name\":${quoted(name)}${if key.is_empty() { "" } else { ",\"key\":${quoted(key)}" }}}")
+    }
+    body.push("],\"observability\":{\"capture_content\":${bool_json(checked(form, "observability.capture_content"))}")
+    body.push(",\"retention_days\":${number_json(field(form, "observability.retention_days"), 1.0)}")
+    body.push(",\"max_requests\":${number_json(field(form, "observability.max_requests"), 1.0)}")
+    body.push(",\"trusted_proxies\":[")
+    let proxies = field(form, "observability.trusted_proxies")
+    let any = false
+    for part in proxies.split(",") {
+        let proxy = trim.both(part)
+        if proxy.is_empty() { continue }
+        if any { body.push(",") }
+        any = true
+        body.push(quoted(proxy))
+    }
+    body.push("]}}")
+    m.saving = true
+    patch(mut out, .Shell)
+    ask(mut m, mut out, .SaveConfig, "PUT", "/config", body)
+}
+
+pub fn on_save_config(mut m: Model, mut out: Vec<Effect>, ok: bool, status: u32, body: str) {
+    m.saving = false
+    let data: Option<Config> = if ok { try std.json.decode<Config>(body) } else { .None }
+    if data.is_some() {
+        let .Some(config) = move data else { return }
+        let restart = std.text.join(config.restart_required, ", ")
+        show_config(mut m, mut out, move config)
+        m.config_feedback = if restart.is_empty() { "Settings saved." } else { "Settings saved. Restart required: $restart." }
+        m.config_feedback_kind = "success"
+    } else {
+        m.config_feedback = if status == 409 { "Settings changed elsewhere. Reload this page to load the latest revision." } else { error_text(status, body) }
+        m.config_feedback_kind = "error"
+    }
+    patch(mut out, .Shell)
+}

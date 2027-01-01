@@ -1,0 +1,245 @@
+/// When a login is refreshed, renewed early or left alone. Ported from tests/tokens.rs, and what was left of
+/// tests/{auth,oauth_login}.rs, under their names.
+namespace auth_tests
+
+/// A subscription login with an hour left.
+priv fn subscription(id: str, token: str, expires_in: i64) -> account.Record needs { std.sys.Clock } {
+    account.Record { id: id.clone(), provider: "openai-oauth", credentials: account.Credentials {
+        access_token: std.Redacted.new(token.clone()), refresh_token: .Some(std.Redacted.new("refresh")), expires_at: .Some(from_now(expires_in))
+        account_id: .Some("account"), email: .Some("test@example.invalid"), device_id: .Some(std.text.repeat("a", 64))
+    } }
+}
+
+priv fn hour_of_tokens() -> json.Value { json.parse(r#"{"access_token":"new","refresh_token":"rotated","expires_in":3600,"account_id":"account","email":"test@example.invalid"}"#) ?? json.null() }
+
+const REUSED: str = r#"{"error":"refresh_token_reused"}"#
+
+test "concurrent_account_instances_do_not_refresh_the_same_rotating_token_twice" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, px.Journal.Memory, px.Ids.Counting } {
+        let t = std.r#test.TempDir.with_prefix("instances")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { home.Store("${t.path()}/auth"), TokenEndpoint([.Tokens(hour_of_tokens())]) } {
+            px.Accounts.create(subscription("account", "old", -HOUR))?
+            let ready = Shared.new_mutex<u64>(0)
+            defer Shared.release_mutex(move ready)
+            // Two programs on one home, which both hold the expired token before either asks.
+            let got = std.tasks.par_map(Vec.from_fn(2) { i => i }) { _ =>
+                provide { auth.Apart.Never, auth.Sessions.Live(auth.release()) } {
+                    let _ = try auth.Sessions.reload()
+                    Shared.with_mutex(ready) { mut n => n += 1 }
+                    while Shared.with_mutex(ready, { mut n => n < 2 }) { std.time.sleep(std.time.millis(1)) }
+                    if (try auth.Sessions.credentials("account", .None, .None)) is .Ok(c) { c.access_token.expose().to_owned() } else { "" }
+                }
+            }
+            assert got == ["new", "new"] && Asked.bodies().len() == 1
+        }
+    }
+}
+
+test "native_claude_import_resolves_account_identity_without_spending_a_refresh_token" {
+    let profile = r#"{"account":{"uuid":"resolved-account","email":"test@example.invalid"},"organization":{"uuid":"11111111-2222-3333-4444-555555555555"}}"#
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, px.Journal.Memory, px.Ids.Counting, px.Upstream.Script([.Ok(wire.Response { status: 200, body: std.bytes.of_str(profile) })]) } {
+        let t = std.r#test.TempDir.with_prefix("identity")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { home.Store("${t.path()}/auth") } {
+            let c = imported(.AnthropicOAuth, "{\"claudeAiOauth\":{\"accessToken\":\"ready\",\"refreshToken\":\"refresh\",\"expiresAt\":${from_now(HOUR).ms()}}}")?
+            assert c.account_id.is_none()
+            px.Accounts.create(account.Record { id: "claude", provider: "anthropic-oauth", credentials: c })?
+            provide { auth.Apart.Never, auth.Sessions.Live(auth.release()) } {
+                let _ = auth.Sessions.reload()?
+                let updated = auth.Sessions.credentials("claude", .None, .None)?
+                assert updated.account_id == .Some("resolved-account") && updated.access_token.eq_str("ready") && text(updated.refresh_token) == "refresh"
+                let asked = px.UpstreamLog.asked()
+                assert asked.len() == 1 && asked[0].method == .Get && asked[0].url.ends_with("/api/oauth/profile")
+                assert px.Accounts.read("claude")?.credentials.account_id == updated.account_id
+            }
+        }
+    }
+}
+
+test "a_usable_token_is_served_from_memory_without_reading_the_store" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, px.Journal.Memory, px.Ids.Counting } {
+        let t = std.r#test.TempDir.with_prefix("memory")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { home.Store("${t.path()}/auth"), TokenEndpoint([.Status { status: 500, body: "" }]) } {
+            provide { auth.Apart.Never, auth.Sessions.Live(auth.release()) } {
+                px.Accounts.create(subscription("ready", "ready", HOUR))?
+                let _ = auth.Sessions.reload()?
+                std.sys.Fs.remove("${t.path()}/auth/ready.json")?
+                assert auth.Sessions.credentials("ready", .None, .None)?.access_token.eq_str("ready") && Asked.bodies().is_empty()
+            }
+        }
+    }
+}
+
+/// The upkeep asks this of every account in turn.
+test "tokens_close_to_expiry_are_renewed_in_the_background" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, px.Journal.Memory, px.Ids.Counting } {
+        let t = std.r#test.TempDir.with_prefix("early")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { home.Store("${t.path()}/auth"), TokenEndpoint([.Tokens(hour_of_tokens())]) } {
+            provide { auth.Apart.Never, auth.Sessions.Live(auth.release()) } {
+                px.Accounts.create(subscription("ready", "ready", HOUR))?
+                px.Accounts.create(subscription("distant", "distant", 5 * 24 * HOUR))?
+                let _ = auth.Sessions.reload()?
+                let lead = providers.refresh_lead(.OpenAiOAuth) ?? std.time.seconds(0)
+                assert auth.Sessions.needs_renewal("ready", lead) && auth.Sessions.renew("ready", lead)?
+                let saved = px.Accounts.read("ready")?.credentials
+                assert saved.access_token.eq_str("new") && text(saved.refresh_token) == "rotated"
+                // A token far from expiry is left alone.
+                assert !auth.Sessions.needs_renewal("distant", lead) && !auth.Sessions.renew("distant", lead)?
+                assert Asked.bodies().len() == 1
+            }
+        }
+    }
+}
+
+priv fn bad(body: str) -> Answer { .Status { status: 400, body: body.clone() } }
+
+test "token_refresh_retries_rate_limits_but_not_server_errors_and_reports_a_dead_refresh_token" {
+    let answers: Vec<Answer> = [
+        .Status { status: 429, body: "" }, .Tokens(json.object().with_str("access_token", "fresh").with("expires_in", json.uint(3600))), .Status { status: 502, body: "" }
+        bad(r#"{"error":"invalid_grant"}"#), bad(r#"{"error":"invalid_rapt"}"#)
+        bad(r#"{"error":"invalid_grant","error_description":"account_on_hold","error_uri":"https://claude.ai/restricted?ref=TS-secret"}"#)
+    ]
+    provide { std.sys.Clock.Test, std.sys.MemFs(), std.Log.Null, px.Ids.Counting, TokenEndpoint(move answers) } {
+        let config = providers.sign_in(.AnthropicOAuth, providers.endpoints(.AnthropicOAuth), .None) ?? mock(1)
+        let c = account.Credentials { access_token: std.Redacted.new("old"), refresh_token: .Some(std.Redacted.new("limited")) }
+        assert providers.oauth.refresh_token(.Standard, config, c, auth.wall())?.at("access_token").is("fresh") && Asked.bodies().len() == 2
+        // A server error may follow a rotation, so the spent token is not sent again.
+        assert (try providers.oauth.refresh_token(.Standard, config, c, auth.wall())).is_err() && Asked.bodies().len() == 3
+        let dead = try providers.oauth.refresh_token(.Standard, config, c, auth.wall())
+        assert dead is .Err(.Authentication(m)) && m.contains("invalid_grant") && m.contains("sign in again") && Asked.bodies().len() == 4
+        // A Workspace session that must be reauthenticated cannot be refreshed either.
+        assert (try providers.oauth.refresh_token(.Standard, config, c, auth.wall())) is .Err(e) && providers.oauth.is_dead_grant(e)
+        // A held account is dead as well, but the message says why signing in again cannot help, without the reference.
+        assert (try providers.oauth.refresh_token(.Standard, config, c, auth.wall())) is .Err(e) && providers.oauth.is_dead_grant(e) && providers.oauth.is_on_hold(e)
+            && !e.message().contains("TS-secret") && !e.message().contains("sign in again")
+        assert Asked.bodies().len() == 6
+    }
+}
+
+/// Takes a second to answer with new tokens.
+layer SlowTokens: px.Upstream needs { std.sys.Clock } {
+    fn call(_req: wire.Request) -> wire.Response fails { wire.Broken } {
+        std.sys.Clock.sleep(std.time.seconds(1))
+        wire.Response { status: 200, body: std.bytes.of_str(hour_of_tokens().encode()) }
+    }
+}
+
+test "requests_do_not_wait_for_a_background_renewal" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, px.Journal.Memory, px.Ids.Counting, SlowTokens } {
+        let t = std.r#test.TempDir.with_prefix("wait")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { home.Store("${t.path()}/auth"), auth.Apart.Never, auth.Sessions.Live(auth.release()) } {
+            px.Accounts.create(subscription("ready", "ready", HOUR))?
+            let _ = auth.Sessions.reload()?
+            let lead = providers.refresh_lead(.OpenAiOAuth) ?? std.time.seconds(0)
+            scope {
+                let renewal = fork { (try auth.Sessions.renew("ready", lead)) is .Ok(true) }
+                std.time.sleep(std.time.millis(200))
+                let started = std.sys.Clock.now()
+                let c: Result<account.Credentials, failure.Error> = try auth.Sessions.credentials("ready", .None, .None)
+                let took = std.sys.Clock.now() - started
+                assert renewal.join_ok()
+                assert c is .Ok(got) && got.access_token.eq_str("ready") && took < 500_000_000
+            }
+            assert auth.Sessions.credentials("ready", .None, .None)?.access_token.eq_str("new")
+        }
+    }
+}
+
+test "a_refresh_token_rejected_for_good_is_not_sent_again_until_the_login_changes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, px.Journal.Memory, px.Ids.Counting } {
+        let t = std.r#test.TempDir.with_prefix("forgood")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { home.Store("${t.path()}/auth"), TokenEndpoint([.Status { status: 400, body: REUSED }, .Tokens(hour_of_tokens())]) } {
+            provide { auth.Apart.Never, auth.Sessions.Live(auth.release()) } {
+                // The access token works for another minute, which is inside every lead.
+                px.Accounts.create(subscription("ready", "ready", 60))?
+                let _ = auth.Sessions.reload()?
+                let lead = std.time.seconds(3600)
+                assert (try auth.Sessions.renew("ready", lead)) is .Err(e) && e.message().contains("sign in again")
+                assert Asked.bodies().len() == 1
+                // Neither upkeep nor a request spends the same token again, and the access token that works still serves.
+                assert !auth.Sessions.needs_renewal("ready", lead)
+                assert (try auth.Sessions.renew("ready", lead)).is_err()
+                assert auth.Sessions.credentials("ready", .None, .None)?.access_token.eq_str("ready")
+                // An access token the upstream rejected cannot be replaced, so that request fails.
+                assert (try auth.Sessions.credentials("ready", .Some("ready"), .None)).is_err() && Asked.bodies().len() == 1
+                // Signing in again stores another refresh token, which is tried.
+                let file = "${t.path()}/auth/ready.json"
+                let saved = read_json(file)?
+                saved.set_in("credentials", "refresh_token", json.string("signed-in-again"))
+                write(file, saved)?
+                assert auth.Sessions.renew("ready", lead)?
+                assert Asked.bodies().len() == 2 && Asked.bodies()[1].contains("refresh_token=signed-in-again")
+                assert text(px.Accounts.read("ready")?.credentials.refresh_token) == "rotated"
+            }
+        }
+    }
+}
+
+test "a_token_whose_capped_life_starts_inside_the_lead_is_not_renewed_again_at_once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, px.Journal.Memory, px.Ids.Counting } {
+        let t = std.r#test.TempDir.with_prefix("capped")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let lead = providers.refresh_lead(.OpenAiOAuth) ?? std.time.seconds(0)
+        provide { home.Store("${t.path()}/auth"), TokenEndpoint([.Tokens(hour_of_tokens())]) } {
+            px.Accounts.create(subscription("ready", "ready", HOUR))?
+            provide { auth.Apart.Never, auth.Sessions.Live(auth.release()) } {
+                let _ = auth.Sessions.reload()?
+                // Each new token lasts an hour, well inside ChatGPT's lead.
+                assert auth.Sessions.renew("ready", lead)? && !auth.Sessions.renew("ready", lead)? && !auth.Sessions.renew("ready", lead)?
+                assert !auth.Sessions.needs_renewal("ready", lead) && Asked.bodies().len() == 1
+            }
+            // The wait survives a restart.
+            provide { auth.Apart.Never, auth.Sessions.Live(auth.release()) } {
+                let _ = auth.Sessions.reload()?
+                assert !auth.Sessions.needs_renewal("ready", lead) && !auth.Sessions.renew("ready", lead)? && Asked.bodies().len() == 1
+            }
+            // Half of the hour later, the token is due again.
+            let r = px.Accounts.read("ready")?
+            r.credentials.refreshed_at = .Some(from_now(-31 * 60))
+            r.credentials.expires_at = .Some(from_now(29 * 60))
+            px.Accounts.replace(r)?
+            provide { auth.Apart.Never, auth.Sessions.Live(auth.release()) } {
+                let _ = auth.Sessions.reload()?
+                assert auth.Sessions.needs_renewal("ready", lead) && auth.Sessions.renew("ready", lead)? && Asked.bodies().len() == 2
+            }
+        }
+    }
+}
+
+test "default_account_names_count_up_from_the_provider_id" {
+    provide { std.sys.Host, px.Journal.Memory, px.Ids.Counting } {
+        let t = std.r#test.TempDir.with_prefix("names")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { home.Store("${t.path()}/auth"), home.ConfigFile("${t.path()}/config.toml") } {
+            assert auth.save(.OpenAiApi, account.api_key("sk-one")?, .None)?.account.id == "openai-api"
+            assert auth.save(.OpenAiApi, account.api_key("sk-two")?, .None)?.account.id == "openai-api-2"
+            assert auth.contains("openai-api-2") && auth.available_name(.OpenAiApi) == "openai-api-3"
+        }
+    }
+}
+
+test "callback_and_provider_errors_are_reported" {
+    for (denied, status, said) in [(true, 200u16, "authorization was rejected"), (false, 400, "key exchange returned HTTP 400")] {
+        let answer = wire.Response { status, body: std.bytes.of_str("{}") }
+        provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, px.Ids.Counting, px.Upstream.Script([.Ok(answer)]) } {
+            let port = free_port()?
+            let b = auth.start_browser(mock(port))?
+            let state = state_of(b.url())
+            let page = ""
+            let r: Result<account.Credentials, failure.Error> = scope {
+                let browser = fork { visit(port, if denied { "error=access_denied&state=$state" } else { "code=valid-code&client_id=issued-client&state=$state" }) }
+                let r: Result<account.Credentials, failure.Error> = try auth.finish_browser(move b, .OpenRouter, auth.release(), { => false })
+                page = browser.join_ok().clone()
+                r
+            }
+            assert page.starts_with(if denied { "HTTP/1.1 400" } else { "HTTP/1.1 200" })
+            assert r is .Err(e) && e.message().contains(said)
+            assert px.UpstreamLog.asked().len() == (if denied { 0u64 } else { 1 })
+        }
+    }
+}

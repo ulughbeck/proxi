@@ -1,0 +1,248 @@
+/// Streams: an upstream's events to the IR, and the IR to a client's frames. `gateway` calls this file, `formats.translate`
+/// and the few format rules named in docs/blood.md. A parser or renderer is a struct with one field per format, not an
+/// enum, because a match can't change an enum's payload in place.
+namespace formats
+
+/// One upstream event, parsed once. `value` is missing for `[DONE]`, a blank event, and data that is not JSON.
+pub struct Item { pub event: Option<str>, pub text: str, pub value: Option<json.Value> }
+
+pub fn item(move e: ir.Sse) -> Item {
+    let ir.Sse { event, data } = move e
+    let text = trim.both(data)
+    let value: Option<json.Value> = if text.is_empty() || text == "[DONE]" { .None } else { try json.parse(data) }
+    Item { event, text: data, value }
+}
+
+pub fn Item.name(i: Item) -> str { if i.event is .Some(name) { name.clone() } else { "" } }
+priv fn done(i: Item) -> bool { trim.both(i.text) == "[DONE]" }
+priv fn blank(i: Item) -> bool { trim.both(i.text).is_empty() }
+
+// ---------------------------------------------------------------- upstream to IR
+
+/// Decodes one upstream stream. `notes` are lines for the server log; the caller takes them.
+pub struct Parser {
+    pub upstream: ir.Upstream
+    pub notes: Vec<record.Note> = []
+    chat: formats.chat.Parser = formats.chat.idle_parser()
+    claude: formats.claude.Parser = formats.claude.idle_parser()
+    responses: formats.responses.Parser = formats.responses.idle_parser()
+    gemini: formats.gemini.Parser = formats.gemini.idle_parser()
+}
+
+/// `request` tells a Chat parser which custom tools the client declared. `ids` names what the upstream left unnamed, so it must
+/// differ from one request to the next.
+pub fn parser(upstream: ir.Upstream, request: ir.Request, move ids: ir.Fresh) -> Parser {
+    let p = Parser { upstream, chat: formats.chat.parser(request) }
+    if upstream == .Gemini { p.gemini.seed(ids.next("")) }
+    p
+}
+
+/// Rewrites an event before it is decoded or relayed. When it changed, the event to relay is `value`, not `text`.
+pub fn Parser.normalize(mut p: Parser, mut i: Item) -> bool fails { failure.Error } {
+    let size = i.text.len()
+    if i.value.is_none() { return false }
+    let value = std.mem.replace(mut i.value, .None) ?? json.null()
+    let changed = match p.upstream {
+        .Responses => p.responses.normalize(size, mut value)?,
+        .Gemini => p.gemini.normalize(mut value),
+        .Chat | .Claude => false,
+    }
+    i.value = .Some(move value)
+    changed
+}
+
+/// Decodes one event. A failure no format could explain still becomes an error event.
+pub fn Parser.feed(mut p: Parser, i: Item, mut out: Vec<ir.Event>) {
+    let from = out.len()
+    let name = i.name()
+    if i.value is .Some(v) {
+        match p.upstream {
+            .Chat => p.chat.feed(v, mut out),
+            .Claude => p.claude.feed(name, v, mut out),
+            .Responses => p.responses.feed(name, v, mut out),
+            .Gemini => p.gemini.feed(v, mut out),
+        }
+    } else if p.upstream == .Chat {
+        if done(i) { p.chat.finish(mut out, mut p.notes) } else { p.chat.invalid(mut out) }
+    }
+    if !p.failed(i) { return }
+    for n in from..out.len() { if out[n] is .Error { .. } { return } }
+    out.push(.Error { status: 502, message: "upstream generation failed" })
+}
+
+/// How the event ends the stream, or `None` when more follow. Ask before `feed`, except for Chat's `[DONE]`.
+pub fn Parser.end(p: Parser, i: Item) -> Option<ir.End> {
+    let name = i.name()
+    match p.upstream {
+        .Chat => if i.value is .Some(v) { formats.chat.end(v) } else if done(i) { .Some(p.chat.done()) } else { .None },
+        .Claude => formats.claude.end(name),
+        .Responses => if i.value is .Some(v) { formats.responses.end(v) } else { .None },
+        .Gemini => if i.value is .Some(v) { p.gemini.end(v) } else if done(i) { p.gemini.done() } else { .None },
+    }
+}
+
+/// Whether the event reports a failure. A failure need not end the stream.
+pub fn Parser.failed(p: Parser, i: Item) -> bool {
+    let name = i.name()
+    let .Some(v) = i.value else { return name == "error" && (p.upstream == .Claude || p.upstream == .Responses) }
+    match p.upstream {
+        .Chat => formats.chat.failed(v),
+        .Claude => formats.claude.failed(name, v),
+        .Responses => formats.responses.failed(name, v),
+        .Gemini => p.gemini.failed(v),
+    }
+}
+
+/// Whether an event before the first output may be held back, so a later error can still go to another account. The list
+/// is closed: any other event, such as a server-side web search starting, may already have had effects upstream that
+/// another account would repeat. Reference: CLIProxyAPI isCodexBootstrapBufferableEvent.
+pub fn Parser.holdable(p: Parser, i: Item) -> bool {
+    let name = i.name()
+    let .Some(v) = i.value else {
+        // A Gemini stream can start with an HTML error page behind an HTTP 200, which must not count as output.
+        return match p.upstream { .Chat => false, .Gemini => true, .Claude | .Responses => blank(i) }
+    }
+    match p.upstream {
+        .Chat => formats.chat.holdable(v),
+        .Claude => formats.claude.holdable(name, v),
+        .Responses => formats.responses.holdable(name, v),
+        .Gemini => p.gemini.holdable(v),
+    }
+}
+
+/// The upstream's own final response in a terminal event, which a native client gets with the fields the IR lacks.
+pub fn Parser.response(p: Parser, i: Item) -> Option<json.Value> {
+    if p.upstream == .Responses { if i.value is .Some(v) { return formats.responses.final_response(v) } }
+    .None
+}
+
+/// Whether a stream without an explicit terminator may finish at its end.
+pub fn Parser.eof(p: Parser) -> Option<ir.End> {
+    match p.upstream { .Chat => p.chat.eof(), .Gemini => p.gemini.eof(), .Claude | .Responses => .None }
+}
+
+/// The error body for a stream that ended after only empty events, when that is a model's empty answer and not a broken
+/// connection.
+pub fn Parser.empty_eof(p: Parser) -> Option<json.Value> { if p.upstream == .Gemini { p.gemini.empty_eof() } else { .None } }
+
+/// A complete upstream body as events. `request` is the one it answers.
+pub fn full_to_events(upstream: ir.Upstream, body: json.Value, request: ir.Request, mut ids: ir.Fresh, mut notes: Vec<record.Note>) -> Vec<ir.Event> {
+    match upstream {
+        .Chat => formats.chat.full_to_events(body, request, mut notes),
+        .Claude => formats.claude.full_to_events(body),
+        .Responses => formats.responses.full_to_events(body),
+        .Gemini => formats.gemini.full_seeded(body, ids.next("")),
+    }
+}
+
+/// Marks a complete upstream body that is a failure in disguise, so that classification sees what the events say.
+pub fn mark_failure(upstream: ir.Upstream, mut body: json.Value) { if upstream == .Gemini { formats.gemini.mark_zero_output(mut body) } }
+
+// ---------------------------------------------------------------- IR to client
+
+/// Writes one client's stream. JSON mode, renamed tools and namespaced tools are stages around the format's own renderer.
+pub struct Renderer {
+    pub format: ir.Format
+    /// The names given to tools whose own names the upstream refuses, mapped to the client's.
+    names: std.BTreeMap<str, str>
+    fence: Fence = Fence {}
+    tools: ToolNames = ToolNames {}
+    chat: formats.chat.Renderer = formats.chat.idle_renderer()
+    claude: formats.claude.Renderer = formats.claude.idle_renderer()
+    responses: formats.responses.Renderer = formats.responses.idle_renderer()
+    gemini: formats.gemini.Renderer = formats.gemini.idle_renderer()
+}
+
+/// `ids` makes the answer's IDs; `created` is Unix seconds. Only what rendering needs is kept from the request.
+pub fn renderer(format: ir.Format, model: str, request: ir.Request, move ids: ir.Fresh, created: i64) -> Renderer {
+    let tools = if format == .Responses { tool_names(request) } else { ToolNames {} }
+    // Namespaced tools have their own way back, which covers shortened names too.
+    let names: std.BTreeMap<str, str> = if tools.on { std.BTreeMap.new() } else { request.tool_names.clone() }
+    let r = Renderer { format, names, fence: Fence { on: request.json_text }, tools }
+    match format {
+        .Chat => r.chat = formats.chat.renderer(model, request.include_usage, move ids, created),
+        .Claude => r.claude = formats.claude.renderer(model, move ids),
+        .Responses => r.responses = formats.responses.renderer(model, request, move ids, created),
+        .Gemini => r.gemini = formats.gemini.renderer(model),
+    }
+    r
+}
+
+pub fn Renderer.push(mut r: Renderer, e: ir.Event, mut out: Vec<ir.Frame>) {
+    let from = out.len()
+    let renamed: Option<ir.Event> = if e is .ToolStart { key, id, name } {
+        if r.names.get_cloned(name) is .Some(original) { .Some(.ToolStart { key, id: id.clone(), name: original.clone() }) } else { .None }
+    } else { .None }
+    if renamed is .Some(named) { r.stage(named, mut out) } else { r.stage(e, mut out) }
+    if r.tools.on { r.tools.rewrite(from, mut out) }
+}
+
+pub fn Renderer.finish(mut r: Renderer, mut out: Vec<ir.Frame>) {
+    let from = out.len()
+    r.flush(mut out)
+    match r.format {
+        .Chat => r.chat.finish(mut out),
+        .Claude => r.claude.finish(mut out),
+        .Responses => r.responses.finish(mut out),
+        .Gemini => r.gemini.finish(mut out),
+    }
+    if r.tools.on { r.tools.rewrite(from, mut out) }
+}
+
+priv fn Renderer.write(mut r: Renderer, e: ir.Event, mut out: Vec<ir.Frame>) {
+    match r.format {
+        .Chat => r.chat.push(e, mut out),
+        .Claude => r.claude.push(e, mut out),
+        .Responses => r.responses.push(e, mut out),
+        .Gemini => r.gemini.push(e, mut out),
+    }
+}
+
+/// Text passes the fence in JSON mode, and anything but usage ends the text first.
+priv fn Renderer.stage(mut r: Renderer, e: ir.Event, mut out: Vec<ir.Frame>) {
+    if !r.fence.on { r.write(e, mut out); return }
+    match e {
+        .Text(delta) => {
+            let text = r.fence.push(delta)
+            if !text.is_empty() { r.write(.Text(text), mut out) }
+        },
+        .Usage(_) => r.write(e, mut out),
+        _ => { r.flush(mut out); r.write(e, mut out) },
+    }
+}
+
+priv fn Renderer.flush(mut r: Renderer, mut out: Vec<ir.Frame>) {
+    if !r.fence.on { return }
+    let text = r.fence.flush()
+    if !text.is_empty() { r.write(.Text(text), mut out) }
+}
+
+/// A complete answer in the client's format.
+pub fn render_full(format: ir.Format, answer: ir.Answer, model: str, request: ir.Request, mut ids: ir.Fresh, created: i64) -> json.Value {
+    let named: Option<ir.Answer> = if request.tool_names.is_empty() && !request.json_text { .None } else { .Some(renamed(answer, request)) }
+    let shown = if named is .Some(a) { a } else { answer }
+    let value = match format {
+        .Chat => formats.chat.render_full(shown, model, request, mut ids, created),
+        .Claude => formats.claude.render_full(shown, model, mut ids),
+        .Responses => formats.responses.render_full(shown, model, request, mut ids, created),
+        .Gemini => formats.gemini.render_full(shown, model),
+    }
+    if format == .Responses { restore_tools(mut value, request.responses_tools.identities) }
+    value
+}
+
+/// The answer with the client's tool names, and without a code block around a JSON answer.
+priv fn renamed(answer: ir.Answer, request: ir.Request) -> ir.Answer {
+    let out = answer.clone()
+    for i in 0..out.parts.len() {
+        let next: Option<ir.Part> = match answer.parts[i] {
+            .ToolCall { id, name, args } => if request.tool_names.get_view(name) is .Some(original) {
+                .Some(.ToolCall { id: id.clone(), name: original.to_owned(), args: args.clone() })
+            } else { .None },
+            .Text(text) => if request.json_text { if unfence(text) is .Some(inner) { .Some(.Text(inner.clone())) } else { .None } } else { .None },
+            _ => .None,
+        }
+        if next is .Some(part) { out.parts[i] = part.clone() }
+    }
+    out
+}

@@ -1,0 +1,216 @@
+/// Gemini and Antigravity report some upstream failures inside HTTP 200 responses.
+namespace formats.gemini
+
+pub const ZERO_OUTPUT: str = "PROXI_ZERO_OUTPUT"
+/// Proxi uses 422 here because clients retry a 5xx and spend quota again. CLIProxyAPI returns 502.
+pub const ABNORMAL_FINISH: u16 = 422
+
+pub fn zero_output(code: u16, message: str) -> json.Value {
+    json.object().with("code", json.uint(code.to_u64())).with_str("status", ZERO_OUTPUT).with_str("message", message)
+}
+
+priv fn filled(v: json.Ref, key: str) -> bool { !trim.both(v.at(key).text()).is_empty() }
+
+/// Ignore empty tool shells. Reference: CLIProxyAPI InspectGeminiZeroOutputPayload and 3e7faea9.
+priv fn tool_or_media(part: json.Value) -> bool {
+    for key in ["functionCall", "function_call"] {
+        let call = part.at(key)
+        if filled(call, "name") || filled(call, "id") { return true }
+        for field in ["partialArgs", "partial_args", "args"] {
+            if call.at(field).v is .Some(v) && !v.kids.is_empty() { return true }
+        }
+    }
+    for key in ["inlineData", "inline_data"] { if filled(part.at(key), "data") { return true } }
+    for key in ["fileData", "file_data"] { if filled(part.at(key), "fileUri") || filled(part.at(key), "file_uri") { return true } }
+    for key in ["executableCode", "executable_code"] { if filled(part.at(key), "code") { return true } }
+    for key in ["codeExecutionResult", "code_execution_result"] {
+        if filled(part.at(key), "output") || filled(part.at(key), "outcome") { return true }
+    }
+    for key in ["audioTranscription", "audio_transcription"] { if filled(part.at(key), "text") { return true } }
+    false
+}
+
+priv fn visible(part: json.Value) -> bool {
+    !part.at("thought").is_true() && (filled(part.ref(), "text") || tool_or_media(part))
+}
+
+pub fn frame_has_output(v: json.Value) -> bool {
+    for c in v.at("candidates").items() {
+        if !c.at("groundingMetadata").at("groundingChunks").items().is_empty() { return true }
+        for part in c.at("content").at("parts").items() { if visible(part) { return true } }
+    }
+    false
+}
+
+/// Placeholder finish reasons can follow a real one. Reference: CLIProxyAPI 24b04548, aa1decff, 7f09ac5e and 3ef60518.
+pub fn finish_reason(c: json.Value) -> Option<view str> {
+    let s = trim.both(c.at("finishReason").text())
+    if s.is_empty() || s == "0" || std.text.eq_ignore_ascii_case(s, "FINISH_REASON_UNSPECIFIED") ||
+        std.text.eq_ignore_ascii_case(s, "CONTINUATION") { return .None }
+    .Some(s)
+}
+
+/// Reference: CLIProxyAPI cf07c78a, IsGeminiZeroOutputAbnormalFinishReason.
+pub fn invalid_finish(reason: str, output: bool) -> bool {
+    if output { return false }
+    for abnormal in ["MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL", "MALFORMED_RESPONSE"] {
+        if std.text.eq_ignore_ascii_case(reason, abnormal) { return true }
+    }
+    false
+}
+
+pub fn abnormal(c: json.Value, reason: str) -> str {
+    let message = trim.both(c.at("finishMessage").text())
+    let result = "Gemini response finished with $reason"
+    if !message.is_empty() { result.push(": $message") }
+    result
+}
+
+pub fn invalid_candidate(v: json.Value, output: bool) -> Option<str> {
+    for c in v.at("candidates").items() {
+        if finish_reason(c) is .Some(reason) && invalid_finish(reason, output) { return .Some(abnormal(c, reason)) }
+    }
+    .None
+}
+
+pub fn mark(mut v: json.Value, output: bool) -> bool {
+    if v.at("error").is_object() { return false }
+    let .Some(message) = invalid_candidate(v, output) else { return false }
+    v.set("error", zero_output(ABNORMAL_FINISH, message))
+    true
+}
+
+pub fn mark_zero_output(mut body: json.Value) {
+    if body.at("response").is_object() {
+        body.edit_if("response") { v => let output = frame_has_output(v); let _ = mark(mut v, output) }
+    } else {
+        let output = frame_has_output(body)
+        let _ = mark(mut body, output)
+    }
+}
+
+/// A lone signature is not output, but a thought with content is enough to commit.
+/// Reference: CLIProxyAPI f2efe2c4 and 20be744e.
+pub fn bufferable(v: json.Value) -> bool {
+    if v.at("error").is_object() || filled(v.at("promptFeedback"), "blockReason") { return false }
+    for c in v.at("candidates").items() {
+        if finish_reason(c).is_some() || !c.at("groundingMetadata").at("groundingChunks").items().is_empty() { return false }
+        for part in c.at("content").at("parts").items() {
+            if part.at("thought").is_true() {
+                if !part.at("text").text().is_empty() || tool_or_media(part) { return false }
+            } else if visible(part) { return false }
+        }
+    }
+    true
+}
+
+priv fn camel_case(key: str) -> str {
+    let out = ""
+    let upper = false
+    for ch in key.chars() {
+        if ch == '_' { upper = true }
+        else if upper { let s = ""; s.push_scalar(ch); out.push(std.text.upper(s)); upper = false }
+        else { out.push_scalar(ch) }
+    }
+    out
+}
+
+/// Reference: CLIProxyAPI cc281aab, antigravityUsageField and 3ef60518.
+pub fn camel_case_fields(mut v: json.Value) -> bool {
+    let changed = false
+    if !v.at("usageMetadata").is_object() {
+        if v.swap_remove("usage_metadata") is .Some(old) && old.is_object() {
+            let usage = json.object()
+            for i in 0..old.keys.len() { usage.set(camel_case(old.keys[i]), old.kids[i].clone()) }
+            v.set("usageMetadata", move usage)
+            changed = true
+        }
+    }
+    v.edit_if("candidates") { list =>
+        if list.is_array() {
+            for c in mut list.kids {
+                if c.at("finishReason").is_null() {
+                    if c.swap_remove("finish_reason") is .Some(reason) { c.set("finishReason", reason.clone()); changed = true }
+                }
+            }
+        }
+    }
+    changed
+}
+
+priv fn integer(field: json.Ref) -> u64 {
+    if field.kind() == .Number { return field.u64() ?? 0 }
+    let text = trim.both(field.text())
+    if text.is_empty() { return 0 }
+    for i in 0..text.len() { if !std.text.is_ascii_digit(text.byte(i)) { return 0 } }
+    std.num.parse_u64(text) ?? 0
+}
+
+priv fn in_band_status(error: json.Value) -> u64 {
+    let code = integer(error.at("code"))
+    let alt = integer(error.at("status_code"))
+    if code >= 400 && code <= 599 { return code }
+    if alt >= 400 && alt <= 599 { return alt }
+    if code == 0 { code = alt }
+    match code {
+        1 => 499, 3 | 9 | 11 => 400, 4 => 504, 5 => 404, 6 | 10 => 409, 7 => 403,
+        8 => 429, 12 => 501, 2 | 13 | 15 => 500, 14 => 503, 16 => 401,
+        _ => match std.text.ascii_upper_str(trim.both(error.at("status").text()).to_owned()) {
+            "CANCELLED" => 499, "INVALID_ARGUMENT" | "FAILED_PRECONDITION" | "OUT_OF_RANGE" => 400,
+            "UNAUTHENTICATED" => 401, "PERMISSION_DENIED" => 403, "NOT_FOUND" => 404,
+            "ALREADY_EXISTS" | "ABORTED" => 409, "RESOURCE_EXHAUSTED" => 429,
+            "UNKNOWN" | "INTERNAL" | "DATA_LOSS" => 500, "UNIMPLEMENTED" => 501,
+            "UNAVAILABLE" => 503, "DEADLINE_EXCEEDED" => 504, _ => 502,
+        },
+    }
+}
+
+priv fn normalize_error(mut container: json.Value, output: bool) -> bool {
+    let .Some(i) = container.index("error") else { return false }
+    let field = container.at("error")
+    if field.at("status").is(ZERO_OUTPUT) { return false }
+    if output || (!field.is_object() && trim.both(field.text()).is_empty()) {
+        let _ = container.swap_remove("error")
+        return true
+    }
+    let error = if field.is_object() { field.to_value() } else { json.object().with_str("message", trim.both(field.text())) }
+    let code = in_band_status(error)
+    error.set("code", json.uint(code))
+    redact.value(mut error)
+    let changed = !json.same(container.kids[i], error)
+    container.kids[i] = move error
+    changed
+}
+
+priv fn holds_error(field: json.Ref) -> bool {
+    if field.kind() == .String { return true }
+    if field.v is .Some(v) { return v.is_object() && !v.kids.is_empty() }
+    false
+}
+
+/// Reference: CLIProxyAPI 44c9b4e0, geminiInBandError, normalizeGeminiSSEFrame and MapGoogleRPCStatusToHTTP.
+pub fn in_band_error(mut v: json.Value) -> bool {
+    let changed = for i in 0..v.items().len() {
+        if holds_error(v.kids[i].at("error")) || holds_error(v.kids[i].at("response").at("error")) {
+            let item = v.kids[i].clone()
+            v = move item
+            break true
+        }
+    } else { false }
+    let output = !v.at("candidates").items().is_empty() || !v.at("response").at("candidates").items().is_empty()
+    if normalize_error(mut v, output) { changed = true }
+    v.edit_if("response") { nested => if normalize_error(mut nested, output) { changed = true } }
+    changed
+}
+
+/// Tokens from tool results count as input. Reference: CLIProxyAPI bd5ec531, parseGeminiFamilyUsageDetail.
+pub fn usage(v: json.Value) -> Option<ir.Usage> {
+    let meta = v.at("usageMetadata")
+    let .Some(base) = meta.at("promptTokenCount").u64() else { return .None }
+    let prompt = base.saturating_add(meta.at("toolUsePromptTokenCount").u64() ?? 0)
+    let cached = meta.at("cachedContentTokenCount").u64() ?? 0
+    let reasoning = meta.at("thoughtsTokenCount").u64() ?? 0
+    let total = meta.at("totalTokenCount").u64() ?? prompt
+    let output = meta.at("candidatesTokenCount").u64() ?? total.saturating_sub(prompt).saturating_sub(reasoning)
+    .Some(ir.Usage { input: prompt.saturating_sub(cached), output: output.saturating_add(reasoning), cache_read: cached, reasoning })
+}

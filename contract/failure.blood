@@ -1,0 +1,130 @@
+/// Every failure that crosses a package. Messages are free of credentials. Ported from src/error.rs.
+namespace failure
+
+/// What a client request can end in. Lower modules fail with their own small errors and convert at their boundary.
+pub enum Error {
+    Invalid(str)
+    Authentication(str)
+    Configuration(str)
+    /// A file under the home could not be read or written.
+    Storage(str)
+    Json(str)
+    Transport(wire.Broken)
+    Upstream { status: u16, message: str, retry_after: Option<std.time.Duration> }
+    /// Every account that could serve the request rests after a spent plan limit. `headers` describe the limit.
+    PlanLimit { message: str, retry_after: std.time.Duration, headers: Vec<wire.Header> }
+    /// An upstream error body already in the client's wire format, returned unchanged.
+    Relayed { status: u16, message: str, body: json.Value, retry_after: Option<std.time.Duration>, headers: Vec<wire.Header> }
+}
+
+pub fn Error.status(e: Error) -> u16 {
+    match e {
+        .Invalid(_) | .Json(_) => 400,
+        .Authentication(_) => 401,
+        .Configuration(_) | .Storage(_) => 500,
+        .Transport(_) => 502,
+        .PlanLimit { .. } => 429,
+        .Upstream { status, .. } => status,
+        .Relayed { status, .. } => status,
+    }
+}
+
+/// The text Rust's `Display` gives, which clients and logs see.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Invalid(m) => m.clone(),
+        .Authentication(m) => m.clone(),
+        .Configuration(m) => m.clone(),
+        .Storage(m) => "credential storage: $m",
+        .Json(m) => "invalid JSON: $m",
+        .Transport(_) => "upstream connection failed",
+        .Upstream { message, .. } => message.clone(),
+        .PlanLimit { message, .. } => message.clone(),
+        .Relayed { message, .. } => message.clone(),
+    }
+}
+
+pub fn Error.retry_after(e: Error) -> Option<std.time.Duration> {
+    match e {
+        .Upstream { retry_after, .. } => retry_after,
+        .Relayed { retry_after, .. } => retry_after,
+        .PlanLimit { retry_after, .. } => .Some(retry_after),
+        _ => .None,
+    }
+}
+
+/// Which routing state a failed attempt cools down.
+@derive(Copy, Eq, Show)
+pub enum Scope {
+    /// Only the requested model on this account.
+    Model
+    /// Every model on this account, such as a rejected token or an exhausted subscription quota.
+    Account
+    /// Every model on this account until its login changes. No wait fixes it.
+    Credentials
+    /// Nothing: this account and model are not at fault.
+    Request
+}
+
+/// A provider's reading of an upstream error response.
+pub struct Failure {
+    /// Status reported to the client and used to choose a default cooldown.
+    pub status: u16
+    /// Another account may succeed, so this one cools down and the next candidate is tried.
+    pub retryable: bool
+    pub scope: Scope
+    pub retry_after: Option<std.time.Duration> = .None
+    /// Headers the provider built to describe a spent plan limit. Never upstream headers as received.
+    pub plan_limit: Vec<wire.Header> = []
+    /// What the server log should say about it, since `classify` is pure.
+    pub note: Option<record.Note> = .None
+}
+
+/// The model is not available to this account. Another account may have it.
+pub fn unsupported_model(status: u16) -> Failure {
+    Failure { status, retryable: true, scope: .Model, retry_after: .Some(std.time.seconds(3600)) }
+}
+
+/// Status-based rules shared by every upstream. The caller reads `retry-after` with `wire.retry_after`.
+pub fn from_status(status: u16, retry_after: Option<std.time.Duration>) -> Failure {
+    let retryable = match status { 401 | 402 | 403 | 408 | 429 | 500 | 502 | 503 | 504 | 529 => true, _ => false }
+    // 402 is an account out of credit or with billing to settle, so no model on it will work.
+    Failure { status, retryable, scope: if status >= 401 && status <= 403 { .Account } else { .Model }, retry_after }
+}
+
+/// The whole account is unusable for a while, such as a spent quota.
+pub fn account(status: u16, retry_after: Option<std.time.Duration>) -> Failure {
+    Failure { status, retryable: true, scope: .Account, retry_after }
+}
+
+/// The attempt failed through no fault of the account. Nothing cools down. Reference: CLIProxyAPI 7e82d0d1.
+pub fn once(status: u16) -> Failure { Failure { status, retryable: true, scope: .Request } }
+
+/// The account is suspended until its login changes.
+pub fn suspended(status: u16) -> Failure { Failure { status, retryable: true, scope: .Credentials } }
+
+/// The request itself is refused, and every other account would refuse it too.
+pub fn request(status: u16) -> Failure { Failure { status, retryable: false, scope: .Model } }
+
+/// An account refusal the client sees as it is, with where to appeal.
+pub struct Denied {
+    pub status: u16
+    /// Such as `tos_violation`.
+    pub code: str
+    /// The upstream's reason, such as `TOS_VIOLATION`.
+    pub reason: str
+    pub message: str
+    pub appeal_url: Option<str> = .None
+}
+
+/// An operating system error as Rust's `std::io::Error` prints it: `No such file or directory (os error 2)`.
+pub fn os_error(kind: std.sys.IoKind) -> str {
+    let code: i32 = match kind {
+        .NotFound => std.os.ENOENT, .Denied => std.os.EACCES, .Exists => std.os.EEXIST, .NotDir => std.os.ENOTDIR,
+        .IsDir => std.os.EISDIR, .Invalid => std.os.EINVAL, .NotEmpty => std.os.ENOTEMPTY, .TimedOut => std.os.ETIMEDOUT,
+        .BrokenPipe => std.os.EPIPE, .WouldBlock => std.os.EAGAIN, .NotPermitted => std.os.EPERM,
+        .UnexpectedEof => return "failed to fill whole buffer",
+        .Other(code) => code,
+    }
+    "${std.os.Errno { code }.message()} (os error $code)"
+}

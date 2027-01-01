@@ -1,0 +1,80 @@
+namespace evidence
+
+pub fn bounded(text: view str, limit: u64) -> str {
+    let s = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        if n == limit { break }
+        if c < 32 || (c >= 127 && c <= 159) { continue }
+        std.text.push_char(mut s, c)
+        n += 1
+    }
+    s
+}
+
+pub fn header_text(headers: wire.Headers, name: str) -> Option<str> {
+    let .Some(s) = headers.get(name) else { return .None }
+    if !visible(s) { return .None }
+    .Some(bounded(s, 512))
+}
+
+priv fn visible(s: view str) -> bool {
+    for c in s.chars() { if c != 9 && (c < 32 || c >= 127) { return false } }
+    true
+}
+
+priv fn canonical(ip: std.sys.IpAddr) -> std.sys.IpAddr {
+    if ip is .V6(v) {
+        if v.hi == 0 && (v.lo >> 32) == 65535 { return .V4(std.sys.Ipv4Addr.from_bits((v.lo & 0xffffffff).to_u32())) }
+    }
+    ip
+}
+
+priv fn allows(nets: [config.Cidr], ip: std.sys.IpAddr) -> bool {
+    for net in nets { if net.contains(ip) { return true } }
+    false
+}
+
+/// The addresses of every `X-Forwarded-For`, or nothing when one of them cannot be read.
+priv fn forwarded(headers: wire.Headers, hidden: bool) -> Option<Vec<std.sys.IpAddr>> {
+    if hidden { return .None }
+    let chain: Vec<std.sys.IpAddr> = []
+    let bytes: u64 = 0
+    for h in headers.entries {
+        if h.name != "x-forwarded-for" { continue }
+        bytes = bytes.saturating_add(h.value.len())
+        if bytes > 4096 || !visible(h.value) { return .None }
+        for part in h.value.split(",") {
+            if chain.len() >= 32 { return .None }
+            let .Ok(hop) = try std.sys.IpAddr.parse(trim.both(part)) else { return .None }
+            chain.push(canonical(hop))
+        }
+    }
+    .Some(chain)
+}
+
+/// Walks from the nearest trusted proxy back to the first untrusted address. A chain with anything in it that cannot be read,
+/// which `hidden` says of a value left out of `headers`, tells nothing about the caller, so it has no address. Rust takes the
+/// proxy's own then, and a proxy on this machine made every such caller a local one, who needs no key.
+pub fn caller(peer: Option<std.sys.IpAddr>, headers: wire.Headers, trusted: [config.Cidr], hidden: bool = false) -> record.Caller {
+    let result = record.Caller { user_agent: header_text(headers, "user-agent") }
+    let .Some(addr) = peer else { return result }
+    let ip = canonical(addr)
+    result.peer_ip = .Some(ip.text())
+    result.client_ip = .Some(ip.text())
+    result.ip_source = "peer"
+    if !allows(trusted, ip) { return result }
+    result.tailscale_user = header_text(headers, "tailscale-user-login")
+    let .Some(chain) = forwarded(headers, hidden) else {
+        result.client_ip = .None
+        result.ip_source = "unknown"
+        return result
+    }
+    while allows(trusted, ip) {
+        let .Ok(next) = try chain.pop() else { break }
+        ip = next
+        result.ip_source = "x-forwarded-for"
+        result.client_ip = .Some(ip.text())
+    }
+    result
+}

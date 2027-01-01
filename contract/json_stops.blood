@@ -1,0 +1,35 @@
+namespace json
+
+/// Finds the places in a JSON text where a string ends or needs a closer look: quotes, backslashes and control characters.
+/// In conversations they are some 20 bytes apart. `std.json.find_escape` starts over at each, which costs more than a loop
+/// over the bytes, so this remembers what it saw in the last 64 bytes and leaves only the long runs to std.
+@derive(Copy)
+pub struct Stops {
+    start: u64 = 0
+    end: u64 = 0
+    /// One bit for each byte from `start` to `end`.
+    seen: u64 = 0
+}
+
+const BLOCK: u64 = 64
+
+priv fn half(src: [u8], at: u64) -> u64 {
+    let x = std.simd.u8x32.load(src, at)
+    ((x < std.simd.u8x32.splat(32)) | (x == std.simd.u8x32.splat('"')) | (x == std.simd.u8x32.splat('\\'))).bitmask().to_u64()
+}
+
+/// The first stop at `from` or after it, or the text's length. One `Stops` serves one text, from its start to its end.
+pub fn Stops.next(mut s: Stops, src: [u8], from: u64) -> u64 {
+    let at = from
+    loop {
+        if at >= s.start && at < s.end {
+            let left = s.seen >> (at - s.start)
+            if left != 0 { return at + left.trailing_zeros() }
+            at = s.end
+        }
+        if src.len() < BLOCK || at > src.len() - BLOCK { return std.json.find_escape(src, at) }
+        let seen = half(src, at) | (half(src, at + 32) << 32)
+        if seen == 0 { at = std.json.find_escape(src, at + BLOCK); if at >= src.len() { return at } }
+        else { s.start = at; s.end = at + BLOCK; s.seen = seen }
+    }
+}

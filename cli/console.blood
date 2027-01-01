@@ -1,0 +1,106 @@
+/// The terminal a prompt runs in. `Live` is the real one, in raw mode while a prompt shows; tests script the other.
+/// Ported from inquire's crossterm backend.
+namespace console
+
+/// Fails when the terminal cannot be read or written.
+pub service Console {
+    fn raw(on: bool) fails { std.sys.IoError };
+    /// Cells in a row, or 0 when unknown.
+    fn width() -> u64;
+    fn write(bytes: std.bytes.Bytes) fails { std.sys.IoError };
+    fn key() -> keys.Key fails { std.sys.IoError };
+}
+
+/// Darwin's and glibc's `struct termios` both fit in 72 bytes, and only the C library looks inside.
+@derive(Copy)
+@repr(C)
+pub struct Mode { words: [u64; 9] }
+
+/// The terminal modes of the C library.
+pub extern service Termios {
+    fn tcgetattr(fd: i32, mut mode: Mode) -> i32 fails { std.os.Errno } = "tcgetattr";
+    fn tcsetattr(fd: i32, action: i32, mode: Mode) -> i32 fails { std.os.Errno } = "tcsetattr";
+    fn cfmakeraw(mut mode: Mode) = "cfmakeraw";
+}
+
+/// Apply now and keep what was typed ahead, unlike `std.sys.Tty.raw_mode`, which drops it.
+const NOW: i32 = 0
+const INPUT: i32 = 0
+/// What crossterm reads at once.
+const CHUNK: u64 = 1024
+
+priv struct State { before: Option<Mode> = .None, reader: keys.Reader }
+
+priv fn state() -> Shared<Mutex<State>> { Shared.new_mutex<State>(State { reader: keys.reader() }) }
+
+pub layer Console.Live: Console needs { Termios, std.sys.Fs, std.sys.Stdio, std.sys.Tty } {
+    let state: Shared<Mutex<State>> = state()
+    fn raw(on: bool) fails { std.sys.IoError } {
+        Shared.with_mutex(state) { mut s => set_raw(mut s, on)? }
+    }
+    fn width() -> u64 {
+        // The terminal itself, since standard output may go elsewhere.
+        try {
+            let fd = std.sys.Fs.open("/dev/tty", .Read)?
+            let size = try std.sys.Tty.winsize(fd)
+            std.sys.Fs.close(move fd)?
+            match size { .Ok(w) => w.cols.to_u64(), .Err(_) => 0 }
+        } catch { std.sys.IoError { .. } => 0 }
+    }
+    fn write(bytes: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Stdio.write_err_bytes(bytes)? }
+    fn key() -> keys.Key fails { std.sys.IoError } {
+        loop {
+            let ready: Option<keys.Key> = Shared.with_mutex(state) { mut s => s.reader.next() }
+            if ready is .Some(k) { return k }
+            let chunk = std.bytes.Bytes.with_capacity(CHUNK)
+            let n = std.sys.Stdio.read_in_max(mut chunk, CHUNK)?
+            // The terminal is gone. Rust would spin here.
+            if n == 0 { fail std.sys.io_of(std.os.EIO, "<stdin>") }
+            Shared.with_mutex(state) { mut s => s.reader.feed(chunk, n == CHUNK) }
+            continue
+        }
+    }
+}
+
+priv fn set_raw(mut s: State, on: bool) needs { Termios } fails { std.sys.IoError } {
+    try {
+        if on && s.before.is_none() {
+            let mode = Mode { words: [0; 9] }
+            let _ = Termios.tcgetattr(INPUT, mut mode)?
+            let raw = mode
+            Termios.cfmakeraw(mut raw)
+            let _ = Termios.tcsetattr(INPUT, NOW, raw)?
+            s.before = .Some(mode)
+        } else if !on {
+            if s.before is .Some(mode) { let _ = Termios.tcsetattr(INPUT, NOW, mode)? }
+            s.before = .None
+        }
+    } catch { std.os.Errno { code } => fail std.sys.io_of(code, "<stdin>") }
+}
+
+/// What a scripted terminal was sent.
+pub service Seen { fn text() -> str; }
+
+priv struct Script { keys: Vec<keys.Key>, seen: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+priv fn script(input: Vec<str>) -> Shared<Mutex<Script>> {
+    let reader = keys.reader()
+    for chunk in input { reader.feed(std.bytes.of_str(chunk), false) }
+    let ready: Vec<keys.Key> = []
+    while reader.next() is .Some(k) { ready.push(k) }
+    Shared.new_mutex<Script>(Script { keys: move ready })
+}
+
+/// Types `input`, each part as one read, and ends when it runs out.
+pub layer Console.Scripted(move input: Vec<str>): Console, Seen {
+    let state: Shared<Mutex<Script>> = script(input)
+    fn raw(_on: bool) fails { std.sys.IoError } {}
+    fn width() -> u64 { 80 }
+    fn write(bytes: std.bytes.Bytes) fails { std.sys.IoError } { Shared.with_mutex(state) { mut s => s.seen.push_bytes(bytes) } }
+    fn key() -> keys.Key fails { std.sys.IoError } {
+        let next: Option<keys.Key> = Shared.with_mutex(state) { mut s => s.keys.try_remove(0) }
+        if next is .Some(k) { return k }
+        fail std.sys.io_of(std.os.EIO, "<script>")
+    }
+    fn text() -> str { Shared.with_mutex(state) { mut s => std.text.from_utf8_lossy(s.seen) } }
+}

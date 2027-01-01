@@ -1,0 +1,183 @@
+namespace logs
+
+priv struct Group {
+    name: Option<str>
+    requests: u64 = 0
+    completed: u64 = 0
+    failed: u64 = 0
+    incomplete: u64 = 0
+    client_disconnected: u64 = 0
+    in_progress: u64 = 0
+    input: Option<i64> = .None
+    output: Option<i64> = .None
+    cached: Option<i64> = .None
+    written_cache: Option<i64> = .None
+    hit_input: Option<i64> = .None
+    hit_reads: Option<i64> = .None
+    cost: Option<f64> = .None
+    unpriced: i64 = 0
+    written: i64 = 0
+    writing_ms: i64 = 0
+    durations: Vec<i64> = []
+    first_outputs: Vec<i64> = []
+}
+
+priv fn agent(ua: str) -> str {
+    let product = ""
+    for c in trim.both(ua).chars() {
+        if std.text.is_whitespace(c) { break }
+        std.text.push_char(mut product, c)
+    }
+    if (try std.text.rfind(product, "/")) is .Ok(n) {
+        if n+1 < product.len() && std.text.is_ascii_digit(product.byte(n+1)) { return product[0..n].clone() }
+    }
+    product
+}
+
+priv fn percentile(values: Vec<i64>, percent: u64) -> json.Value {
+    let rank = values.len().saturating_mul(percent).saturating_add(99) / 100
+    optional(values.get_cloned(rank.saturating_sub(1)))
+}
+
+priv fn optional(n: Option<i64>) -> json.Value { if n is .Some(v) { json.int(v) } else { json.null() } }
+
+priv fn Group.report(mut g: Group) -> json.Value {
+    g.durations.sort()
+    g.first_outputs.sort()
+    let rate = if (g.hit_input ?? 0) > 0 && g.hit_reads.is_some() {
+        json.float((g.hit_reads ?? 0).to_f64() / (g.hit_input ?? 1).to_f64())
+    } else { json.null() }
+    let speed = if g.writing_ms > 0 { json.float(g.written.to_f64() * 1000.0 / g.writing_ms.to_f64()) } else { json.null() }
+    let name = if g.name is .Some(n) { json.string(n) } else { json.null() }
+    let price = if g.cost is .Some(n) { json.float(n) } else { json.null() }
+    json.object().with("group", move name).with("requests", json.uint(g.requests)).with("completed", json.uint(g.completed))
+        .with("failed", json.uint(g.failed)).with("incomplete", json.uint(g.incomplete))
+        .with("client_disconnected", json.uint(g.client_disconnected)).with("in_progress", json.uint(g.in_progress))
+        .with("input_tokens", optional(g.input)).with("output_tokens", optional(g.output)).with("cache_read_tokens", optional(g.cached))
+        .with("cache_write_tokens", optional(g.written_cache)).with("cache_hit_rate", move rate).with("cost_usd", move price)
+        .with("unpriced_attempts", json.int(g.unpriced)).with("output_tokens_per_second", move speed)
+        .with("p50_duration_ms", percentile(g.durations, 50)).with("p95_duration_ms", percentile(g.durations, 95))
+        .with("p50_first_output_ms", percentile(g.first_outputs, 50)).with("p95_first_output_ms", percentile(g.first_outputs, 95))
+}
+
+/// Counts one request, or one account's part in it, with what its attempts add up to.
+priv fn Group.observe(mut g: Group, t: Turn, s: Sums) {
+    let outcome = if s.served { t.outcome.clone() } else { "error" }
+    g.requests += 1
+    match outcome {
+        "completed" => g.completed += 1,
+        "client_disconnected" => g.client_disconnected += 1,
+        "in_progress" => g.in_progress += 1,
+        "incomplete" | "interrupted" | "superseded" | "cancelled" => g.incomplete += 1,
+        _ => g.failed += 1,
+    }
+    if s.served {
+        if t.first is .Some(first) { g.first_outputs.push(first) }
+        if t.duration is .Some(d) {
+            g.durations.push(d)
+            if t.first is .Some(first) {
+                if d > first && (s.output ?? 0) > 0 {
+                    g.writing_ms = g.writing_ms.saturating_add(d.saturating_sub(first))
+                    g.written = g.written.saturating_add(s.output ?? 0)
+                }
+            }
+        }
+    }
+    add(mut g.input, s.input)
+    add(mut g.output, s.output)
+    add(mut g.cached, s.cached)
+    add(mut g.written_cache, s.written)
+    cost(mut g.cost, s.cost)
+    g.unpriced = g.unpriced.saturating_add(s.unpriced)
+    add(mut g.hit_input, s.hit_input)
+    add(mut g.hit_reads, s.hit_reads)
+}
+
+priv fn compare(a: Group, b: Group) -> Ordering {
+    if a.requests != b.requests { return if a.requests > b.requests { .Less } else { .Greater } }
+    if a.name.is_none() { return if b.name.is_none() { .Equal } else { .Less } }
+    if b.name.is_none() { return .Greater }
+    std.text.cmp(a.name.clone() ?? "", b.name.clone() ?? "")
+}
+
+/// A request in the window. Without `BY_ACCOUNT`, `group` is the one it belongs to.
+priv struct Turn { id: str, at: i64, group: u64, outcome: str, duration: Option<i64>, first: Option<i64> }
+
+const BY_ACCOUNT: u64 = 0xffff_ffff
+
+/// The groups by name, in the order they were first seen.
+priv struct Names { groups: Vec<Group> = [], known: Map<str, u64> = Map.new(), unnamed: Option<u64> = .None }
+
+priv fn Names.of(mut n: Names, name: Option<str>) -> u64 {
+    if name is .Some(text) {
+        if n.known.get_cloned(text) is .Some(i) { return i }
+        n.known.insert(text.clone(), n.groups.len())
+        n.groups.push(Group { name: .Some(text.clone()) })
+    } else {
+        if n.unnamed is .Some(i) { return i }
+        n.unnamed = .Some(n.groups.len())
+        n.groups.push(Group { name: .None })
+    }
+    n.groups.len() - 1
+}
+
+/// Requests and their attempts are read apart and put together here. As a join, bsqlite would read every attempt there is for a
+/// window of an hour, and refuse a month of a large log. Only the account of the last attempt owns a request's outcome and times.
+priv fn stats(mut db: bsqlite.Database, f: admin.StatsFilter, by: admin.GroupBy) -> admin.Stats needs { std.sys.Fs } fails { failure.Error } {
+    let names = Names {}
+    let _ = db.exec("BEGIN") catch { e => fail report_error(e) }
+    let turns = window(mut db, f, by, mut names) catch { e => fail report_error(e) }
+    let sums = attempts(mut db, turns, by == .Account) catch { e => fail report_error(e) }
+    let at: u64 = 0
+    // In the order of time, as Rust reads them: the cost of a group is a sum of fractions.
+    let first: Vec<u64> = Vec.filled(turns.len(), std.u64.MAX)
+    while at < sums.len() { if first[sums[at].turn] == std.u64.MAX { first[sums[at].turn] = at }; at += 1 }
+    for i in 0..turns.len() {
+        let k = first[i]
+        if k == std.u64.MAX {
+            let g = if by == .Account { names.of(.None) } else { turns[i].group }
+            names.groups[g].observe(turns[i], Sums { turn: i })
+            continue
+        }
+        while k < sums.len() && sums[k].turn == i {
+            let g = if by == .Account { names.of(.Some(sums[k].account.clone())) } else { turns[i].group }
+            names.groups[g].observe(turns[i], sums[k])
+            k += 1
+        }
+    }
+    let groups = names.groups
+    groups.sort_by { a, b => compare(a, b) }
+    let out: Vec<json.Value> = []
+    for i in 0..std.num.min<u64>(groups.len(), limit(f).to_u64()) { out.push(groups[i].report()) }
+    admin.Stats { groups: move out }
+}
+
+/// The turns in the window, in the order of the time index.
+priv fn window(mut db: bsqlite.Database, f: admin.StatsFilter, by: admin.GroupBy, mut names: Names) -> Vec<Turn> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let key = match by { .Ip => "client_ip", .Client => "client", .Model => "model", .Agent => "user_agent", .Account => "NULL" }
+    let out: Vec<Turn> = []
+    let agents = Map.new<str, u64>()
+    let sorted = true
+    let sql = "SELECT id,started_at,$key,outcome,duration_ms,first_output_ms FROM requests WHERE started_at>=?1 AND operation IN ('Generate','WebSocket')"
+    let args: Vec<bsqlite.OwnedVal> = [.Int(f.since)]
+    for (column, value) in [("client", f.client.clone()), ("client_ip", f.ip.clone()), ("model", f.model.clone())] {
+        if value is .Some(v) { args.push(text(v)); sql.push(" AND $column=?${args.len()}") }
+    }
+    // Without an `ORDER BY`, so the rows come as they are found.
+    each(mut db, sql, args) { st =>
+        let group: u64 = match by {
+            .Account => BY_ACCOUNT,
+            .Agent => if word(st, 2) is .Some(raw) {
+                if agents.get_cloned(raw) is .Some(i) { i } else { let i = names.of(.Some(agent(raw))); agents.insert(raw.clone(), i); i }
+            } else { names.of(.None) },
+            _ => names.of(word(st, 2)),
+        }
+        let t = Turn { id: word(st, 0) ?? "", at: whole(st, 1) ?? 0, group, outcome: word(st, 3) ?? "", duration: whole(st, 4), first: whole(st, 5) }
+        if out.len() > 0 { if before(t, out[out.len() - 1]) { sorted = false } }
+        out.push(move t)
+    }?
+    if !sorted { out.sort_by { a, b => if before(a, b) { .Less } else if before(b, a) { .Greater } else { .Equal } } }
+    out
+}
+
+priv fn before(a: Turn, b: Turn) -> bool { a.at < b.at || (a.at == b.at && std.text.cmp(a.id, b.id) == .Less) }

@@ -1,0 +1,186 @@
+/// Ported from tests/management_auth.rs, tests/management.rs and tests/web.rs, under their names. The clock is virtual.
+namespace admincheck
+
+const SETTINGS: str = "[dashboard]\npassword = \"test-dashboard-password\"\n"
+
+test "dashboard api requires password session and csrf token" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("proxi-admin")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.write_text("${dir.path()}/config.toml", SETTINGS)?
+        provide { std.sys.Clock.Test, px.Journal.Memory, px.Ids.Counting, px.Reports.Closed, home.Store("${dir.path()}/auth"), home.ConfigFile("${dir.path()}/config.toml"), Upstream.Plain, std.Log.Null, auth.Sessions.Fixed([], Map.new()), auth.Interfaces.Fixed([]), px.Control.Fixed(here()), admin.Dashboard.Live(page_only(), nowhere(), admin.Places {}) } {
+            for (method, path) in [("GET", "/admin/bootstrap"), ("GET", "/admin/overview"), ("GET", "/admin/providers"), ("POST", "/admin/doctor"), ("GET", "/admin/config")] {
+                let r = ask(method, path, Page {})
+                assert r.status == 401
+                assert r.json().at("error").is("Sign in to the dashboard")
+                if path == "/admin/bootstrap" {
+                    assert r.json().at("password_configured").is_true()
+                    assert !r.json().has("token")
+                }
+            }
+            assert ask("GET", "/admin/bootstrap", Page { token: "old-csrf-token" }).status == 401
+            let wrong = ask("POST", "/admin/session", Page {}, r#"{"password":"wrong-password-secret"}"#)
+            assert wrong.status == 401 && wrong.json().at("error").is("Incorrect password.")
+            assert !wrong.text.contains("wrong-password-secret")
+            let right = ask("POST", "/admin/session", Page {}, r#"{"password":"test-dashboard-password"}"#)
+            assert right.status == 200
+            let cookie = right.headers.text("set-cookie") ?? ""
+            for part in ["HttpOnly", "SameSite=Strict", "Path=/admin", "Max-Age=604800"] { assert cookie.contains(part) }
+            assert cookie.starts_with("proxi_session=") && !cookie.contains("Secure")
+            let page = Page { cookie: first_part(cookie) }
+            let boot = ask("GET", "/admin/bootstrap", page)
+            assert boot.status == 200
+            assert ask("GET", "/admin/providers", page).status == 403
+            page.token = boot.json().at("token").text().to_owned()
+            assert ask("GET", "/admin/providers", page).status == 200
+        }
+    }
+}
+
+test "logout removes only its session and password changes revoke old sessions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("proxi-admin")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = "${dir.path()}/config.toml"
+        std.sys.write_text(file, SETTINGS)?
+        provide { std.sys.Clock.Test, px.Journal.Memory, px.Ids.Counting, px.Reports.Closed, home.Store("${dir.path()}/auth"), home.ConfigFile(file.clone()), Upstream.Plain, std.Log.Null, auth.Sessions.Fixed([], Map.new()), auth.Interfaces.Fixed([]), px.Control.Fixed(here()), admin.Dashboard.Live(page_only(), nowhere(), admin.Places {}) } {
+            let first = sign_in(PASSWORD)
+            let second = sign_in(PASSWORD)
+            assert ask("GET", "/admin/bootstrap", second).status == 200
+            let out = ask("DELETE", "/admin/session", first)
+            assert out.status == 204 && (out.headers.text("set-cookie") ?? "").contains("Max-Age=0")
+            assert ask("GET", "/admin/bootstrap", first).status == 401
+            assert ask("GET", "/admin/bootstrap", second).status == 200
+            std.sys.write_text(file, SETTINGS.replace(PASSWORD, "new-password"))?
+            std.sys.Clock.Test.advance(std.time.seconds(3))
+            assert ask("GET", "/admin/bootstrap", second).status == 401
+            assert ask("POST", "/admin/session", Page {}, r#"{"password":"test-dashboard-password"}"#).status == 401
+            let third = sign_in("new-password")
+            assert ask("GET", "/admin/bootstrap", third).status == 200
+            std.sys.write_text(file, SETTINGS.replace(PASSWORD, ""))?
+            std.sys.Clock.Test.advance(std.time.seconds(3))
+            assert ask("GET", "/admin/bootstrap", third).status == 401
+            assert ask("POST", "/admin/session", Page {}, r#"{"password":"new-password"}"#).status == 503
+        }
+    }
+}
+
+test "missing password fails closed and login keeps local origin guards" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Clock.Test, px.Journal.Memory, px.Ids.Counting, px.Reports.Closed, px.Accounts.Memory([]), px.Settings.Fixed(config.Config {}), Sections.Unused, Upstream.Plain, std.Log.Null, auth.Sessions.Fixed([], Map.new()), auth.Interfaces.Fixed([]), px.Control.Fixed(here()), admin.Dashboard.Live(page_only(), nowhere(), admin.Places {}) } {
+            let boot = ask("GET", "/admin/bootstrap", Page {})
+            assert boot.status == 401 && boot.json().at("password_configured").kind() == .False
+            let any = r#"{"password":"anything"}"#
+            let none = ask("POST", "/admin/session", Page {}, any)
+            assert none.status == 503 && none.json().at("error").text().contains("[dashboard]")
+            assert ask("POST", "/admin/session", Page {}, r#"{"password":""}"#).status == 503
+            assert ask("POST", "/admin/session", Page {}, any, [("origin", "http://evil.example")]).status == 403
+            assert ask("POST", "/admin/session", Page {}, any, [("sec-fetch-site", "cross-site")]).status == 403
+            let local: Option<std.sys.IpAddr> = .Some(.V4(std.sys.Ipv4Addr.LOCALHOST))
+            assert ask_from("POST", "/admin/session", Page {}, any, [], "rebound.example:7769", local).status == 403
+            let other: Option<std.sys.IpAddr> = .Some(std.sys.IpAddr.parse("192.168.1.4")?)
+            assert ask_from("POST", "/admin/session", Page {}, any, [], "localhost:7769", other).status == 403
+            assert ask_from("POST", "/admin/session", Page {}, any, [], "localhost:7769", .None).status == 403
+            let number = ask("POST", "/admin/session", Page {}, r#"{"password":123}"#)
+            assert number.status == 400 && !number.text.contains("123")
+        }
+    }
+}
+
+test "a server listening outside loopback serves the dashboard through a proxy with a session" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let settings = config.Config { dashboard: config.Dashboard { password: .Some(std.Redacted.new(PASSWORD.clone())) } }
+        let open = px.Gateway { listening: config.listen("0.0.0.0:7769") }
+        provide { std.sys.Clock.Test, px.Journal.Memory, px.Ids.Counting, px.Reports.Closed, px.Accounts.Memory([]), px.Settings.Fixed(settings), Sections.Unused, Upstream.Plain, std.Log.Null, auth.Sessions.Fixed([], Map.new()), auth.Interfaces.Fixed([]), px.Control.Fixed(open), admin.Dashboard.Live(page_only(), nowhere(), admin.Places {}) } {
+            let peer: Option<std.sys.IpAddr> = .Some(std.sys.IpAddr.parse("172.18.0.2")?)
+            let proxied = [("origin", "https://proxi.example"), ("x-forwarded-for", "198.51.100.7")]
+            assert ask_from("GET", "/admin/providers", Page {}, "", proxied, "proxi.example", peer).status == 401
+            let r = ask_from("POST", "/admin/session", Page {}, r#"{"password":"test-dashboard-password"}"#, proxied, "proxi.example", peer)
+            assert r.status == 200
+            let cookie = r.headers.text("set-cookie") ?? ""
+            assert cookie.contains("Secure")
+            let page = Page { cookie: first_part(cookie), token: r.json().at("token").text().to_owned() }
+            assert ask_from("GET", "/admin/bootstrap", page, "", [], "proxi.example", peer).status == 200
+            assert ask_from("GET", "/admin/providers", page, "", [("origin", "https://proxi.example"), ("x-forwarded-for", "198.51.100.7"), ("sec-fetch-site", "same-origin")], "proxi.example", peer).status == 200
+            assert ask_from("GET", "/admin/providers", page, "", [("origin", "https://evil.example")], "proxi.example", peer).status == 403
+            // Reverse proxies that include the default HTTPS port in Host still match an Origin without `:443`.
+            assert ask_from("GET", "/admin/providers", page, "", [("origin", "https://proxi.example")], "proxi.example:443", peer).status == 200
+            // Explicit mismatched port is still rejected.
+            assert ask_from("GET", "/admin/providers", page, "", [("origin", "https://proxi.example")], "proxi.example:80", peer).status == 403
+        }
+    }
+}
+
+test "wrong passwords take turns so guesses arrive at most once a second" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let settings = config.Config { dashboard: config.Dashboard { password: .Some(std.Redacted.new(PASSWORD.clone())) } }
+        provide { std.sys.Clock.Test, px.Journal.Memory, px.Ids.Counting, px.Reports.Closed, px.Accounts.Memory([]), px.Settings.Fixed(settings), Sections.Unused, Upstream.Plain, std.Log.Null, auth.Sessions.Fixed([], Map.new()), auth.Interfaces.Fixed([]), px.Control.Fixed(here()), admin.Dashboard.Live(page_only(), nowhere(), admin.Places {}) } {
+            let headers = wire.Headers { entries: [wire.Header { name: "host", value: "localhost" }, wire.Header { name: "content-type", value: "application/json" }] }
+            let guess = admin.Call { method: "POST", path: "/admin/session", headers, body: std.bytes.of_str(r#"{"password":"guess"}"#), peer: .Some(.V4(std.sys.Ipv4Addr.LOCALHOST)) }
+            let start = std.sys.Clock.now()
+            for _ in 0..2 {
+                let .Later(claim) = admin.Dashboard.handle(guess) else { assert false; return }
+                let _ = admin.Dashboard.join(claim)
+            }
+            assert (admin.Dashboard.next_ready() ?? 0) == start + 1_000_000_000
+            assert admin.Dashboard.ready().is_empty()
+            std.sys.Clock.Test.advance(std.time.seconds(1))
+            assert admin.Dashboard.ready().len() == 1
+            assert admin.Dashboard.ready().is_empty()
+            std.sys.Clock.Test.advance(std.time.seconds(1))
+            let last = admin.Dashboard.ready()
+            assert last.len() == 1 && last[0].1.status == 401
+            assert std.sys.Clock.now() - start >= 2_000_000_000
+            // With nobody ahead, the right password answers at once.
+            let begun = std.sys.Clock.now()
+            assert !sign_in(PASSWORD).token.is_empty()
+            assert std.sys.Clock.now() == begun
+        }
+    }
+}
+
+test "management requires a local origin and a token for reading and writing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let settings = config.Config { dashboard: config.Dashboard { password: .Some(std.Redacted.new(PASSWORD.clone())) } }
+        provide { std.sys.Clock.Test, px.Journal.Memory, px.Ids.Counting, px.Reports.Closed, px.Accounts.Memory([]), px.Settings.Fixed(settings), Sections.Unused, Upstream.Plain, std.Log.Null, auth.Sessions.Fixed([], Map.new()), auth.Interfaces.Fixed([]), px.Control.Fixed(here()), admin.Dashboard.Live(page_only(), nowhere(), admin.Places {}) } {
+            let page = sign_in(PASSWORD)
+            let local: Option<std.sys.IpAddr> = .Some(.V4(std.sys.Ipv4Addr.LOCALHOST))
+            let lan: Option<std.sys.IpAddr> = .Some(std.sys.IpAddr.parse("192.168.1.10")?)
+            for path in ["/admin/bootstrap", "/admin/overview"] {
+                assert ask_from("GET", path, page, "", [], "127.0.0.1:7769", lan).status == 403
+                assert ask_from("GET", path, page, "", [], "rebound.example:7769", local).status == 403
+                for extra in [("origin", "http://evil.example"), ("sec-fetch-site", "cross-site"), ("sec-fetch-site", "same-site"), ("x-forwarded-for", "192.168.1.10")] {
+                    assert ask("GET", path, page, "", [extra.clone()]).status == 403
+                }
+            }
+            let bare = Page { cookie: page.cookie.clone() }
+            for (method, path) in [("GET", "/admin/overview"), ("POST", "/admin/accounts")] { assert ask(method, path, bare, "{}", [("authorization", "Bearer inference-key")]).status == 403 }
+            assert ask("GET", "/admin/overview", page, "", [("origin", "http://localhost:7769"), ("sec-fetch-site", "same-origin")]).status == 200
+        }
+    }
+}
+
+test "the page and proxy share a port without changing api authentication" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Clock.Test, px.Journal.Memory, px.Ids.Counting, px.Reports.Closed, px.Accounts.Memory([]), px.Settings.Fixed(config.Config {}), Sections.Unused, Upstream.Plain, std.Log.Null, auth.Sessions.Fixed([], Map.new()), auth.Interfaces.Fixed([]), px.Control.Fixed(here()), admin.Dashboard.Live(page_only(), nowhere(), admin.Places {}) } {
+            for path in ["/", "/index.html", "/providers", "/logs", "/settings"] {
+                assert admin.Dashboard.owns(path) && admin.Dashboard.instant(path)
+                let r = ask("GET", path, Page {}, "", [("sec-fetch-mode", "navigate")])
+                assert r.status == 200 && r.text == "page"
+                assert (r.headers.text("content-type") ?? "") == "text/html; charset=utf-8"
+                assert (r.headers.text("cache-control") ?? "") == "no-store"
+                assert (r.headers.text("content-security-policy") ?? "").contains("frame-ancestors 'none'")
+            }
+            // The rest of the port belongs to the gateway, whose authentication is its own.
+            for path in ["/v1/models", "/v1/responses", "/healthz", "/missing"] { assert !admin.Dashboard.owns(path) }
+        }
+    }
+}
+
+test "dashboard_password_uses_its_exact_key_and_redacted_secret_debug" {
+    let c = home.parse_config("[dashboard]\npassword = \"quoted-secret\"\n")?
+    assert c.dashboard.password is .Some(p) && p.expose() == "quoted-secret" && !"$p".contains("quoted-secret")
+    let invalid = try home.parse_config("[dashboard]\npassword = 12345\n")
+    assert invalid is .Err(e) && !e.message().contains("12345") && e.message().contains("line 2")
+    assert home.parse_config("[dashboard]\npassword = \"\"\n")?.dashboard.password.is_none() && home.parse_config("")?.dashboard.password.is_none()
+}

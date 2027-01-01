@@ -1,0 +1,33 @@
+/// Jobs that wait for disk or upstream I/O hold their own locks. Routing stays available.
+namespace gateway
+
+pub struct Jobs {
+    /// An in-flight poll or model read can outlive removal and reuse of an account name.
+    pub revision: Map<str, u64> = Map.new()
+    /// Requests whose client left while a worker has them, by request ID. Rust drops such a request where it waits, so a
+    /// check it started never spends a banked reset.
+    pub departed: Set<str> = Set.new()
+}
+
+priv linear struct Gate { key: str, lock: Shared<Mutex<bool>> }
+
+priv fn locks() -> Shared<Mutex<Vec<Gate>>> { Shared.new_mutex<Vec<Gate>>(Vec.new_linear<Gate>()) }
+
+priv fn close_locks(move all: Shared<Mutex<Vec<Gate>>>) {
+    Shared.release_mutex_with(move all) { move gates =>
+        gates.drain_with { move gate => close_gate(move gate) }
+    }
+}
+
+priv fn lock_for(mut gates: Vec<Gate>, key: str) -> Shared<Mutex<bool>> {
+    for g in gates.view_linear() { if g.key == key { return g.lock.share() } }
+    let lock = Shared.new_mutex<bool>(false)
+    gates.push_linear(Gate { key: key.clone(), lock: lock.share() })
+    lock
+}
+
+priv fn close_gate(move g: Gate) { let Gate { lock, .. } = move g; Shared.release_mutex(move lock) }
+
+/// One wake suffices for all accounts added while the worker was reading the last list.
+priv fn model_signal() -> std.sync.Channel<bool> { std.sync.Channel.new<bool>(1) }
+priv fn release_signal(move signal: std.sync.Channel<bool>) { signal.release() }

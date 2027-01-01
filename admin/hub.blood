@@ -1,0 +1,74 @@
+/// Read-only CLIProxyAPI management compatibility for external quota readers: `/v0/management`. Ported from
+/// src/management/hub.rs.
+namespace admin
+
+priv const CLAUDE_USAGE: str = "https://api.anthropic.com/api/oauth/usage"
+priv const CODEX_USAGE: str = "https://chatgpt.com/backend-api/wham/usage"
+priv const CODEX_CREDITS: str = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits"
+
+/// Whether the request carries a configured client key as a bearer. A dashboard session does not count.
+priv fn hub_client(c: config.Config, headers: wire.Headers) -> bool {
+    let .Some(value) = headers.get("authorization") else { return false }
+    let text = value.to_owned()
+    if !text.starts_with("Bearer ") { return false }
+    let given = digest(text[7..])
+    let known = false
+    c.keys.for_each { _, key => if same_digest(digest(key.expose()), given) { known = true } }
+    known
+}
+
+priv fn hub_refusal() -> Reply {
+    let r = error_reply(refuse(401, "Invalid or missing client API key"))
+    r.headers.append("www-authenticate", "Bearer")
+    r
+}
+
+/// Reference: CLIProxyAPI ListAuthFiles and T3 cliproxyApi.ts AuthFile.
+/// Only display identity is returned; id_token is metadata, never the credential's JWT.
+priv fn auth_files(c: config.Config) -> Reply needs { px.Control } {
+    let files: Vec<json.Value> = []
+    for a in px.Control.accounts() {
+        let .Some(source) = providers.quota_source(a.provider) else { continue }
+        let file = json.object().with_str("id", a.id).with_str("auth_index", a.id)
+            .with_str("provider", match source { .Claude => "claude", .Codex => "codex" })
+            .with("disabled", json.bool(c.account(a.id).disabled))
+        if a.email is .Some(email) { file.set("email", json.string(email)) }
+        if source == .Codex { if a.account_id is .Some(id) { file.set("id_token", json.object().with_str("chatgpt_account_id", id)) } }
+        files.push(move file)
+    }
+    json_reply(200, json.object().with("files", json.array(move files)).encode())
+}
+
+/// The request as CLIProxyAPI's `APICall` takes one. Caller headers are read and dropped: they never reach an upstream.
+priv fn hub_call(call: Call) -> HubCall fails { Unread } {
+    let f = body(call, ["auth_index", "method", "url", "header", "data"])?
+    if f.unknown { fail .Malformed }
+    let read = HubCall { auth_index: f.text("auth_index")?, method: f.text("method")?, url: f.text("url")?, data: f.maybe_text("data", true)? }
+    if !f.only_texts("header") { fail .Malformed }
+    read
+}
+
+priv fn api_call(c: config.Config, call: Call) -> Reply needs { px.Control } fails { Refused } {
+    let asked = (try hub_call(call)).ok() ?? fail bad("Invalid management request")
+    if !std.text.eq_ignore_ascii_case(asked.method, "GET") || !(asked.data ?? "").is_empty() { fail bad("Only quota reads are supported") }
+    let source: usage.QuotaSource = if asked.url == CLAUDE_USAGE { .Claude }
+        else if asked.url == CODEX_USAGE || asked.url == CODEX_CREDITS { .Codex }
+        else { fail bad("Unsupported quota URL") }
+    let found: Option<account.Loaded> = .None
+    for a in px.Control.accounts() { if a.id == asked.auth_index { found = .Some(a.clone()); break } }
+    let a = found ?? fail bad("Unknown auth_index")
+    if c.account(a.id).disabled { fail refuse(403, "Account is disabled") }
+    let own = providers.quota_source(a.provider)
+    if !(if own is .Some(s) { s == source } else { false }) { fail bad("Quota URL does not match this account") }
+    // Reference: CLIProxyAPI APICall's status_code/header/body wrapper.
+    // Deliberate restriction: allowlisted reads use the provider's shared quota cache, not an arbitrary HTTP relay.
+    let report = px.Control.quota_report(a.id) catch { e => return wrapped(e.status(), json.object().with_str("error", "Account quota is unavailable")) }
+    if asked.url != CODEX_CREDITS { return wrapped(200, report.usage) }
+    if report.credits is .Some(credits) { return wrapped(200, credits) }
+    if report.usage.at("rate_limit_reset_credits").at("available_count").u64() is .Some(0) { return wrapped(200, json.object().with("credits", json.array([]))) }
+    wrapped(503, json.object().with_str("error", "Reset credit information is unavailable"))
+}
+
+priv fn wrapped(status: u16, body: json.Value) -> Reply {
+    json_reply(200, json.object().with("status_code", json.uint(status.to_u64())).with("header", json.object()).with("body", json.take(body.encode())).encode())
+}

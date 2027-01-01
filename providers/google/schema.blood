@@ -1,0 +1,499 @@
+/// Schema compatibility for the private Antigravity backend. Ported from src/providers/google/schema.rs.
+namespace providers.google.schema
+
+@derive(Copy, Eq)
+priv enum Usage { Tool, ProTool, Response }
+
+/// Only schema locations are traversed. A tool-call argument named `default` or `title` is user data.
+/// Reference: CLIProxyAPI sanitizeAntigravityDeclaration, sanitizeAntigravityGenerationSchemas,
+/// and util.CleanJSONSchemaForAntigravityTool/Response, commit 9717e325.
+pub fn private_request(mut body: json.Value, model: str) fails { failure.Error } {
+    structured_output(mut body, model)?
+    let tool_usage: Usage = if model.contains("gemini-3-pro") || model.contains("gemini-3.1-pro") { .ProTool } else { .Tool }
+    body.edit_if("tools") { tools =>
+        if tools.is_array() { for tool in mut tools.kids { clean_tool(mut tool, tool_usage)? } }
+    }?
+    for config_key in ["generationConfig", "generation_config"] {
+        body.edit_if(config_key) { config => if config.is_object() { clean_config(mut config)? } }?
+    }
+}
+
+priv fn clean_tool(mut tool: json.Value, usage: Usage) fails { failure.Error } {
+    for key in ["functionDeclarations", "function_declarations"] {
+        tool.edit_if(key) { declarations =>
+            if declarations.is_array() {
+                for declaration in mut declarations.kids {
+                    if !declaration.is_object() { continue }
+                    rename(mut declaration, "parametersJsonSchema", "parameters")
+                    rename(mut declaration, "parameters_json_schema", "parameters")
+                    rename(mut declaration, "responseJsonSchema", "response")
+                    rename(mut declaration, "response_json_schema", "response")
+                    clean_at(mut declaration, "parameters", usage)?
+                    clean_at(mut declaration, "response", .Response)?
+                }
+            }
+        }?
+    }
+}
+
+priv fn clean_config(mut config: json.Value) fails { failure.Error } {
+    // A null schema under one spelling must not shadow a real one under another. Reference: CLIProxyAPI fa297351.
+    for key in ["responseSchema", "response_schema", "responseJsonSchema", "response_json_schema"] {
+        let blank = if config.find(key) is .Some(v) { !v.is_object() } else { false }
+        if blank { let _ = config.shift_remove(key) }
+    }
+    // Skip writing `responseSchema` when snake_case `response_schema` already exists so proto-JSON never sees duplicate
+    // schema keys. Reference: CLIProxyAPI 9b7bbcc5.
+    if config.has("response_schema") {
+        let _ = config.swap_remove("responseJsonSchema")
+        let _ = config.swap_remove("response_json_schema")
+    } else {
+        rename(mut config, "responseJsonSchema", "responseSchema")
+        rename(mut config, "response_json_schema", "responseSchema")
+    }
+    clean_at(mut config, "responseSchema", .Response)?
+    clean_at(mut config, "response_schema", .Response)?
+}
+
+priv fn clean_at(mut object: json.Value, key: str, usage: Usage) fails { failure.Error } {
+    let .Some(i) = object.index(key) else { return }
+    if !object.kids[i].is_object() { return }
+    object.kids[i] = clean(taken(mut object.kids[i]), usage)?
+}
+
+/// Whether a model refuses forced tools, by the name alone: `(claude-)?(opus|sonnet)-5-[56]` with an optional level, date
+/// and bracketed suffix, or `(claude-)?fable-*` with an optional bracketed suffix.
+priv fn refuses_forced_tools(model: str) -> bool {
+    let name = std.text.ascii_lower_str(model)
+    let rest: view str = name
+    if rest.starts_with("claude-") { rest = rest[7..] }
+    if rest.ends_with("]") {
+        let open = rest.find("[") ?? return false
+        let inner: view str = rest[open + 1..std.num.max<u64>(open + 1, rest.len() - 1)]
+        if open == 0 || inner.is_empty() || inner.contains("[") || inner.contains("]") { return false }
+        rest = rest[..open]
+    }
+    if rest.starts_with("fable-") {
+        let tail: view str = rest[6..]
+        for i in 0..tail.len() {
+            let b = tail.byte(i)
+            if !(std.text.is_ascii_alnum(b) || (i > 0 && (b == '.' || b == '_' || b == '-'))) { return false }
+        }
+        return !tail.is_empty()
+    }
+    let tail: view str = if rest.starts_with("opus-5-") { rest[7..] } else if rest.starts_with("sonnet-5-") { rest[9..] } else { return false }
+    if !(tail.starts_with("5") || tail.starts_with("6")) { return false }
+    tail = tail[1..]
+    for level in ["low", "medium", "high", "xhigh", "max", "reasoning"] {
+        if tail.starts_with("-$level") { tail = tail[level.len() + 1..]; break }
+    }
+    if tail.is_empty() { return true }
+    if tail.len() != 9 || tail.byte(0) != '-' { return false }
+    for i in 1..9 { if !std.text.is_ascii_digit(tail.byte(i)) { return false } }
+    true
+}
+
+// Reference: CLIProxyAPI 0a50e349, PrepareAntigravityClaudeStructuredOutputDoc. These models refuse forced tools.
+priv fn structured_output(mut body: json.Value, model: str) fails { failure.Error } {
+    if !refuses_forced_tools(model) { return }
+    let .Some(at) = body.index("generationConfig") else { return }
+    let schema = ""
+    for key in ["responseSchema", "responseJsonSchema", "response_schema", "response_json_schema"] {
+        if body.kids[at].find(key) is .Some(v) { if v.is_object() { schema = v.encode(); break } }
+    }
+    if schema.is_empty() { return }
+    for key in ["responseSchema", "responseJsonSchema", "response_schema", "response_json_schema", "responseMimeType", "response_mime_type"] {
+        let _ = body.kids[at].swap_remove(key)
+    }
+    let key = if !body.has("systemInstruction") && body.has("system_instruction") { "system_instruction" } else { "systemInstruction" }
+    let s = body.ensure(key)
+    if body.kids[s].is_null() { body.kids[s] = json.object() }
+    if !body.kids[s].is_object() { fail .Invalid("systemInstruction must be an object") }
+    let p = body.kids[s].ensure("parts")
+    if body.kids[s].kids[p].is_null() { body.kids[s].kids[p] = json.array([]) }
+    if !body.kids[s].kids[p].is_array() { fail .Invalid("systemInstruction.parts must be an array") }
+    body.kids[s].kids[p].push(json.object().with_str("text", "Return only valid JSON matching this JSON schema:\n$schema"))
+    for config_key in ["toolConfig", "tool_config"] {
+        for calling in ["functionCallingConfig", "function_calling_config"] {
+            body.edit_if(config_key) { config =>
+                config.edit_if(calling) { tool =>
+                    let mode: str = tool.at("mode").text().to_owned()
+                    let name = std.text.ascii_upper_str(mode)
+                    let forced = match name { "ANY" | "VALIDATED" | "2" | "4" => true, _ => false }
+                    if tool.at("mode").u64() is .Some(n) { forced = n == 2 || n == 4 }
+                    if tool.is_object() && forced {
+                        tool.set("mode", json.string("AUTO"))
+                        let _ = tool.swap_remove("allowedFunctionNames")
+                        let _ = tool.swap_remove("allowed_function_names")
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Moves `from` onto `to` unless `to` already holds a value. A null under either name gives way to the other.
+/// Reference: CLIProxyAPI sanitizeAntigravityDeclaration, commit 1e9aa8e8.
+priv fn rename(mut object: json.Value, from: str, to: str) {
+    let .Some(value) = object.swap_remove(from) else { return }
+    if !value.is_null() && object.at(to).is_null() { object.set(to, move value) }
+}
+
+/// What one schema's visit carries along: the references being expanded and how many nodes it has seen.
+priv struct Walk { usage: Usage, refs: Vec<str> = [], count: u64 = 0 }
+
+priv fn clean(move schema: json.Value, usage: Usage) -> json.Value fails { failure.Error } {
+    // Only a reference reads the whole schema again, and most have none.
+    let root = if refers(schema) { schema.clone() } else { json.null() }
+    let walk = Walk { usage }
+    let done = visit(move schema, root, mut walk, 0)?
+    if usage == .ProTool { placeholders(mut done, true) }
+    done
+}
+
+priv fn refers(v: json.Value) -> bool {
+    if v.has("$$ref") { return true }
+    for kid in v.kids { if refers(kid) { return true } }
+    false
+}
+
+/// Takes a value out and leaves null in its place.
+priv fn taken(mut v: json.Value) -> json.Value { std.mem.replace(mut v, json.null()) }
+
+/// The place an RFC 6901 pointer names, as serde_json's `Value::pointer` reads one.
+priv fn pointer(root: json.Value, path: view str) -> Option<view json.Value> from { root } {
+    if !path.starts_with("/") { return if path.is_empty() { .Some(root) } else { .None } }
+    let at: view json.Value = root
+    let rest: str = path[1..].clone()
+    for raw in rest.split("/") {
+        let token = raw.replace("~1", "/").replace("~0", "~")
+        let i: Option<u64> = if at.is_array() {
+            let plain = !token.starts_with("+") && !(token.len() > 1 && token.starts_with("0"))
+            if plain { try std.num.parse_u64(token) } else { .None }
+        } else { at.index(token) }
+        let .Some(n) = i else { return .None }
+        if n >= at.kids.len() { return .None }
+        at = at.kids[n]
+    }
+    .Some(at)
+}
+
+/// The JSON Schema name of a protobuf Schema.Type number. Reference: CLIProxyAPI 531aea15.
+priv fn proto_type(v: json.Ref) -> Option<str> {
+    let .Some(code) = v.u64() else { return .None }
+    match code {
+        1 => .Some("string"), 2 => .Some("number"), 3 => .Some("integer"), 4 => .Some("boolean"),
+        5 => .Some("array"), 6 => .Some("object"), 7 => .Some("null"), _ => .None,
+    }
+}
+
+/// Adds a member only when it is missing, as serde_json's `entry(key).or_insert(value)` does.
+priv fn put_new(mut object: json.Value, key: str, move value: json.Value) {
+    if !object.has(key) { object.set(key, move value) }
+}
+
+priv fn hint(mut object: json.Value, text: str) {
+    let before = object.at("description").text()
+    let joined = if before.is_empty() { text.clone() } else { "$before. $text" }
+    object.set("description", json.take(move joined))
+}
+
+priv fn display(v: json.Value) -> str { if v.kind == .String { v.text.clone() } else { v.encode() } }
+
+priv fn is_type(v: json.Value, name: str) -> bool { std.text.eq_ignore_ascii_case(v.at("type").text(), name) }
+
+/// Visits member `key` in place.
+priv fn visit_at(mut object: json.Value, i: u64, root: json.Value, mut w: Walk, depth: u64) fails { failure.Error } {
+    object.kids[i] = visit(taken(mut object.kids[i]), root, mut w, depth + 1)?
+}
+
+priv fn visit(move object: json.Value, root: json.Value, mut w: Walk, depth: u64) -> json.Value fails { failure.Error } {
+    w.count += 1
+    // Bound reference expansion without rejecting ordinary large MCP schemas.
+    if depth > 128 || w.count > 65_536 { fail .Invalid("Gemini schema is too deep or large") }
+    if !object.is_object() { return object }
+
+    let name = proto_type(object.at("type"))
+    if name is .Some(kind) { object.set("type", json.string(kind)) }
+
+    let reference = object.swap_remove("$$ref")
+    if reference is .Some(value) {
+        if value.kind == .String {
+            let text: str = value.text.clone()
+            if w.refs.contains(text) { cycle(mut object, root, text) }
+            else {
+                if text.starts_with("#/") {
+                    let target = pointer(root, text[1..])
+                    let found = if target is .Some(t) { t.is_object() } else { false }
+                    if found {
+                        let resolved = if target is .Some(t) { t.to_owned() } else { json.null() }
+                        for i in 0..object.keys.len() { resolved.set(object.keys[i], taken(mut object.kids[i])) }
+                        w.refs.push(move text)
+                        let result = visit(move resolved, root, mut w, depth + 1)?
+                        let _ = w.refs.try_pop()
+                        return result
+                    }
+                }
+                hint(mut object, "$$ref: $text")
+            }
+        }
+    }
+    let _ = object.swap_remove("$$defs")
+    let _ = object.swap_remove("definitions")
+
+    all_of(mut object, root, mut w, depth)?
+    type_list(mut object)
+    if object.index("properties") is .Some(i) {
+        if object.kids[i].is_object() {
+            for j in 0..object.kids[i].kids.len() { visit_at(mut object.kids[i], j, root, mut w, depth)? }
+            put_new(mut object, "type", json.string("object"))
+        }
+    }
+    single_items(mut object, w.usage)
+    if object.index("items") is .Some(i) {
+        visit_at(mut object, i, root, mut w, depth)?
+        put_new(mut object, "type", json.string("array"))
+    } else if w.usage != .Response && is_type(object, "array") {
+        object.set("items", json.typed("string"))
+    }
+    unions(mut object, root, mut w, depth)?
+    enumeration(mut object, w.usage)
+    keywords(mut object, w.usage)
+    required(mut object)
+    object
+}
+
+/// A cycle cannot be inlined, and Gemini has no `$ref`. The node keeps the target's shape and a hint, so one recursive tool
+/// does not fail the whole request. Reference: CLIProxyAPI cyclicRefFallback, commit 7d55d0da.
+priv fn cycle(mut object: json.Value, root: json.Value, reference: str) {
+    if pointer(root, reference[1..]) is .Some(target) {
+        for key in ["type", "nullable", "description"] {
+            let value = target.at(key)
+            let long = key == "description" && (value.str().is_none() || value.text().len() > 512)
+            if value.v.is_some() && !long { put_new(mut object, key, value.to_value()) }
+        }
+    }
+    let from = if (try reference.rfind("/")).ok() is .Some(at) { at + 1 } else { 0 }
+    let last: str = reference[from..].clone()
+    let name = last.replace("~1", "/").replace("~0", "~")
+    hint(mut object, "See: $name")
+}
+
+/// Takes a member out when it is an array. Any other value under the key goes too, as in Rust's `if let` on `remove`.
+priv fn take_array(mut object: json.Value, key: str) -> Option<Vec<json.Value>> {
+    let taken = object.swap_remove(key)
+    if move taken is .Some(v) { if v.kind == .Array { return .Some(std.mem.take(mut v.kids)) } }
+    .None
+}
+
+/// A conjunction of object fields can be projected without losing its required names.
+priv fn all_of(mut object: json.Value, root: json.Value, mut w: Walk, depth: u64) fails { failure.Error } {
+    let .Some(branches) = take_array(mut object, "allOf") else { return }
+    for raw in move branches {
+        let branch = visit(move raw, root, mut w, depth + 1)?
+        if !branch.is_object() { continue }
+        if branch.swap_remove("properties") is .Some(properties) {
+            if properties.is_object() {
+                put_new(mut object, "properties", json.object())
+                object.edit("properties") { target =>
+                    if target.is_object() {
+                        for i in 0..properties.keys.len() { if !target.has(properties.keys[i]) { target.set(properties.keys[i], properties.kids[i].clone()) } }
+                    }
+                }
+            }
+        }
+        if take_array(mut branch, "required") is .Some(names) {
+            put_new(mut object, "required", json.array([]))
+            object.edit("required") { target =>
+                if target.is_array() {
+                    for name in names { if !target.kids.any({ x => json.same(x, name) }) { target.push(name.clone()) } }
+                }
+            }
+        }
+        merge(mut object, move branch)
+    }
+}
+
+/// Adds a branch's members that are missing. Its description becomes a hint.
+priv fn merge(mut object: json.Value, move branch: json.Value) {
+    for i in 0..branch.keys.len() {
+        if branch.keys[i] == "description" {
+            let text: str = branch.kids[i].text.clone()
+            if branch.kids[i].kind == .String && !text.is_empty() { hint(mut object, text) }
+        } else { put_new(mut object, branch.keys[i], taken(mut branch.kids[i])) }
+    }
+}
+
+/// A protobuf enum number names a type in a list as well, and a list of only null stays null. Reference:
+/// CLIProxyAPI flattenTypeArrays and isArraySchemaTypeResult, commit 3390e40c.
+priv fn type_list(mut object: json.Value) {
+    if !object.at("type").is_array() { return }
+    let .Some(types) = take_array(mut object, "type") else { return }
+    let names: Vec<str> = []
+    let nullable = false
+    for value in types {
+        let name: Option<str> = if value.kind == .String { .Some(value.text.clone()) } else { proto_type(value.ref()) }
+        if name is .Some(n) {
+            if n == "null" { nullable = true }
+            else if names.is_empty() || names[names.len() - 1] != n { names.push(n.clone()) }
+        }
+    }
+    // A schema with `items` or `properties` is projected onto the type they describe.
+    for shape in [("items", "array"), ("properties", "object")] {
+        if !object.has(shape.0) { continue }
+        if names.contains(shape.1) {
+            // The first of that name goes to the front.
+            let at = names.find_index({ n => n == shape.1 }) ?? 0
+            let _ = names.try_remove(at)
+            names.insert(0, shape.1.clone()) ?? ()
+            break
+        }
+    }
+    if nullable { object.set("nullable", json.bool(true)) }
+    if !names.is_empty() { object.set("type", json.string(names[0])) }
+    else if nullable { object.set("type", json.string("null")) }
+    if names.len() > 1 { hint(mut object, "Also allowed types: ${std.text.join([names[i].clone() for i in 1..names.len()], ", ")}") }
+}
+
+priv fn unions(mut object: json.Value, root: json.Value, mut w: Walk, depth: u64) fails { failure.Error } {
+    for key in ["anyOf", "oneOf"] {
+        let .Some(branches) = take_array(mut object, key) else { continue }
+        let variants: Vec<json.Value> = Vec.with_capacity(branches.len())
+        let nullable = false
+        for branch in move branches {
+            if branch.at("type").is("null") { nullable = true } else { variants.push(visit(move branch, root, mut w, depth + 1)?) }
+        }
+        if nullable { object.set("nullable", json.bool(true)) }
+        if variants.len() == 1 {
+            let only = taken(mut variants[0])
+            if only.is_object() { merge(mut object, move only) }
+        } else if !variants.is_empty() { object.set(key, json.array(move variants)) }
+    }
+}
+
+priv fn enumeration(mut object: json.Value, usage: Usage) {
+    if object.swap_remove("const") is .Some(constant) {
+        if usage == .Response { object.set("enum", json.array([constant.clone()])) }
+        else { hint(mut object, "Allowed: ${display(constant)}") }
+    }
+    let .Some(values) = object.swap_remove("enum") else { return }
+    if usage != .Response || is_type(object, "boolean") {
+        if values.is_array() { hint(mut object, "Allowed: ${std.text.join([display(v) for v in values.kids], ", ")}") }
+        return
+    }
+    // Google's Schema validator rejects null, empty, and whitespace-only enum members (`enum[N]: cannot be empty`).
+    // Reference: CLIProxyAPI 54ed2ba2.
+    let converted: Vec<json.Value> = []
+    let saw_empty = false
+    let saw_null = false
+    for value in values.items() {
+        if value.is_null() { saw_null = true; continue }
+        let text = display(value)
+        if trim.both(text).is_empty() { saw_empty = true } else { converted.push(json.take(move text)) }
+    }
+    if converted.is_empty() {
+        if saw_empty {
+            put_new(mut object, "type", json.string("string"))
+            hint(mut object, "Allowed: \"\"")
+        } else if saw_null { put_new(mut object, "type", json.string("null")) }
+    } else {
+        object.set("enum", json.array(move converted))
+        if saw_empty { hint(mut object, "Empty string \"\" allowed") }
+    }
+    if saw_null {
+        object.set("nullable", json.bool(true))
+        hint(mut object, "(nullable)")
+    }
+}
+
+/// Keywords the backend refuses: a constraint becomes a hint, and the rest goes.
+priv fn keywords(mut object: json.Value, usage: Usage) {
+    for key in ["minLength", "maxLength", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "pattern", "minItems", "maxItems", "uniqueItems", "format", "default", "examples", "not"] {
+        if object.swap_remove(key) is .Some(value) { hint(mut object, "$key: ${display(value)}") }
+    }
+    if object.swap_remove("additionalProperties") is .Some(value) {
+        if value.kind != .False { hint(mut object, "additionalProperties: ${display(value)}") }
+        else if usage == .Response { object.set("additionalProperties", json.bool(false)) }
+        else { hint(mut object, "No extra properties allowed") }
+    }
+    if usage == .Tool { let _ = object.swap_remove("title") }
+    for key in ["$$schema", "$$id", "id", "$$comment", "deprecated", "readOnly", "writeOnly", "propertyNames", "patternProperties", "dependentRequired", "dependentSchemas", "dependencies", "if", "then", "else", "contentSchema", "contentMediaType", "contentEncoding", "encrypted", "discriminator", "enumDescriptions", "enumTitles"] {
+        let _ = object.swap_remove(key)
+    }
+    if object.keys.any({ key => key.starts_with("x-") }) {
+        let keys = std.mem.take(mut object.keys)
+        let kids = std.mem.take(mut object.kids)
+        for i in 0..keys.len() {
+            if keys[i].starts_with("x-") { continue }
+            object.keys.push(std.mem.take(mut keys[i]))
+            object.kids.push(taken(mut kids[i]))
+        }
+    }
+}
+
+/// `required` keeps each name once and only names, and with `properties`, only names it defines. Reference:
+/// CLIProxyAPI sanitizeJSONSchemaRequired and cleanupRequiredFields, commit 3390e40c.
+priv fn required(mut object: json.Value) {
+    if !object.at("required").is_array() { return }
+    let .Some(names) = take_array(mut object, "required") else { return }
+    let defined = object.at("properties").is_object()
+    // Ordered maps, since a client chooses these names and a scan for each would be quadratic.
+    let known: std.BTreeMap<str, ()> = std.BTreeMap.new()
+    if object.find("properties") is .Some(properties) { if defined { for key in properties.keys { known.insert(key.clone(), ()) } } }
+    let seen: std.BTreeMap<str, ()> = std.BTreeMap.new()
+    let kept: Vec<json.Value> = []
+    for name in move names {
+        if name.kind != .String || (defined && !known.contains(name.text)) || seen.contains(name.text) { continue }
+        seen.insert(name.text.clone(), ())
+        kept.push(move name)
+    }
+    if !kept.is_empty() || defined { object.set("required", json.array(move kept)) }
+}
+
+/// Antigravity's `Schema.items` is always one schema object, so a Draft-07 tuple or a boolean `items` becomes one.
+/// Reference: CLIProxyAPI normalizeNonObjectArrayItemsDoc, commit c9e6e2e3.
+priv fn single_items(mut object: json.Value, usage: Usage) {
+    let .Some(i) = object.index("items") else { return }
+    if object.kids[i].is_object() { return }
+    let .Some(old) = object.swap_remove("items") else { return }
+    let items = if usage == .Response { json.object() } else { json.typed("string") }
+    if old.is_array() {
+        let nullable = old.kids.any { branch => branch.at("type").is("null") }
+        let unique: Vec<json.Value> = []
+        for branch in old.kids {
+            if !branch.at("type").is("null") && !unique.any({ x => json.same(x, branch) }) { unique.push(branch.clone()) }
+        }
+        let single = unique.len() == 1
+        if single { items = taken(mut unique[0]) }
+        else if !unique.is_empty() { items = json.object().with("anyOf", json.array(move unique)) }
+        if nullable && items.is_object() {
+            items.set("nullable", json.bool(true))
+            let kind = items.at("type").owned()
+            if single && kind.is_some() { hint(mut items, "Accepts: ${kind ?? ""} | null") } else { hint(mut items, "(nullable)") }
+        }
+    } else if old.kind == .True { items = json.object() }
+    else if old.kind == .False {
+        hint(mut object, if object.at("prefixItems").items().is_empty() { "No items allowed" } else { "No additional items allowed" })
+    }
+    object.set("items", move items)
+}
+
+/// Reference: CLIProxyAPI addEmptySchemaPlaceholder, commit 9717e325.
+priv fn placeholders(mut object: json.Value, root: bool) {
+    if !object.is_object() { return }
+    object.edit_if("properties") { properties => if properties.is_object() { for child in mut properties.kids { placeholders(mut child, false) } } }
+    object.edit_if("items") { items => placeholders(mut items, false) }
+    for key in ["anyOf", "oneOf"] {
+        object.edit_if(key) { branches => if branches.is_array() { for branch in mut branches.kids { placeholders(mut branch, false) } } }
+    }
+    if !is_type(object, "object") || object.has("anyOf") || object.has("oneOf") { return }
+    let properties = object.at("properties")
+    let empty = !properties.is_object() || (if properties.v is .Some(p) { p.keys.is_empty() } else { true })
+    if empty {
+        object.set("properties", json.object().with("reason", json.typed("string").with_str("description", "Brief explanation of why you are calling this tool")))
+        object.set("required", json.array([json.string("reason")]))
+    } else if !root && object.at("required").items().is_empty() {
+        object.edit("properties") { fields => put_new(mut fields, "_", json.typed("boolean")) }
+        object.set("required", json.array([json.string("_")]))
+    }
+}

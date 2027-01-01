@@ -1,0 +1,66 @@
+/// The terminal styles clap prints with, and when they apply. Ported from clap's `Styles::styled` and anstream's choice.
+namespace style
+
+pub const HEADER: str = "\u{1b}[1m\u{1b}[4m"
+pub const ERROR: str = "\u{1b}[1m\u{1b}[31m"
+pub const LITERAL: str = "\u{1b}[1m"
+pub const VALID: str = "\u{1b}[32m"
+pub const INVALID: str = "\u{1b}[33m"
+pub const RESET: str = "\u{1b}[0m"
+
+pub fn head(s: str) -> str { "$HEADER$s$RESET" }
+pub fn literal(s: str) -> str { "$LITERAL$s$RESET" }
+pub fn valid(s: str) -> str { "$VALID$s$RESET" }
+pub fn invalid(s: str) -> str { "$INVALID$s$RESET" }
+
+/// Whether styles reach the stream `fd`. Reference: anstream 1.0.0, `choice`.
+pub fn wanted(fd: i32) -> bool needs { std.sys.Env, std.sys.Stdio } {
+    if std.sys.Env.var_non_empty("NO_COLOR").is_some() { return false }
+    let forced = std.sys.Env.var("CLICOLOR_FORCE") ?? "0"
+    if forced != "0" { return true }
+    let asked = std.sys.Env.var("CLICOLOR")
+    if asked is .Some(c) && c == "0" { return false }
+    let term = std.sys.Env.var("TERM") ?? "dumb"
+    std.sys.Stdio.is_tty(fd) && (term != "dumb" || asked.is_some() || std.sys.Env.var("CI").is_some())
+}
+
+/// The text without escape sequences and control characters, as anstream writes it to a stream without color.
+pub fn plain(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 0x1b { i = escape_end(s, i); continue }
+        i += 1
+        if b >= 0x20 && b != 0x7f || b == '\n' || b == '\t' || b == '\r' || b == 0x0c { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+/// Where an escape sequence that starts at `start` ends. An unfinished one takes the rest of the text. Reference: inquire
+/// 0.9.4, `AnsiMatcher`.
+pub fn escape_end(s: str, start: u64) -> u64 {
+    let i = start + 1
+    while i < s.len() {
+        let b = s.byte(i)
+        i += 1
+        if b == '[' { i = ends(s, i, 0x40, 0x7e) }
+        else if b == ']' || b == 'P' || b == 'X' || b == '^' || b == '_' { i = ends(s, i, 7, 7) }
+        else if b >= 0x20 && b <= 0x2f { i = ends(s, i, 0x30, 0x7e) }
+        else if b < 0x30 || b > 0x7e { continue }
+        return i
+    }
+    s.len()
+}
+
+/// Past the first byte from `low` to `high`. A new escape character inside the sequence starts over.
+priv fn ends(s: str, from: u64, low: u8, high: u8) -> u64 {
+    let i = from
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 0x1b { return escape_end(s, i) }
+        i += 1
+        if b >= low && b <= high { return i }
+    }
+    i
+}

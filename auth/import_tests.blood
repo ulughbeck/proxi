@@ -1,0 +1,91 @@
+/// What credential files give, and what refuses them. Ported from tests/{auth,native_link,diagnostics,oauth_login}.rs.
+namespace auth_tests
+
+priv fn imported(p: provider.Id, text: str) -> account.Credentials needs { px.Ids } fails { failure.Error } { providers.import(p, json.parse(text) ?? json.null())? }
+
+test "native codex and go credentials import to the same fields" {
+    provide { px.Ids.Counting } {
+        let access = jwt(json.object().with("exp", json.int(1_900_000_000)))
+        let identity = jwt(json.parse(r#"{"email":"test@example.invalid","https://api.openai.com/auth":{"chatgpt_account_id":"account-1"}}"#)?)
+        let native = imported(.OpenAiOAuth, "{\"auth_mode\":\"chatgpt\",\"tokens\":{\"access_token\":\"$access\",\"refresh_token\":\"refresh\",\"id_token\":\"$identity\"}}")?
+        let go = imported(.OpenAiOAuth, "{\"type\":\"codex\",\"access_token\":\"$access\",\"refresh_token\":\"refresh\",\"account_id\":\"account-1\",\"email\":\"test@example.invalid\",\"expired\":\"2030-03-17T17:46:40Z\"}")?
+        assert native.access_token.eq_str(go.access_token.expose()) && text(native.refresh_token) == "refresh"
+        assert native.account_id == .Some("account-1") && native.account_id == go.account_id && native.email == go.email && native.expires_at == .Some(stamp.seconds(1_900_000_000))
+        assert !"${native.access_token}".contains(access)
+    }
+}
+
+test "native claude and go credentials import with millisecond expiry" {
+    provide { px.Ids.Counting } {
+        let device = std.text.repeat("a", 64)
+        let native = imported(.AnthropicOAuth, r#"{"claudeAiOauth":{"accessToken":"access","refreshToken":"refresh","expiresAt":1900000000123}}"#)?
+        let go = imported(.AnthropicOAuth, "{\"type\":\"claude\",\"access_token\":\"access\",\"refresh_token\":\"refresh\",\"expired\":\"2030-03-17T17:46:40Z\",\"account_uuid\":\"account-2\",\"claude_device_ids\":[\"$device\"]}")?
+        assert native.access_token.eq_str(go.access_token.expose()) && native.expires_at == .Some(stamp.ms(1_900_000_000_123))
+        assert go.device_id == .Some(device) && (native.device_id ?? "").len() == 64
+    }
+}
+
+test "wrong provider and api key only files are rejected" {
+    provide { px.Ids.Counting } {
+        assert (try imported(.OpenAiOAuth, r#"{"type":"claude","access_token":"wrong"}"#)).is_err()
+        assert (try imported(.OpenAiOAuth, r#"{"auth_mode":"apikey","OPENAI_API_KEY":"not-a-subscription"}"#)).is_err()
+        assert (try imported(.AnthropicOAuth, r#"{"type":"codex","access_token":"wrong"}"#)).is_err()
+    }
+}
+
+test "api key providers import keys and reject subscription tokens" {
+    provide { px.Ids.Counting } {
+        let c = imported(.AnthropicApi, r#"{"ANTHROPIC_API_KEY":"sk-ant-api03-key"}"#)?
+        assert c.access_token.eq_str("sk-ant-api03-key") && c.refresh_token.is_none() && !c.needs_refresh(stamp.seconds(4_000_000_000))
+        assert (try imported(.AnthropicApi, r#"{"api_key":"sk-ant-oat01-token"}"#)).is_err() && (try imported(.OpenAiApi, r#"{"api_key":"has space"}"#)).is_err()
+        assert provider.find("openai").is_none() && providers.kind(.AnthropicApi) == .ApiKey
+    }
+}
+
+test "import errors do not contain token values" {
+    provide { px.Ids.Counting, px.Accounts.Memory([]) } {
+        let e: Result<account.Credentials, failure.Error> = try imported(.OpenAiOAuth, r#"{"OPENAI_API_KEY":"secret-value"}"#)
+        assert e is .Err(.Authentication(m)) && !m.contains("secret-value")
+        let named: Result<account.Change, failure.Error> = provide { std.sys.Host, px.Journal.Memory, home.ConfigFile("/nonexistent/proxi/config.toml") } { try auth.save(.OpenAiApi, account.api_key("secret-value")?, .Some("../bad-name")) }
+        assert named is .Err(e) && !e.message().contains("secret-value")
+    }
+}
+
+test "imports preserve the source and refuse to overwrite an existing account" {
+    provide { std.sys.Host, px.Journal.Memory, px.Ids.Counting } {
+        let t = std.r#test.TempDir.with_prefix("keep")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let source = "${t.path()}/auth.json"
+        let raw = r#"{"tokens":{"access_token":"access","refresh_token":"refresh"}}"#
+        std.sys.write_text(source, raw)?
+        provide { home.Store("${t.path()}/owned"), home.ConfigFile("${t.path()}/config.toml") } {
+            let _ = auth.import(.OpenAiOAuth, source, .Some("work"))?
+            assert std.sys.Fs.read_text(source)? == raw && (try auth.import(.OpenAiOAuth, source, .Some("work"))).is_err()
+            assert auth.list()?.len() == 1 && px.Accounts.read("work")?.provider == "openai-oauth"
+            assert std.sys.Fs.stat("${t.path()}/owned")?.mode.to_u32() & 511 == 448 && std.sys.Fs.stat("${t.path()}/owned/work.json")?.mode.to_u32() & 511 == 384
+            // Only native client files are shared.
+            std.sys.write_text("${t.path()}/cliproxyapi.json", r#"{"type":"codex","access_token":"a","refresh_token":"r"}"#)?
+            assert auth.import(.OpenAiOAuth, "${t.path()}/cliproxyapi.json", .Some("copy"))?.account.shared_with.is_none()
+            assert px.Accounts.read("work")?.link.is_some() && px.Accounts.read("copy")?.link.is_none()
+        }
+    }
+}
+
+test "check results are serializable and keep usage errors as warnings" {
+    // The model list that proves the login works, then a usage page that does not answer.
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, px.Ids.Counting, px.Accounts.Memory([account.Record { id: "work", provider: "openai-oauth", credentials: expired_never() }]), auth.Interfaces.Fixed([])
+        px.Upstream.Script([.Ok(wire.Response { status: 200, body: std.bytes.of_str(r#"{"models":[]}"#) }), .Ok(wire.Response { status: 500 })]) } {
+        provide { px.Journal.Memory } {
+            provide { auth.Apart.Never, auth.Sessions.Live(auth.release()) } {
+                let c = auth.check_account("work", auth.release())
+                assert c.problem.is_none() && c.label == "OpenAI (ChatGPT Plus/Pro)"
+                assert c.lines.any({ l => l.starts_with("usage unreadable: ") }) && !std.json.encode(c).contains("access-token-text")
+                assert (std.json.decode<admin.Check>(std.json.encode(c))?).name == "work"
+            }
+        }
+    }
+}
+
+priv fn expired_never() -> account.Credentials {
+    account.Credentials { access_token: std.Redacted.new("access-token-text"), refresh_token: .Some(std.Redacted.new("r")), account_id: .Some("a"), email: .Some("a@example.invalid") }
+}

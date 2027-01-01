@@ -1,0 +1,133 @@
+namespace net
+
+// Reference: src/transport.rs and hyper-util client/proxy/matcher.rs.
+@derive(Copy, Eq)
+pub enum Scheme { Http, Https, Socks4, Socks4a, Socks5, Socks5h }
+
+pub struct Hop {
+    pub scheme: Scheme, pub host: str, pub port: u16,
+    pub addrs: Vec<std.sys.SocketAddr> = [],
+    priv user: str = "", priv pass: str = "",
+}
+
+pub struct Request {
+    pub profile: wire.Profile, pub hops: Vec<Hop>, pub authority: str,
+    pub method: str, pub target: str, pub headers: wire.Headers, pub body: Vec<u8>,
+    pub deadline_ns: u64, pub unpooled: bool = false, pub websocket: bool = false,
+}
+
+pub struct Proxies {
+    pub http_proxy: str = "", pub https_proxy: str = "", pub no_proxy: str = "",
+}
+
+priv fn env(upper: str, lower: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(upper) ?? std.sys.Env.var(lower) ?? ""
+}
+
+pub fn Proxies.environment() -> Proxies needs { std.sys.Env } {
+    if std.sys.Env.var("REQUEST_METHOD").is_some() { return Proxies {} }
+    let all = env("ALL_PROXY", "all_proxy")
+    let http_proxy = env("HTTP_PROXY", "http_proxy")
+    let https_proxy = env("HTTPS_PROXY", "https_proxy")
+    Proxies { http_proxy: if http_proxy.is_empty() { all.clone() } else { move http_proxy },
+              https_proxy: if https_proxy.is_empty() { move all } else { move https_proxy },
+              no_proxy: env("NO_PROXY", "no_proxy") }
+}
+
+priv fn unbracket(host: str) -> str {
+    if host.starts_with("[") && host.ends_with("]") && host.len() >= 2 {
+        return host[1..host.len() - 1].clone()
+    }
+    host.clone()
+}
+
+priv fn prefix(a: [u8], b: [u8], n: u64) -> bool {
+    if a.len() != b.len() || a.len() > 16 || n > a.len() * 8 { return false }
+    for i in 0..n {
+        let bit: u8 = 128u8 >> (i % 8).to_u8()
+        if (a[i / 8] & bit) != (b[i / 8] & bit) { return false }
+    }
+    true
+}
+
+priv fn bypass(host: str, raw: str) -> bool {
+    let ip = (try std.sys.IpAddr.parse(host)).ok()
+    for item in raw.split(",") {
+        let part = std.text.ascii_lower_str(std.text.trim(item))
+        if part.is_empty() { continue }
+        if ip is .Some(addr) {
+            if (try std.text.split_once(part, "/")) is .Ok(pair) {
+                let .Ok(base) = try std.sys.IpAddr.parse(pair.before) else { continue }
+                let bits = std.num.parse_u64(pair.after) ?? continue
+                match (addr, base) {
+                    (.V4(a), .V4(b)) => if prefix(a.octets(), b.octets(), bits) { return true },
+                    (.V6(a), .V6(b)) => if prefix(a.octets(), b.octets(), bits) { return true },
+                    _ => {},
+                }
+            } else if (try std.sys.IpAddr.parse(part)).ok() == ip { return true }
+        } else {
+            let d = std.text.strip_prefix(part, ".") ?? part.clone()
+            if d == "*" || host == d || host.ends_with(".$d") { return true }
+        }
+    }
+    false
+}
+
+priv fn proxy(raw: str) -> Hop fails { wire.Broken } {
+    let value = if raw.contains("://") { raw.clone() } else { "http://$raw" }
+    let bad = broken(.Resolve, "invalid proxy")
+    let url = std.url.parse(value) ?? fail bad
+    if url.host.is_empty() { fail bad }
+    let scheme: Scheme = match url.scheme {
+        "http" => .Http, "https" => .Https, "socks4" => .Socks4,
+        "socks4a" => .Socks4a, "socks5" => .Socks5, "socks5h" => .Socks5h,
+        _ => fail bad,
+    }
+    let port = url.port ?? match scheme { .Http => 80u16, .Https => 443u16, _ => 1080u16 }
+    let pair = std.text.split_once(url.userinfo, ":") ?? std.text.Pair { before: url.userinfo.clone(), after: "" }
+    let user = ""
+    let pass = ""
+    if (try std.url.decode_segment(pair.before, mut user)) is .Err(_) ||
+        (try std.url.decode_segment(pair.after, mut pass)) is .Err(_) || user.contains("\x00") || pass.contains("\x00") { fail bad }
+    Hop { scheme, host: unbracket(url.host), port, user, pass }
+}
+
+pub fn Hop.lookup(mut hop: Hop) needs { http.HostLookup } fails { wire.Broken } {
+    let failed = broken(.Resolve, "host resolution failed")
+    let names = http.HostLookup.resolve(hop.host) ?? fail failed
+    for name in names {
+        if (try std.sys.SocketAddr.parse_ip(name, hop.port)) is .Ok(a) { hop.addrs.push(a) }
+        if hop.addrs.len() == 32 { break }
+    }
+    if hop.addrs.is_empty() { fail failed }
+}
+
+priv fn method(m: wire.Method) -> str {
+    match m { .Get => "GET", .Post => "POST", .Put => "PUT", .Patch => "PATCH", .Delete => "DELETE" }
+}
+
+// Resolve on a worker under http.HostLookup.Cached. Remote DNS tunnels must never resolve the destination locally.
+pub fn prepare(move req: wire.Request, proxies: Proxies, now: u64) -> Request needs { http.HostLookup } fails { wire.Broken } {
+    let bad = broken(.Resolve, "invalid endpoint")
+    let url = std.url.parse(req.url) ?? fail bad
+    if url.host.is_empty() || !url.userinfo.is_empty() || !(url.scheme is "http" | "https" | "ws" | "wss") { fail bad }
+    let secure = url.scheme == "https" || url.scheme == "wss"
+    let websocket = url.scheme == "ws" || url.scheme == "wss"
+    let port = url.port ?? if secure { 443u16 } else { 80u16 }
+    let authority = if url.port.is_some() { "${url.host}:$port" } else { url.host.clone() }
+    let dest = Hop { host: unbracket(url.host), port, scheme: if secure { .Https } else { .Http } }
+    let target = url.path.clone()
+    if url.query is .Some(q) { target.push("?$q") }
+    let hops: Vec<Hop> = []
+    let raw = if secure { proxies.https_proxy.clone() } else { proxies.http_proxy.clone() }
+    if !raw.is_empty() && !bypass(dest.host, proxies.no_proxy) {
+        let p = proxy(raw)?
+        p.lookup()?
+        if p.scheme is .Socks4 | .Socks5 { dest.lookup()? }
+        hops.push(move p)
+    } else { dest.lookup()? }
+    hops.push(move dest)
+    let deadline_ns = if req.timeout is .Some(t) { std.u64.saturating_add(now, std.num.max(0i64, t.ns).to_u64()) } else { std.u64.MAX }
+    Request { profile: req.profile, hops, authority, method: if websocket { "GET" } else { method(req.method) },
+              target, headers: move req.headers, body: if websocket { [] } else { move req.body }, deadline_ns, unpooled: req.unpooled, websocket }
+}

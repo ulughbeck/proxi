@@ -1,0 +1,48 @@
+/// What pure code wants recorded: events of the request's record, and log lines.
+namespace gateway
+
+@derive(Copy, Eq, Show)
+pub enum Level { Debug, Info, Warn, Error }
+
+/// As `tracing` spells it in the log.
+pub fn Level.name(l: Level) -> str { match l { .Debug => "DEBUG", .Info => "INFO", .Warn => "WARN", .Error => "ERROR" } }
+
+pub enum Note {
+    Event { kind: str, data: json.Value }
+    /// `fields` includes `message`.
+    Line { level: Level, target: str, fields: json.Value }
+    /// What a provider or format noted about an upstream's answer.
+    Said(record.Note)
+}
+
+/// A log line about an account, as Rust's `tracing::warn!(account = %id, ..)` writes one.
+pub fn line(level: Level, target: str, account: str, message: str) -> Note {
+    .Line { level, target: target.clone(), fields: json.object().with_str("account", account).with_str("message", message) }
+}
+
+/// Writes the log lines with the request they belong to and returns the events.
+pub fn write_lines(move notes: Vec<Note>, request: Option<str>, at: stamp.At) -> Vec<(str, json.Value)> needs { px.Journal } {
+    let events: Vec<(str, json.Value)> = []
+    for note in move notes {
+        match move note {
+            .Event { kind, data } => events.push((move kind, move data)),
+            .Said(said) => {
+                let record.Note { level, target, fields } = move said
+                px.Journal.line(record.Line { at: at.ms(), level, target, request_id: request.clone(), fields })
+            },
+            .Line { level, target, fields } => {
+                let record.Note { fields: sorted, .. } = record.note("", "", fields.at("message").text().to_owned(), fields)
+                px.Journal.line(record.Line { at: at.ms(), level: level.name(), target, request_id: request.clone(), fields: sorted })
+            },
+        }
+    }
+    events
+}
+
+/// Writes what the format code noted for the server log.
+pub fn write_notes(move notes: Vec<record.Note>, request: str, at: stamp.At) needs { px.Journal } {
+    for note in move notes {
+        let record.Note { level, target, fields } = move note
+        px.Journal.line(record.Line { at: at.ms(), level, target, request_id: .Some(request.clone()), fields })
+    }
+}

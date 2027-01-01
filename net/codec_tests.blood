@@ -1,0 +1,15 @@
+namespace net
+
+test "only_large_bodies_that_shrink_are_compressed" {
+    provide { Codecs } {
+        let bytes = Vec.filled<u8>(8192, 65)
+        assert gzip(bytes.view_of()[0..4095]).is_none()
+        let .Some(encoded) = gzip(bytes.view_of()) else { assert false; return }
+        assert decode_body("gzip", encoded.view_of())? == bytes
+        assert (try decode_body("gzip", encoded.view_of()[0..10])) is .Err(_)
+        let rng = std.rand.seeded(731)
+        let noise: Vec<u8> = []
+        for _ in 0..8192 { noise.push((rng.next() % 256).to_u8()) }
+        assert gzip(noise.view_of()).is_none()
+    }
+}

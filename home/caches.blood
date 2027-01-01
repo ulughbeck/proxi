@@ -1,0 +1,189 @@
+/// models.json, the accounts' model lists, and compactions.json, the accounts that wrote ChatGPT compactions. Both can be
+/// made again, so a damaged one is ignored with a warning. Ported from src/models/mod.rs `load` and `save` and
+/// src/gateway/routing.rs `load_compactions` and `save_compactions`.
+namespace home
+
+pub struct Models { pub known: catalog.Catalog = catalog.Catalog {}, pub listed: std.BTreeMap<str, catalog.Listed> = std.BTreeMap.new() }
+
+const MODELS: str = "proxi::models"
+const ROUTING: str = "proxi::gateway::routing"
+/// A compaction's writer is forgotten after 30 days.
+const COMPACTION_SECONDS: u64 = 2_592_000
+
+/// Reads the cache file. A missing or unreadable file is an empty cache, and the lists are read again from the upstreams.
+pub fn load_models(path: str) -> Models needs { std.sys.Fs, std.sys.Clock, px.Journal } {
+    let read: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+    let bytes: Vec<u8> = match read {
+        .Ok(b) => b.clone(),
+        .Err(e) => {
+            if !(e.kind is .NotFound) { log("WARN", MODELS, "could not read the model cache $path: ${failure.os_error(e.kind)}") }
+            return Models {}
+        },
+    }
+    if !std.bytes.is_valid_utf8(bytes) { log("WARN", MODELS, "could not read the model cache $path: stream did not contain valid UTF-8"); return Models {} }
+    try { read_models(bytes)? } catch { e => { log("WARN", MODELS, "ignoring the model cache $path: ${e.text(bytes)}"); Models {} } }
+}
+
+pub fn read_models(src: [u8]) -> Models fails { home.reader.Broken } {
+    let c = home.reader.Cursor { src: src.to_vec() }
+    let f = c.open("struct File", ["models", "accounts"])?
+    let read: Result<Models, home.reader.Broken> = try models_fields(mut c, mut f)
+    let out = c.finish(f, move read)?
+    c.end()?
+    out
+}
+
+priv fn models_fields(mut c: home.reader.Cursor, mut f: home.reader.Fields) -> Models fails { home.reader.Broken } {
+    let out = Models {}
+    while c.field(mut f)? is .Some(name) {
+        match name {
+            "models" => {
+                c.value(mut f, name)?
+                let m = c.open_map()?
+                let read: Result<std.BTreeMap<str, json.Value>, home.reader.Broken> = try entries(mut c, mut m)
+                let models = c.finish(m, move read)?
+                // In the order of their IDs, as Rust's map gives them.
+                models.for_each { _, m => out.known.learn([m.clone()]) }
+            },
+            "accounts" => {
+                c.value(mut f, name)?
+                let m = c.open_map()?
+                let read: Result<std.BTreeMap<str, catalog.Listed>, home.reader.Broken> = try lists(mut c, mut m)
+                out.listed = c.finish(m, move read)?
+            },
+            _ => { c.colon()?; c.ignore()? },
+        }
+    }
+    out
+}
+
+/// The text of the value ahead, read past.
+priv fn value_text(mut c: home.reader.Cursor) -> json.Value fails { home.reader.Broken } {
+    let _ = c.value_ahead()?
+    let from = c.at
+    c.skip(126)?
+    json.parse_bytes(c.src[from..c.at]) catch { json.Bad { .. } => fail c.error("number out of range") }
+}
+
+priv fn entries(mut c: home.reader.Cursor, mut f: home.reader.Fields) -> std.BTreeMap<str, json.Value> fails { home.reader.Broken } {
+    let out: std.BTreeMap<str, json.Value> = std.BTreeMap.new()
+    while c.field(mut f)? is .Some(id) { c.colon()?; out.insert(id, value_text(mut c)?) }
+    out
+}
+
+priv fn lists(mut c: home.reader.Cursor, mut f: home.reader.Fields) -> std.BTreeMap<str, catalog.Listed> fails { home.reader.Broken } {
+    let out: std.BTreeMap<str, catalog.Listed> = std.BTreeMap.new()
+    while c.field(mut f)? is .Some(id) {
+        c.colon()?
+        let m = c.open("struct Listed", ["provider", "read", "client_version", "ids", "variants"])?
+        let read: Result<catalog.Listed, home.reader.Broken> = try listed_fields(mut c, mut m)
+        out.insert(id, c.finish(m, move read)?)
+    }
+    out
+}
+
+priv fn listed_fields(mut c: home.reader.Cursor, mut f: home.reader.Fields) -> catalog.Listed fails { home.reader.Broken } {
+    let provider: Option<str> = .None
+    let read: Option<stamp.At> = .None
+    let version: Option<str> = .None
+    let ids: Option<Vec<str>> = .None
+    let variants: Map<str, Vec<str>> = Map.new()
+    while c.field(mut f)? is .Some(name) {
+        match name {
+            "provider" => { c.value(mut f, name)?; provider = .Some(c.text("a string")?) },
+            "read" => { c.value(mut f, name)?; read = .Some(instant(mut c)?) },
+            "client_version" => { c.value(mut f, name)?; version = words(mut c)? },
+            "ids" => { c.value(mut f, name)?; ids = .Some(texts(mut c)?) },
+            "variants" => {
+                c.value(mut f, name)?
+                let m = c.open_map()?
+                let found: Result<Map<str, Vec<str>>, home.reader.Broken> = try families(mut c, mut m)
+                variants = c.finish(m, move found)?
+            },
+            _ => { c.colon()?; c.ignore()? },
+        }
+    }
+    catalog.Listed { provider: provider ?? fail f.lack("provider"), read: read ?? fail f.lack("read"), client_version: version, ids: ids ?? fail f.lack("ids"), variants }
+}
+
+priv fn families(mut c: home.reader.Cursor, mut f: home.reader.Fields) -> Map<str, Vec<str>> fails { home.reader.Broken } {
+    let out: Map<str, Vec<str>> = Map.new()
+    while c.field(mut f)? is .Some(family) { c.colon()?; out.insert(family, texts(mut c)?) }
+    out
+}
+
+priv fn texts(mut c: home.reader.Cursor) -> Vec<str> fails { home.reader.Broken } {
+    let out: Vec<str> = []
+    if c.value_ahead()? != '[' { fail c.wrong("a sequence") }
+    c.at += 1
+    let first = true
+    while c.item(mut first)? { out.push(c.text("a string")?) }
+    c.at += 1
+    out
+}
+
+/// Replaces the cache file with these lists and the entries they name. Models no account lists are left out.
+pub fn save_models(path: str, listed: std.BTreeMap<str, catalog.Listed>, known: catalog.Catalog) needs { std.sys.Fs } fails { failure.Error } {
+    replace_cache(path, models_text(listed, known))?
+}
+
+pub fn models_text(listed: std.BTreeMap<str, catalog.Listed>, known: catalog.Catalog) -> str {
+    let models: std.BTreeMap<str, json.Value> = std.BTreeMap.new()
+    let accounts = json.object()
+    listed.for_each { name, l =>
+        for id in l.ids { if known.models.get_view(id) is .Some(entry) { models.insert(id.clone(), entry.to_owned()) } }
+        let row = json.object().with_str("provider", l.provider).with_str("read", l.read.text())
+            .with("client_version", if l.client_version is .Some(v) { json.string(v) } else { json.null() })
+            .with("ids", json.array([json.string(id) for id in l.ids]))
+        if l.variants.len() > 0 {
+            let families = l.variants.keys()
+            families.sort()
+            let all = json.object()
+            for f in families { all.set(f, json.array([json.string(m) for m in l.variants.lookup(f) ?? []])) }
+            row.set("variants", move all)
+        }
+        accounts.set(name, move row)
+    }
+    let entries = json.object()
+    models.for_each { id, m => entries.set(id, m.clone()) }
+    json.object().with("models", move entries).with("accounts", move accounts).pretty()
+}
+
+priv fn replace_cache(path: str, text: str) needs { std.sys.Fs } fails { failure.Error } {
+    try { std.sys.Fs.make_dir_all(folder(path))?; write_file(path, text, .No)? } catch { e => fail storage(e) }
+}
+
+/// Restores the compaction writers an earlier run saved, so a restart does not send a conversation to an account that
+/// cannot read it. Writers no longer saved as accounts are left out. `mono` is the clock `routing.Binding.used` counts by.
+pub fn load_compactions(path: str, accounts: [str], now: stamp.At, mono: u64) -> Map<str, routing.Binding> needs { std.sys.Fs, std.sys.Clock, px.Journal } {
+    let out: Map<str, routing.Binding> = Map.new()
+    let read: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+    let .Ok(bytes) = read else { return out }
+    let saved = json.parse_bytes(bytes) catch { json.Bad { .. } => { ignore_compactions(path, home.reader.problem(bytes)); return out } }
+    if !saved.is_object() { ignore_compactions(path, "invalid type: expected a map"); return out }
+    for entry in saved.kids {
+        let used: Option<u64> = if entry.kids.len() == 2 && entry.is_array() { entry.kids[1].ref().u64() } else { .None }
+        if used.is_none() || entry.kids[0].str().is_none() { ignore_compactions(path, "invalid type: expected a tuple of size 2"); return out }
+    }
+    for i in 0..saved.kids.len() {
+        let account: str = saved.kids[i].kids[0].text.clone()
+        let used = saved.kids[i].kids[1].ref().u64() ?? 0
+        let age = std.num.max<i64>(now.seconds(), 0).to_u64().saturating_sub(used)
+        if age >= COMPACTION_SECONDS || !among(account, accounts) { continue }
+        let passed = age.saturating_mul(1_000_000_000)
+        out.insert(saved.keys[i].clone(), routing.Binding { account, used: if passed <= mono { mono - passed } else { mono } })
+    }
+    out
+}
+
+priv fn ignore_compactions(path: str, why: str) needs { std.sys.Clock, px.Journal } { log("WARN", ROUTING, "ignoring the compaction file $path: $why") }
+
+/// Writes the compaction writers, each with when it was last used. A failure is only logged.
+pub fn save_compactions(path: str, writers: Map<str, routing.Binding>, now: stamp.At, mono: u64) needs { std.sys.Fs, std.sys.Clock, px.Journal } {
+    let out = json.object()
+    writers.for_each { key, b =>
+        let age = mono.saturating_sub(b.used) / 1_000_000_000
+        out.set(key, json.array([json.string(b.account), json.uint(std.num.max<i64>(now.seconds(), 0).to_u64().saturating_sub(age))]))
+    }
+    replace_cache(path, out.encode()) catch { e => log("WARN", ROUTING, "could not save the compaction file $path: ${e.message()}") }
+}

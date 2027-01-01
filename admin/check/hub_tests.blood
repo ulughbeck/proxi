@@ -1,0 +1,161 @@
+/// Ported from tests/management_hub.rs, under its names. Reading and sharing the vendors' quota is the gateway's part
+/// (`px.Control`); its own tests prove one read for each account and what a failed read leaves behind.
+namespace admincheck
+
+const FILES: str = "/v0/management/auth-files"
+const CALL: str = "/v0/management/api-call"
+const CLAUDE: str = "https://api.anthropic.com/api/oauth/usage"
+const CODEX: str = "https://chatgpt.com/backend-api/wham/usage"
+const CREDITS: str = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits"
+
+priv fn claude_usage() -> json.Value fails { json.Bad } { json.parse(r#"{"five_hour":{"utilization":23.5,"resets_at":"2030-01-01T05:00:00Z"},"seven_day":{"utilization":61}}"#)? }
+priv fn codex_usage(banked: str) -> json.Value fails { json.Bad } { json.parse(r#"{"plan_type":"pro","rate_limit":{"primary_window":{"used_percent":12}}BANKED}"#.replace("BANKED", banked))? }
+priv fn credits() -> json.Value fails { json.Bad } { json.parse(r#"{"credits":[{"id":"credit-1","status":"available"}]}"#)? }
+
+priv fn reading(usage_report: json.Value, credits: Option<json.Value>) -> usage.Usage { usage.Usage { report: .Some(usage.QuotaReport { usage: usage_report.clone(), credits: credits.clone() }) } }
+
+/// The gateway with a Claude, a Codex, a disabled and a Gemini account, and what it last read.
+priv fn fleet(banked: str, listed: bool) -> px.Gateway fails { json.Bad } {
+    let g = here()
+    for (id, p) in [("claude", provider.Id.AnthropicOAuth), ("codex", provider.Id.OpenAiOAuth), ("disabled", provider.Id.AnthropicOAuth), ("gemini", provider.Id.GeminiApi)] {
+        g.accounts.push(account.Loaded { id: id.clone(), provider: p, email: .Some("$id@example.test"), account_id: .Some("workspace-$id") })
+    }
+    g.usage.insert("claude", reading(claude_usage()?, .None))
+    g.usage.insert("codex", reading(codex_usage(banked)?, if listed { .Some(credits()?) } else { .None }))
+    g
+}
+
+priv fn hub_settings(key: str) -> config.Config {
+    let c = config.Config {}
+    if !key.is_empty() { c.keys.insert("t3", std.Redacted.new(key.clone())) }
+    c.accounts.insert("disabled", config.Account { disabled: true })
+    c
+}
+
+priv fn call_body(id: str, url: str) -> json.Value {
+    json.object().with_str("auth_index", id).with_str("method", "GET").with_str("url", url)
+        .with("header", json.object().with_str("Authorization", "Bearer $$TOKEN$$").with_str("Host", "evil.example"))
+}
+
+/// The hub asks from another machine, which a client key allows.
+priv fn hub(method: str, path: str, key: str, body: str = "") -> Got needs { admin.Dashboard, std.sys.Clock } fails { std.Malformed } {
+    let peer: Option<std.sys.IpAddr> = .Some(std.sys.IpAddr.parse("192.0.2.10")?)
+    let extra: Vec<(str, str)> = []
+    if !key.is_empty() { extra.push(("authorization", "Bearer $key")) }
+    ask_from(method, path, Page {}, body, extra, "127.0.0.1:7769", peer)
+}
+
+test "hub always requires a configured bearer and cannot unlock the dashboard" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for key in ["", "hub-key"] {
+            provide { std.sys.Clock.Test, px.Journal.Memory, px.Ids.Counting, px.Reports.Closed, px.Accounts.Memory([]), px.Settings.Fixed(hub_settings(key)), Sections.Unused, Upstream.Plain, std.Log.Null, auth.Sessions.Fixed([], Map.new()), auth.Interfaces.Fixed([]), px.Control.Fixed(fleet("", false)?), admin.Dashboard.Live(page_only(), nowhere(), admin.Places {}) } {
+                for (method, path) in [("GET", FILES), ("POST", CALL)] {
+                    for wrong in ["", "wrong-key", if key.is_empty() { "hub-key" } else { "" }] {
+                        let r = hub(method, path, wrong, call_body("codex", CODEX).encode())?
+                        assert r.status == 401
+                        assert (r.headers.text("cache-control") ?? "") == "no-store" && (r.headers.text("www-authenticate") ?? "") == "Bearer"
+                    }
+                }
+                assert ask("GET", FILES, Page {}, "", [("x-api-key", "hub-key")]).status == 401
+                assert ask("GET", "/admin/config", Page {}, "", [("authorization", "Bearer hub-key")]).status == 401
+            }
+        }
+    }
+}
+
+test "account list has stable safe identity without refreshing or reading upstreams" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Clock.Test, px.Journal.Memory, px.Ids.Counting, px.Reports.Closed, px.Accounts.Memory([]), px.Settings.Fixed(hub_settings("hub-key")), Sections.Unused, px.Upstream.Script([]), std.Log.Null, auth.Sessions.Fixed([], Map.new()), auth.Interfaces.Fixed([]), px.Control.Fixed(fleet("", false)?), admin.Dashboard.Live(page_only(), nowhere(), admin.Places {}) } {
+            let r = hub("GET", FILES, "hub-key")?
+            assert r.status == 200 && (r.headers.text("cache-control") ?? "") == "no-store"
+            assert r.text == r#"{"files":[{"id":"claude","auth_index":"claude","provider":"claude","disabled":false,"email":"claude@example.test"},{"id":"codex","auth_index":"codex","provider":"codex","disabled":false,"email":"codex@example.test","id_token":{"chatgpt_account_id":"workspace-codex"}},{"id":"disabled","auth_index":"disabled","provider":"claude","disabled":true,"email":"disabled@example.test"}]}"#
+            assert hub("GET", FILES, "hub-key")?.text == r.text
+            assert px.UpstreamLog.asked().is_empty()
+        }
+    }
+}
+
+test "t3 calls keep vendor shapes and share one snapshot per account" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Clock.Test, px.Journal.Memory, px.Ids.Counting, px.Reports.Closed, px.Accounts.Memory([]), px.Settings.Fixed(hub_settings("hub-key")), Sections.Unused, px.Upstream.Script([]), std.Log.Null, auth.Sessions.Fixed([], Map.new()), auth.Interfaces.Fixed([]), px.Control.Fixed(fleet("", true)?), admin.Dashboard.Live(page_only(), nowhere(), admin.Places {}) } {
+            for (id, url, want) in [("claude", CLAUDE, claude_usage()?), ("codex", CREDITS, credits()?), ("codex", CODEX, codex_usage("")?)] {
+                let r = hub("POST", CALL, "hub-key", call_body(id, url).encode())?
+                assert r.status == 200 && r.json().at("status_code").u64() is .Some(200)
+                // The vendor's answer, as text inside the wrapper, member order and all.
+                assert r.json().at("body").is(want.encode())
+                assert r.text.starts_with(r#"{"status_code":200,"header":{},"body":""#)
+            }
+            // The caller's headers and address went nowhere.
+            assert px.UpstreamLog.asked().is_empty()
+        }
+    }
+}
+
+test "unsupported methods urls accounts and proxy overrides never reach an upstream" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Clock.Test, px.Journal.Memory, px.Ids.Counting, px.Reports.Closed, px.Accounts.Memory([]), px.Settings.Fixed(hub_settings("hub-key")), Sections.Unused, px.Upstream.Script([]), std.Log.Null, auth.Sessions.Fixed([], Map.new()), auth.Interfaces.Fixed([]), px.Control.Fixed(fleet("", false)?), admin.Dashboard.Live(page_only(), nowhere(), admin.Places {}) } {
+            let denied: Vec<json.Value> = []
+            for url in ["http://127.0.0.1:1/", "https://evil.example/api/oauth/usage", "https://api.anthropic.com.evil.example/api/oauth/usage", "$CLAUDE?cedar_ember=1", "$CREDITS/consume"] { denied.push(call_body("claude", url)) }
+            for method in ["POST", "DELETE", "PATCH"] { denied.push(call_body("codex", CODEX).with_str("method", method)) }
+            denied.push(call_body("codex", CODEX).with_str("data", "{}"))
+            denied.push(call_body("codex", CODEX).with_str("proxy_url", "http://evil.example"))
+            for (id, url) in [("missing", CODEX), ("claude", CODEX), ("codex", CLAUDE), ("gemini", CODEX), ("disabled", CLAUDE)] { denied.push(call_body(id, url)) }
+            for body in denied {
+                let r = hub("POST", CALL, "hub-key", body.encode())?
+                assert r.status == 400 || r.status == 403
+            }
+            assert px.UpstreamLog.asked().is_empty()
+        }
+    }
+}
+
+test "failed refresh does not return old quota or repeat on every hub request" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let g = here()
+        g.accounts.push(account.Loaded { id: "codex", provider: .OpenAiOAuth })
+        // Windows from before, and no report: what a failed read leaves.
+        g.usage.insert("codex", usage.Usage { windows: [usage.Window { used: 0.5, length: std.time.seconds(18_000), resets_at: stamp.seconds(4_000_000_000) }] })
+        provide { std.sys.Clock.Test, px.Journal.Memory, px.Ids.Counting, px.Reports.Closed, px.Accounts.Memory([]), px.Settings.Fixed(hub_settings("hub-key")), Sections.Unused, px.Upstream.Script([]), std.Log.Null, auth.Sessions.Fixed([], Map.new()), auth.Interfaces.Fixed([]), px.Control.Fixed(g), admin.Dashboard.Live(page_only(), nowhere(), admin.Places {}) } {
+            for _ in 0..3 {
+                let r = hub("POST", CALL, "hub-key", call_body("codex", CODEX).encode())?
+                assert r.status == 200
+                assert r.text == r#"{"status_code":503,"header":{},"body":"{\"error\":\"Account quota is unavailable\"}"}"#
+            }
+            assert px.UpstreamLog.asked().is_empty()
+        }
+    }
+}
+
+test "zero credits are empty and unknown credits are unavailable" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for (banked, want) in [(r#","rate_limit_reset_credits":{"available_count":0}"#, r#"{"status_code":200,"header":{},"body":"{\"credits\":[]}"}"#), ("", r#"{"status_code":503,"header":{},"body":"{\"error\":\"Reset credit information is unavailable\"}"}"#)] {
+            provide { std.sys.Clock.Test, px.Journal.Memory, px.Ids.Counting, px.Reports.Closed, px.Accounts.Memory([]), px.Settings.Fixed(hub_settings("hub-key")), Sections.Unused, Upstream.Plain, std.Log.Null, auth.Sessions.Fixed([], Map.new()), auth.Interfaces.Fixed([]), px.Control.Fixed(fleet(banked, false)?), admin.Dashboard.Live(page_only(), nowhere(), admin.Places {}) } {
+                assert hub("POST", CALL, "hub-key", call_body("codex", CREDITS).encode())?.text == want
+            }
+        }
+    }
+}
+
+test "changed keys disabled accounts and removed accounts take effect on the next request" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("proxi-admin")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = "${dir.path()}/config.toml"
+        std.sys.write_text(file, "[keys]\nt3 = \"hub-key\"\n")?
+        let g = here()
+        g.usage.insert("codex", reading(codex_usage("")?, .None))
+        provide { std.sys.Clock.Test, px.Journal.Memory, px.Ids.Counting, px.Reports.Closed, home.Store("${dir.path()}/auth"), home.ConfigFile(file.clone()), Upstream.Plain, std.Log.Null, auth.Sessions.Fixed([], Map.new()), auth.Interfaces.Fixed([]), px.Control.Fixed(g), admin.Dashboard.Live(page_only(), nowhere(), admin.Places {}) } {
+            px.Accounts.create(saved("codex", .OpenAiOAuth))?
+            px.Control.reload()?
+            let body = call_body("codex", CODEX).encode()
+            assert hub("POST", CALL, "hub-key", body)?.json().at("status_code").u64() is .Some(200)
+            std.sys.write_text(file, "[keys]\nt3 = \"replacement-key\"\n[accounts.codex]\ndisabled = true\n")?
+            std.sys.Clock.Test.advance(std.time.seconds(3))
+            assert hub("POST", CALL, "hub-key", body)?.status == 401
+            assert hub("POST", CALL, "replacement-key", body)?.status == 403
+            px.Accounts.remove("codex")?
+            px.Control.reload()?
+            assert hub("POST", CALL, "replacement-key", body)?.status == 400
+        }
+    }
+}

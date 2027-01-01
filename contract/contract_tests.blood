@@ -1,0 +1,141 @@
+namespace contract_tests
+
+test "times are written as chrono writes them" {
+    assert stamp.seconds(1798756532).text() == "2026-12-31T22:35:32Z"
+    assert stamp.At { secs: 1798756532, nanos: 120_000_000 }.text() == "2026-12-31T22:35:32.120Z"
+    assert stamp.At { secs: 1798756532, nanos: 123_456_000 }.text() == "2026-12-31T22:35:32.123456Z"
+    assert stamp.At { secs: 1798756532, nanos: 123_456_789 }.text() == "2026-12-31T22:35:32.123456789Z"
+    assert stamp.parse("2026-12-31T22:35:32.123456789+00:00")? == stamp.At { secs: 1798756532, nanos: 123_456_789 }
+}
+
+test "times past 2262 and the end of a duration do not trap" {
+    let far = stamp.parse("9999-12-31T23:59:59Z")?
+    assert far.text() == "9999-12-31T23:59:59Z" && far.ms() == 253_402_300_799_000
+    assert far.since(stamp.seconds(0)).ns == std.i64.MAX
+    assert stamp.seconds(std.i64.MAX).plus(std.time.seconds(5)).secs == std.i64.MAX
+    assert stamp.ms(-1).text() == "1969-12-31T23:59:59.999Z"
+}
+
+test "a long object keeps the first place and last value of a repeated key" {
+    let text = "{"
+    for i in 0..60 { text.push(if i > 0 { "," } else { "" }); text.push("\"k${i % 40}\":$i") }
+    text.push("}")
+    let v = json.parse(text)?
+    assert v.keys.len() == 40 && v.keys[0] == "k0" && v.at("k0").u64() == .Some(40) && v.at("k19").u64() == .Some(59) && v.at("k39").u64() == .Some(39)
+}
+
+test "the defaults are valid and settings are checked" {
+    config.Config {}.validate()?
+    assert config.Listen {}.text() == "127.0.0.1:7769"
+    assert (config.listen("[fe80::1%4]:80") ?? config.Listen {}).text() == "[fe80::1%4]:80"
+    assert (config.listen("[::1%0]:80") ?? config.Listen {}).text() == "[::1]:80"
+    assert config.listen("[::1%x]:80").is_none() && config.listen("[::1%4294967296]:80").is_none()
+    assert config.listen("[::1]:80") is .Some(_)
+    assert config.listen("::1:80").is_none() && config.listen("127.0.0.1").is_none()
+    assert config.duration("2d")? == 172_800
+    let unit: Option<u64> = try config.duration("24")
+    assert unit.is_none()
+    assert config.log_directives(" WARN ")? == "proxi=WARN,warn"
+    let bad: Option<()> = try config.Config { routing: config.Routing { max_attempts: 0 } }.validate()
+    assert bad.is_none()
+}
+
+test "networks contain their addresses" {
+    let .Some(net) = config.cidr("100.64.0.0/10") else { assert false; return }
+    assert net.contains(std.sys.IpAddr.parse("100.127.3.4")?) && !net.contains(std.sys.IpAddr.parse("100.128.0.1")?)
+    let .Some(six) = config.cidr("fd7a:115c:a1e0::/48") else { assert false; return }
+    assert six.contains(std.sys.IpAddr.parse("fd7a:115c:a1e0::1")?) && !six.contains(std.sys.IpAddr.parse("::1")?)
+    assert net.text() == "100.64.0.0/10"
+}
+
+test "an account record keeps its shape and hides its tokens" {
+    let c = account.Credentials { access_token: std.Redacted.new("t0"), refresh_token: .Some(std.Redacted.new("r0")), email: .Some("a@example.invalid") }
+    let r = account.Record { id: "main", provider: "openai-oauth", credentials: c }
+    let text = r.encode().encode()
+    assert text == r#"{"version":1,"id":"main","provider":"openai-oauth","credentials":{"access_token":"t0","refresh_token":"r0","email":"a@example.invalid"}}"#
+    assert account.decode(json.parse(text)?, "main")?.encode().encode() == text
+    assert !std.json.encode(r.summary()).contains("t0")
+}
+
+test "events collect into an answer" {
+    let a = ir.aggregate()
+    for e in [ir.Event.Reasoning("a"), .Reasoning("b"), .ReasoningEnd, .Reasoning("c"), .Text("x"), .Text("y"), .ToolStart { key: 7, id: "i", name: "n" }, .ToolArgs { key: 7, delta: "{}" }] { a.push(e) }
+    let done = a.answer()
+    assert done.parts.len() == 4 && done.text() == "xy" && done.reasoning_text() == "abc"
+    assert done.finish_reason() == .ToolCalls
+}
+
+test "log records encode as Rust's do" {
+    assert record.Outcome.ClientDisconnected.name() == "client_disconnected"
+    let r = record.Request { id: "x", started_at: 5, path: "/v1/messages" }
+    assert std.json.encode(r) == r#"{"id":"x","parent_id":null,"started_at":5,"duration_ms":null,"first_output_ms":null,"caller":{"peer_ip":null,"client_ip":null,"ip_source":"unknown","client":"anonymous","user_agent":null,"tailscale_user":null},"path":"/v1/messages","transport":"http","operation":null,"session_id":null,"requested_model":null,"stream":false,"status":null,"outcome":"in_progress","upstream_outcome":null,"input":null,"events":[]}"#
+}
+
+test "the memory layers answer and remember" {
+    let reply: Result<wire.Response, wire.Broken> = .Ok(wire.Response { status: 204 })
+    provide { px.Upstream.Script([move reply]), px.Ids.Counting, px.Journal.Memory, px.Accounts.Memory([]) } {
+        assert px.Upstream.call(wire.Request { url: "https://example.invalid/a" })?.status == 204
+        assert px.UpstreamLog.asked()[0].url == "https://example.invalid/a"
+        let again: Option<wire.Response> = try px.Upstream.call(wire.Request { url: "u" })
+        assert again.is_none()
+        assert px.Ids.uuid() != px.Ids.uuid()
+        px.Accounts.create(account.Record { id: "a", provider: "openai-api", credentials: account.api_key("k")? })?
+        assert px.Accounts.names()? == ["a"]
+        px.Journal.record(record.Snapshot { request: record.Request { id: "r", started_at: 1, path: "/" } })
+        assert px.JournalLog.records().len() == 1
+    }
+}
+
+test "headers replace in place and keep their order" {
+    let h = wire.Headers {}
+    h.append("a", "1")
+    h.append("b", "2")
+    h.append("a", "3")
+    h.set("a", "4")
+    assert h.entries.len() == 2 && h.entries[0].value == "4" && h.entries[1].name == "b"
+    let wait = wire.retry_after("Tue, 15 Nov 1994 08:12:31 GMT", stamp.parse("1994-11-15T08:12:01Z")?)
+    assert wait is .Some(d) && d.ns == 30_000_000_000
+}
+
+test "RFC 2822 dates are read as chrono reads them" {
+    let at = stamp.parse("1994-11-15T08:12:31Z")?
+    for text in ["Tue, 15 Nov 1994 08:12:31 GMT", "15 nov 94 08:12:31 +0000", "Tue,15 Nov 1994 03:12:31 EST (a (nested) \\) one)", " 15  Nov 1994 08 : 12 :31 A"] {
+        assert stamp.rfc2822(text) == .Some(at)
+    }
+    for text in ["", "tue , 15 Nov 1994 08:12:31 GMT", "Wed, 15 Nov 1994 08:12:31 GMT", "31 Feb 2027 00:00:00 GMT", "15 Nov 1994 08:12:31", "15 Nov 1994 24:00 GMT", "15 Nov 1994 08:12:31 J", "15 Nov 1994 08:12:31 GMT x", "Tue", "15 Nov 1994 08:12: 31 GMT"] {
+        assert stamp.rfc2822(text).is_none()
+    }
+    assert stamp.rfc2822("1 Jan 2027 00:00 -0130") is .Some(_)
+}
+
+test "operating system errors read as Rust prints them" {
+    assert failure.os_error(.NotFound) == "No such file or directory (os error 2)"
+    assert failure.os_error(.Exists) == "File exists (os error 17)"
+    assert failure.os_error(.Other(13)) == "Permission denied (os error 13)"
+}
+
+test "stops in a JSON text are found where std finds them, close together and far apart" {
+    let seed: u64 = 7
+    let stop: Vec<u8> = ['"', '\\', '\n', 0, 31]
+    let plain: Vec<u8> = ['a', ' ', 0x7f, 0xd0, 0xff]
+    for gap in [2u64, 9, 40, 300] {
+        let text = std.bytes.Bytes.new()
+        while text.len() < 2000 {
+            seed = std.hash.xxh64(std.text.fmt_hex_u64(seed, 16), 1)
+            text.push_byte(if seed % gap == 0 { stop[(seed >> 32) % 5] } else { plain[(seed >> 32) % 5] })
+        }
+        let src = text.view_of()
+        // Every start, and a reader that goes from stop to stop and passes over what follows a backslash.
+        for from in 0..src.len() + 1 {
+            let stops = json.Stops {}
+            assert stops.next(src, from) == std.json.find_escape(src, from)
+        }
+        let stops = json.Stops {}
+        let at: u64 = 0
+        while at < src.len() {
+            let want = std.json.find_escape(src, at)
+            assert stops.next(src, at) == want
+            at = want + (if want < src.len() && src[want] == '\\' { 2 } else { 1 })
+        }
+    }
+}

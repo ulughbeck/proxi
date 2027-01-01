@@ -1,0 +1,203 @@
+/// The service files against Rust's bytes, and installs on a fake machine. The names are Rust's where it has the test.
+namespace service_tests
+
+test "a_launchd_agent_runs_up_with_its_home" {
+    let program: Vec<str> = ["/opt/proxi & co/proxi", "up", "--listen", "127.0.0.1:7770"]
+    let plist = unit.property_list(program, "/Users/me/.proxi")
+    assert plist.contains("<string>/opt/proxi &amp; co/proxi</string>\n\t\t<string>up</string>")
+    assert plist.contains("<string>--listen</string>\n\t\t<string>127.0.0.1:7770</string>\n\t</array>")
+    assert plist.contains("<key>PROXI_HOME</key>\n\t\t<string>/Users/me/.proxi</string>")
+    assert plist.contains("<key>KeepAlive</key>\n\t<true/>")
+    assert !plist.contains("StandardErrorPath")
+}
+
+test "a_systemd_unit_quotes_its_command_and_escapes_specifiers" {
+    let text = unit.service(["/home/me/my bin/proxi", "up"], "/home/me/100%")
+    assert text.contains("ExecStart=\"/home/me/my bin/proxi\" \"up\"\n")
+    assert text.contains("Environment=\"PROXI_HOME=/home/me/100%%\"\n")
+    assert text.contains("Restart=always\n")
+    assert text.contains("WantedBy=default.target\n")
+}
+
+/// SHA-256 of what Rust's `property_list` and `unit_file` return for the same arguments.
+test "service files have the bytes Rust writes" {
+    let program: Vec<str> = ["/opt/a <b> & \"c\"/proxi", "up", "--listen", "[::1]:7770"]
+    let home = "/Users/me/50% \\ \"x\" & <y>/.proxi"
+    assert std.enc.hex_32(std.crypto.sha256(unit.property_list(program, home))) == "4a43e00a6d6d297a4a7052756a5c386101eebf749598929c0b2268592fe0b127"
+    assert std.enc.hex_32(std.crypto.sha256(unit.service(program, home))) == "6443eb5b606f3b94958c4c0d5f7eadc7fef8cb242b32124862d953846a7c1945"
+}
+
+layer Quiet: px.Reports {
+    fn requests(_filter: admin.RequestFilter) -> admin.RequestList fails { failure.Error } { fail .Storage("") }
+    fn updates(_ids: Vec<str>) -> admin.Updates fails { failure.Error } { fail .Storage("") }
+    fn detail(_id: str) -> Option<admin.RequestDetail> fails { failure.Error } { .None }
+    fn lines(_filter: admin.LogFilter) -> admin.LogPage fails { failure.Error } { fail .Storage("") }
+    fn stats(_filter: admin.StatsFilter, _group: admin.GroupBy) -> admin.Stats fails { failure.Error } { fail .Storage("") }
+    fn samples(_since: i64) -> Vec<usage.Sample> fails { failure.Error } { [] }
+    fn earliest_sample() -> Option<i64> fails { failure.Error } { .None }
+    fn devices(_ips: Vec<str>) -> Map<str, str> { Map.new() }
+}
+
+/// A log whose newest line says why the server stopped.
+layer Stopped: px.Reports needs { px.Reports } {
+    fn lines(_filter: admin.LogFilter) -> admin.LogPage fails { failure.Error } {
+        let old = admin.LogLine { id: 1, at: -1, level: "ERROR", request_id: .None, fields: json.object().with_str("message", "from an earlier run") }
+        let info = admin.LogLine { id: 2, at: 9_000_000_000_000, level: "INFO", request_id: .None, fields: json.object().with_str("message", "starting") }
+        let why = admin.LogLine { id: 3, at: 9_000_000_000_000, level: "ERROR", request_id: .None, fields: json.object().with_str("message", "proxi stopped: no") }
+        admin.LogPage { available: true, has_more: false, has_older: false, lines: [old, info, why] }
+    }
+    ..
+}
+
+/// A process that knows its own file.
+layer Installed: std.sys.Process needs { std.sys.Process } {
+    fn self_path() -> str fails { std.sys.IoError } { "/opt/proxi" }
+    ..
+}
+
+const HOME: str = "/u/.proxi"
+const AT: config.Listen = config.Listen {}
+
+priv fn env() -> std.sys.EnvMap { std.sys.EnvMap.from([("HOME", "/u"), ("USER", "me")]) ?? std.sys.EnvMap.empty() }
+priv fn yes(line: str, out: str) -> machine.Answer { machine.Answer { line: line.clone(), ran: machine.Ran { ok: true, out: out.clone() } } }
+priv fn no(line: str, err: str) -> machine.Answer { machine.Answer { line: line.clone(), ran: machine.Ran { ok: false, err: err.clone() } } }
+
+test "keep-alive replaces the launchd agent and waits for its server" {
+    provide {
+        std.sys.MemFs(), std.sys.Env.Fixed(env()), std.sys.Process.Test, Installed, std.sys.Clock.Test, std.sys.Stdio.Capture, Quiet
+        machine.Machine.Table(.MacOs, [yes("id -u", "501\n"), no("launchctl print", "")], [false, false, true])
+    } {
+        service.keep_alive(service.Launch { home: HOME, address: AT, listen: .None })?
+        let asked = machine.Asked.lines()
+        assert asked == ["id -u", "launchctl bootout gui/501/proxi", "launchctl print gui/501/proxi", "launchctl bootstrap gui/501 /u/Library/LaunchAgents/proxi.plist"]
+        assert unit.property_list_serves(std.sys.Fs.read_text("/u/Library/LaunchAgents/proxi.plist")?, HOME)
+        assert std.sys.Stdio.Capture.stdout_text()? == "proxi is running on http://127.0.0.1:7769 and starts again at every login.\nFollow its log with `proxi logs`, and stop it with `proxi down`.\n"
+    }
+}
+
+test "a launchd server that logs an error is unloaded" {
+    provide {
+        std.sys.MemFs(), std.sys.Env.Fixed(env()), std.sys.Process.Test, Installed, std.sys.Clock.Test, std.sys.Stdio.Capture, Quiet, Stopped
+        machine.Machine.Table(.MacOs, [yes("id -u", "501\n"), no("launchctl print", "")], [false])
+    } {
+        let got = try service.keep_alive(service.Launch { home: HOME, address: AT, listen: .None })
+        assert got is .Err(e) && e.page() == "Error: the server did not start: proxi stopped: no\n"
+        assert machine.Asked.lines().len() == 6
+    }
+}
+
+test "keep-alive installs a systemd user unit and says how to start it at boot" {
+    provide {
+        std.sys.MemFs(), std.sys.Env.Fixed(env()), std.sys.Process.Test, Installed, std.sys.Clock.Test, std.sys.Stdio.Capture, Quiet
+        machine.Machine.Table(.Linux, [no("loginctl", "denied")], [false, true])
+    } {
+        service.keep_alive(service.Launch { home: HOME, address: AT, listen: config.listen("127.0.0.1:7770") })?
+        assert machine.Asked.lines() == [
+            "systemctl --user stop proxi", "systemctl --user daemon-reload", "systemctl --user enable proxi", "systemctl --user restart proxi", "loginctl enable-linger"
+        ]
+        assert std.sys.Fs.read_text("/u/.config/systemd/user/proxi.service")?.contains("\"up\" \"--listen\" \"127.0.0.1:7770\"\n")
+        assert std.sys.Stdio.Capture.stdout_text()?.ends_with("To start it at boot instead, run `sudo loginctl enable-linger me`.\n")
+    }
+}
+
+test "a taken address stops an install before it changes files" {
+    provide {
+        std.sys.MemFs(), std.sys.Env.Fixed(env()), std.sys.Process.Test, Installed, std.sys.Clock.Test, std.sys.Stdio.Capture, Quiet
+        machine.Machine.Table(.Linux, [], [true])
+    } {
+        let got = try service.keep_alive(service.Launch { home: HOME, address: AT, listen: .None })
+        assert got is .Err(e) && e.text == "something already listens on 127.0.0.1:7769; stop it first, or choose another address with --listen"
+        assert !std.sys.Fs.exists("/u/.config/systemd/user/proxi.service")?
+    }
+}
+
+test "down removes the service of this home and leaves another's" {
+    provide {
+        std.sys.MemFs(), std.sys.Env.Fixed(env()), std.sys.Process.Test, std.sys.Clock.Test, std.sys.Stdio.Capture
+        machine.Machine.Table(.Linux, [no("ps", "")], [false])
+    } {
+        std.sys.Fs.make_dir_all("/u/.config/systemd/user")?
+        std.sys.write_text("/u/.config/systemd/user/proxi.service", unit.service(["proxi", "up"], HOME))?
+        service.down("/other")?
+        service.down(HOME)?
+        service.down(HOME)?
+        assert std.sys.Stdio.Capture.stdout_text()? == "/u/.config/systemd/user/proxi.service serves another proxi folder, so it was left alone.\nproxi is not running from /other.\nStopped proxi and removed its systemd service.\nproxi is not running from /u/.proxi.\n"
+    }
+}
+
+test "down stops a server started from this home" {
+    provide {
+        std.sys.MemFs(), std.sys.Env.Fixed(env()), std.sys.Process.Test, std.sys.Clock.Test, std.sys.Stdio.Capture
+        machine.Machine.Table(.MacOs, [
+            yes("ps -p 42 -o comm=", "/opt/bin/proxi\n")
+            machine.Answer { line: "ps -p 42", ran: machine.Ran { ok: true }, times: 3 }
+            no("ps -p 42", "")
+        ], [false])
+    } {
+        std.sys.Fs.make_dir_all(HOME)?
+        std.sys.write_text("$HOME/proxi.pid", "42\n127.0.0.1:7769\n")?
+        service.down(HOME)?
+        assert std.sys.Stdio.Capture.stdout_text()? == "Stopped proxi (PID 42).\n"
+        assert machine.Asked.lines().contains("kill -TERM 42")
+    }
+}
+
+test "down gives up on a server that does not stop" {
+    provide {
+        std.sys.MemFs(), std.sys.Env.Fixed(env()), std.sys.Process.Test, std.sys.Clock.Test, std.sys.Stdio.Capture
+        machine.Machine.Table(.MacOs, [yes("ps -p 42 -o comm=", "proxi\n")], [false])
+    } {
+        std.sys.Fs.make_dir_all(HOME)?
+        std.sys.write_text("$HOME/proxi.pid", "42\n")?
+        let got = try service.down(HOME)
+        assert got is .Err(e) && e.text == "proxi (PID 42) did not stop within 15 seconds"
+    }
+}
+
+/// How long a new server waits for the one in the PID file, whose parent process answers `ps` as `parents` say.
+priv fn waited(move parents: Vec<machine.Answer>, supervised: bool = true) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let answers: Vec<machine.Answer> = [yes("ps -p 42 -o comm=", "proxi\n")]
+    answers.append_move(move parents)
+    provide { std.sys.Clock.Test, machine.Machine.Table(.Linux, answers, [false]) } {
+        std.sys.Fs.make_dir_all(HOME)?
+        std.sys.write_text("$HOME/proxi.pid", "42\n127.0.0.1:1\n${if supervised { "supervised\n" } else { "" }}")?
+        let start = std.sys.Clock.now()
+        pidfile.outlast(HOME)
+        (std.sys.Clock.now() - start) / 1_000_000
+    }
+}
+
+test "a new server waits for one whose supervisor was killed, and for no other" {
+    provide { std.sys.MemFs() } {
+        assert waited([yes("ps -p 42 -o ppid=", "    7\n"), yes("ps -p 7 -o comm=", "/opt/bin/proxi\n")])? == 0
+        // It has gone by the third look.
+        let gone = waited([machine.Answer { line: "ps -p 42 -o ppid=", ran: machine.Ran { ok: true, out: "1\n" }, times: 2 }, no("ps -p 42", ""), yes("ps -p 1", "systemd\n")])?
+        assert gone == 40
+        assert waited([yes("ps -p 42 -o ppid=", "1\n"), yes("ps -p 1", "systemd\n")])? == 5000
+        // Rust's server has no supervisor to lose, whatever started it.
+        assert waited([yes("ps -p 42 -o ppid=", "1\n"), yes("ps -p 1", "systemd\n")], false)? == 0
+    }
+}
+
+test "a PID file that names another program or nothing finds no server" {
+    assert pidfile.parse("").is_none() && pidfile.parse("x\n").is_none() && pidfile.parse("4294967296\n").is_none()
+    assert pidfile.parse(" 7 \n bad\n") is .Some(s) && s.pid == 7 && s.address.is_none()
+    assert pidfile.text(7, AT, false) == "7\n127.0.0.1:7769\n" && pidfile.text(7, AT, true) == "7\n127.0.0.1:7769\nsupervised\n"
+    provide { std.sys.MemFs(), machine.Machine.Table(.MacOs, [yes("ps", "/bin/zsh\n")], [false]) } {
+        std.sys.Fs.make_dir_all(HOME)?
+        std.sys.write_text("$HOME/proxi.pid", "42\n127.0.0.1:1\n")?
+        assert pidfile.running(HOME).is_none()
+    }
+}
+
+test "files other programs read are written in place and readable by all" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("proxi-files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/proxi.pid"
+        files.put(path, "a longer first text\n")?
+        files.put(path, "short\n")?
+        assert std.sys.Fs.read_text(path)? == "short\n"
+        assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o644
+    }
+}

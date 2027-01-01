@@ -1,0 +1,78 @@
+/// Loopback sockets and stand-ins behind the contract's services, as plain as a test needs them.
+namespace admincheck
+
+/// Plain HTTP to loopback, one connection for each call.
+pub layer Upstream.Plain: px.Upstream needs { std.sys.Net } {
+    fn call(req: wire.Request) -> wire.Response fails { wire.Broken } { exchange(req)? }
+}
+
+priv fn exchange(req: wire.Request) -> wire.Response needs { std.sys.Net } fails { wire.Broken } {
+    if !req.url.starts_with("http://127.0.0.1:") { fail wire.Broken { phase: .Connect, detail: "only loopback" } }
+    let rest: str = req.url[17..].clone()
+    let slash = rest.find("/") ?? rest.len()
+    let port = (std.num.parse_u64(rest[..slash]) ?? 0).to_u16()
+    let fd = std.sys.Net.connect(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }, .None) catch { _ => fail wire.Broken { phase: .Connect, detail: "connection refused" } }
+    defer std.sys.Net.close_quiet(move fd)
+    let method: str = match req.method { .Get => "GET", .Post => "POST", .Delete => "DELETE", .Put => "PUT", .Patch => "PATCH" }
+    let head = "$method ${if slash < rest.len() { rest[slash..].clone() } else { "/" }} HTTP/1.1\r\nhost: 127.0.0.1:$port\r\nconnection: close\r\ncontent-length: ${req.body.len()}\r\n"
+    for h in req.headers.entries { head.push("${h.name}: ${h.value}\r\n") }
+    head.push("\r\n")
+    let rx = std.bytes.Bytes.new()
+    let broken = wire.Broken { phase: .Body, detail: "connection closed" }
+    std.sys.Net.send(fd, head) catch { _ => fail broken.clone() }
+    std.sys.Net.send(fd, req.body) catch { _ => fail broken.clone() }
+    let got = read_head(fd, mut rx) catch { _ => fail broken.clone() }
+    let h = got ?? fail broken.clone()
+    let parts = h.first.split(" ")
+    let status = if parts.len() > 1 { (std.num.parse_u64(parts[1]) ?? 502).to_u16() } else { 502 }
+    let want = (try std.num.parse_u64(h.headers.text("content-length") ?? "")).ok() ?? std.u32.MAX.to_u64()
+    while rx.len() < want { if (std.sys.Net.recv_upto(fd, mut rx, 65_536) ?? 0) == 0 { break } }
+    wire.Response { status, headers: h.headers.clone(), body: rx.view_of().to_vec() }
+}
+
+/// Only says whether requests are recorded. Nothing here records any.
+pub layer Journal.Switch(on: bool): px.Journal {
+    fn enabled() -> bool { on }
+    fn capture_content() -> bool { false }
+    fn prefix(_key: str, _segments: Vec<(str, u64)>) -> Option<record.Prefix> { .None }
+    fn record(move _r: record.Snapshot) {}
+    fn line(move _l: record.Line) {}
+    fn quota(move _s: usage.Sample) {}
+    fn price(_provider: str, _model: str) -> Option<catalog.Price> { .None }
+    fn set_prices(move _prices: std.BTreeMap<str, catalog.Price>) {}
+    fn lost() -> u64 { 0 }
+    fn flush() fails { failure.Error } {}
+}
+
+/// The account sections of settings that are not a file.
+pub layer Sections.Unused: home.Sections {
+    fn path() -> str { "" }
+    fn sync(_names: Vec<str>) -> (Vec<str>, Vec<str>) fails { failure.Error } { ([], []) }
+}
+
+pub struct Head { pub first: str, pub headers: wire.Headers }
+
+/// Reads up to the blank line and leaves what follows in `rx`. Names in lowercase; a value that is not visible ASCII is
+/// kept as an empty one, as `admin.Call` asks.
+pub fn read_head(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> Option<Head> needs { std.sys.Net } fails { std.sys.IoError } {
+    loop {
+        let b = rx.view_of()
+        let end: Option<u64> = .None
+        for i in 3..b.len() { if b[i] == '\n' && b[i - 1] == '\r' && b[i - 2] == '\n' && b[i - 3] == '\r' { end = .Some(i - 3); break } }
+        if end is .Some(at) {
+            let text = std.text.from_utf8_lossy(b[..at])
+            let lines = text.split("\r\n")
+            let headers = wire.Headers {}
+            for i in 1..lines.len() {
+                let colon = lines[i].find(":") ?? continue
+                let value: str = lines[i][colon + 1..].trim().clone()
+                for j in 0..value.len() { if (value.byte(j) < 32 && value.byte(j) != 9) || value.byte(j) > 126 { value = ""; break } }
+                let name: str = lines[i][..colon].clone()
+                headers.append(std.text.ascii_lower_str(name), value)
+            }
+            rx.consume(at + 4)
+            return .Some(Head { first: lines[0].clone(), headers })
+        }
+        if std.sys.Net.recv_upto(fd, mut rx, 65_536)? == 0 { return .None }
+    }
+}

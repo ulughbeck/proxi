@@ -1,0 +1,128 @@
+/// Process-local Responses history. Subscription backends use store=false.
+namespace formats.history
+
+const TTL_NS: u64 = 3600_000_000_000
+const MAX_BYTES: u64 = 67108864
+const MAX_ENTRIES: u64 = 512
+const PASSTHROUGH: str = "internal_chat_message_metadata_passthrough"
+
+pub struct Save { id: str, conversation: Vec<json.Value>, bytes: u64 }
+priv struct Entry { saved: Save, owner: str, model: str, created: u64 }
+pub struct History { priv entries: Vec<Entry> = [], priv bytes: u64 = 0 }
+
+pub fn empty() -> History { History {} }
+
+pub fn message(role: str, text: view str) -> json.Value {
+    json.typed("message").with_str("role", role).with("content", json.array([json.typed("input_text").with_str("text", text)]))
+}
+
+pub fn input(body: json.Value) -> Vec<json.Value> fails { failure.Error } {
+    let v = body.at("input")
+    match v.kind() {
+        .Null => [],
+        .String => [message("user", v.text())],
+        .Array => v.items().to_vec(),
+        _ => fail .Invalid("input must be a string or array"),
+    }
+}
+
+/// Count escapes exactly as json.Value.write does, without a second buffer the size of the conversation.
+priv fn quoted(s: str) -> u64 {
+    let b: [u8] = s
+    let n = b.len().saturating_add(2)
+    let at: u64 = 0
+    while at < b.len() {
+        at = std.json.find_escape(b, at)
+        if at >= b.len() { break }
+        let c = b[at]
+        n = n.saturating_add(match c { 8 | 9 | 10 | 12 | 13 | 34 | 92 => 1, _ => 5 })
+        at += 1
+    }
+    n
+}
+
+pub fn json_byte_len(v: json.Value) -> u64 {
+    match v.kind {
+        .Null | .True => 4,
+        .False => 5,
+        .Number => v.text.len(),
+        .String => quoted(v.text),
+        .Array | .Object => {
+            let n: u64 = 2
+            for key in v.keys { n = n.saturating_add(quoted(key)).saturating_add(1) }
+            for i in 0..v.kids.len() {
+                if i > 0 { n = n.saturating_add(1) }
+                n = n.saturating_add(json_byte_len(v.kids[i]))
+            }
+            n
+        },
+    }
+}
+
+pub fn History.resolve(h: History, mut body: json.Value, owner: str, model: str, now_ns: u64) fails { failure.Error } {
+    let id = body.at("previous_response_id")
+    if id.is_null() { return }
+    if id.text().is_empty() { fail .Invalid("previous_response_id must be a nonempty string") }
+    for entry in h.entries {
+        if entry.saved.id == id.text() && now_ns.saturating_sub(entry.created) < TTL_NS && entry.owner == owner && entry.model == model {
+            let all = entry.saved.conversation.clone()
+            all.append_move(input(body)?)
+            body.set("input", json.array(move all))
+            let _ = body.swap_remove("previous_response_id")
+            return
+        }
+    }
+    fail .Invalid("previous response is unavailable; resend the full conversation input")
+}
+
+/// Reads never refresh a turn. Evict by creation time even when saves waiting for the mutex arrive out of order.
+pub fn History.insert(mut h: History, move save: Save, owner: str, model: str, now_ns: u64) {
+    let i = h.entries.len()
+    while i > 0 {
+        i -= 1
+        if h.entries[i].saved.id == save.id || now_ns.saturating_sub(h.entries[i].created) >= TTL_NS {
+            h.bytes -= h.entries[i].saved.bytes
+            let _ = h.entries.try_remove(i)
+        }
+    }
+    while !h.entries.is_empty() && (h.entries.len() >= MAX_ENTRIES || h.bytes.saturating_add(save.bytes) > MAX_BYTES) {
+        let oldest: u64 = 0
+        for j in 1..h.entries.len() { if h.entries[j].created < h.entries[oldest].created { oldest = j } }
+        h.bytes -= h.entries[oldest].saved.bytes
+        let _ = h.entries.try_remove(oldest)
+    }
+    h.bytes += save.bytes
+    h.entries.push(Entry { saved: move save, owner: owner.clone(), model: model.clone(), created: now_ns })
+}
+
+/// Another account rejects this output-only count on replay. Reference: CLIProxyAPI 9037d543, responsesWebsocketReplaySanitizedItem.
+priv fn replayable(item: json.Value) -> json.Value {
+    let out = item.clone()
+    let empty = false
+    out.edit_if(PASSTHROUGH) { p => empty = p.swap_remove("content_token_count").is_some() && p.keys.is_empty() }
+    if empty { let _ = out.swap_remove(PASSTHROUGH) }
+    out
+}
+
+/// Copy and measure before taking the history mutex.
+pub fn prepare_save(items: Vec<json.Value>, response: json.Value) -> Option<Save> {
+    let id = response.at("id").text()
+    if id.is_empty() || id.len() > 256 { return .None }
+    if response.at("status").str() is .Some(s) && s != "completed" { return .None }
+    let conversation = items.clone()
+    for item in response.at("output").items() { conversation.push(replayable(item)) }
+    let bytes: u64 = 2
+    for i in 0..conversation.len() {
+        if i > 0 { bytes = bytes.saturating_add(1) }
+        bytes = bytes.saturating_add(json_byte_len(conversation[i]))
+        if bytes > MAX_BYTES / 2 { return .None }
+    }
+    .Some(Save { id: id.to_owned(), conversation, bytes })
+}
+
+pub fn event(items: Vec<json.Value>, data: str) -> Option<Save> {
+    let value = json.parse(data) catch { json.Bad { .. } => return .None }
+    if !value.at("type").is("response.completed") { return .None }
+    let .Some(response) = value.find("response") else { return .None }
+    prepare_save(items, response)
+}

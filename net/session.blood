@@ -1,0 +1,215 @@
+namespace net
+
+priv struct Session {
+    first: Option<Request>, id: Ticket,
+    profile: wire.Profile, authority: str, dest: Hop, proxy: Option<Hop> = .None,
+    private: bool, websocket: bool,
+    phase: Phase = .Start, raw: Duplex = Duplex {}, tunnel: Duplex = Duplex {}, app: Duplex = Duplex {},
+    outer: Option<Tls> = .None, inner: Option<Tls> = .None, protocol: Protocol = Protocol {},
+    /// Nothing can be sent any more. What the upstream sent before is still read: it may have answered without reading
+    /// the whole request, and then closed.
+    mute: bool = false,
+    /// Why nothing more can be read. It is told once everything that came before it is.
+    cut: Option<wire.Broken> = .None,
+    /// Set once the exchanges were given up. They only deliver what they have.
+    over: bool = false,
+}
+
+priv fn same_proxy(a: Hop, b: Hop) -> bool {
+    a.scheme == b.scheme && a.host == b.host && a.port == b.port && a.user == b.user && a.pass == b.pass
+}
+
+/// Whether the connection can take the request. One whose WebSocket handshake was refused serves the next request like any
+/// other. Over TLS the handshake offered HTTP/1.1 alone, so there it waits for another WebSocket.
+pub fn Session.matches(s: Session, req: Request) -> bool {
+    if req.websocket && s.protocol.h2.is_some() { return false }
+    if s.websocket && !req.websocket && s.dest.scheme == .Https { return false }
+    if s.private || req.unpooled || !s.protocol.reusable ||
+       s.profile != req.profile || s.authority != req.authority || req.hops.is_empty() ||
+       s.dest.scheme != req.hops[req.hops.len() - 1].scheme || s.first.is_some() || s.raw.eof { return false }
+    if s.proxy is .Some(p) {
+        if req.hops.len() != 2 || !same_proxy(p, req.hops[0]) { return false }
+    } else if req.hops.len() != 1 { return false }
+    if s.protocol.h2 is .Some(h) { return !h.draining() && s.protocol.streams.len() < 256 }
+    s.protocol.streams.is_empty()
+}
+
+pub fn Session.can_read(s: Session) -> bool {
+    if s.cut.is_some() || s.over { return false }
+    // Answers to pings pile up when an upstream does not read.
+    if s.protocol.h2.is_some() { return s.protocol.tx.len() < 1_048_576 }
+    if s.first.is_some() || s.protocol.streams.is_empty() { return true }
+    let x = s.protocol.streams[0]
+    x.credit && !x.end && x.body.is_empty() && !x.decoder.more
+}
+
+pub fn Session.close(mut s: Session) needs { Boring, Codecs } {
+    if s.outer is .Some(o) { Boring.free(o.ssl) }
+    if s.inner is .Some(o) { Boring.free(o.ssl) }
+    for i in 0..s.protocol.streams.len() { s.protocol.streams[i].decoder.clear() }
+}
+
+pub fn Session.boot(mut s: Session, mut contexts: Contexts) needs { Boring } fails { wire.Broken } {
+    if s.phase == .Start && s.proxy is .Some(hop) {
+        if hop.scheme == .Https && s.outer.is_none() { s.outer = .Some(contexts.start(.Http1, hop.host, true)?) }
+    }
+}
+
+/// One layer's way up. Without TLS the bytes pass as they are.
+priv fn rise(mut layer_tls: Option<Tls>, mut down: Duplex, mut up: Duplex, mut buf: [u8]) -> bool needs { Boring } fails { wire.Broken } {
+    if layer_tls is .Some(raw) {
+        let t = raw
+        let more = t.open(mut down, mut up, mut buf)?
+        layer_tls = .Some(move t)
+        return more
+    }
+    if !down.rx.is_empty() { up.rx.push_bytes(down.rx.view_of()); down.rx.clear() }
+    up.eof = down.eof
+    false
+}
+
+/// One layer's way down.
+priv fn sink(mut layer_tls: Option<Tls>, mut down: Duplex, mut up: Duplex, mut buf: [u8]) -> bool needs { Boring } fails { wire.Broken } {
+    if layer_tls is .Some(raw) {
+        let t = raw
+        let more = t.seal(mut down, mut up, mut buf)?
+        layer_tls = .Some(move t)
+        return more
+    }
+    pour(mut up.tx, mut down.tx)
+}
+
+/// Moves what there is room for. Returns whether some is left.
+priv fn pour(mut from: std.bytes.Bytes, mut to: std.bytes.Bytes) -> bool {
+    if to.len() < 65_536 && !from.is_empty() {
+        let n = std.num.min(65_536, from.len())
+        to.push_bytes(from.view_of()[0..n])
+        from.consume(n)
+    }
+    !from.is_empty()
+}
+
+/// Brings up what the socket gave, lets the protocol act on it, and takes its answer down to the socket, all in one pass.
+/// Returns whether another pass has something to do. For HTTPS proxies the outer and origin TLS sessions are independent,
+/// including SNI and verification.
+pub fn Session.drive(mut s: Session, mut contexts: Contexts, mut buf: [u8], now: u64, mut out: Vec<Delivery>)
+    -> bool needs { Boring, Codecs, std.sys.Random } fails { wire.Broken }
+{
+    if s.over { return s.protocol.deliver(now, mut out)? }
+    let unread = false
+    let passed = try s.ascend(mut contexts, mut buf, now, mut unread, mut out)
+    if passed is .Err(e) {
+        if s.first.is_some() || s.protocol.streams.is_empty() { fail e.clone() }
+        s.give_up(s.cut.clone() ?? e.clone())
+        return true
+    }
+    if s.cut is .Some(e) { if !unread { s.give_up(e.clone()); return true } }
+    let again = passed?
+    if sink(mut s.inner, mut s.tunnel, mut s.app, mut buf)? { again = true }
+    if sink(mut s.outer, mut s.raw, mut s.tunnel, mut buf)? { again = true }
+    again
+}
+
+priv fn Session.give_up(mut s: Session, cause: wire.Broken) {
+    s.over = true
+    s.protocol.break_off(cause)
+    s.raw.tx.clear()
+}
+
+priv fn Session.fall_mute(mut s: Session) {
+    s.mute = true
+    s.raw.tx.clear()
+    s.protocol.reusable = false
+    s.protocol.refuse_waiting()
+    for i in 0..s.protocol.streams.len() { s.protocol.streams[i].upload = []; s.protocol.streams[i].offset = 0 }
+}
+
+/// Sets `unread` when a TLS layer holds more than this pass took.
+priv fn Session.ascend(mut s: Session, mut contexts: Contexts, mut buf: [u8], now: u64, mut unread: bool, mut out: Vec<Delivery>)
+    -> bool needs { Boring, Codecs, std.sys.Random } fails { wire.Broken }
+{
+    s.boot(mut contexts)?
+    let again = rise(mut s.outer, mut s.raw, mut s.tunnel, mut buf)?
+    unread = again
+    if s.outer is .Some(ssl) && ssl.protocol == 0 { return again }
+    if s.phase != .Ready {
+        if s.proxy is .Some(hop) {
+            let prev = s.phase
+            s.phase = negotiate(hop, s.dest, prev, mut s.tunnel)?
+            if s.phase != .Ready { return again || prev != s.phase }
+        } else { s.phase = .Ready }
+        if s.dest.scheme == .Https { s.inner = .Some(contexts.start(s.profile, s.dest.host, s.websocket)?) }
+    }
+    if rise(mut s.inner, mut s.tunnel, mut s.app, mut buf)? { again = true; unread = true }
+    if s.first.is_some() {
+        if s.inner is .Some(t) {
+            if t.protocol == 0 { return again }
+            if t.protocol == 2 { s.protocol.enable_h2() }
+        }
+        let .Some(req) = std.mem.replace<Option<Request>>(mut s.first, .None) else { fail invalid() }
+        s.protocol.submit(s.id, move req, now)?
+    }
+    if !s.app.rx.is_empty() {
+        s.protocol.rx.push_bytes(s.app.rx.view_of())
+        s.app.rx.clear()
+    }
+    s.protocol.eof = s.app.eof
+    if s.protocol.process(now)? { again = true }
+    if s.protocol.deliver(now, mut out)? { again = true }
+    if pour(mut s.protocol.tx, mut s.app.tx) { again = true }
+    again
+}
+
+/// How often one connection is driven before the others have their turn. Each pass moves up to 64 KB.
+const PASSES: u64 = 8
+
+pub fn Connection.advance(mut c: Connection, mut poll: std.sys.Poller, mut contexts: Contexts,
+    mut buf: [u8], now: u64, event: u64, mut out: Vec<Delivery>) -> bool
+    needs { Boring, Codecs, std.sys.Poll, std.sys.Net, std.sys.Random } fails { wire.Broken }
+{
+    c.run = false
+    if !c.connected {
+        c.connect(mut poll, event, now)?
+        return true
+    }
+    if c.session.first.is_some() && now >= c.limit { fail broken(.Connect, "connect timed out") }
+    if c.idle <= now { return false }
+    let .Some(socket) = std.mem.replace<Option<Socket>>(mut c.socket, .None) else { fail connect_error() }
+    errdefer stop_socket(.Some(move socket), mut poll)
+    let sent = c.session.first.is_none()
+    let unwanted = event != 0 && !c.session.can_read()
+    if event != 0 && !unwanted {
+        if (try socket.receive(mut c.session.raw, sent)) is .Err(e) {
+            if !sent { fail e.clone() }
+            c.session.cut = .Some(e.clone())
+        }
+    }
+    for _ in 0..PASSES {
+        c.run = c.session.drive(mut contexts, mut buf, now, mut out)?
+        if c.session.mute { c.session.raw.tx.clear() }
+        let flushed = try socket.flush(mut c.session.raw, c.session.first.is_none())
+        if flushed is .Err(e) {
+            if c.session.first.is_some() { fail e.clone() }
+            c.session.fall_mute()
+        }
+        let wrote = flushed is .Ok(true)
+        if !c.session.raw.tx.is_empty() && !wrote { c.run = false }
+        if !c.run { break }
+    }
+    c.deadline = if c.session.first.is_some() { c.limit } else { std.u64.MAX }
+    for stream in c.session.protocol.streams {
+        c.deadline = std.num.min(c.deadline, stream.deadline)
+        if stream.credit && !stream.end { c.deadline = std.num.min(c.deadline, stream.idle) }
+    }
+    let done = c.session.first.is_none() && c.session.protocol.streams.is_empty()
+    let keep = !done || (!c.session.private && c.session.protocol.reusable && !c.session.raw.eof && !c.session.app.eof)
+    if done {
+        if c.idle == std.u64.MAX { c.idle = std.u64.saturating_add(now, 90_000_000_000) }
+        c.deadline = c.idle
+    }
+    // The next piece is mostly asked for at once, so the socket stays watched until it has something nobody asked for.
+    let read = (c.session.can_read() || (socket.read && !unwanted)) && !c.session.raw.eof && c.session.cut.is_none() && !c.session.over
+    socket.watch(mut poll, Watch { read, write: !c.session.raw.tx.is_empty() })?
+    stop_socket(std.mem.replace<Option<Socket>>(mut c.socket, .Some(move socket)), mut poll)
+    keep
+}

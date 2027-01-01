@@ -1,0 +1,58 @@
+/// The menus against the bytes Rust's sent to a real terminal for the same accounts and keys, escape sequences included.
+namespace prompt_tests
+
+priv fn seeded(count: u64) -> Vec<account.Record> {
+    let providers = ["openai-api", "anthropic-api", "gemini-api"]
+    [account.Record { id: "acc$i", provider: providers[i % 3].clone(), credentials: account.Credentials { access_token: std.Redacted.new("key-$i") } } for i in 0..count]
+}
+
+/// Account sections, without a file.
+layer Nowhere: home.Sections {
+    fn path() -> str { "" }
+    fn sync(_names: Vec<str>) -> (Vec<str>, Vec<str>) fails { failure.Error } { ([], []) }
+}
+
+priv fn play(c: args.Command) -> (str, i64)
+    needs { console.Console, console.Seen, home.Sections, px.Accounts, px.Ids, px.Upstream, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.Malformed }
+{
+    let failed = try {
+        match c {
+            .Login { provider, name, manual, device, source } => match source {
+                .Without => login.sign_in(provider, login.Options { name: name.clone(), manual, device })?,
+                .Found => login.bring(.None, provider, name)?,
+                .File(f) => login.bring(.Some(f.clone()), provider, name)?,
+            },
+            .Logout { name } => login.sign_out(name)?,
+            _ => (),
+        }
+    }
+    let after = if failed is .Err(e) { e.page() } else { "" }
+    ("${console.Seen.text()}${std.sys.Stdio.Capture.stdout_text()?}$after", if failed.is_err() { 1 } else { 0 })
+}
+
+test "menus draw what Rust's draw" {
+    provide { std.sys.Host } {
+        let bad: Vec<str> = []
+        let count: u64 = 0
+        for line in std.sys.Fs.read_text("cli/goldens/prompts.jsonl")?.lines() {
+            if line.is_empty() { continue }
+            let want = json.parse(line)?
+            let words: Vec<args.Word> = [args.Word { text: a.ref().text().to_owned() } for a in want.at("args").items()]
+            let command = args.parse(words)?
+            let env = if want.at("color").is_true() { std.sys.EnvMap.empty() } else { std.sys.EnvMap.from([("NO_COLOR", "1")])? }
+            provide {
+                std.sys.Env.Fixed(env), std.sys.Stdio.Capture, px.Accounts.Memory(seeded(want.at("accounts").u64() ?? 0)), px.Ids.Counting, px.Upstream.Script([]), std.Log.Null, Nowhere
+                console.Console.Scripted([k.ref().text().to_owned() for k in want.at("keys").items()])
+            } {
+                std.sys.Stdio.Capture.set_tty(true)
+                let (out, code) = play(command)?
+                // Outside raw mode a terminal shows each line feed as carriage return and line feed.
+                let shown = out.replace("\r\n", "\n").replace("\n", "\r\n")
+                if shown != want.at("out").text() || code != (want.at("code").i64() ?? 9) { bad.push(want.at("name").text().to_owned()) }
+            }
+            count += 1
+        }
+        assert count == 16
+        assert bad == []
+    }
+}

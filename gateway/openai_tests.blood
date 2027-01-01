@@ -1,0 +1,44 @@
+namespace gateway
+
+/// Simultaneous attempts read different clocks. Both must use the first deadline, even when they choose different accounts.
+priv layer TurnTime(ns: i64): std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+priv fn persistent_attempt(id: str) -> str needs { Hub, std.sys.Clock } fails { failure.Error, json.Bad } {
+    let entry = json.parse(r#"{"client":{"supported_reasoning_levels":[{"effort":"persistent"}],"model_messages":{
+        "persistent_instructions":"Continue.","persistent_turn_budget":{"instructions":"Check time.","deadline_template":"Due {{ deadline }}."}}}}"#)?
+    let body = json.parse(r#"{"reasoning":{"experimental":{"persistent":{"deadline":"24h"}}},"tools":[{"type":"clock"}],
+        "input":[{"role":"user","content":"go"}]}"#)?
+    let r = provider.Prepare { model: "gpt-5.4", headers: wire.Headers {}, body, stream: true, operation: .Generate,
+        session_id: "same-conversation", client_session: true, native: true, entry }
+    let c = account.Credentials { access_token: std.Redacted.new("token-$id"), account_id: .Some(id.clone()) }
+    let p = prepared(sub(id), provider.Endpoints { base: "mock/$id", token: "" }, move r, c, "seed-$id")?
+    if p.request.url != "mock/$id/responses" || p.request.headers.text("authorization") != .Some("Bearer token-$id") ||
+        p.request.headers.text("chatgpt-account-id") != .Some(id.clone()) { return "" }
+    for item in p.body.at("input").items() {
+        for part in item.at("content").items() {
+            if part.at("text").text().contains("Due ") { return part.at("text").owned() ?? "" }
+        }
+    }
+    ""
+}
+
+test "racing_codex_attempts_keep_one_persistent_start_and_their_own_credentials" {
+    provide { std.tasks.PoolTasks } {
+        for _ in 0..8 {
+            provide { Hub.Live(Core { state: router(), at: [] }) } {
+                let deadlines = std.tasks.par_map([1i64, 2i64]) { n =>
+                    provide { TurnTime(n * 1_000_000_000) } { persistent_attempt("account-$n") ?? "" }
+                }
+                assert deadlines.len() == 2 && deadlines[0].contains("Due 1970-01-02") && deadlines[0] == deadlines[1]
+                let count: u64 = 0
+                Hub.memory { mut memory => count = memory.persistent.len() }
+                assert count == 1
+            }
+        }
+    }
+}

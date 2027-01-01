@@ -1,0 +1,31 @@
+/// Where proxi keeps its files. Everything lives in one home, so the settings, accounts, model cache and request log always
+/// describe the same accounts. Ported from src/cli/mod.rs.
+namespace paths
+
+/// `PROXI_HOME`, or `~/.proxi`.
+pub fn home() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("PROXI_HOME") is .Some(p) { return p }
+    let user = std.sys.Env.var_non_empty("HOME") ?? std.sys.Env.var_non_empty("USERPROFILE") ?? return ".proxi"
+    join(user, ".proxi")
+}
+
+/// As Rust's `Path::join`: the parts stay as written.
+pub fn join(dir: str, name: str) -> str { if dir.is_empty() { name.clone() } else if dir.ends_with("/") { "$dir$name" } else { "$dir/$name" } }
+
+pub fn file(name: str) -> str needs { std.sys.Env } { join(home(), name) }
+
+pub fn config() -> str needs { std.sys.Env } { file("config.toml") }
+
+/// The home as an absolute path, for a server that runs from another folder. Reference: Rust's `std::path::absolute`,
+/// which drops `.` parts and repeated slashes and keeps `..`.
+pub fn absolute() -> str needs { std.sys.Env, std.sys.Fs } fails { stop.Stop } {
+    let path = home()
+    if !path.starts_with("/") {
+        let here = std.path.resolve(".") catch { std.sys.IoError { kind, .. } => fail stop.of(failure.os_error(kind)) }
+        path = join(here, path)
+    }
+    let parts: Vec<str> = [p.clone() for p in path.split("/") if !p.is_empty() && p != "."]
+    // POSIX keeps the meaning of exactly two leading slashes, and so does Rust.
+    let root = if path.starts_with("//") && !path.starts_with("///") { "//" } else { "/" }
+    "$root${std.text.join(parts, "/")}${if path.ends_with("/") && !parts.is_empty() { "/" } else { "" }}"
+}

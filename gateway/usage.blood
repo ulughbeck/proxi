@@ -1,0 +1,65 @@
+/// Usage readings drive both ranking and the hard limit on paid extra usage.
+namespace gateway
+
+pub fn exhausted_until(u: usage.Usage, now: stamp.At) -> Option<stamp.At> {
+    let full: Option<stamp.At> = .None
+    let latest: Option<stamp.At> = .None
+    for w in u.windows {
+        if w.resets_at <= now { continue }
+        if w.resets_at > (latest ?? now) { latest = .Some(w.resets_at) }
+        if w.used >= 1.0 && w.resets_at > (full ?? now) { full = .Some(w.resets_at) }
+    }
+    if full.is_none() && u.limited { latest } else { full }
+}
+
+pub fn poll_retry_after(u: usage.Usage, now: stamp.At) -> Option<std.time.Duration> {
+    let .Some(at) = u.polled else { return .None }
+    let .Some(delay) = u.retry_after else { return .None }
+    let elapsed = std.num.max<i64>(0, now.since(at).ns)
+    if delay.ns > elapsed { .Some(std.time.Duration { ns: delay.ns - elapsed }) } else { .None }
+}
+
+/// Poll-only data, including a pending backoff and banked resets, survives response observations.
+pub fn observe(mut u: usage.Usage, move newer: usage.Usage) {
+    u.windows = move newer.windows
+    u.limited = newer.limited
+    u.observed = newer.observed
+}
+
+priv fn seconds_left(w: usage.Window, now: stamp.At) -> f64 {
+    (w.resets_at.since(now).ns / 1_000_000_000).to_f64()
+}
+
+/// The longest window limits the pace when it is used faster than time passes.
+priv fn pace(u: usage.Usage, pacing: bool, now: stamp.At) -> f64 {
+    if !pacing { return 1.0 }
+    let longest: Option<usage.Window> = .None
+    for w in u.windows {
+        if w.resets_at > now && w.length_seconds() >= (longest ?? w).length_seconds() { longest = .Some(w) }
+    }
+    let .Some(w) = longest else { return 1.0 }
+    if w.length_seconds() == 0 { return 1.0 }
+    let remaining = std.num.clamp<f64>(seconds_left(w, now) / w.length_seconds().to_f64(), 0.01, 1.0)
+    std.num.clamp<f64>((1.0 - w.used) / remaining, 0.1, 1.0)
+}
+
+/// The geometric mean keeps windows on different time scales comparable.
+pub fn score(strategy: config.Strategy, u: usage.Usage, weight: f64, pacing: bool, now: stamp.At) -> f64 {
+    if strategy == .RoundRobin || strategy == .FillFirst { return 0.0 }
+    if u.observed.is_none() { return weight }
+    if strategy == .Balanced { return std.num.max<f64>(1.0 - u.fullest(now), 0.0) * weight * pace(u, pacing, now) }
+    let total = 0.0
+    let count: u64 = 0
+    for w in u.windows {
+        if w.resets_at <= now { continue }
+        let length = std.num.max<f64>(0.25, w.length_seconds().to_f64() / 3600.0)
+        let hours = std.num.max<f64>(0.25, seconds_left(w, now) / 3600.0)
+        let capacity = std.num.max<f64>(0.0, 1.0 - w.used) / (hours / length)
+        if capacity == 0.0 { return 0.0 }
+        total += std.f64.ln(capacity)
+        count += 1
+    }
+    if count == 0 { return weight }
+    if !std.f64.is_finite(total) { return 0.0 }
+    std.f64.exp(total / count.to_f64()) * weight * pace(u, pacing, now)
+}

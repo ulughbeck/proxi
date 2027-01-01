@@ -1,0 +1,136 @@
+/// Polling serializes only readers of the same account. A failed poll keeps the routing windows and
+/// invalidates the vendor report, so the dashboard never presents a stale report as freshly checked.
+namespace gateway
+
+const RESET_LOG: str = "proxi::gateway::resets"
+const RESET_LIST_STALE: i64 = 21_600_000_000_000
+
+priv fn wall_now() -> stamp.At needs { std.sys.Clock } { stamp.wall(std.sys.Clock.wall()) }
+
+priv fn job_line(level: Level, target: str, id: str, message: str) needs { px.Journal, std.sys.Clock } {
+    let fields = json.object()
+    if !id.is_empty() { fields.set("account", json.string(id)) }
+    fields.set("message", json.string(message))
+    px.Journal.line(record.Line { at: wall_now().ms(), level: level.name(), target: target.clone(), request_id: .None, fields })
+}
+
+priv fn reading(id: str) -> Option<usage.Usage> needs { Hub } {
+    let result: Option<usage.Usage> = .None
+    Hub.core { mut core => result = core.state.readings.get_cloned(id) }
+    result
+}
+
+priv fn current_revision(id: str) -> u64 needs { Hub } {
+    let revision: u64 = 0
+    Hub.core { mut core => revision = core.jobs.revision.lookup(id) ?? 0 }
+    revision
+}
+
+/// The same account under any login, as Rust's `loaded` has it. What a spend did, or a reading says, belongs to the account
+/// even when its login was replaced meanwhile.
+priv fn present(a: account.Loaded, revision: u64) -> bool needs { Hub, auth.Sessions } {
+    auth.Sessions.loaded().any({ one => one.id == a.id && one.provider == a.provider }) && current_revision(a.id) == revision
+}
+
+priv fn job_endpoints(p: provider.Id) -> provider.Endpoints needs { Hub } {
+    let at = provider.Endpoints { base: "", token: "" }
+    Hub.core { mut core => at = core.endpoints(p) }
+    at
+}
+
+priv fn recent(at: Option<stamp.At>, now: stamp.At, max_age: i64) -> bool {
+    let .Some(t) = at else { return false }
+    let age = now.since(t).ns
+    age >= 0 && age < max_age
+}
+
+priv fn read_provider(a: account.Loaded, known: Option<usage.Usage>) -> Option<usage.Usage>
+    needs { Hub, auth.Sessions, px.Upstream, std.sys.Clock, std.Log } fails { failure.Error } {
+    let credentials = auth.Sessions.credentials(a.id, .None, .None)?
+    providers.read_usage(a.provider, job_endpoints(a.provider), credentials, known, wall_now())?
+}
+
+/// Called under the account's usage lock, including for the 5-minute shared quota snapshot.
+priv fn fetch_usage(a: account.Loaded, revision: u64, fresh: bool, snapshot: bool) -> usage.Usage
+    needs { Hub, auth.Sessions, px.Upstream, px.Journal, std.sys.Clock, std.Log } fails { failure.Error } {
+    if !present(a, revision) { fail .Invalid("account is no longer loaded") }
+    let now = wall_now()
+    let known = reading(a.id)
+    if known is .Some(u) {
+        if snapshot && recent(u.polled, now, 300_000_000_000) { return u.clone() }
+        // Management Center fetchClaudeQuota at 64b4f5ae drops Retry-After. Proxi observes it even
+        // for callers queued behind a previous poll.
+        if poll_retry_after(u, now) is .Some(wait) {
+            fail .Upstream { status: 503, message: "usage checks deferred by the upstream", retry_after: .Some(wait) }
+        }
+        if fresh || !recent(u.resets_read, now, RESET_LIST_STALE) { known = .None }
+    }
+    let result = try read_provider(a, known)
+    let polled = wall_now()
+    let current = present(a, revision)
+    let installed = false
+    let next: Option<usage.Usage> = .None
+    let retry_after: Option<std.time.Duration> = .None
+    match result {
+        .Ok(v) => next = v.clone(),
+        .Err(e) => retry_after = e.retry_after(),
+    }
+    Hub.core { mut core =>
+        if current && (core.jobs.revision.lookup(a.id) ?? 0) == revision {
+            installed = true
+            let i = core.state.readings.ensure_str(a.id, usage.Usage {})
+            core.state.readings.with_value_mut(i) { mut entry =>
+                if next is .Some(u) { entry = u.clone() }
+                else { entry.report = .None; entry.retry_after = retry_after }
+                entry.polled = .Some(polled)
+            }
+        }
+    }
+    if !installed { fail .Configuration("account ${a.id} is no longer loaded") }
+    if result is .Err(e) { fail e.clone() }
+    let .Some(u) = next else { fail .Configuration("${a.provider.label()} reports no usage") }
+    let out = u.clone()
+    out.polled = .Some(polled)
+    if providers.kind(a.provider) == .Subscription {
+        if usage.sample(a.id, a.provider.name(), out) is .Some(sample) { px.Journal.quota(sample.clone()) }
+    }
+    out
+}
+
+priv fn poll_usage(a: account.Loaded, revision: u64, fresh: bool, snapshot: bool) -> usage.Usage
+    needs { Hub, auth.Sessions, px.Upstream, px.Journal, std.sys.Clock, std.Log } fails { failure.Error } {
+    let gate = Hub.gate("usage:${a.id}")
+    defer Shared.release_mutex(move gate)
+    Shared.with_mutex(gate) { mut _locked => fetch_usage(a, revision, fresh, snapshot)? }
+}
+
+pub fn quota_report(id: str) -> usage.QuotaReport
+    needs { Hub, auth.Sessions, px.Upstream, px.Journal, std.sys.Clock, std.Log } fails { failure.Error } {
+    let revision = current_revision(id)
+    let accounts = auth.Sessions.loaded()
+    let .Some(a) = accounts.find({ a => a.id == id }) else { fail .Invalid("account is no longer loaded") }
+    let u = poll_usage(a, revision, false, true)?
+    u.report ?? fail .Upstream { status: 503, message: "account quota is unavailable", retry_after: .None }
+}
+
+pub fn read_usage(age: std.time.Duration)
+    needs { Hub, auth.Sessions, px.Upstream, px.Journal, std.sys.Clock, std.Log, std.tasks.Tasks } {
+    let now = wall_now()
+    let accounts = auth.Sessions.loaded()
+    let due: Vec<(account.Loaded, u64)> = []
+    Hub.core { mut core =>
+        for a in accounts {
+            if providers.kind(a.provider) != .Subscription { continue }
+            if core.state.readings.get_view(a.id) is .Some(u) {
+                if u.polled is .Some(t) { if now.since(t).ns < age.ns { continue } }
+            }
+            due.push((a.clone(), core.jobs.revision.lookup(a.id) ?? 0))
+        }
+    }
+    let _ = std.tasks.par_map(due) { pair =>
+        let (a, revision) = pair
+        if (try poll_usage(a, revision, false, false)) is .Err(e) {
+            job_line(.Debug, RESET_LOG, a.id, "could not read usage: ${e.message()}")
+        }
+    }
+}

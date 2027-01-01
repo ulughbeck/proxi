@@ -1,0 +1,152 @@
+/// A turn ranks once and rechecks each fallback just before sending.
+namespace gateway
+
+const ROUTING: str = "proxi::gateway::routing"
+
+priv fn skip(id: str, reason: str) -> json.Value { json.object().with_str("account", id).with_str("reason", reason) }
+
+priv fn diagnostics(group: Pool, rows: [Ranked], strategy: config.Strategy, now: u64) -> Note {
+    let skipped: Vec<json.Value> = []
+    for h in group.cooling {
+        let checking = for row in rows { if row.a.id == h.id { break true } } else { false }
+        if !checking {
+            let reason = if h.quota { "quota" } else { "cooldown" }
+            skipped.push(skip(h.id, reason).with("retry_after_seconds", json.uint(h.until.saturating_sub(now) / SECOND)))
+        }
+    }
+    for id in group.unauthorized { skipped.push(skip(id, "unauthorized")) }
+    for id in group.suspended { skipped.push(skip(id, "suspended")) }
+    let names: Vec<json.Value> = []
+    let ranking: Vec<json.Value> = []
+    for row in rows {
+        names.push(json.string(row.a.id))
+        ranking.push(json.object().with_str("account", row.a.id).with("priority", json.uint(row.tier))
+            .with("bucket", json.uint(row.bucket)).with("score", json.float(row.score)).with("busy", json.uint(row.busy)))
+    }
+    let strategy_name = match strategy { .FillFirst => "FillFirst", .RoundRobin => "RoundRobin", .Balanced => "Balanced", .UseExpiring => "UseExpiring" }
+    .Event { kind: "routing", data: json.object().with_str("strategy", strategy_name).with("candidates", json.array(move names))
+        .with("ranking", json.array(move ranking)).with("skipped", json.array(move skipped)) }
+}
+
+priv fn reason_for_binding(rows: [Ranked], old: Option<routing.Binding>, first: Ranked) -> str {
+    let .Some(b) = old else { return "new_session" }
+    if b.account == first.a.id { return "reused" }
+    for row in rows { if row.a.id == b.account && row.tier != first.tier { return "billing_tier" } }
+    "unavailable"
+}
+
+pub fn candidates(mut s: routing.State, c: config.Config, accounts: [account.Loaded], want: routing.Want, now: u64,
+    mut notes: Vec<Note>) -> Vec<account.Loaded> fails { failure.Error } {
+    let (p, model) = route_model(s, accounts, want.model)?
+    prune(mut s, now)
+    let group = pool(mut s, c, accounts, p, model, want.writer, want.operation, now)
+    if probe(mut s, accounts, mut group, now) is .Some(id) {
+        notes.push(.Line { level: .Info, target: ROUTING, fields: json.object().with_str("account", id).with_str("model", model)
+            .with_str("message", "checking whether a long cooldown has ended") })
+        notes.push(.Event { kind: "cooldown_probe", data: json.object().with_str("account", id) })
+    }
+    let rows = ranked(mut s, c, group.ready, want.binding, now)
+    notes.push(diagnostics(group, rows, c.routing.strategy, now))
+    let .Some(first) = rows.get_view(0) else { fail unavailable(s, group, model, now) }
+    if want.operation == .Generate || want.operation == .WebSocket {
+        if want.binding is .Some(key) {
+            let old = s.bindings.get_cloned(key)
+            let reason = reason_for_binding(rows, old, first)
+            pin(mut s.bindings, key, first.a.id, now)
+            notes.push(affinity(first.a.id, old, reason))
+        }
+    }
+    filter_images(mut rows, c, want.images)
+    let result: Vec<account.Loaded> = []
+    for row in move rows { result.push(move row.a) }
+    result
+}
+
+pub fn admits(mut s: routing.State, mut tries: Tries, c: config.Config, a: account.Loaded, model: str, now: u64, mut notes: Vec<Note>) -> bool {
+    let reason = ""
+    if used(tries, a) >= c.routing.max_attempts { reason = "attempt_limit" }
+    else if tries.keys > 0 || tries.subscriptions > 0 {
+        if s.suspended.contains(a.id) { reason = "suspended" }
+        else if s.unauthorized.contains(a.id) { reason = "unauthorized" }
+        else if cooling(s, a.id, model, .None, now).is_some() { reason = "cooldown" }
+        else if !routable(c, a) { reason = "disabled" }
+    }
+    if !reason.is_empty() { notes.push(.Event { kind: "account_skipped", data: skip(a.id, reason) }); return false }
+    count_try(mut tries, a)
+    true
+}
+
+priv fn loaded(accounts: [account.Loaded], a: account.Loaded, login: u64) -> bool {
+    for current in accounts { if current.id == a.id { return current.provider == a.provider && current.login == login } }
+    false
+}
+
+priv fn cooling_line(id: str, model: str, f: failure.Failure, delay: u64) -> Note {
+    let label = if f.scope == .Account { "all models" } else { model.clone() }
+    .Line { level: .Info, target: ROUTING, fields: json.object().with_str("account", id).with_str("scope", label)
+        .with("seconds", json.uint(delay / SECOND)).with_str("message", "account cooling down") }
+}
+
+pub fn cool_down(mut s: routing.State, accounts: [account.Loaded], a: account.Loaded, d: routing.Dispatch, model: str,
+    f: failure.Failure, now: u64, mut notes: Vec<Note>) {
+    if !f.retryable || f.scope == .Request || d.sequence <= (s.retired.lookup(a.id) ?? 0) { return }
+    if !loaded(accounts, a, d.login) {
+        if f.scope == .Credentials && loaded(accounts, a, a.login) {
+            notes.push(line(.Info, ROUTING, a.id, "ignoring a suspension for a login that has been replaced"))
+        }
+        return
+    }
+    rest_lease(mut s, routing.Lease { account: a.clone(), model: model.clone(), dispatch: d }, f, now)
+    if f.scope == .Credentials {
+        notes.push(line(.Warn, ROUTING, a.id, "account suspended; it stays out of rotation until its login changes"))
+    } else if s.cooldowns.get_view(a.id) is .Some(hs) {
+        if hs.probed != .Some(now) { return }
+        let strikes = hs.account.strikes
+        if f.scope == .Model { if hs.models.get_view(model) is .Some(h) { strikes = h.strikes } }
+        notes.push(cooling_line(a.id, model, f, delay_ns(f, strikes, false)))
+    }
+}
+
+pub fn succeeded(mut s: routing.State, accounts: [account.Loaded], a: account.Loaded, model: str, binding: Option<str>,
+    d: routing.Dispatch, now: u64, mut notes: Vec<Note>) {
+    if !loaded(accounts, a, d.login) || d.sequence <= (s.retired.lookup(a.id) ?? 0) { return }
+    notes.push(.Line { level: .Info, target: ROUTING, fields: json.object().with_str("account", a.id)
+        .with_str("model", model).with_str("message", "account accepted request") })
+    accept_lease(mut s, routing.Lease { account: a.clone(), model: model.clone(), dispatch: d, binding: binding.clone() }, now)
+}
+
+pub fn credentials_rejected(mut s: routing.State, accounts: [account.Loaded], a: account.Loaded, login: u64, mut notes: Vec<Note>) {
+    if !loaded(accounts, a, login) { return }
+    reject_login(mut s, a.id, login)
+    notes.push(line(.Warn, ROUTING, a.id, "account credentials rejected; it stays out of rotation until its login changes"))
+}
+
+pub fn credentials_unavailable(mut s: routing.State, accounts: [account.Loaded], a: account.Loaded, f: failure.Failure, now: u64,
+    mut notes: Vec<Note>) {
+    if !loaded(accounts, a, a.login) { return }
+    unavailable_login(mut s, a, f, now)
+    if s.cooldowns.get_view(a.id) is .Some(hs) {
+        notes.push(cooling_line(a.id, "all models", f, delay_ns(f, hs.account.strikes, true)))
+    }
+}
+
+pub fn observe_usage(mut s: routing.State, a: account.Loaded, reading: usage.Usage) {
+    if (s.logins.lookup(a.id) ?? a.login) != a.login { return }
+    let i = s.readings.ensure_str(a.id, usage.Usage {})
+    s.readings.with_value_mut(i) { mut u => observe(mut u, reading.clone()) }
+}
+
+pub fn available_models(s: routing.State, accounts: [account.Loaded], known: catalog.Catalog, c: config.Config) -> Vec<json.Value> {
+    let models: std.BTreeMap<str, json.Value> = std.BTreeMap.new()
+    for a in accounts {
+        if !routable(c, a) { continue }
+        let .Some(list) = s.listed.get_view(a.id) else { continue }
+        for id in list.ids {
+            if models.contains(id) { continue }
+            let entry = known.entry(id)
+            if entry.is_null() { entry = json.object().with_str("id", id).with_str("object", "model") }
+            models.insert(id.clone(), move entry)
+        }
+    }
+    models.into_values()
+}

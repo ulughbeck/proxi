@@ -1,0 +1,556 @@
+/// One client request as a state machine. `step` takes what happened and says what to do, so every rule on failover,
+/// hold-back, stall and cancellation is testable in virtual time. The slow parts are `Task`s, which `perform` in
+/// work.blood carries out on a worker with the whole turn. Ported from src/gateway/{attempt,stream}.rs.
+namespace gateway
+
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    /// A worker reads the request, or prepares it for an account.
+    Working
+    /// Sent; no response head yet.
+    Waiting
+    /// Reading an error response whole, to classify it.
+    Rejecting
+    /// Waiting to ask the same account again.
+    Pausing
+    /// Reading a stream whose events are still held back.
+    Bootstrap
+    /// The client has output, so no other account may take the request.
+    Committed
+    /// Reading a stream into one answer.
+    Gathering
+    /// Reading a buffered response whole.
+    Collecting
+    Done
+}
+
+/// The request as it arrived, for the worker that reads it.
+pub struct Raw {
+    pub source: ir.Format
+    pub operation: provider.Operation
+    pub headers: wire.Headers
+    pub body: Vec<u8>
+    /// The model and streaming a Gemini client names in the URL.
+    pub gemini: Option<(str, bool)> = .None
+}
+
+/// One account's try at the request, from choosing it to its last retry.
+pub struct Attempt {
+    pub who: Option<account.Loaded> = .None
+    /// Among the turn's plans; `None` until a worker made or found it.
+    pub plan: Option<u64> = .None
+    /// The session moves to this account before anything is sent to it.
+    pub reserve: bool = false
+    pub compress: bool = true
+    /// The body without what the upstream refused in it.
+    pub repaired: Option<json.Value> = .None
+    pub refreshed: bool = false
+    /// The only account got its second try.
+    pub retried: bool = false
+    /// How often this account was asked again after a passing 404.
+    pub missing: u64 = 0
+    /// Counted as a request in flight.
+    pub busy: bool = false
+
+    // What the last send left.
+    pub dispatch: routing.Dispatch = routing.Dispatch { login: 0, sequence: 0, started: 0 }
+    pub at: u64 = 0
+    pub compressed: bool = false
+    pub token: std.Redacted<str> = std.Redacted.new("")
+    pub renewable: bool = false
+    pub restore: provider.Restore = .None
+}
+
+pub struct Turn {
+    pub trace: Trace
+    pub phase: Phase = .Working
+    /// When the current wait ends.
+    pub deadline: Option<u64> = .None
+    pub source: ir.Format
+    pub raw: Option<Raw> = .None
+    /// A WebSocket client's turn over HTTP: an error is kept in `failed` for its socket instead of being written.
+    pub quiet: bool = false
+    pub failed: Option<failure.Error> = .None
+    pub call: Option<Call> = .None
+    pub ids: ir.Fresh
+    pub plans: Vec<Plan> = []
+    /// The conversation saved with the answer is long.
+    pub saves_much: bool = false
+    pub candidates: Vec<account.Loaded> = []
+    priv next: u64 = 0
+    pub tries: Tries = Tries {}
+    /// Accounts gone to, in order.
+    pub tried: Vec<str> = []
+    priv last_error: failure.Error = failure.Error.Upstream { status: 503, message: "no available accounts", retry_after: .None }
+    pub attempt: Attempt = Attempt {}
+
+    // The response being read.
+    priv status: u16 = 0
+    priv headers: wire.Headers = wire.Headers {}
+    priv body: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv relay: Option<Relay> = .None
+    priv gather: Option<Gather> = .None
+}
+
+/// What a worker does with the turn before the next step.
+pub enum Task {
+    /// Read the request and rank the accounts.
+    Begin
+    /// Get the attempt's account a token, `rejected` when the last one was refused, and build its request.
+    Prepare { rejected: Option<str> }
+}
+
+pub enum Input {
+    /// A worker's answers.
+    Began
+    Refused(failure.Error)
+    /// The body could not be unpacked, which is said in plain text.
+    Unread { status: u16, message: str }
+    /// This provider cannot take the request, but another may.
+    Unplanned(failure.Error)
+    /// The account could not be used. `next` says whether another one may be.
+    Unready { error: failure.Error, next: bool }
+    /// proxi answers by itself, as with a token count.
+    Local(json.Value)
+    /// The request, or why its host has no address.
+    Ready { request: Result<net.Request, wire.Broken>, record: record.Attempt }
+
+    // From the upstream exchange.
+    Head { status: u16, headers: wire.Headers }
+    Bytes(Vec<u8>)
+    Eof
+    Broken(wire.Broken)
+
+    ClientGone
+    /// `deadline` has passed.
+    Tick
+}
+
+pub enum Action {
+    Work(Task)
+    Open(net.Request)
+    /// Ask the exchange for its next piece.
+    More
+    /// Close the exchange. For HTTP/2, reset this stream only.
+    Cancel
+    /// Nothing more is needed from the exchange. What is left of it is read, if it ends soon, so that its connection serves
+    /// the next request.
+    Release
+    /// To the client. `length` is the body's when it is known whole.
+    Head { status: u16, headers: wire.Headers, length: Option<u64> }
+    Write(Vec<u8>)
+    /// End the client's body.
+    Finish
+}
+
+pub fn turn(move trace: Trace, move raw: Raw, seed: str) -> Turn {
+    Turn { trace, source: raw.source, raw: .Some(move raw), ids: ir.Fresh { seed: seed.clone() } }
+}
+
+/// A turn whose request is read already, for a WebSocket client.
+pub fn quiet_turn(move trace: Trace, seed: str) -> Turn { Turn { trace, source: .Responses, ids: ir.Fresh { seed: seed.clone() }, quiet: true } }
+
+const MAX_ERROR_BODY: u64 = 262_144
+/// Work on more bytes than this belongs on a worker.
+const HEAVY: u64 = 65_536
+
+pub fn deadline(now: Now, d: std.time.Duration) -> Option<u64> { .Some(now.mono.saturating_add(std.num.max<i64>(d.ns, 0).to_u64())) }
+
+/// Whether a chunk may hold the event that ends a stream, whichever the format.
+priv fn ends(chunk: [u8]) -> bool {
+    for word in ["completed", "message_stop", "[DONE]", "finish"] { if std.bytes.find(chunk, 0, chunk.len(), word) < chunk.len() { return true } }
+    false
+}
+
+/// Whether the input is too much work for the reactor, which serves every other connection meanwhile.
+pub fn Turn.heavy(t: Turn, input: Input) -> bool {
+    let size: u64 = if input is .Bytes(b) { b.len() } else { 0 }
+    // The last event saves the conversation, which copies all of it.
+    if t.saves_much && (t.phase == .Committed || t.phase == .Bootstrap) {
+        if input is .Eof { return true }
+        if input is .Bytes(b) { if ends(b) { return true } }
+    }
+    match t.phase {
+        .Committed | .Bootstrap => size > HEAVY || (if t.relay is .Some(r) { r.reader.pending() + size > HEAVY } else { false }),
+        .Gathering | .Collecting | .Rejecting => input is .Eof && (t.body.len() > HEAVY || (if t.gather is .Some(g) { g.size > HEAVY } else { false })),
+        _ => false,
+    }
+}
+
+/// Advances the turn. Nothing here waits.
+pub fn step(mut t: Turn, move input: Input, now: Now, mut out: Vec<Action>) needs { Hub, auth.Sessions, px.Settings, px.Journal } {
+    if t.phase == .Done { return }
+    match move input {
+        .ClientGone => {
+            out.push(.Cancel)
+            // The answer had begun, or the request was still being served.
+            t.close(if t.phase == .Committed { .ClientDisconnected } else { .Cancelled }, now)
+        },
+        .Began => t.advance(now, mut out),
+        .Refused(error) => t.answer_error(move error, now, mut out),
+        .Unread { status, message } => t.answer_text(status, message, now, mut out),
+        .Unplanned(error) => {
+            // An upstream's error from an account already tried says more than this one, so it is the one kept.
+            t.trace.log(line(.Info, ATTEMPT, t.account(), "${error.message()}; trying another account"), now)
+            if t.tried.is_empty() { t.last_error = move error }
+            t.advance(now, mut out)
+        },
+        .Unready { error, next } => {
+            t.went()
+            t.settled(if next { After.Next(move error) } else { After.Stop(move error) }, now, mut out)
+        },
+        .Local(value) => { t.went(); t.answer_json(value, now, mut out) },
+        .Ready { request, record } => t.ready(move request, move record, now, mut out),
+        .Head { status, headers } => t.head(status, move headers, now, mut out),
+        .Bytes(chunk) => t.bytes(move chunk, now, mut out),
+        .Eof => t.ended(.None, now, mut out),
+        .Broken(b) => t.ended(.Some(move b), now, mut out),
+        .Tick => t.tick(now, mut out),
+    }
+}
+
+/// The account being tried, or "".
+priv fn Turn.account(t: Turn) -> str { if t.attempt.who is .Some(who) { who.id.clone() } else { "" } }
+
+/// Counts the attempt's account among those the request went to.
+priv fn Turn.went(mut t: Turn) {
+    let id = t.account()
+    let n = t.tried.len()
+    if !id.is_empty() && (n == 0 || t.tried[n - 1] != id) { t.tried.push(move id) }
+}
+
+/// Where the plan the attempt sends is in `plans`. Callers borrow only that field, so the rest of the turn can change.
+pub fn Turn.planned(t: Turn) -> u64 { t.attempt.plan ?? std.u64.MAX }
+
+/// The current try, for the rules in outcome.blood.
+pub fn Turn.trying(t: Turn) -> Option<Try> {
+    let .Some(who) = t.attempt.who else { return .None }
+    let .Some(c) = t.call else { return .None }
+    let side = if t.plans.get_view(t.planned()) is .Some(p) { p.operation != .Generate } else { false }
+    .Some(Try { who: who.clone(), model: c.model.clone(), dispatch: t.attempt.dispatch, keep: t.candidates.len() == 1 || side })
+}
+
+/// Goes to the next account that may be tried, or gives up.
+priv fn Turn.advance(mut t: Turn, now: Now, mut out: Vec<Action>) needs { Hub, auth.Sessions, px.Settings, px.Journal } {
+    t.release()
+    let .Some(c) = t.call else { return }
+    let model = c.model.clone()
+    let generating = c.operation == .Generate
+    let asking = c.asking()
+    let settings = px.Settings.current()
+    while t.next < t.candidates.len() {
+        let index = t.next
+        t.next += 1
+        let who = t.candidates[index].clone()
+        let notes: Vec<Note> = []
+        let tries = t.tries
+        let ok = false
+        Hub.core { mut core => ok = admits(mut core.state, mut tries, settings, who, model, now.mono, mut notes) }
+        t.tries = tries
+        t.trace.notes(move notes, now)
+        if !ok { continue }
+        t.attempt = Attempt { who: .Some(who), reserve: index > 0 && generating }
+        t.phase = .Working
+        t.deadline = .None
+        out.push(.Work(.Prepare { rejected: .None }))
+        return
+    }
+    let last = std.mem.replace<failure.Error>(mut t.last_error, .Invalid(""))
+    let error = pool_cooldown_error(move last, asking, t.tried, now)
+    t.answer_error(move error, now, mut out)
+}
+
+/// Decides between another try on the account, another account, and an error for the client.
+pub fn Turn.settled(mut t: Turn, move result: After, now: Now, mut out: Vec<Action>) needs { Hub, auth.Sessions, px.Settings, px.Journal } {
+    t.relay = .None
+    t.gather = .None
+    match move result {
+        .Stop(error) => t.answer_error(move error, now, mut out),
+        .Next(error) => {
+            let status = error.status()
+            let id = t.account()
+            // With no other account to fail over to, a server error gets one more try after a pause.
+            if t.candidates.len() == 1 && !t.attempt.retried && transient(status) {
+                let model: str = if t.call is .Some(c) { c.model.clone() } else { "" }
+                let fields = json.object().with_str("account", id).with_str("model", model).with_str("message", "trying the only account again")
+                t.trace.log(.Line { level: .Info, target: ATTEMPT, fields }, now)
+                t.trace.event("retry", json.object().with_str("reason", "server_error").with_str("account", id), now)
+                t.release()
+                t.attempt = Attempt { who: t.attempt.who.clone(), plan: t.attempt.plan, retried: true, missing: t.attempt.missing }
+                t.pause(turn.RETRY_ALONE, now)
+                return
+            }
+            let wait = if error.retry_after() is .Some(d) { json.uint(whole_seconds(d)) } else { json.null() }
+            t.trace.event("failover", json.object().with_str("account", id).with("status", json.uint(status.to_u64())).with("retry_after_seconds", move wait), now)
+            t.last_error = move error
+            t.advance(now, mut out)
+        },
+    }
+}
+
+priv fn Turn.pause(mut t: Turn, d: std.time.Duration, now: Now) {
+    t.phase = .Pausing
+    t.deadline = deadline(now, d)
+}
+
+/// The account's count of requests in flight goes down once its answer has been read or relayed.
+priv fn Turn.release(mut t: Turn) needs { Hub } {
+    if !t.attempt.busy { return }
+    t.attempt.busy = false
+    let id = t.account()
+    Hub.core { mut c => idle(mut c.state, id) }
+}
+
+/// Ends the record and gives everything back. No step follows.
+pub fn Turn.close(mut t: Turn, outcome: record.Outcome, now: Now) needs { Hub } {
+    t.release()
+    t.phase = .Done
+    t.deadline = .None
+    t.trace.end(outcome, now)
+}
+
+/// The request is ready to go out.
+priv fn Turn.ready(mut t: Turn, move request: Result<net.Request, wire.Broken>, move record: record.Attempt, now: Now, mut out: Vec<Action>)
+    needs { Hub, auth.Sessions, px.Settings, px.Journal } {
+    t.went()
+    let login: u64 = if t.attempt.who is .Some(who) { who.login } else { 0 }
+    let sent = routing.Dispatch { login, sequence: 0, started: now.mono }
+    Hub.core { mut c => sent = dispatch(mut c.state, login, now.mono) }
+    t.attempt.dispatch = sent
+    t.attempt.at = t.trace.begin(move record, now)
+    t.phase = .Waiting
+    t.deadline = .None
+    t.body = std.bytes.Bytes.new()
+    match move request {
+        .Ok(r) => out.push(.Open(move r)),
+        .Err(b) => t.ended(.Some(move b), now, mut out),
+    }
+}
+
+/// The upstream answered with a head.
+priv fn Turn.head(mut t: Turn, status: u16, move headers: wire.Headers, now: Now, mut out: Vec<Action>) needs { Hub, px.Journal } {
+    if t.phase != .Waiting { return }
+    out.push(.More)
+    t.trace.headers(t.attempt.at, status, headers)
+    t.status = status
+    t.headers = move headers
+    // An API key has no refresh token, so its rejection goes straight to the client. A 401 that refuses the
+    // account itself, such as a suspension, is read first: no new token fixes it, so none is asked for.
+    // Reference: CLIProxyAPI 1d5b7389, ParseAntigravityPolicyErrorForStatus.
+    if t.expired() { t.phase = .Rejecting; return }
+    if t.attempt.who is .Some(who) { observed(who, providers.usage_from_headers(who.provider, t.headers, now.wall)) }
+    if status < 200 || status > 299 { t.phase = .Rejecting; return }
+    t.accepted(now)
+}
+
+/// Whether the refused token may be replaced and the request sent again.
+priv fn Turn.expired(t: Turn) -> bool { t.status == 401 && !t.attempt.refreshed && t.attempt.renewable }
+
+/// Reads the body of a successful answer as what it is.
+priv fn Turn.accepted(mut t: Turn, now: Now) {
+    let .Some(p) = t.plans.get_view(t.planned()) else { return }
+    let .Some(c) = t.call else { return }
+    // Some subscription responses omit Content-Type even after accepting a stream request.
+    let sse = if t.headers.get("content-type") is .Some(kind) { kind.starts_with("text/event-stream") } else { p.stream }
+    if !streams(p.operation) || !sse { t.phase = .Collecting; t.deadline = .None; return }
+    if c.stream && !p.separate {
+        // Chat's finish reason arrives before [DONE], and Gemini can split finishReason/usageMetadata across chunks
+        // or omit finishReason on Antigravity tool calls, so both parsers must see every event.
+        let all = !p.native || p.target == .Chat || p.target == .Gemini
+        let named = ir.Fresh { seed: t.ids.next("") }
+        let read = reader(p.target, p.request, move named, if all { .Every } else { .UntilCommitted }, .Held, t.attempt.restore.clone(), t.attempt.at)
+        let ids = ir.Fresh { seed: t.ids.next("") }
+        let renderer: Option<formats.Renderer> = if p.native { .None } else { .Some(formats.renderer(c.source, c.model, p.request, move ids, now.wall.seconds())) }
+        t.relay = .Some(relay(move read, move renderer, c))
+        t.phase = .Bootstrap
+    } else {
+        let named = ir.Fresh { seed: t.ids.next("") }
+        let read = reader(p.target, p.request, move named, .Every, .Whole, t.attempt.restore.clone(), t.attempt.at)
+        t.gather = .Some(Gather { reader: move read })
+        t.phase = .Gathering
+    }
+    // An upstream that accepted a request sends its first event at once, before any generating. One silent this long
+    // has stalled, and since the client has seen nothing, another account can take the request.
+    t.deadline = deadline(now, turn.STALL_WAIT)
+}
+
+priv fn Turn.bytes(mut t: Turn, move chunk: Vec<u8>, now: Now, mut out: Vec<Action>) needs { Hub, auth.Sessions, px.Settings, px.Journal } {
+    match t.phase {
+        .Rejecting => {
+            // Rust drops an error body it cannot hold.
+            if t.body.len() + chunk.len() > MAX_ERROR_BODY { t.body.clear(); out.push(.Cancel); t.rejection(now, mut out); return }
+            t.body.push_bytes(chunk)
+            out.push(.More)
+        },
+        .Collecting => {
+            if t.body.len() + chunk.len() > turn.MAX_RESPONSE {
+                out.push(.Cancel)
+                t.settled(.Stop(bad_gateway("upstream response exceeds the configured limit")), now, mut out)
+                return
+            }
+            t.body.push_bytes(chunk)
+            out.push(.More)
+        },
+        .Bootstrap | .Committed => t.stream(.Bytes(move chunk), now, mut out),
+        .Gathering => t.gathered(.Bytes(move chunk), now, mut out),
+        _ => (),
+    }
+}
+
+/// The exchange ended, cleanly or not.
+priv fn Turn.ended(mut t: Turn, move broken: Option<wire.Broken>, now: Now, mut out: Vec<Action>) needs { Hub, auth.Sessions, px.Settings, px.Journal } {
+    match t.phase {
+        .Waiting => {
+            let b = broken ?? wire.Broken { phase: .Sent, detail: "connection closed before a response" }
+            let at = t.attempt.at
+            t.trace.error(at, b.detail)
+            if b.sent() {
+                // A transport error can follow an accepted request. Never replay it automatically.
+                t.trace.finish(at, .TransportError, now)
+                t.settled(.Stop(.Transport(move b)), now, mut out)
+            } else {
+                // No connection means nothing was sent, so another account can take the request.
+                t.trace.finish(at, .ConnectError, now)
+                t.trace.log(line(.Warn, ATTEMPT, t.account(), "connection failed: ${b.detail}; trying another account"), now)
+                t.settled(.Next(.Transport(move b)), now, mut out)
+            }
+        },
+        .Rejecting => {
+            if broken.is_some() { t.body.clear() }
+            t.rejection(now, mut out)
+        },
+        .Collecting => {
+            if move broken is .Some(b) { t.settled(.Stop(.Transport(move b)), now, mut out); return }
+            t.collected(now, mut out)
+        },
+        .Bootstrap | .Committed => t.stream(if move broken is .Some(b) { Piece.Broken(move b) } else { Piece.Eof }, now, mut out),
+        .Gathering => t.gathered(if move broken is .Some(b) { Piece.Broken(move b) } else { Piece.Eof }, now, mut out),
+        _ => (),
+    }
+}
+
+priv fn Turn.tick(mut t: Turn, now: Now, mut out: Vec<Action>) needs { Hub, auth.Sessions, px.Settings, px.Journal } {
+    if now.mono < (t.deadline ?? return) { return }
+    t.deadline = .None
+    match t.phase {
+        .Pausing => { t.phase = .Working; out.push(.Work(.Prepare { rejected: .None })) },
+        .Bootstrap => {
+            let received = if t.relay is .Some(r) { r.reader.received } else { false }
+            // The hold is over: what was held goes out, and the account keeps the request.
+            if received { t.commit(now, mut out) } else { t.stall(now, mut out) }
+        },
+        .Gathering => t.stall(now, mut out),
+        _ => (),
+    }
+}
+
+/// The upstream accepted the request and then sent nothing.
+priv fn Turn.stall(mut t: Turn, now: Now, mut out: Vec<Action>) needs { Hub, auth.Sessions, px.Settings, px.Journal } {
+    out.push(.Cancel)
+    let refusal = stalled()
+    t.trace.error(t.attempt.at, refusal.message)
+    t.trace.finish(t.attempt.at, .TransportError, now)
+    t.refuse(refusal, now, mut out)
+}
+
+/// The upstream failed before any output, so another account can still take the request.
+pub fn Turn.refuse(mut t: Turn, refusal: Refusal, now: Now, mut out: Vec<Action>) needs { Hub, auth.Sessions, px.Settings, px.Journal } {
+    let .Some(try_) = t.trying() else { return }
+    if transient.in_band(try_.who.provider, refusal.body, now.wall) is .Some(missing) {
+        if t.again(missing, now) { return }
+    }
+    let notes: Vec<Note> = []
+    let result = refused(try_, t.source, refusal, now, mut notes)
+    t.trace.notes(move notes, now)
+    t.settled(move result, now, mut out)
+}
+
+/// Asks the same account once more after a generic Antigravity 404, which usually passes in a moment.
+/// Reference: CLIProxyAPI 49b2593c.
+priv fn Turn.again(mut t: Turn, missing: transient.Missing, now: Now) -> bool {
+    let .Some(pause) = missing.again(t.attempt.missing) else { return false }
+    t.relay = .None
+    t.gather = .None
+    t.attempt.refreshed = false
+    t.attempt.missing += 1
+    t.trace.event("retry", json.object().with_str("reason", "not_found").with_str("account", t.account()), now)
+    t.pause(pause, now)
+    true
+}
+
+/// The whole error response is here.
+priv fn Turn.rejection(mut t: Turn, now: Now, mut out: Vec<Action>) needs { Hub, auth.Sessions, px.Settings, px.Journal } {
+    let .Some(try_) = t.trying() else { return }
+    let p = try_.who.provider
+    let at = t.attempt.at
+    let bytes = std.mem.replace<std.bytes.Bytes>(mut t.body, std.bytes.Bytes.new())
+    if providers.shared.signature_block(t.status, bytes.view_of()) {
+        t.trace.error(at, "error code: 1010")
+        t.trace.finish(at, .Rejected, now)
+        t.settled(.Stop(.Upstream { status: t.status, message: "error code: 1010", retry_after: .None }), now, mut out)
+        return
+    }
+    let parsed: Option<json.Value> = try json.parse_bytes(bytes.view_of())
+    let expired = t.expired()
+    // A non-JSON refusal may explain why compression failed. Only the provider sees that raw text.
+    let plain = !expired && t.attempt.compressed && (if parsed is .Some(v) { providers.refused_encoding(p, t.status, v) }
+        else { providers.refused_encoding(p, t.status, json.take(std.text.from_utf8_lossy(bytes.view_of()))) })
+    let body = parsed ?? json.null()
+    // An error can quote a token, as Google's appeal link does, and the body reaches clients and the request log.
+    redact.value(mut body)
+    let r = Rejection { status: t.status, headers: std.mem.replace<wire.Headers>(mut t.headers, wire.Headers {}), body: move body }
+    let target = providers.format(p)
+    if expired && providers.classify(p, r.status, r.headers, r.body, now.wall).scope != .Credentials {
+        t.trace.error(at, "upstream rejected the access token (401); refreshing it")
+        t.trace.finish(at, .TokenRefresh, now)
+        t.trace.event("retry", json.object().with_str("reason", "token_refresh").with_str("account", try_.who.id), now)
+        t.attempt.refreshed = true
+        t.phase = .Working
+        out.push(.Work(.Prepare { rejected: .Some(t.attempt.token.expose().to_owned()) }))
+        return
+    }
+    t.trace.value(at, target, r.body)
+    t.trace.error(at, r.message(p))
+    if !expired {
+        // Reference: CLIProxyAPI 57bf1812, doClaudeUpstreamRequest, which resends a refused encoding once as is.
+        if plain {
+            t.attempt.compress = false
+            t.resend("uncompressed", "upstream refused the compressed request; retrying uncompressed", now, mut out)
+            return
+        }
+        if transient.read(p, r.status, r.headers, r.body, now.wall) is .Some(missing) {
+            if t.again(missing, now) { t.trace.finish(at, .Repair, now); return }
+        }
+        if t.attempt.repaired.is_none() {
+            let fixed: Option<json.Value> = if t.plans.get_view(t.planned()) is .Some(plan) { providers.repair(p, r.status, r.body, plan.body) } else { .None }
+            if fixed is .Some(body) {
+                // Later requests for the model leave out the reasoning settings it refuses.
+                if p == .OpenAiApi || p == .OpenAiSiwc {
+                    let refuses = if t.plans.get_view(t.planned()) is .Some(plan) { providers.openai.removed_reasoning(plan.body, body) } else { false }
+                    let entry = json.object().with_str("id", body.at("model").text()).with("thinking", json.bool(false))
+                    if refuses && body.at("model").str().is_some() { Hub.core { mut c => c.known.learn([entry.clone()]) } }
+                }
+                t.attempt.repaired = move fixed
+                t.resend("repair", "upstream refused part of the request; retrying without it", now, mut out)
+                return
+            }
+        }
+    }
+    t.trace.finish(at, .Rejected, now)
+    let native = if t.plans.get_view(t.planned()) is .Some(plan) { plan.native } else { false }
+    let notes: Vec<Note> = []
+    let result = rejected(try_, native, t.source, move r, now, mut notes)
+    t.trace.notes(move notes, now)
+    t.settled(move result, now, mut out)
+}
+
+/// Sends the request to the same account once more, changed.
+priv fn Turn.resend(mut t: Turn, reason: str, message: str, now: Now, mut out: Vec<Action>) needs { px.Journal } {
+    let id = t.account()
+    t.trace.log(line(.Info, ATTEMPT, id, message), now)
+    t.trace.finish(t.attempt.at, .Repair, now)
+    t.trace.event("retry", json.object().with_str("reason", reason).with_str("account", id), now)
+    t.attempt.refreshed = false
+    t.phase = .Working
+    out.push(.Work(.Prepare { rejected: .None }))
+}

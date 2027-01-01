@@ -1,0 +1,224 @@
+namespace web.wasm
+
+// The browser side of the dashboard. It keeps the model, measures the page before each event,
+// hands the event to `web.view.update`, and carries out the effects through the loader
+// (web/site/loader.js). Nothing here knows a page: that is all in web/view.
+
+/// What the loader provides. docs/web-interface.md lists each import.
+extern service Browser {
+    fn patch(id: [u8], markup: [u8]) = "dash_patch"
+    fn fetch(token: u32, method: [u8], url: [u8], admin: [u8], body: [u8]) = "dash_fetch"
+    fn abort(token: u32) = "dash_abort"
+    fn after(ms: u32, token: u32) = "dash_after"
+    fn every(ms: u32, token: u32) = "dash_every"
+    fn cancel(token: u32) = "dash_cancel"
+    fn now() -> f64 = "dash_now"
+    fn zone(at_ms: f64) -> f64 = "dash_zone"
+    fn metric(id: [u8], which: u32) -> f64 = "dash_metric"
+    fn media(query: [u8]) -> u32 = "dash_media"
+    fn hidden() -> u32 = "dash_hidden"
+    fn store_get(key: [u8], mut out: [u8]) -> u32 = "dash_store_get"
+    fn store_set(key: [u8], value: [u8]) = "dash_store_set"
+    fn path(mut out: [u8]) -> u32 = "dash_path"
+    fn push(path: [u8]) = "dash_push"
+    fn top() = "dash_top"
+    fn theme(mode: [u8], dark: u32) = "dash_theme"
+    fn dialog(id: [u8], open: u32) = "dash_dialog"
+    fn focus(selector: [u8]) = "dash_focus"
+    fn reveal(selector: [u8]) = "dash_reveal"
+    fn scroll(id: [u8], bottom: u32) = "dash_scroll"
+    fn confirm(message: [u8]) -> u32 = "dash_confirm"
+    fn number(x: f64, fraction: u32, compact: u32, mut out: [u8]) -> u32 = "dash_number"
+    fn compare(a: [u8], b: [u8]) -> i32 = "dash_compare"
+}
+
+/// Numbers and the order of text as the browser's language has them.
+pub layer InBrowser: web.view.Locale needs { Browser } {
+    fn number(x: f64, fraction: u32, compact: bool) -> str {
+        let buffer: Vec<u8> = Vec.filled(96, 0)
+        let n = Browser.number(x, fraction, if compact { 1 } else { 0 }, mut buffer.slice_mut(0, 96)).to_u64()
+        // A browser without an answer leaves the number as en-US writes it.
+        if n == 0 || n > 96 { return provide { web.view.Locale.English } { web.view.Locale.number(x, fraction, compact) } }
+        text(buffer.view_of()[0..n])
+    }
+    fn compare(a: str, b: str) -> i32 { Browser.compare(a, b) }
+}
+
+priv fn text(bytes: [u8]) -> str { std.text.from_utf8_slice(bytes) ?? "" }
+
+/// Reads the page's size, clock and scroll positions into the model.
+priv fn measure(mut m: web.view.Model) needs { Browser } {
+    let now = Browser.now()
+    let width = Browser.metric("overview-content", 0)
+    let today = web.view.whole_of(now / web.view.DAY_MS)
+    let screen = web.view.Screen {
+        now_ms: now,
+        zone_ms: Browser.zone(now) * 60000.0,
+        zone_from: m.screen.zone_from,
+        zone_before: m.screen.zone_before,
+        zone_at: m.screen.zone_at,
+        zone_to: m.screen.zone_to,
+        zone_changes: m.screen.zone_changes,
+        zone_day: m.screen.zone_day,
+        width: if width > 0.0 { width } else { 1000.0 },
+        narrow: Browser.media("(max-width: 760px)") != 0,
+        dark: Browser.media("(prefers-color-scheme: dark)") != 0,
+        hidden: Browser.hidden() != 0,
+    }
+    // Where the offset changes in the 400 days around today, looked up again when the day does.
+    if screen.zone_day != today {
+        let from = (today - 200).to_f64() * web.view.DAY_MS
+        screen.zone_from = from
+        screen.zone_before = Browser.zone(from) * 60000.0
+        screen.zone_changes = 0
+        let last = screen.zone_before
+        for day in 1..=400 {
+            let until = from + day.to_f64() * web.view.DAY_MS
+            let here = Browser.zone(until) * 60000.0
+            if here != last && screen.zone_changes < 8 {
+                // The change lies in this day: halve the span until it is known to the minute.
+                let low = until - web.view.DAY_MS
+                let high = until
+                while high - low > 60000.0 {
+                    let mid = std.f64.floor((low + high) / 2.0)
+                    if Browser.zone(mid) * 60000.0 == last { low = mid } else { high = mid }
+                }
+                screen.zone_at[screen.zone_changes] = std.f64.floor(high / 60000.0) * 60000.0
+                screen.zone_to[screen.zone_changes] = here
+                screen.zone_changes += 1
+            }
+            last = here
+        }
+        screen.zone_day = today
+    }
+    m.screen = screen
+    m.scrolls = web.view.Scrolls {
+        requests_top: Browser.metric("requests-output", 1),
+        requests_gap: Browser.metric("requests-output", 2),
+        logs_top: Browser.metric("logs-output", 1),
+        logs_gap: Browser.metric("logs-output", 2),
+    }
+}
+
+/// Runs one event and everything it leads to. Returns whether the browser should leave the event alone.
+priv fn run(mut m: web.view.Model, move first: web.view.Event) -> bool needs { Browser, web.view.Locale } {
+    let queue: Vec<web.view.Event> = [move first]
+    let stop = false
+    let turns: u64 = 0
+    // Each follow-up comes from a person's answer or a finished patch, so the chain is short.
+    while turns < 16 {
+        let next = queue.remove(0) catch { NotFound { .. } => break }
+        turns += 1
+        measure(mut m)
+        let effects: Vec<web.view.Effect> = []
+        let handled = web.view.update(mut m, move next, mut effects)
+        if turns == 1 { stop = handled }
+        // Patches come first and once each, the shell before the regions inside it.
+        let regions: Vec<web.view.Region> = []
+        for e in effects {
+            if e is web.view.Effect.Patch(r) && !regions.contains(r) {
+                if r == web.view.Region.Shell { regions.insert(0, r) ?? () } else { regions.push(r) }
+            }
+        }
+        for r in regions {
+            let page = web.view.render(m, r)
+            Browser.patch(r.target(), page.as_str())
+        }
+        let settle = false
+        for e in effects {
+            match e {
+                .Patch(_) => (),
+                .Fetch { token, method, path, body } => Browser.fetch(token, method, path, m.admin, body),
+                .Abort(token) => Browser.abort(token),
+                .After { ms, timer } => Browser.after(ms, timer),
+                .Every { ms, timer } => Browser.every(ms, timer),
+                .Cancel(timer) => Browser.cancel(timer),
+                .Push(path) => Browser.push(path),
+                .Top => Browser.top(),
+                .Theme => Browser.theme(m.theme, if m.dark() { 1 } else { 0 }),
+                .Store { key, value } => Browser.store_set(key, value),
+                .Dialog { id, open } => Browser.dialog(id, if open { 1 } else { 0 }),
+                .Focus(selector) => Browser.focus(selector),
+                .Reveal(selector) => Browser.reveal(selector),
+                .Scroll { id, bottom } => Browser.scroll(id, if bottom { 1 } else { 0 }),
+                .Confirm { message, verb, subject, value } => {
+                    if Browser.confirm(message) != 0 {
+                        queue.push(web.view.Event.Dom { kind: "confirmed", verb: verb.clone(), subject: subject.clone(), value: value.clone(), x: 0.0, y: 0.0 })
+                    }
+                },
+                .Settle => settle = true,
+            }
+        }
+        if settle { queue.push(web.view.Event.Settled) }
+    }
+    stop
+}
+
+/// Runs an event against the model behind `handle`.
+priv fn with(handle: u64, move event: web.view.Event) -> u32 needs { Browser, web.view.Locale } {
+    let stopped = std.hot.try_with_box_mut<web.view.Model, bool>(handle) { mut m => run(mut m, move event) }
+    if stopped ?? false { 1 } else { 0 }
+}
+
+/// Starts the page and returns the handle the loader passes back with every event.
+@export("dash_start")
+pub fn start() -> u64 {
+    let m = web.view.Model {}
+    let begin = provide { Browser } {
+        let buffer: Vec<u8> = Vec.filled(1024, 0)
+        let n = Browser.path(mut buffer.slice_mut(0, 1024)).to_u64()
+        let path = if n <= 1024 { text(buffer.view_of()[0..n]) } else { "/" }
+        let k = Browser.store_get("proxi.theme", mut buffer.slice_mut(0, 1024)).to_u64()
+        let theme = if k <= 1024 { text(buffer.view_of()[0..k]) } else { "" }
+        web.view.Event.Start { path: move path, theme: move theme }
+    }
+    match std.hot.try_box_new(move m) {
+        .Ok(handle) => {
+            let _ = provide { Browser, InBrowser } { with(handle, move begin) }
+            handle
+        },
+        .Err(_) => 0,
+    }
+}
+
+@export("dash_on_fetch")
+pub fn on_fetch(handle: u64, token: u32, status: u32, body: [u8]) {
+    let _ = provide { Browser, InBrowser } { with(handle, web.view.Event.Fetched { token, status, body: text(body) }) }
+}
+
+@export("dash_on_timer")
+pub fn on_timer(handle: u64, token: u32) {
+    let _ = provide { Browser, InBrowser } { with(handle, web.view.Event.Tick(token)) }
+}
+
+/// A click, input, change, submit, keydown, pointer move, scroll or dialog event on an element
+/// that names an action as `verb:subject`. Returns 1 to stop the browser's own handling.
+@export("dash_on_event")
+pub fn on_event(handle: u64, kind: [u8], action: [u8], value: [u8], x: f64, y: f64) -> u32 {
+    let name = text(action)
+    let cut = name.find(":") ?? name.len()
+    let verb: str = name[..cut].clone()
+    let subject: str = if cut < name.len() { name[cut + 1..].clone() } else { "" }
+    provide { Browser, InBrowser } { with(handle, web.view.Event.Dom { kind: text(kind), verb: move verb, subject: move subject, value: text(value), x, y }) }
+}
+
+/// popstate, resize, visible, hidden, storage, scheme or unload.
+@export("dash_on_world")
+pub fn on_world(handle: u64, what: [u8]) {
+    let name = text(what)
+    let detail = provide { Browser } {
+        let buffer: Vec<u8> = Vec.filled(1024, 0)
+        if name == "popstate" {
+            let n = Browser.path(mut buffer.slice_mut(0, 1024)).to_u64()
+            if n <= 1024 { text(buffer.view_of()[0..n]) } else { "/" }
+        } else if name == "storage" {
+            let n = Browser.store_get("proxi.theme", mut buffer.slice_mut(0, 1024)).to_u64()
+            if n <= 1024 { text(buffer.view_of()[0..n]) } else { "" }
+        } else {
+            ""
+        }
+    }
+    let _ = provide { Browser, InBrowser } { with(handle, web.view.Event.World { what: move name, detail: move detail }) }
+}
+
+pub fn root() -> u8 { 0 }

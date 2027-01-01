@@ -1,0 +1,53 @@
+namespace net
+
+/// A local, plaintext HTTP upgrade detached by Exchange.on_upgrade. The handoff includes bytes
+/// the client pipelined with its request. A TLS listener must retain the HTTP package's own Duplex.
+pub linear struct Upgraded {
+    priv socket: Socket, priv io: Duplex,
+    priv ws: WebSocket = WebSocket { server: true },
+}
+
+pub fn Upgraded.take(move conn: http.DetachedConn, token: std.sys.Token) -> Result<Upgraded, http.DetachedConn> {
+    match conn.into_fd() {
+        .Ok((fd, buffered)) => .Ok(Upgraded { socket: Socket { fd, token: token.raw }, io: Duplex { rx: move buffered } }),
+        .Err(c) => .Err(move c),
+    }
+}
+
+/// Call when the descriptor is ready, or after queuing a reply. An empty interest unsubscribes it.
+pub fn Upgraded.step(mut u: Upgraded, mut poll: std.sys.Poller, read: bool) -> bool
+    needs { std.sys.Net, std.sys.Poll } fails { wire.Broken }
+{
+    if read && u.io.rx.is_empty() { u.socket.receive(mut u.io, true)? }
+    if !u.io.rx.is_empty() {
+        u.ws.feed(u.io.rx.view_of())?
+        u.io.rx.clear()
+    }
+    let _ = u.socket.flush(mut u.io, true)?
+    u.socket.watch(mut poll, Watch { read: read && !u.io.eof, write: !u.io.tx.is_empty() })?
+    !u.io.eof || !u.io.tx.is_empty()
+}
+
+/// Sends what is queued. A socket that was watched for the client's next frame still is: nothing else would say that it came.
+pub fn Upgraded.flush(mut u: Upgraded, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } fails { wire.Broken } {
+    let _ = u.socket.flush(mut u.io, true)?
+    let read = u.socket.watching && u.socket.read
+    u.socket.watch(mut poll, Watch { read, write: !u.io.tx.is_empty() })?
+}
+
+pub fn Upgraded.next(mut u: Upgraded) -> Option<Message> fails { wire.Broken } { u.ws.next()? }
+
+pub fn Upgraded.send(mut u: Upgraded, opcode: u8, payload: [u8])
+    needs { std.sys.Random } fails { wire.Broken }
+{
+    if u.io.tx.len() > BODY_LIMIT || payload.len() > BODY_LIMIT - u.io.tx.len() { fail ws_error() }
+    let frame = u.ws.encode(opcode, payload)?
+    u.io.tx.push_bytes(frame.view_of())
+}
+
+pub fn Upgraded.queued(u: Upgraded) -> u64 { u.io.tx.len() }
+
+pub fn Upgraded.close(move u: Upgraded, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let Upgraded { socket, .. } = move u
+    stop_socket(.Some(move socket), mut poll)
+}

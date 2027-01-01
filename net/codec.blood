@@ -1,0 +1,120 @@
+namespace net
+
+// Reference: src/gateway/http.rs and wreq client/layer/decoder.rs.
+@derive(Copy)
+@repr(transparent)
+priv struct Codec { priv raw: u64 }
+
+pub shareable extern service Codecs {
+    priv fn z_new(bits: i32) -> Option<Codec> = "px_z_new"
+    priv fn z_free(c: Codec) = "px_z_free"
+    priv fn z(c: Codec, src: [u8], mut dst: [u8], mut used: u64, mut made: u64) -> i32 = "px_z_push"
+    priv fn br_new(alloc: u64, free: u64, arg: u64) -> Option<Codec> = "BrotliDecoderCreateInstance"
+    priv fn br_free(c: Codec) = "BrotliDecoderDestroyInstance"
+    priv fn br(c: Codec, src: [u8], mut dst: [u8], mut used: u64, mut made: u64) -> i32 = "px_br_push"
+    priv fn zs_new() -> Option<Codec> = "ZSTD_createDCtx"
+    priv fn limit(c: Codec, param: i32, log: i32) -> u64 = "ZSTD_DCtx_setParameter"
+    priv fn zs_free(c: Codec) -> u64 = "ZSTD_freeDCtx"
+    priv fn zs(c: Codec, src: [u8], mut dst: [u8], mut used: u64, mut made: u64) -> i32 = "px_zstd_push"
+}
+
+@derive(Copy, Eq)
+priv enum Coding { Plain, Gzip, Deflate, Br, Zstd }
+
+priv fn coding(enc: str) -> Coding fails { wire.Broken } {
+    match std.text.ascii_lower_str(std.text.trim(enc)) {
+        "" | "identity" => .Plain,
+        "gzip" | "x-gzip" => .Gzip,
+        "deflate" => .Deflate,
+        "br" => .Br,
+        "zstd" => .Zstd,
+        _ => fail broken(.Body, "unsupported content encoding"),
+    }
+}
+
+priv struct Decoder {
+    kind: Coding = .Plain, codec: Option<Codec> = .None,
+    ended: bool = false, more: bool = false,
+}
+
+pub fn Decoder.clear(mut d: Decoder) needs { Codecs } {
+    if d.codec is .Some(c) {
+        match d.kind {
+            .Br => Codecs.br_free(c),
+            .Zstd => { let _ = Codecs.zs_free(c) },
+            _ => Codecs.z_free(c),
+        }
+        d.codec = .None
+    }
+}
+
+pub fn Decoder.init(mut d: Decoder) needs { Codecs } fails { wire.Broken } {
+    d.codec = match d.kind {
+        .Plain => return,
+        .Gzip => Codecs.z_new(31),
+        .Deflate => Codecs.z_new(15),
+        .Br => Codecs.br_new(0, 0, 0),
+        .Zstd => Codecs.zs_new(),
+    }
+    let .Some(c) = d.codec else { fail broken(.Body, "decoder allocation failed") }
+    if d.kind == .Zstd && Codecs.limit(c, 100, 25) != 0 {
+        d.clear()
+        fail broken(.Body, "invalid zstd window")
+    }
+    d.ended = false
+}
+
+// Output credit is independent of the compression ratio. Never allocate the peer's declared size.
+pub fn Decoder.read(mut d: Decoder, src: [u8], mut used: u64, eof: bool) -> Vec<u8>
+    needs { Codecs } fails { wire.Broken }
+{
+    used = 0
+    if d.kind == .Plain {
+        used = std.num.min(SLICE, src.len())
+        return src[0..used].to_vec()
+    }
+    if d.ended {
+        if src.is_empty() { return [] }
+        if d.kind != .Gzip && d.kind != .Zstd { fail broken(.Body, "trailing compressed bytes") }
+        d.clear()
+    }
+    if d.codec.is_none() { d.init()? }
+    let .Some(c) = d.codec else { fail broken(.Body, "decoder not ready") }
+    let out = Vec.filled<u8>(SLICE, 0)
+    let made: u64 = 0
+    let rc = match d.kind {
+        .Br => Codecs.br(c, src, mut out.items.slice_mut(0, SLICE), mut used, mut made),
+        .Zstd => Codecs.zs(c, src, mut out.items.slice_mut(0, SLICE), mut used, mut made),
+        _ => Codecs.z(c, src, mut out.items.slice_mut(0, SLICE), mut used, mut made),
+    }
+    if rc < 0 || used > src.len() || made > SLICE { fail broken(.Body, "invalid compressed stream") }
+    d.ended = rc == 1
+    d.more = !d.ended && made == SLICE
+    if !d.ended && !d.more && eof && used == src.len() { fail broken(.Body, "short compressed stream") }
+    if used == 0 && made == 0 && !src.is_empty() { fail broken(.Body, "stalled decoder") }
+    out.truncate(made)
+    move out
+}
+
+pub fn decode_body(encoding: str, body: [u8]) -> Vec<u8> needs { Codecs } fails { wire.Broken } {
+    let d = Decoder { kind: coding(encoding)? }
+    defer d.clear()
+    let at: u64 = 0
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let used: u64 = 0
+        let bytes = d.read(body[at..body.len()], mut used, true)?
+        if bytes.len() > BODY_LIMIT - buf.len() { fail broken(.TooLarge, "request body too large") }
+        buf.push_bytes(bytes.view_of())
+        at += used
+        if at == body.len() && !d.more { break }
+    }
+    buf.into_vec()
+}
+
+// Reference: src/providers/anthropic/compression.rs gzip, CLIProxyAPI 57bf1812.
+pub fn gzip(body: [u8]) -> Option<Vec<u8>> {
+    if body.len() < 4096 { return .None }
+    let bytes = std.compress.gzip.compress_level(body, 6)
+    if bytes.len() < body.len() { .Some(move bytes) } else { .None }
+}

@@ -1,0 +1,90 @@
+/// Stopping proxi while a refresh is on its way. Ported from tests/runtime.rs
+/// `shutdown_waits_for_rotated_credentials_to_be_saved`, at the level of one account.
+namespace auth_tests
+
+/// Token requests over a real socket, so that a cancelled task is cut off in its wait as a live one would be.
+priv layer SocketUpstream(port: u16): px.Upstream needs { std.sys.Net } {
+    fn call(req: wire.Request) -> wire.Response fails { wire.Broken } {
+        // The profile that Claude refreshes also ask for.
+        if !req.url.ends_with("/token") { return wire.Response { status: 404 } }
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { e => fail wire.Broken { phase: .Connect, detail: failure.os_error(e.kind) } }
+        let got = std.bytes.Bytes.new()
+        let read: Result<(), std.sys.IoError> = try {
+            std.sys.Net.send(fd, req.body)?
+            while std.sys.Net.recv_upto(fd, mut got, 4096)? > 0 {}
+        }
+        std.sys.Net.close_quiet(move fd)
+        if read is .Err(e) { fail wire.Broken { phase: .Body, detail: failure.os_error(e.kind) } }
+        wire.Response { status: 200, body: std.bytes.Bytes.into_vec(move got) }
+    }
+}
+
+/// Takes one request, waits, and answers with new tokens: by then the old refresh token is spent.
+priv fn slow_endpoint(listener: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
+    let came: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept(listener)
+    match move came {
+        .Ok(fd) => {
+            let sent = std.bytes.Bytes.new()
+            let _ = try std.sys.Net.recv_upto(fd, mut sent, 4096)
+            std.time.sleep(std.time.millis(400))
+            let _ = try std.sys.Net.send(fd, std.bytes.of_str(tokens("new-access", json.object()).encode()))
+            std.sys.Net.close_quiet(move fd)
+        },
+        .Err(_) => (),
+    }
+}
+
+test "shutdown waits for rotated credentials to be saved" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, px.Journal.Memory, px.Ids.Counting } {
+        let t = std.r#test.TempDir.with_prefix("shutdown")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        provide { home.Store("${t.path()}/auth"), SocketUpstream(port) } {
+            provide { auth.Apart.Never, auth.Sessions.Live(auth.release()) } {
+                px.Accounts.create(expired("refresh"))?
+                let _ = auth.Sessions.reload()?
+                scope {
+                    let endpoint = fork { slow_endpoint(listener) }
+                    let refresh = fork { (try auth.Sessions.credentials("plan", .None, .None)).is_ok() }
+                    std.time.sleep(std.time.millis(150))
+                    std.tasks.Task.cancel(move refresh)
+                    endpoint.join_ok()
+                }
+                assert text(px.Accounts.read("plan")?.credentials.refresh_token) == "rotated"
+                assert !auth.Sessions.is_spent("plan")
+            }
+        }
+    }
+}
+
+test "shutdown also waits for a login shared with Claude Code" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, px.Journal.Memory, px.Ids.Counting } {
+        let t = std.r#test.TempDir.with_prefix("shared-stop")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.sys.Fs.resolve(t.path())?
+        std.sys.Fs.create_dir("$dir/claude")?
+        let file = claude_file("$dir/claude", "old", "first", 60)?
+        write("$dir/claude/.claude.json", json.parse(r#"{"oauthAccount":{"accountUuid":"account-1"}}"#)?)?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        provide { home.Store("$dir/auth"), SocketUpstream(port) } {
+            provide { auth.Apart.Never, auth.Sessions.Live(auth.release()) } {
+                let _ = link("claude", .AnthropicOAuth, file)?
+                let _ = auth.Sessions.reload()?
+                scope {
+                    let endpoint = fork { slow_endpoint(listener) }
+                    let refresh = fork { (try auth.Sessions.credentials("claude", .None, .None)).is_ok() }
+                    std.time.sleep(std.time.millis(150))
+                    std.tasks.Task.cancel(move refresh)
+                    endpoint.join_ok()
+                }
+                assert text(px.Accounts.read("claude")?.credentials.refresh_token) == "rotated"
+                assert read_json(file)?.at("claudeAiOauth").at("refreshToken").is("rotated")
+                assert !std.sys.Fs.exists("$dir/claude/.oauth_refresh.lock")? && !std.sys.Fs.exists("$dir/claude.lock")?
+            }
+        }
+    }
+}

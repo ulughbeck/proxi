@@ -1,0 +1,79 @@
+/// Codex can declare a namespace across multiple turns. Reference: CLIProxyAPI 04920b21.
+namespace providers.openai.collaboration
+
+const CLIENT: str = "collaboration"
+const UPSTREAM: str = "collaboration-optimize"
+
+@derive(Copy)
+priv struct Scan { eligible: bool = false, conflict: bool = false }
+
+priv fn visit(mut tools: json.Value, mut scan: Scan, rename: bool) {
+    if !tools.is_array() { return }
+    for tool in mut tools.kids {
+        let name = tool.at("name").text()
+        if name == UPSTREAM || name.starts_with("collaboration-optimize.") || name.starts_with("collaboration-optimize__") { scan.conflict = true }
+        if !tool.at("type").is("namespace") { continue }
+        if name == CLIENT {
+            if rename { tool.set("name", json.string(UPSTREAM)) }
+            else {
+                for child in tool.at("tools").items() {
+                    if !child.at("type").is("function") { continue }
+                    match child.at("name").text() {
+                        "spawn_agent" | "send_message" | "followup_task" => scan.eligible = true,
+                        _ => (),
+                    }
+                }
+            }
+        }
+        if tool.index("tools") is .Some(i) { visit(mut tool.kids[i], mut scan, rename) }
+    }
+}
+
+priv fn declarations(mut body: json.Value, rename: bool) -> Scan {
+    let scan = Scan {}
+    if body.index("tools") is .Some(i) { visit(mut body.kids[i], mut scan, rename) }
+    body.edit("input") { mut items =>
+        if items.is_array() {
+            for item in mut items.kids {
+                if item.at("type").is("additional_tools") {
+                    if item.index("tools") is .Some(i) { visit(mut item.kids[i], mut scan, rename) }
+                }
+            }
+        }
+    }
+    scan
+}
+
+pub fn rename(mut body: json.Value) -> bool {
+    let scan = declarations(mut body, false)
+    if scan.conflict || !scan.eligible { return false }
+    let _ = declarations(mut body, true)
+    true
+}
+
+pub fn restore(mut v: json.Value) -> bool {
+    let changed = false
+    if v.is_array() {
+        for item in mut v.kids { if restore(mut item) { changed = true } }
+    } else if v.is_object() {
+        if v.at("type").is("function_call") || v.at("type").is("custom_tool_call") {
+            if v.at("namespace").is(UPSTREAM) { v.set("namespace", json.string(CLIENT)); changed = true }
+            let name = v.at("name").text()
+            if name.starts_with("collaboration-optimize.") {
+                let suffix = json.string(name[23..])
+                v.set("name", move suffix)
+                v.set("namespace", json.string(CLIENT))
+                changed = true
+            } else if name.starts_with("collaboration-optimize__") {
+                let renamed = "collaboration__${name[24..]}"
+                v.set("name", json.take(move renamed))
+                changed = true
+            }
+        }
+        if v.at("type").is("namespace") && v.at("name").is(UPSTREAM) { v.set("name", json.string(CLIENT)); changed = true }
+        for key in ["response", "item", "output", "tools"] {
+            if v.index(key) is .Some(i) { if restore(mut v.kids[i]) { changed = true } }
+        }
+    }
+    changed
+}

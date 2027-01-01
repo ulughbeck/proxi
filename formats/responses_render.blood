@@ -1,0 +1,367 @@
+/// Responses clients can receive interleaved call arguments. Keep each call open until its own upstream end.
+namespace formats.responses
+
+@derive(Copy, Eq)
+priv enum Kind { None, Reasoning, Text, Refusal }
+
+priv struct Open {
+    kind: Kind = .None
+    index: u64 = 0
+    id: str = ""
+    text: str = ""
+    sig: Option<ir.Sig> = .None
+}
+
+priv struct Tool {
+    key: u64
+    index: u64
+    id: str
+    call_id: str
+    name: str
+    args: str = ""
+    custom: bool
+    ended: bool = false
+}
+
+pub struct Renderer {
+    ids: ir.Fresh = ir.Fresh { seed: "" }
+    id: str = ""
+    model: str = ""
+    created: i64 = 0
+    seq: u64 = 0
+    started: bool = false
+    item: Open = Open {}
+    tools: Vec<Tool> = []
+    output: Vec<json.Value> = []
+    usage: ir.Usage = ir.Usage {}
+    finish_reason: Option<ir.Finish> = .None
+    custom: std.BTreeSet<str> = std.BTreeSet.new()
+    echo: json.Value = json.null()
+    done: bool = false
+    streaming: bool = true
+}
+
+pub fn renderer(model: str, request: ir.Request, move ids: ir.Fresh, created: i64) -> Renderer {
+    let id = ids.next("resp_")
+    let custom: std.BTreeSet<str> = std.BTreeSet.new()
+    request.custom_tools.for_each { name, _ => let _ = custom.insert(name.clone()) }
+    let effort = json.null()
+    if request.thinking is .Some(t) { if formats.thinking.effort(t) is .Some(s) { effort = json.string(s) } }
+    let echo = json.object().with("parallel_tool_calls", json.bool(request.parallel_tool_calls ?? true))
+        .with("tool_choice", tool_choice(request)).with("tools", json.array([])).with("store", json.bool(false))
+        .with("reasoning", json.object().with("effort", move effort).with_str("summary", "auto"))
+    Renderer { ids, id, model: model.clone(), created, custom, echo }
+}
+
+pub fn tool_choice(req: ir.Request) -> json.Value {
+    match req.tool_choice {
+        .Auto => json.string("auto"),
+        .None => json.string("none"),
+        .Required => json.string("required"),
+        .Tool(name) => {
+            if req.custom_tools.contains(name) { return json.typed("custom").with_str("name", name) }
+            if req.web_search.is_some() && !req.tools.any({ t => t.name == name }) { return json.typed("web_search") }
+            json.typed("function").with_str("name", name)
+        },
+    }
+}
+
+
+priv fn emit(mut r: Renderer, name: str, move v: json.Value, mut out: Vec<ir.Frame>) {
+    if !r.streaming { return }
+    v.set("type", json.string(name))
+    v.set("sequence_number", json.uint(r.seq))
+    r.seq = r.seq.saturating_add(1)
+    out.push(ir.Frame { event: .Some(name.clone()), data: v.encode() })
+}
+
+priv fn response(mut r: Renderer, status: str) -> json.Value {
+    let v = json.object().with_str("id", r.id).with_str("object", "response").with("created_at", json.int(r.created))
+        .with_str("status", status).with_str("model", r.model).with("output", json.array(if status == "failed" { r.output.clone() } else { std.mem.take(mut r.output) }))
+        .with("error", json.null()).with("incomplete_details", json.null())
+    for i in 0..r.echo.keys.len() { v.set(r.echo.keys[i], r.echo.kids[i].clone()) }
+    v
+}
+
+priv fn start(mut r: Renderer, mut out: Vec<ir.Frame>) {
+    if r.started { return }
+    r.started = true
+    if !r.streaming { return }
+    for name in ["response.created", "response.in_progress"] {
+        let v = response(mut r, "in_progress")
+        emit(mut r, name, json.object().with("response", move v), mut out)
+    }
+}
+
+/// Reserve the output slot at opening, since interleaved calls may finish in a different order.
+priv fn begin(mut r: Renderer, item: json.Value, mut out: Vec<ir.Frame>) -> u64 {
+    let i = r.output.len()
+    r.output.push(json.null())
+    if r.streaming {
+        emit(mut r, "response.output_item.added", json.object().with("output_index", json.uint(i)).with("item", item.clone()), mut out)
+    }
+    i
+}
+
+priv fn done_item(mut r: Renderer, i: u64, move item: json.Value, mut out: Vec<ir.Frame>) {
+    if r.streaming {
+        emit(mut r, "response.output_item.done", json.object().with("output_index", json.uint(i)).with("item", item.clone()), mut out)
+    }
+    if i < r.output.len() { r.output[i] = move item }
+}
+
+priv fn item_base(id: str, kind: str) -> json.Value { json.object().with_str("id", id).with_str("type", kind) }
+
+priv fn meta(id: str, index: u64) -> json.Value { json.object().with_str("item_id", id).with("output_index", json.uint(index)) }
+
+priv fn details(open: Open) -> json.Value {
+    meta(open.id, open.index).with(if open.kind == .Reasoning { "summary_index" } else { "content_index" }, json.uint(0))
+}
+
+priv fn content_part(kind: Kind, text: str) -> json.Value {
+    if kind == .Refusal { return json.typed("refusal").with_str("refusal", text) }
+    json.typed("output_text").with_str("text", text).with("annotations", json.array([]))
+}
+
+priv fn message(id: str, status: str, move parts: Vec<json.Value>) -> json.Value {
+    item_base(id, "message").with_str("status", status).with_str("role", "assistant").with("content", json.array(move parts))
+}
+
+priv fn close_as(mut r: Renderer, status: str, mut out: Vec<ir.Frame>) {
+    let open = std.mem.replace(mut r.item, Open {})
+    if open.kind == .None { return }
+    if open.kind == .Reasoning {
+        let summary: Vec<json.Value> = []
+        if !open.text.is_empty() {
+            let part = json.typed("summary_text").with_str("text", open.text)
+            if r.streaming {
+                emit(mut r, "response.reasoning_summary_text.done", details(open).with_str("text", open.text), mut out)
+                emit(mut r, "response.reasoning_summary_part.done", details(open).with("part", part.clone()), mut out)
+            }
+            summary.push(move part)
+        }
+        let item = item_base(open.id, "reasoning").with("summary", json.array(move summary))
+        if open.sig is .Some(sig) { item.set("encrypted_content", json.take(sig_to_encrypted(sig))) }
+        done_item(mut r, open.index, move item, mut out)
+    } else {
+        let part = content_part(open.kind, open.text)
+        if r.streaming {
+            let name = if open.kind == .Refusal { "response.refusal.done" } else { "response.output_text.done" }
+            let field = if open.kind == .Refusal { "refusal" } else { "text" }
+            emit(mut r, name, details(open).with_str(field, open.text), mut out)
+            emit(mut r, "response.content_part.done", details(open).with("part", part.clone()), mut out)
+        }
+        done_item(mut r, open.index, message(open.id, status, [move part]), mut out)
+    }
+}
+
+priv fn open_reasoning(mut r: Renderer, mut out: Vec<ir.Frame>) {
+    if r.item.kind == .Reasoning && r.item.sig.is_none() { return }
+    close_as(mut r, "completed", mut out)
+    let id = r.ids.next("rs_")
+    let index = begin(mut r, item_base(id, "reasoning").with("summary", json.array([])), mut out)
+    r.item = Open { kind: .Reasoning, id, index }
+}
+
+priv fn reasoning(mut r: Renderer, delta: str, mut out: Vec<ir.Frame>) {
+    open_reasoning(mut r, mut out)
+    if r.streaming && r.item.text.is_empty() {
+        let data = details(r.item).with("part", json.typed("summary_text").with_str("text", ""))
+        emit(mut r, "response.reasoning_summary_part.added", move data, mut out)
+    }
+    r.item.text.push(delta)
+    if r.streaming {
+        let data = details(r.item).with_str("delta", delta)
+        emit(mut r, "response.reasoning_summary_text.delta", move data, mut out)
+    }
+}
+
+priv fn content(mut r: Renderer, kind: Kind, delta: str, mut out: Vec<ir.Frame>) {
+    if r.item.kind != kind {
+        close_as(mut r, "completed", mut out)
+        let id = r.ids.next("msg_")
+        let index = begin(mut r, message(id, "in_progress", []), mut out)
+        r.item = Open { kind, id, index }
+        let data = details(r.item).with("part", content_part(kind, ""))
+        emit(mut r, "response.content_part.added", move data, mut out)
+    }
+    r.item.text.push(delta)
+    if r.streaming {
+        let data = details(r.item).with_str("delta", delta)
+        let name = if kind == .Refusal { "response.refusal.delta" } else { "response.output_text.delta" }
+        emit(mut r, name, move data, mut out)
+    }
+}
+
+priv fn tool_item(t: Tool, status: str, args: str) -> json.Value {
+    item_base(t.id, if t.custom { "custom_tool_call" } else { "function_call" })
+        .with_str("status", status).with_str("call_id", t.call_id).with_str("name", t.name)
+        .with_str(if t.custom { "input" } else { "arguments" }, args)
+}
+
+priv fn open_tool(mut r: Renderer, key: u64, id: str, name: str, mut out: Vec<ir.Frame>) {
+    close_as(mut r, "completed", mut out)
+    let custom = r.custom.contains(name)
+    let t = Tool { key, index: r.output.len(), id: r.ids.next(if custom { "ctc_" } else { "fc_" }),
+        call_id: id.clone(), name: name.clone(), custom }
+    let _ = begin(mut r, tool_item(t, "in_progress", ""), mut out)
+    r.tools.push(move t)
+}
+
+priv fn close_tool(mut r: Renderer, move t: Tool, status: str, mut out: Vec<ir.Frame>) {
+    if t.args.is_empty() { t.args = "{}" }
+    if t.custom {
+        t.args = formats.custom_input(t.args)
+        if r.streaming {
+            emit(mut r, "response.custom_tool_call_input.delta", meta(t.id, t.index).with_str("delta", t.args), mut out)
+            emit(mut r, "response.custom_tool_call_input.done", meta(t.id, t.index).with_str("input", t.args), mut out)
+        }
+    } else if r.streaming {
+        emit(mut r, "response.function_call_arguments.done", meta(t.id, t.index).with_str("arguments", t.args), mut out)
+    }
+    done_item(mut r, t.index, tool_item(t, status, t.args), mut out)
+}
+
+/// Only the last item can have been cut short by an output limit.
+priv fn close_all(mut r: Renderer, status: str, mut out: Vec<ir.Frame>) {
+    close_as(mut r, status, mut out)
+    let last = r.output.len().saturating_sub(1)
+    for tool in move std.mem.take(mut r.tools) {
+        let state: view str = if tool.index == last { status } else { "completed" }
+        close_tool(mut r, move tool, state, mut out)
+    }
+}
+
+priv fn error_code(status: u16, message: str) -> str {
+    if formats.context_overflow(message) { return "context_length_exceeded" }
+    if status == 403 && message == "error code: 1010" { return "unauthorized_client" }
+    match status {
+        429 => "rate_limit_exceeded", 400 | 404 | 413 | 422 => "invalid_request_error",
+        401 | 403 => "invalid_api_key", 503 | 529 => "server_is_overloaded", _ => "server_error",
+    }
+}
+
+pub fn Renderer.push(mut r: Renderer, e: ir.Event, mut out: Vec<ir.Frame>) {
+    if e is .Usage(u) { r.usage.merge(u); return }
+    if e is .Finish(f) { r.finish_reason = .Some(f); return }
+    start(mut r, mut out)
+    if !(e is .ToolArgs { .. }) && !(e is .ToolEnd { .. }) && r.tools.any({ t => t.ended }) {
+        for t in move std.mem.take(mut r.tools) {
+            if t.ended { close_tool(mut r, move t, "completed", mut out) } else { r.tools.push(move t) }
+        }
+    }
+    match e {
+        .Text(t) => content(mut r, .Text, t, mut out),
+        .Refusal(t) => content(mut r, .Refusal, t, mut out),
+        .Reasoning(t) => reasoning(mut r, t, mut out),
+        .ReasoningSig(s) => { open_reasoning(mut r, mut out); r.item.sig = .Some(s.clone()) },
+        .ReasoningEnd => if r.item.kind == .Reasoning { close_as(mut r, "completed", mut out) },
+        .RedactedReasoning(data) => {
+            close_as(mut r, "completed", mut out)
+            let item = item_base(r.ids.next("rs_"), "reasoning").with("summary", json.array([]))
+                .with_str("encrypted_content", "cpx-claude-redacted:$data")
+            let index = begin(mut r, item, mut out)
+            done_item(mut r, index, move item, mut out)
+        },
+        .ToolStart { key, id, name } => open_tool(mut r, key, id, name, mut out),
+        .ToolArgs { key, delta } => {
+            for i in 0..r.tools.len() {
+                if r.tools[i].key != key { continue }
+                r.tools[i].args.push(delta)
+                if r.streaming && !r.tools[i].custom {
+                    let data = meta(r.tools[i].id, r.tools[i].index).with_str("delta", delta)
+                    emit(mut r, "response.function_call_arguments.delta", move data, mut out)
+                }
+                break
+            }
+        },
+        .ToolEnd { key } => { for t in mut r.tools { if t.key == key { t.ended = true; break } } },
+        .WebSearch(s) => {
+            close_as(mut r, "completed", mut out)
+            let id = if s.id.is_empty() { r.ids.next("ws_") } else { s.id.clone() }
+            let sources = json.array([json.typed("url").with_str("url", page.url) for page in s.results])
+            let action = json.typed("search").with_str("query", s.query).with("sources", move sources)
+            let item = item_base(id, "web_search_call").with_str("status", "in_progress").with("action", move action)
+            let index = begin(mut r, item, mut out)
+            item.set("status", json.string("completed"))
+            done_item(mut r, index, move item, mut out)
+        },
+        .Image { mime, data } => {
+            close_as(mut r, "completed", mut out)
+            let format = if (try mime.rfind("/")) is .Ok(i) { mime[i + 1..].clone() } else { mime.clone() }
+            let item = item_base(r.ids.next("ig_"), "image_generation_call").with_str("status", "completed")
+                .with_str("result", data).with_str("output_format", format)
+            let index = begin(mut r, item, mut out)
+            done_item(mut r, index, move item, mut out)
+        },
+        .Error { status, message } => {
+            close_all(mut r, "incomplete", mut out)
+            r.done = true
+            let v = response(mut r, "failed")
+            v.set("error", json.object().with_str("code", error_code(status, message)).with_str("message", message))
+            emit(mut r, "response.failed", json.object().with("response", move v), mut out)
+        },
+        .Usage(_) | .Finish(_) => (),
+    }
+}
+
+priv fn usage_json(u: ir.Usage) -> json.Value {
+    json.object().with("input_tokens", json.uint(u.prompt_total()))
+        .with("input_tokens_details", json.object().with("cached_tokens", json.uint(u.cache_read)))
+        .with("output_tokens", json.uint(u.output))
+        .with("output_tokens_details", json.object().with("reasoning_tokens", json.uint(u.reasoning)))
+        .with("total_tokens", json.uint(u.prompt_total().wrapping_add(u.output)))
+}
+
+/// A cutoff must keep Codex from running a partial call, while retaining usage.
+/// Reference: CLIProxyAPI claudeResponsesOutputStatus and claudeResponsesTerminalState.
+priv fn complete(mut r: Renderer, mut out: Vec<ir.Frame>) -> json.Value {
+    r.done = true
+    start(mut r, mut out)
+    let cut = r.finish_reason is .Some(.Length) || r.finish_reason is .Some(.ContextExceeded)
+    close_all(mut r, if cut { "incomplete" } else { "completed" }, mut out)
+    let filtered = r.finish_reason is .Some(.Filter)
+    let v = response(mut r, if cut || filtered { "incomplete" } else { "completed" })
+    v.set("usage", usage_json(r.usage))
+    if cut || filtered {
+        v.set_in("incomplete_details", "reason", json.string(if cut { "max_output_tokens" } else { "content_filter" }))
+    } else if r.finish_reason is .Some(.Pause) { v.set("end_turn", json.bool(false)) }
+    v
+}
+
+pub fn Renderer.finish(mut r: Renderer, mut out: Vec<ir.Frame>) {
+    if r.done { return }
+    let v = complete(mut r, mut out)
+    let name = if v.at("status").is("incomplete") { "response.incomplete" } else { "response.completed" }
+    emit(mut r, name, json.object().with("response", move v), mut out)
+}
+
+pub fn render_full(answer: ir.Answer, model: str, request: ir.Request, mut ids: ir.Fresh, created: i64) -> json.Value {
+    let r = renderer(model, request, ids.clone(), created)
+    r.streaming = false
+    let sink: Vec<ir.Frame> = []
+    for key in 0..answer.parts.len() {
+        match answer.parts[key] {
+            .Text(t) => r.push(.Text(t.clone()), mut sink),
+            .Refusal(t) => r.push(.Refusal(t.clone()), mut sink),
+            .Image(.Base64 { mime, data }) => r.push(.Image { mime: mime.clone(), data: data.clone() }, mut sink),
+            .Reasoning { text, sig } => {
+                if !text.is_empty() { r.push(.Reasoning(text.clone()), mut sink) }
+                if sig is .Some(s) { r.push(.ReasoningSig(s.clone()), mut sink) }
+                r.push(.ReasoningEnd, mut sink)
+            },
+            .ToolCall { id, name, args } => {
+                r.push(.ToolStart { key, id: id.clone(), name: name.clone() }, mut sink)
+                r.push(.ToolArgs { key, delta: args.clone() }, mut sink)
+                r.push(.ToolEnd { key }, mut sink)
+            },
+            .WebSearch(s) => r.push(.WebSearch(s.clone()), mut sink),
+            .RedactedReasoning(data) => r.push(.RedactedReasoning(data.clone()), mut sink),
+            _ => (),
+        }
+    }
+    r.usage = answer.usage
+    r.finish_reason = answer.finish
+    ids.made = r.ids.made
+    complete(mut r, mut sink)
+}

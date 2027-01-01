@@ -1,0 +1,111 @@
+/// Browser sign-in with PKCE: the link to open, and what comes back in the redirect. Providers supply their own OAuth
+/// policy. Ported from `Login` in src/auth/oauth.rs.
+namespace auth
+
+pub struct Login {
+    pub url: str
+    pub state: str
+    pub verifier: str
+    client_id: str
+    redirect_uri: str
+}
+
+pub struct Authorization {
+    pub code: str
+    /// The client the code was issued to, which a dynamic registration names in its callback.
+    pub client_id: Option<str> = .None
+}
+
+pub fn s256(verifier: str) -> str { std.enc.base64_str(std.crypto.sha256(verifier), .UrlNoPad) }
+
+pub fn login(c: providers.oauth.Config) -> Login needs { px.Ids } {
+    let verifier = std.enc.base64_str(px.Ids.bytes(64), .UrlNoPad)
+    let state = std.enc.base64_str(px.Ids.bytes(32), .UrlNoPad)
+    let url: str = c.authorize_url.clone()
+    let first = !url.contains("?")
+    let pairs: Vec<(str, str)> = []
+    if !c.client_id.is_empty() { pairs.push(("client_id", c.client_id.clone())); pairs.push(("response_type", "code")) }
+    if !c.scopes.is_empty() { pairs.push(("scope", c.scopes.clone())) }
+    pairs.push((c.redirect_parameter.clone(), c.redirect_uri.clone()))
+    pairs.push(("code_challenge", s256(verifier)))
+    pairs.push(("code_challenge_method", "S256"))
+    pairs.push(("state", state.clone()))
+    if c.resource is .Some(r) { pairs.push(("resource", r.clone())) }
+    for (k, v) in c.extra_authorize { pairs.push((k.clone(), v.clone())) }
+    for (k, v) in pairs {
+        url.push(if first { "?" } else { "&" })
+        first = false
+        std.url.encode_form(mut url, k)
+        url.push("=")
+        std.url.encode_form(mut url, v)
+    }
+    Login { url, state, verifier, client_id: c.client_id.clone(), redirect_uri: c.redirect_uri.clone() }
+}
+
+/// The parameters of a URL's query, decoded, in order. None when the text is no absolute URL.
+fn query_of(typed: str) -> Option<Vec<(str, str)>> {
+    // A URL pasted from a terminal can be broken over lines, which browsers and Rust's `url` ignore.
+    let text = trim.both(typed).to_owned().replace("\n", "").replace("\r", "").replace("\t", "")
+    let parsed: Result<std.url.Url, std.Malformed> = try std.url.parse(text)
+    let colon = text.find(":") ?? return .None
+    if parsed.is_err() || colon == 0 || !std.text.is_ascii_alpha(text.byte(0)) { return .None }
+    for i in 0..colon { let b = text.byte(i); if !std.text.is_ascii_alnum(b) && b != '+' && b != '-' && b != '.' { return .None } }
+    let end = text.find("#") ?? text.len()
+    let start = text.find("?") ?? end
+    .Some(if start < end { form_pairs(text[start + 1..end]) } else { [] })
+}
+
+/// `a=1&b=2` with `+` and `%` decoded; what is not valid UTF-8 becomes U+FFFD.
+fn form_pairs(query: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for part in query.split("&") {
+        if part.is_empty() { continue }
+        let eq = part.find("=") ?? part.len()
+        let (key, value) = ("", "")
+        std.enc.push_percent_decode_form_lossy(mut key, part[0..eq])
+        if eq < part.len() { std.enc.push_percent_decode_form_lossy(mut value, part[eq + 1..]) }
+        out.push((key, value))
+    }
+    out
+}
+
+/// The last value of a name, as a map keeps it.
+fn last_of(pairs: [(str, str)], name: str) -> Option<str> {
+    let out: Option<str> = .None
+    for (k, v) in pairs { if k == name { out = .Some(v.clone()) } }
+    out
+}
+
+/// Reads what the user pasted: the redirect URL, or Claude's `code#state`.
+pub fn Login.from_redirect(l: Login, typed: str) -> Authorization fails { failure.Error } {
+    let code = l.code_from_redirect(typed)?
+    let client: Option<str> = .None
+    if query_of(typed) is .Some(pairs) { for (k, v) in pairs { if k == "client_id" && client.is_none() { client = .Some(v.clone()) } } }
+    l.authorization(code, client)
+}
+
+/// A callback may leave the client out when the sign-in already named the one it was issued.
+pub fn Login.authorization(l: Login, code: str, client_id: Option<str>) -> Authorization {
+    let known: Option<str> = if l.client_id.is_empty() { .None } else { .Some(l.client_id.clone()) }
+    Authorization { code: code.clone(), client_id: if client_id.is_some() { client_id.clone() } else { known } }
+}
+
+pub fn Login.code_from_redirect(l: Login, typed: str) -> str fails { failure.Error } {
+    if query_of(typed) is .Some(pairs) {
+        if last_of(pairs, "state") != .Some(l.state.clone()) { fail .Authentication("OAuth state mismatch") }
+        if last_of(pairs, "error").is_some() { fail .Authentication("authorization was rejected") }
+        let code = last_of(pairs, "code") ?? ""
+        if code.is_empty() { fail .Authentication("redirect contains no authorization code") }
+        return code
+    }
+    // Claude's hosted callback displays code#state instead of a redirect URL.
+    let text = trim.both(typed).to_owned()
+    let mark = text.find("#") ?? 0
+    if mark == 0 || text[mark + 1..] != l.state { fail .Authentication("paste the full redirect URL or code#state") }
+    text[0..mark].clone()
+}
+
+/// Turns what came back into credentials.
+pub fn exchange(p: provider.Id, at: [provider.Endpoints], l: Login, a: Authorization) -> account.Credentials needs { px.Upstream, px.Ids, std.sys.Clock, std.Log } fails { failure.Error } {
+    providers.exchange(p, endpoints(at, p), a.code, a.client_id, l.verifier, l.state, wall())?
+}

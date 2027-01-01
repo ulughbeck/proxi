@@ -1,0 +1,5 @@
+/// Sign-in, refresh, native client links and account checks.
+Package {
+    name: "auth", caps: [], test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [Dep { name: "contract" }, Dep { name: "home" }, Dep { name: "providers" }]
+}

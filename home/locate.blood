@@ -1,0 +1,21 @@
+/// Where the home is. Ported from `home` in src/cli/mod.rs and src/auth/native.rs.
+namespace home
+
+/// `PROXI_HOME`, or `.proxi` in the user's home. Everything proxi keeps lives in one home, so the settings, accounts, model
+/// cache and request log always describe the same accounts.
+pub fn locate() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("PROXI_HOME") is .Some(dir) { return dir }
+    if user_home() is .Some(dir) { std.path.join(dir, ".proxi") } else { ".proxi" }
+}
+
+pub fn user_home() -> Option<str> needs { std.sys.Env } {
+    let home = std.sys.Env.var_non_empty("HOME")
+    if home.is_some() { home } else { std.sys.Env.var_non_empty("USERPROFILE") }
+}
+
+/// A typed path, with a leading `~` meaning the home directory.
+pub fn expand(typed: str) -> str needs { std.sys.Env } {
+    let path: str = trim.both(typed).to_owned()
+    if path.starts_with("~/") { if user_home() is .Some(dir) { let rest: str = path[2..].clone(); return std.path.join(dir, rest) } }
+    path
+}

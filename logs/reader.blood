@@ -1,0 +1,129 @@
+namespace logs
+
+/// Opening a live WAL can itself be busy, before a connection has a busy handler.
+priv fn reader(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { failure.Error } {
+    let timer = std.time.Timer.start()
+    loop {
+        let db = bsqlite.Database.open(path) catch { e => {
+            if e == .Busy && timer.elapsed_ms() < 2000 { std.time.sleep(std.time.millis(1)); continue }
+            fail .Configuration("open logs; start `proxi up` to create them")
+        } }
+        db.set_busy_timeout(std.time.seconds(2))
+        return db
+    }
+}
+
+priv fn parse(rows: bsqlite.RowSet, i: u64, j: u64) -> json.Value fails { bsqlite.Error } {
+    let .Some(s) = col(rows, i, j) else { fail .Mismatch }
+    json.parse(s) catch { _ => fail .Mismatch }
+}
+
+priv fn samples(mut db: bsqlite.Database, since: i64) -> Vec<usage.Sample> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT account,provider,at,windows FROM quota_samples WHERE at>=?1 ORDER BY at ASC,account ASC,provider ASC", [bsqlite.OwnedVal.Int(since)])?
+    let out: Vec<usage.Sample> = []
+    for i in 0..rows.len() {
+        let windows = std.json.decode<Vec<usage.SampleWindow>>(col(rows, i, 3) ?? "") catch { _ => fail .Mismatch }
+        out.push(usage.Sample { account: col(rows, i, 0) ?? "", provider: col(rows, i, 1) ?? "", at: num(rows, i, 2) ?? 0, windows })
+    }
+    out
+}
+
+priv fn fetch_limit(n: u64) -> bsqlite.OwnedVal { .Int(std.num.min<u64>(n.saturating_add(1), std.i64.MAX.to_u64()).to_i64()) }
+
+priv fn page(mut db: bsqlite.Database, filter: admin.LogFilter) -> admin.LogPage needs { std.sys.Fs } fails { bsqlite.Error } {
+    let forward = filter.after.is_some()
+    let order = if forward { "ASC" } else { "DESC" }
+    let args: Vec<bsqlite.OwnedVal> = [fetch_limit(filter.limit)]
+    // Only what was asked for, since a condition costs its time for each line even when it lets all of them through.
+    let tests: Vec<str> = []
+    if filter.after is .Some(id) { args.push(.Int(id)); tests.push("id>?${args.len()}") }
+    if filter.before is .Some(id) { args.push(.Int(id)); tests.push("id<?${args.len()}") }
+    if filter.level is .Some(level) { args.push(text(level)); tests.push("level=?${args.len()}") }
+    if filter.search is .Some(wanted) {
+        args.push(text(std.text.ascii_lower_str(wanted)))
+        tests.push("(instr(lower(fields),?${args.len()})>0 OR instr(lower(request_id),?${args.len()})>0)")
+    }
+    let sql = if tests.is_empty() { "" } else { " WHERE ${std.text.join(tests, " AND ")}" }
+    let rows = db.query_params("SELECT id,at,level,request_id,fields FROM logs$sql ORDER BY id $order LIMIT ?1", args)?
+    let extra = rows.len() > filter.limit
+    let lines: Vec<admin.LogLine> = []
+    for i in 0..std.num.min<u64>(filter.limit, rows.len()) {
+        lines.push(admin.LogLine { id: num(rows, i, 0) ?? 0, at: num(rows, i, 1) ?? 0, level: col(rows, i, 2) ?? "",
+            request_id: col(rows, i, 3), fields: parse(rows, i, 4)? })
+    }
+    if !forward { lines.reverse() }
+    admin.LogPage { available: true, has_older: !forward && extra, has_more: forward && extra, lines }
+}
+
+priv fn linked(mut db: bsqlite.Database, id: str, limit: i64) -> Vec<json.Value> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT at,level,target,fields FROM logs WHERE request_id=?1 ORDER BY id LIMIT ?2", [text(id), bsqlite.OwnedVal.Int(limit)])?
+    let logs: Vec<json.Value> = []
+    for i in 0..rows.len() {
+        logs.push(json.object().with("at", json.int(num(rows, i, 0) ?? 0)).with_str("level", col(rows, i, 1) ?? "")
+            .with_str("target", col(rows, i, 2) ?? "").with("fields", parse(rows, i, 3)?))
+    }
+    logs
+}
+
+priv fn limit(f: admin.StatsFilter) -> i64 { std.num.max<i64>(f.limit.to_i64(), 1) }
+
+/// The newest requests the filter takes.
+priv fn newest(mut db: bsqlite.Database, f: admin.StatsFilter) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    walk(mut db, Wanted { low: f.since, client: f.client.clone(), ip: f.ip.clone(), model: f.model.clone() }, limit(f).to_u64())?
+}
+
+pub fn summaries(path: str, filter: admin.StatsFilter) -> Vec<json.Value> needs { std.sys.Fs, std.sys.Clock } fails { failure.Error } {
+    let connection = reader(path)?
+    defer connection.close()
+    connection.transaction { mut db =>
+        let rows = by_ids(mut db, "SELECT r.id,json_object('started_at',r.started_at,'id',r.id,'client',r.client,'client_ip',r.client_ip,'model',r.model,'outcome',r.outcome,'duration_ms',r.duration_ms) FROM requests r WHERE r.id IN (", newest(mut db, filter)?)?
+        [parse(rows.sets[set], i, 1)? for (set, i) in rows.at]
+    } catch { e => fail report_error(e) }
+}
+
+/// Only the CLI's explicit full record queries can return captured bodies.
+priv fn records(mut db: bsqlite.Database, ids: [str]) -> Vec<json.Value> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<json.Value> = []
+    let rows = by_ids(mut db, "SELECT r.id,r.detail FROM requests r WHERE r.id IN (", ids)?
+    for (set, i) in rows.at {
+        let row = parse(rows.sets[set], i, 1)?
+        let attempts = db.query_params("SELECT detail FROM attempts WHERE request_id=?1 ORDER BY number", [string(col(rows.sets[set], i, 0))])?
+        let items: Vec<json.Value> = []
+        for j in 0..attempts.len() { items.push(parse(attempts, j, 0)?) }
+        row.set("attempts", json.array(move items))
+        out.push(move row)
+    }
+    out
+}
+
+pub fn requests(path: str, filter: admin.StatsFilter) -> Vec<json.Value> needs { std.sys.Fs, std.sys.Clock } fails { failure.Error } {
+    let connection = reader(path)?
+    defer connection.close()
+    connection.transaction { mut db => records(mut db, newest(mut db, filter)?)? } catch { e => fail report_error(e) }
+}
+
+pub fn trace(path: str, id: str) -> json.Value needs { std.sys.Fs, std.sys.Clock } fails { failure.Error } {
+    let connection = reader(path)?
+    defer connection.close()
+    let result = connection.transaction { mut db =>
+        let req = records(mut db, [id.clone()])?
+        let .Ok(r) = try req.pop() else { return json.null() }
+        let logs = linked(mut db, id, -1)?
+        let below = db.query_params("SELECT id FROM requests WHERE parent_id=?1 ORDER BY started_at,rowid", [text(id)])?
+        let children = records(mut db, [col(below, i, 0) ?? "" for i in 0..below.len()])?
+        json.object().with("request", move r).with("logs", json.array(move logs)).with("children", json.array(move children))
+    } catch { e => fail report_error(e) }
+    if result.is_null() { fail .Configuration("request ID not found") }
+    result
+}
+
+pub fn since(text: str, now_ms: i64) -> Option<i64> {
+    let unit: i64 = if text.ends_with("m") { 60 } else if text.ends_with("h") { 3600 } else if text.ends_with("d") { 86400 } else { return .None }
+    let n = std.num.parse_i64(text[0..text.len()-1]) ?? return .None
+    if n < 1 || n > 31622400 / unit { return .None }
+    .Some(now_ms.saturating_sub(n * unit * 1000))
+}
+
+priv fn report_error(e: bsqlite.Error) -> failure.Error {
+    if e == .NotFound { .Configuration("open logs; start `proxi up` to create them") } else { .Configuration(bsqlite.error_text(e)) }
+}

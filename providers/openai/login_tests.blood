@@ -1,0 +1,82 @@
+namespace providers.openai
+
+test "sign_in_registers_proxi_and_exchanges_the_code_with_the_issued_client" {
+    let at = provider.Endpoints { base: "", token: "mock" }
+    let replies: Vec<Result<wire.Response, wire.Broken>> = [
+        .Ok(wire.Response { status: 200, body: std.bytes.of_str(r#"{"access_token":"ok","scope":"openid chatgpt.tokens.use.direct"}"#) })
+        .Ok(wire.Response { status: 200, body: std.bytes.of_str(r#"{"access_token":"ok","scope":"openid"}"#) })
+    ]
+    provide { px.Upstream.Script(move replies), px.Ids.Counting } {
+        let .Some(config) = providers.sign_in(.OpenAiSiwc, at, .None) else { assert false; return }
+        assert config.client_id == REGISTRATION && config.extra_authorize.len() == 2
+        for id in ["", REGISTRATION, "invalid!", "á"] {
+            let bad = try exchange(.OpenAiSiwc, at, "code", .Some(id.clone()), "v", "s", stamp.seconds(0))
+            assert bad.is_err()
+        }
+        let c = exchange(.OpenAiSiwc, at, "code", .Some("app_issued"), "v", "s", stamp.seconds(0))?
+        assert c.client_id is .Some("app_issued")
+        let requests = px.UpstreamLog.asked()
+        assert requests.len() == 1
+        let form = std.text.from_utf8(requests[0].body)?
+        assert form.contains("client_id=app_issued") && form.contains("resource=https%3A%2F%2Fapi.openai.com%2Fv1")
+        let refused = try exchange(.OpenAiSiwc, at, "code", .Some("app_issued"), "v", "s", stamp.seconds(0))
+        assert refused.is_err()
+    }
+}
+
+test "signing_in_again_reuses_the_issued_client" {
+    let c = account.Credentials { client_id: .Some("app_issued") }
+    let config = oauth(.OpenAiSiwc, providers.endpoints(.OpenAiSiwc), .Some(c), "n")
+    assert config.client_id == "app_issued" && config.extra_authorize == [("nonce", "n")]
+}
+
+test "refreshes_name_the_issued_client_and_keep_it" {
+    let replies: Vec<Result<wire.Response, wire.Broken>> = [
+        .Ok(wire.Response { status: 200, body: std.bytes.of_str(r#"{"access_token":"ok","refresh_token":"rotated"}"#) })
+    ]
+    let c = account.Credentials { client_id: .Some("issued"), refresh_token: .Some(std.Redacted.new("first")),
+        issued: .Some(account.Issued { earliest_refresh_at: .Some(stamp.seconds(10)) }) }
+    let at = provider.Endpoints { base: "", token: "mock" }
+    provide { px.Upstream.Script(move replies), std.sys.Clock.Test, std.Log.Null } {
+        let _ = refresh(.OpenAiSiwc, at, c, stamp.seconds(9))?
+        assert px.UpstreamLog.asked().is_empty()
+        let fresh = refresh(.OpenAiSiwc, at, c, stamp.seconds(10))?
+        assert fresh.client_id is .Some("issued")
+        assert fresh.refresh_token is .Some(t) && t.expose() == "rotated"
+        assert std.text.from_utf8(px.UpstreamLog.asked()[0].body)?.contains("client_id=issued")
+    }
+}
+
+test "device_login_polls_then_exchanges_with_the_device_redirect_uri" {
+    let at = providers.endpoints(.OpenAiOAuth)
+    let .Some(d) = providers.device(.OpenAiOAuth, at) else { assert false; return }
+    let config = oauth(.OpenAiOAuth, at, .None, "")
+    assert config.client_id == "app_EMoamEEZ73f0CkXaXp7hrann"
+    config.redirect_uri = d.redirect_uri.clone()
+    let replies: Vec<Result<wire.Response, wire.Broken>> = [.Ok(wire.Response { status: 200, body: std.bytes.of_str("{}") })]
+    provide { px.Upstream.Script(move replies) } {
+        let _ = providers.oauth.exchange_token(.Chrome, config, "code", "device-code-verifier", "", stamp.seconds(0))?
+        let form = std.text.from_utf8(px.UpstreamLog.asked()[0].body)?
+        assert form.contains("redirect_uri=https%3A%2F%2Fauth.openai.com%2Fdeviceauth%2Fcallback") && form.contains("code_verifier=device-code-verifier")
+    }
+}
+
+test "browser_login_uses_pkce_and_returns_a_non_expiring_paid_key" {
+    let replies: Vec<Result<wire.Response, wire.Broken>> = [.Ok(wire.Response { status: 200, body: std.bytes.of_str(r#"{"key":"paid"}"#) })]
+    provide { px.Upstream.Script(move replies) } {
+        let c = providers.openrouter.exchange(provider.Endpoints { base: "", token: "mock" }, "code", "v")?
+        assert c.access_token.expose() == "paid" && c.expires_at.is_none()
+        assert std.text.from_utf8(px.UpstreamLog.asked()[0].body)? == r#"{"code":"code","code_verifier":"v","code_challenge_method":"S256"}"#
+    }
+}
+
+test "exchange_errors_never_include_upstream_secrets" {
+    let statuses: [u16; 3] = [200, 400, 500]
+    for status in statuses {
+        let replies: Vec<Result<wire.Response, wire.Broken>> = [.Ok(wire.Response { status, body: std.bytes.of_str("secret") })]
+        provide { px.Upstream.Script(move replies) } {
+            let .Err(e) = try providers.openrouter.exchange(provider.Endpoints { base: "", token: "mock" }, "code", "v") else { assert false; return }
+            assert !e.message().contains("secret")
+        }
+    }
+}

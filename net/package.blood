@@ -1,0 +1,50 @@
+/// Upstream transport: TLS profiles, HTTP/1.1, HTTP/2, WebSocket, proxies, decompression.
+Package {
+    name: "net", caps: [.Clock,.Fs,.Net,.Process,.Random,.Scheduler], test_caps: [.Clock, .Env, .Net, .Random, .Scheduler]
+    deps: [
+        Dep { name: "contract" }
+        Dep { name: "http", source: .Blood, caps: [.Clock,.Fs,.Net,.Process,.Random,.Scheduler] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "BIO_s_mem",
+            "BIO_new",
+            "BIO_free",
+            "SSL_set_bio",
+            "BIO_ctrl_pending",
+            "BIO_read",
+            "BIO_write",
+            "ERR_clear_error",
+            "SSL_get_error",
+            "TLS_method",
+            "SSL_CTX_new",
+            "SSL_CTX_free",
+            "SSL_new",
+            "SSL_free",
+            "SSL_CTX_set_min_proto_version",
+            "SSL_CTX_set_max_proto_version",
+            "SSL_CTX_set1_curves_list",
+            "SSL_CTX_set1_sigalgs_list",
+            "SSL_CTX_set_cipher_list",
+            "SSL_CTX_set1_tls13_ciphers",
+            "SSL_CTX_set_grease_enabled",
+            "SSL_CTX_set_permute_extensions",
+            "SSL_CTX_enable_ocsp_stapling",
+            "SSL_CTX_enable_signed_cert_timestamps",
+            "SSL_CTX_set_verify",
+            "px_*", "SSL_get0_param", "X509_VERIFY_PARAM_set1_ip_asc", "SSL_pending",
+            "BrotliDecoderCreateInstance", "BrotliDecoderDestroyInstance",
+            "ZSTD_createDCtx", "ZSTD_freeDCtx", "ZSTD_DCtx_setParameter",
+            "SSL_set_tlsext_host_name",
+            "SSL_set1_host",
+            "SSL_set_alpn_protos",
+            "SSL_connect",
+            "SSL_write",
+            "SSL_read",
+            "SSL_version",
+        ]
+        common: Link { lib_dirs: ["vendor/lib"], libs: ["pxabi", "ssl", "crypto", "brotlidec", "brotlicommon", "zstd", "z"] }
+        macos: Link { libs: ["c++"] }
+
+    }
+}

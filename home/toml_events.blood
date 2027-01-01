@@ -1,0 +1,389 @@
+/// Reads TOML into events as toml_edit 0.25.17 does (crate toml_parser 1.1.5: lexer/mod.rs and parser/document.rs), so a
+/// broken file is refused at the same place. toml_edit reports its first error only, so this stops there instead of
+/// recovering. Syntax errors anywhere in the file come before errors in keys and values, which `toml_build` finds.
+namespace tomledit
+
+/// Where a text is not the TOML it should be, as a byte offset. toml_edit gives no place for a key path that is too long.
+@derive(Copy, Eq, Show)
+pub struct Bad { pub at: Option<u64> }
+
+/// Arrays, inline tables and key paths nest at most this deep.
+const LIMIT: u64 = 80
+
+@derive(Copy, Eq)
+enum Kind { Dot, Equals, Comma, LeftSquare, RightSquare, LeftCurly, RightCurly, Whitespace, Comment, Newline, Literal, Basic, MlLiteral, MlBasic, Atom, Eof }
+
+@derive(Copy)
+struct Token { kind: Kind, from: u64, to: u64 }
+
+@derive(Copy, Eq)
+enum Quote { None, Literal, Basic, MlLiteral, MlBasic }
+
+@derive(Copy, Eq)
+enum Tag { TableOpen, TableClose, TablesOpen, TablesClose, InlineOpen, InlineClose, ArrayOpen, ArrayClose, Key, KeySep, KeyValSep, Scalar, ValueSep, Whitespace, Comment, Newline }
+
+@derive(Copy)
+struct Event { tag: Tag, quote: Quote = .None, from: u64, to: u64 }
+
+priv fn bad(at: u64) -> Bad { Bad { at: .Some(at) } }
+
+// ---------------------------------------------------------------- tokens
+
+priv fn is_ws(b: u8) -> bool { b == ' ' || b == '\t' }
+
+priv fn has(src: [u8], at: u64, want: str) -> bool {
+    let w: [u8] = want
+    at + w.len() <= src.len() && std.slice.eq(src[at..at + w.len()], w)
+}
+
+/// The end of a basic string that began with `open`, whose text starts at `at`.
+priv fn basic_end(src: [u8], from: u64, long: bool) -> u64 {
+    let at = from
+    while at < src.len() {
+        let b = src[at]
+        if b == '\\' {
+            at += 1
+            if at < src.len() && (src[at] == '\\' || src[at] == '"') { at += 1 }
+            continue
+        }
+        if b == '"' && !long { return at + 1 }
+        if b == '"' && has(src, at, "\"\"\"") { return quotes_end(src, at + 3, '"') }
+        if b == '\n' && !long { return at }
+        at += 1
+    }
+    src.len()
+}
+
+/// Up to two more quotes belong to a long string that has just closed.
+priv fn quotes_end(src: [u8], from: u64, quote: u8) -> u64 {
+    let at = from
+    while at < from + 2 && at < src.len() && src[at] == quote { at += 1 }
+    at
+}
+
+priv fn literal_end(src: [u8], from: u64, long: bool) -> u64 {
+    let at = from
+    while at < src.len() {
+        let b = src[at]
+        if b == '\'' && !long { return at + 1 }
+        if b == '\'' && has(src, at, "'''") { return quotes_end(src, at + 3, '\'') }
+        if b == '\n' && !long { return at }
+        at += 1
+    }
+    src.len()
+}
+
+priv fn ends_atom(b: u8) -> bool {
+    match b { '.' | '=' | ',' | '[' | ']' | '{' | '}' | ' ' | '\t' | '#' | '\r' | '\n' => true, _ => false }
+}
+
+priv fn lex(src: [u8]) -> Vec<Token> {
+    let out: Vec<Token> = Vec.with_capacity(src.len() / 4 + 2)
+    let at: u64 = if src.len() >= 3 && src[0] == 0xEF && src[1] == 0xBB && src[2] == 0xBF { 3 } else { 0 }
+    while at < src.len() {
+        let from = at
+        let kind: Kind = match src[at] {
+            '.' => .Dot, '=' => .Equals, ',' => .Comma, '[' => .LeftSquare, ']' => .RightSquare, '{' => .LeftCurly, '}' => .RightCurly,
+            ' ' | '\t' => .Whitespace, '#' => .Comment, '\r' | '\n' => .Newline,
+            '\'' => if has(src, at, "'''") { .MlLiteral } else { .Literal },
+            '"' => if has(src, at, "\"\"\"") { .MlBasic } else { .Basic },
+            _ => .Atom,
+        }
+        at = match kind {
+            .Whitespace => { while at < src.len() && is_ws(src[at]) { at += 1 }; at },
+            .Comment => { while at < src.len() && src[at] != '\r' && src[at] != '\n' { at += 1 }; at },
+            .Newline => if has(src, at, "\r\n") { at + 2 } else { at + 1 },
+            .Literal => literal_end(src, at + 1, false),
+            .MlLiteral => literal_end(src, at + 3, true),
+            .Basic => basic_end(src, at + 1, false),
+            .MlBasic => basic_end(src, at + 3, true),
+            .Atom => { while at < src.len() && !ends_atom(src[at]) { at += 1 }; at },
+            _ => at + 1,
+        }
+        out.push(Token { kind, from, to: at })
+    }
+    out.push(Token { kind: .Eof, from: src.len(), to: src.len() })
+    out
+}
+
+// ---------------------------------------------------------------- events
+
+struct Reader { tokens: Vec<Token>, at: u64 = 0, events: Vec<Event> = [], depth: u64 = 0 }
+
+/// The next token. The last one is always `Eof`, and is given again when asked past it.
+priv fn peek(r: Reader, ahead: u64 = 0) -> Token { r.tokens[std.num.min<u64>(r.at + ahead, r.tokens.len() - 1)] }
+
+priv fn next(mut r: Reader) -> Token {
+    let t = peek(r)
+    if r.at < r.tokens.len() { r.at += 1 }
+    t
+}
+
+priv fn put(mut r: Reader, tag: Tag, t: Token) { r.events.push(Event { tag, from: t.from, to: t.to }) }
+
+/// An empty key or value where one is missing. `toml_build` refuses it when it gets there.
+priv fn put_missing(mut r: Reader, tag: Tag, at: u64, quote: Quote = .None) { r.events.push(Event { tag, quote, from: at, to: at }) }
+
+priv fn quote_of(k: Kind) -> Quote {
+    match k { .Literal => .Literal, .Basic => .Basic, .MlLiteral => .MlLiteral, .MlBasic => .MlBasic, _ => .None }
+}
+
+priv fn put_text(mut r: Reader, tag: Tag, t: Token) { r.events.push(Event { tag, quote: quote_of(t.kind), from: t.from, to: t.to }) }
+
+/// The end of the last token before the reader that is neither space, comment nor line end.
+priv fn previous_end(r: Reader) -> u64 {
+    let i = r.at
+    while i > 0 {
+        i -= 1
+        let k = r.tokens[i].kind
+        if !(k == .Whitespace || k == .Comment || k == .Newline || k == .Eof) { return r.tokens[i].to }
+    }
+    0
+}
+
+priv fn read_events(src: [u8]) -> Vec<Event> fails { Bad } {
+    let r = Reader { tokens: lex(src) }
+    loop {
+        let t = next(mut r)
+        match t.kind {
+            .LeftSquare => read_table(mut r, src, t)?,
+            .Literal | .Basic | .MlLiteral | .MlBasic | .Atom => {
+                put_text(mut r, .Key, t)
+                let _ = dot_keys(mut r)
+                key_value(mut r, src)?
+            },
+            .Equals => { put_missing(mut r, .Key, t.from); after_equals(mut r, src, t)? },
+            .Dot => {
+                put_missing(mut r, .Key, t.from)
+                r.at -= 1
+                let _ = dot_keys(mut r)
+                key_value(mut r, src)?
+            },
+            .RightSquare | .Comma | .RightCurly | .LeftCurly => fail bad(t.from),
+            .Whitespace => put(mut r, .Whitespace, t),
+            .Newline => newline(mut r, src, t)?,
+            .Comment => comment(mut r, src, t)?,
+            .Eof => break,
+        }
+    }
+    std.mem.take(mut r.events)
+}
+
+/// A lone carriage return is refused after it.
+priv fn newline(mut r: Reader, src: [u8], t: Token) fails { Bad } {
+    if t.to == t.from + 1 && src[t.from] == '\r' { fail bad(t.to) }
+    put(mut r, .Newline, t)
+}
+
+priv fn comment(mut r: Reader, src: [u8], t: Token) fails { Bad } {
+    for i in t.from..t.to { let b = src[i]; if (b < 32 && b != '\t') || b == 127 { fail bad(i) } }
+    put(mut r, .Comment, t)
+    // A comment runs to the end of its line, so nothing else can follow it.
+    let after = next(mut r)
+    if after.kind == .Newline { newline(mut r, src, after)? }
+}
+
+priv fn spaces(mut r: Reader) { if peek(r).kind == .Whitespace { let t = next(mut r); put(mut r, .Whitespace, t) } }
+
+priv fn read_table(mut r: Reader, src: [u8], open: Token) fails { Bad } {
+    let many = peek(r).kind == .LeftSquare
+    if many { let second = next(mut r); put(mut r, .TablesOpen, Token { kind: .LeftSquare, from: open.from, to: second.to }) }
+    else { put(mut r, .TableOpen, open) }
+    spaces(mut r)
+    let named = table_key(mut r)
+    spaces(mut r)
+    if peek(r).kind == .RightSquare {
+        let close = next(mut r)
+        if many {
+            if peek(r).kind != .RightSquare { fail bad(close.to) }
+            let second = next(mut r)
+            put(mut r, .TablesClose, Token { kind: .RightSquare, from: close.from, to: second.to })
+        } else { put(mut r, .TableClose, close) }
+        line_end(mut r, src)?
+        return
+    }
+    if named {
+        let i = r.at
+        while i > 0 && r.tokens[i - 1].kind == .Whitespace { i -= 1 }
+        fail bad(if i > 0 { r.tokens[i - 1].to } else { open.to })
+    }
+    // The name is missing and `toml_build` will say so, unless the rest of the file has a syntax error.
+    skip_line(mut r, src)?
+}
+
+/// The key in a table header. Returns whether there was a whole one.
+priv fn table_key(mut r: Reader) -> bool {
+    loop {
+        let t = next(mut r)
+        match t.kind {
+            .Literal | .Basic | .MlLiteral | .MlBasic | .Atom => { put_text(mut r, .Key, t); return dot_keys(mut r) },
+            .Whitespace => put(mut r, .Whitespace, t),
+            .Dot => { put_missing(mut r, .Key, t.from); put(mut r, .KeySep, t) },
+            _ => { put_missing(mut r, .Key, t.from); r.at -= 1; return false },
+        }
+    }
+}
+
+/// The `.key` parts after a key.
+priv fn dot_keys(mut r: Reader) -> bool {
+    spaces(mut r)
+    while peek(r).kind == .Dot {
+        let dot = next(mut r)
+        put(mut r, .KeySep, dot)
+        loop {
+            let t = next(mut r)
+            match t.kind {
+                .Whitespace => put(mut r, .Whitespace, t),
+                .Dot => { put_missing(mut r, .Key, t.from); put(mut r, .KeySep, t) },
+                .Literal | .Basic | .MlLiteral | .MlBasic | .Atom => { put_text(mut r, .Key, t); spaces(mut r); break },
+                _ => { put_missing(mut r, .Key, t.from); r.at -= 1; return false },
+            }
+        }
+    }
+    true
+}
+
+priv fn key_value(mut r: Reader, src: [u8]) fails { Bad } {
+    spaces(mut r)
+    let t = next(mut r)
+    if t.kind != .Equals { fail bad(t.from) }
+    after_equals(mut r, src, t)?
+}
+
+priv fn after_equals(mut r: Reader, src: [u8], equals: Token) fails { Bad } {
+    put(mut r, .KeyValSep, equals)
+    spaces(mut r)
+    let t = next(mut r)
+    match t.kind {
+        .Equals | .RightCurly | .RightSquare => fail bad(t.from),
+        .Comment | .Comma | .Newline | .Eof | .Whitespace => { put_missing(mut r, .Scalar, t.from); r.at -= 1 },
+        .LeftCurly => read_inline(mut r, src, t)?,
+        .LeftSquare => read_array(mut r, src, t)?,
+        _ => scalar(mut r, t),
+    }
+    line_end(mut r, src)?
+}
+
+/// A string, or the run of atoms and dots that make a number or a date, which may hold spaces.
+priv fn scalar(mut r: Reader, first: Token) {
+    if !(first.kind == .Dot || first.kind == .Atom) { put_text(mut r, .Scalar, first); return }
+    let to = first.to
+    loop {
+        let t = peek(r)
+        if t.kind == .Dot || t.kind == .Atom { to = t.to; r.at += 1 }
+        else if t.kind == .Whitespace && peek(r, 1).kind == .Atom { to = peek(r, 1).to; r.at += 2 }
+        else { break }
+    }
+    put(mut r, .Scalar, Token { kind: .Atom, from: first.from, to })
+}
+
+priv fn enter(mut r: Reader, tag: Tag, t: Token) fails { Bad } {
+    put(mut r, tag, t)
+    r.depth += 1
+    if r.depth > LIMIT { fail bad(t.from) }
+}
+
+priv fn read_array(mut r: Reader, src: [u8], open: Token) fails { Bad } {
+    enter(mut r, .ArrayOpen, open)?
+    let wants_value = true
+    loop {
+        let t = next(mut r)
+        match t.kind {
+            .Comment => comment(mut r, src, t)?,
+            .Whitespace => put(mut r, .Whitespace, t),
+            .Newline => newline(mut r, src, t)?,
+            .Eof => fail bad(previous_end(r)),
+            .Comma => {
+                if wants_value { fail bad(t.from) }
+                put(mut r, .ValueSep, t)
+                wants_value = true
+            },
+            .RightSquare => { r.depth -= 1; put(mut r, .ArrayClose, t); return },
+            .Equals | .RightCurly => fail bad(t.from),
+            _ => {
+                if !wants_value { fail bad(t.from) }
+                if t.kind == .LeftCurly { read_inline(mut r, src, t)? }
+                else if t.kind == .LeftSquare { read_array(mut r, src, t)? }
+                else { scalar(mut r, t) }
+                wants_value = false
+            },
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Needs { Key, Equals, Value, Comma }
+
+priv fn read_inline(mut r: Reader, src: [u8], open: Token) fails { Bad } {
+    enter(mut r, .InlineOpen, open)?
+    let needs: Needs = .Key
+    loop {
+        let t = next(mut r)
+        match t.kind {
+            .Comment => comment(mut r, src, t)?,
+            .Whitespace => put(mut r, .Whitespace, t),
+            .Newline => newline(mut r, src, t)?,
+            .Eof => fail bad(previous_end(r)),
+            .Comma => {
+                if needs != .Comma { fail bad(t.from) }
+                put(mut r, .ValueSep, t)
+                needs = .Key
+            },
+            .Equals => {
+                if needs == .Value || needs == .Comma { fail bad(t.from) }
+                if needs == .Key { put_missing(mut r, .Key, t.from) }
+                put(mut r, .KeyValSep, t)
+                needs = .Value
+            },
+            .RightCurly => {
+                if needs == .Equals { put_missing(mut r, .KeyValSep, t.from) }
+                if needs == .Equals || needs == .Value { put_missing(mut r, .Scalar, t.from, .Literal) }
+                r.depth -= 1
+                put(mut r, .InlineClose, t)
+                return
+            },
+            .RightSquare => fail bad(t.from),
+            .LeftCurly | .LeftSquare => {
+                if needs != .Value { fail bad(t.from) }
+                if t.kind == .LeftCurly { read_inline(mut r, src, t)? } else { read_array(mut r, src, t)? }
+                needs = .Comma
+            },
+            _ => {
+                if needs == .Equals || needs == .Comma { fail bad(t.from) }
+                if needs == .Value { scalar(mut r, t); needs = .Comma }
+                else {
+                    if t.kind == .Dot { put_missing(mut r, .Key, t.from); r.at -= 1 } else { put_text(mut r, .Key, t) }
+                    let _ = dot_keys(mut r)
+                    needs = .Equals
+                }
+            },
+        }
+    }
+}
+
+/// Only a comment may follow a value or a header on its line.
+priv fn line_end(mut r: Reader, src: [u8]) fails { Bad } {
+    loop {
+        let t = next(mut r)
+        match t.kind {
+            .Comment => { comment(mut r, src, t)?; return },
+            .Whitespace => put(mut r, .Whitespace, t),
+            .Newline => { newline(mut r, src, t)?; return },
+            .Eof => { r.at = r.tokens.len() - 1; return },
+            _ => fail bad(t.from),
+        }
+    }
+}
+
+/// Passes over the rest of a line that is already known to be wrong.
+priv fn skip_line(mut r: Reader, src: [u8]) fails { Bad } {
+    loop {
+        let t = next(mut r)
+        match t.kind {
+            .Comment => { comment(mut r, src, t)?; return },
+            .Newline => { newline(mut r, src, t)?; return },
+            .Eof => { r.at = r.tokens.len() - 1; return },
+            _ => (),
+        }
+    }
+}

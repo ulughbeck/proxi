@@ -1,0 +1,231 @@
+/// `up --detach` and `up --keep-alive`: serving without a terminal. `--detach` starts a server that lasts until it is
+/// stopped or the machine restarts. `--keep-alive` hands the server to the OS service manager, launchd on macOS and systemd
+/// on Linux, which starts it at login or boot and restarts it whenever it exits. `proxi down` undoes either. A server
+/// without a terminal has nowhere to print, so the request log, which `proxi logs` shows, is its only log, and it records
+/// there why it stopped. Ported from src/cli/service.rs.
+namespace service
+
+/// How long to wait for a new server to listen.
+const STARTUP: i64 = 60
+
+/// What the server runs with: the home it serves, as an absolute path, and the address to wait on.
+pub struct Launch {
+    pub home: str
+    pub address: config.Listen
+    /// `--listen`, passed on so the server uses it rather than the settings.
+    pub listen: Option<config.Listen>
+}
+
+/// The command line of the server: this executable's `up`, without `--detach` or `--keep-alive`.
+priv fn program(l: Launch) -> Vec<str> needs { std.sys.Process } fails { stop.Stop } {
+    let exe = std.sys.Process.self_path() catch { e => fail stop.io("finding the proxi executable", e) }
+    let out: Vec<str> = [exe, "up"]
+    if l.listen is .Some(at) { out.push("--listen"); out.push(at.text()) }
+    out
+}
+
+/// `up --detach`: starts the server in a process group of its own, so closing the terminal or pressing Ctrl+C there leaves
+/// it running, and returns once it listens.
+pub fn detach(l: Launch)
+    needs { machine.Machine, px.Reports, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { stop.Stop }
+{
+    free(l.address, std.time.seconds(0))?
+    let words = program(l)?
+    let env: Vec<str> = [("$k=$v") for (k, v) in std.sys.Env.vars() if k != "PROXI_HOME"]
+    env.push("PROXI_HOME=${l.home}")
+    let command = std.sys.Command { args: words[1..].to_vec(), env: .Some(env), ..std.sys.command(words[0]) }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, ..std.sys.SpawnOptions.piped() }
+    let start = now()
+    let child = std.sys.spawn_io(command, options) catch { e => fail stop.io("starting the server", e) }
+    let ready = try wait(l, start) { => ((try child.try_wait()).ok() ?? .None) is .Some(_) }
+    release(move child)
+    report(l, ready?, "in the background")?
+}
+
+/// Lets the server outlive this command. Only Windows can refuse, and then the server is stopped.
+priv fn release(move child: std.sys.IoChild) needs { std.sys.Process } {
+    match move child.detach() {
+        .Ok(_) => (),
+        .Err(refused) => { let std.sys.IoDetachError { child: still, error: _ } = move refused; still.abort() }
+    }
+}
+
+/// `up --keep-alive`: installs the server as a launchd agent or systemd user service, replacing one installed before, and
+/// starts it.
+pub fn keep_alive(l: Launch)
+    needs { machine.Machine, px.Reports, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { stop.Stop }
+{
+    match machine.Machine.system() {
+        .MacOs => launchd(l)?,
+        .Linux => systemd(l)?,
+        _ => fail stop.of("--keep-alive supports launchd on macOS and systemd on Linux"),
+    }
+}
+
+priv fn launchd(l: Launch)
+    needs { machine.Machine, px.Reports, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { stop.Stop }
+{
+    let domain = launchd_domain()?
+    let plist = launch_agent()?
+    // A loaded agent is unloaded first, which stops its server and frees the port for the new one.
+    unload(domain)
+    free(l.address, std.time.seconds(10))?
+    install(plist, unit.property_list(program(l)?, l.home))?
+    let start = now()
+    let _ = machine.output(["launchctl", "bootstrap", domain.clone(), plist])?
+    let ready = wait(l, start, { => false }) catch { e => { unload(domain); fail e } }
+    report(l, ready, "and starts again at every login")?
+}
+
+priv fn systemd(l: Launch)
+    needs { machine.Machine, px.Reports, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { stop.Stop }
+{
+    let path = user_unit()?
+    // Stopping waits for the running server to exit, so the port is free for the new one.
+    let _ = machine.works(["systemctl", "--user", "stop", unit.NAME])
+    free(l.address, std.time.seconds(10))?
+    install(path, unit.service(program(l)?, l.home))?
+    let _ = machine.output(["systemctl", "--user", "daemon-reload"])?
+    let _ = machine.output(["systemctl", "--user", "enable", unit.NAME])?
+    let start = now()
+    let _ = machine.output(["systemctl", "--user", "restart", unit.NAME])?
+    let ready = wait(l, start, { => false }) catch { e => {
+        let _ = machine.works(["systemctl", "--user", "disable", "--now", unit.NAME])
+        fail e
+    } }
+    // User services start with the first login unless the user lingers, which starts them at boot.
+    let user = std.sys.Env.var_non_empty("USER")
+    let lingers = false
+    if user is .Some(name) { lingers = std.sys.Fs.exists(paths.join("/var/lib/systemd/linger", name)) ?? false }
+    if !lingers { lingers = machine.works(["loginctl", "enable-linger"]) }
+    report(l, ready, if lingers { "and starts again at every boot" } else { "and starts again at every login" })?
+    if !lingers { say.line("To start it at boot instead, run `sudo loginctl enable-linger ${user ?? "$$USER"}`.")? }
+}
+
+priv fn install(path: str, text: str) needs { std.sys.Fs } fails { stop.Stop } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        files.put(path, text)?
+    } catch { std.sys.IoError { kind, .. } => fail stop.of(failure.os_error(kind)) }
+}
+
+/// `proxi down`: removes the service serving `home`, which stops its server, then stops a server started from `home` with
+/// `--detach` or in a terminal. A service for another home is left alone.
+pub fn down(home: str)
+    needs { machine.Machine, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { stop.Stop }
+{
+    let removed = ""
+    if machine.Machine.system() is .MacOs {
+        let plist = launch_agent()?
+        let text = std.sys.Fs.read_text(plist) ?? ""
+        if unit.property_list_serves(text, home) {
+            unload(launchd_domain()?)
+            delete(plist)?
+            removed = "launchd agent"
+        } else if !text.is_empty() {
+            say.line("$plist serves another proxi folder, so it was left alone.")?
+        }
+    } else if machine.Machine.system() is .Linux {
+        let path = user_unit()?
+        let text = std.sys.Fs.read_text(path) ?? ""
+        if unit.service_serves(text, home) {
+            let _ = machine.works(["systemctl", "--user", "disable", "--now", unit.NAME])
+            delete(path)?
+            let _ = machine.works(["systemctl", "--user", "daemon-reload"])
+            removed = "systemd service"
+        } else if !text.is_empty() {
+            say.line("$path serves another proxi folder, so it was left alone.")?
+        }
+    }
+    let server = pidfile.running(home)
+    if server is .Some(s) { terminate(s.pid)? }
+    if !removed.is_empty() { return say.line("Stopped proxi and removed its $removed.")? }
+    if server is .Some(s) { say.line("Stopped proxi (PID ${s.pid}).")? } else { say.line("proxi is not running from $home.")? }
+}
+
+priv fn delete(path: str) needs { std.sys.Fs } fails { stop.Stop } {
+    std.sys.Fs.remove(path) catch { std.sys.IoError { kind, .. } => fail stop.of(failure.os_error(kind)) }
+}
+
+/// Asks a server to shut down, as Ctrl+C does, and waits for it to finish writing its request log.
+priv fn terminate(pid: u32) needs { machine.Machine, std.sys.Clock } fails { stop.Stop } {
+    let asked = try machine.output(["kill", "-TERM", "$pid"])
+    // A server that was ending already may be gone by now.
+    if asked is .Err(e) { if machine.works(["ps", "-p", "$pid"]) { fail e } }
+    let deadline = until(std.time.seconds(15))
+    while machine.works(["ps", "-p", "$pid"]) {
+        if std.sys.Clock.now() >= deadline { fail stop.of("proxi (PID $pid) did not stop within 15 seconds") }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+}
+
+/// Unloads the launchd agent and waits until launchd has let go of it. `bootout` can return while the agent is still being
+/// removed, and loading it again then fails with an input/output error.
+priv fn unload(domain: str) needs { machine.Machine, std.sys.Clock } {
+    let target = "$domain/${unit.NAME}"
+    let _ = machine.works(["launchctl", "bootout", target.clone()])
+    let deadline = until(std.time.seconds(10))
+    while std.sys.Clock.now() < deadline && machine.works(["launchctl", "print", target.clone()]) { std.sys.Clock.sleep(std.time.millis(200)) }
+}
+
+priv fn launchd_domain() -> str needs { machine.Machine } fails { stop.Stop } { "gui/${trim.both(machine.output(["id", "-u"])?)}" }
+
+priv fn launch_agent() -> str needs { std.sys.Env } fails { stop.Stop } {
+    paths.join(paths.join(user_home()?, "Library/LaunchAgents"), "${unit.NAME}.plist")
+}
+
+priv fn user_unit() -> str needs { std.sys.Env } fails { stop.Stop } {
+    let folder: str = if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(x) { x.clone() } else { paths.join(user_home()?, ".config") }
+    paths.join(paths.join(folder, "systemd/user"), "${unit.NAME}.service")
+}
+
+priv fn user_home() -> str needs { std.sys.Env } fails { stop.Stop } { std.sys.Env.var_non_empty("HOME") ?? fail stop.of("HOME is not set") }
+
+priv fn until(d: std.time.Duration) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + d.ns.to_u64() }
+
+/// Fails when something already accepts connections at `address` after `grace`, such as a server started before.
+priv fn free(address: config.Listen, grace: std.time.Duration) needs { machine.Machine, std.sys.Clock } fails { stop.Stop } {
+    let deadline = until(grace)
+    while machine.Machine.listening(address) {
+        if std.sys.Clock.now() >= deadline {
+            fail stop.of("something already listens on ${address.text()}; stop it first, or choose another address with --listen")
+        }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+}
+
+/// Milliseconds since 1970, as the log counts them.
+priv fn now() -> i64 needs { std.sys.Clock } { std.i64.div_floor(std.sys.Clock.wall().ns, 1_000_000) }
+
+/// Waits for the new server to listen. Gives false if it is still starting after a minute, and fails once it has exited or
+/// logged an error since `start`, in milliseconds, with what it logged.
+priv fn wait(l: Launch, start: i64, exited: () -> bool) -> bool
+    needs { machine.Machine, px.Reports, std.sys.Clock } fails { stop.Stop }
+{
+    let deadline = until(std.time.seconds(STARTUP))
+    while std.sys.Clock.now() < deadline {
+        if machine.Machine.listening(l.address) { return true }
+        let gone = exited()
+        let errors = logged(start)
+        if !errors.is_empty() { fail stop.of("the server did not start: ${std.text.join(errors, "; ")}") }
+        if gone { fail stop.of("the server stopped while starting; `proxi logs` may show why") }
+        std.sys.Clock.sleep(std.time.millis(250))
+    }
+    false
+}
+
+/// The errors the server logged since `start`, such as why it stopped.
+priv fn logged(start: i64) -> Vec<str> needs { px.Reports } {
+    let page = (try px.Reports.lines(admin.LogFilter { limit: 100 })).ok() ?? return []
+    let out: Vec<str> = []
+    for l in page.lines {
+        if l.at < start || l.level != "ERROR" { continue }
+        if l.fields.at("message").owned() is .Some(m) { out.push(m.clone()) }
+    }
+    out
+}
+
+priv fn report(l: Launch, ready: bool, lasts: str) needs { std.sys.Stdio } fails { stop.Stop } {
+    say.line("proxi is ${if ready { "running" } else { "still starting" }} on http://${l.address.text()} $lasts.")?
+    say.line("Follow its log with `proxi logs`, and stop it with `proxi down`.")?
+}

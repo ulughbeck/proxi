@@ -1,0 +1,32 @@
+namespace formats.history
+
+test "replayed_output_drops_the_output_only_token_count" {
+    let h = History {}
+    let response = json.parse(r#"{"id":"resp_1","status":"completed","output":[{"type":"message","role":"assistant","content":[],"internal_chat_message_metadata_passthrough":{"content_token_count":12}},{"type":"message","role":"assistant","content":[],"internal_chat_message_metadata_passthrough":{"content_token_count":3,"kept":true}}]}"#)?
+    let .Some(s) = prepare_save([], response) else { assert false; return }
+    h.insert(s.clone(), "scope", "gpt-5.4", 0)
+    let body = json.parse(r#"{"previous_response_id":"resp_1","input":[]}"#)?
+    h.resolve(mut body, "scope", "gpt-5.4", 1)?
+    let items = body.at("input").items()
+    assert !items[0].has(PASSTHROUGH)
+    assert items[1].at(PASSTHROUGH).to_value().encode() == r#"{"kept":true}"#
+}
+
+test "history_limits_expiry_and_scope" {
+    let h = History {}
+    for i in 0..513 {
+        h.insert(Save { id: "$i", conversation: [], bytes: 2 }, "a", "m", i)
+    }
+    assert h.entries.len() == 512 && h.entries[0].saved.id == "1"
+    let b = json.object().with_str("previous_response_id", "1")
+    assert (try h.resolve(mut b, "b", "m", 2)).is_err()
+    assert (try h.resolve(mut b, "a", "n", 2)).is_err()
+    assert (try h.resolve(mut b, "a", "m", TTL_NS + 1)).is_err()
+    h.resolve(mut b, "a", "m", TTL_NS)?
+    for id in ["x", "y"] { h.insert(Save { id: id.clone(), conversation: [], bytes: MAX_BYTES / 2 }, "a", "m", 600) }
+    assert h.bytes == MAX_BYTES && h.entries.len() == 2
+    h.insert(Save { id: "y", conversation: [], bytes: 2 }, "a", "m", TTL_NS + 600)
+    assert h.entries.len() == 1 && h.bytes == 2
+    let v = json.parse(r#"{"💡\t":[true,"\u0000\n\b\"\\",null,4.2]}"#)?
+    assert json_byte_len(v) == v.encode().len()
+}

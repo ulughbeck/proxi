@@ -1,0 +1,31 @@
+/// Which account wrote each ChatGPT compaction, kept in compactions.json over restarts: no other account can read it.
+namespace gateway
+
+priv fn compactions_file() -> str needs { Hub } {
+    let home: str = ""
+    Hub.core { mut c => home = c.home.clone() }
+    if home.is_empty() { "" } else { "$home/compactions.json" }
+}
+
+/// Reads what an earlier run saved. Call it once the accounts are loaded, since writers that are gone are left out.
+pub fn load_compactions() needs { Hub, auth.Sessions, px.Journal, std.sys.Clock, std.sys.Fs } {
+    let path = compactions_file()
+    if path.is_empty() { return }
+    let now = clock()
+    let found = home.load_compactions(path, [a.id.clone() for a in auth.Sessions.loaded()], now.wall, now.mono)
+    Hub.core { mut c => found.for_each { key, b => c.state.compactions.insert(key.clone(), b.clone()) } }
+}
+
+/// Writes them all. One write at a time takes its copy, so an older one never replaces a newer.
+pub fn save_compactions() needs { Hub, px.Journal, std.sys.Clock, std.sys.Fs } {
+    let path = compactions_file()
+    if path.is_empty() { return }
+    let gate = Hub.gate("compactions.json")
+    defer Shared.release_mutex(move gate)
+    Shared.with_mutex(gate) { mut _one =>
+        let now = clock()
+        let writers: Map<str, routing.Binding> = Map.new()
+        Hub.core { mut c => c.state.compactions.for_each { key, b => writers.insert(key.clone(), b.clone()) } }
+        home.save_compactions(path, writers, now.wall, now.mono)
+    }
+}

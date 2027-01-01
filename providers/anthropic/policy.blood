@@ -1,0 +1,296 @@
+/// Claude Code wire rules shared by streaming, buffered requests, and token counting: messages, tools, forced choices and
+/// sampling. The cache rules are in `caching.blood`. Ported from src/providers/anthropic/policy.rs.
+///
+/// Rust's `value["key"].as_array_mut()` adds a missing key as null, which reaches the wire. `ensure` does the same here.
+namespace providers.anthropic.policy
+
+/// Whether the caller placed cache breakpoints of its own.
+pub fn has_cache_control(body: json.Value) -> bool {
+    if !body.at("cache_control").is_null() { return true }
+    if any_cached(body.at("tools").items()) || any_cached(body.at("system").items()) { return true }
+    for message in body.at("messages").items() { if any_cached(message.at("content").items()) { return true } }
+    false
+}
+
+priv fn any_cached(blocks: [json.Value]) -> bool {
+    for block in blocks { if !block.at("cache_control").is_null() { return true } }
+    false
+}
+
+pub fn thinking_block(block: json.Value) -> bool { block.at("type").is("thinking") || block.at("type").is("redacted_thinking") }
+
+/// Whether thinking is on in a way that produces thinking blocks.
+pub fn thinks(body: json.Value) -> bool {
+    let mode = body.at("thinking").at("type")
+    mode.is("enabled") || mode.is("adaptive")
+}
+
+pub fn validate_messages(body: json.Value, count: bool) fails { failure.Error } {
+    let messages = body.at("messages").items()
+    if messages.len() == 0 { fail .Invalid("messages must be a nonempty array") }
+    let system_turns = !count && !providers.anthropic.family.legacy(body.at("model").text().to_owned())
+    for message in messages {
+        let role = message.at("role")
+        if !role.is("user") && !role.is("assistant") && !(system_turns && role.is("system")) { fail .Invalid("invalid message role") }
+        let content = message.at("content")
+        if content.str().is_none() && !content.is_array() { fail .Invalid("message content must be a string or array") }
+        for block in content.items() {
+            if block.at("type").text().is_empty() { fail .Invalid("content blocks must be typed objects") }
+        }
+    }
+}
+
+/// Token counting takes no system prompt, so the caller's becomes system turns or a reminder, and Claude Code's own blocks
+/// go.
+pub fn count_body(mut body: json.Value) {
+    let modern = !providers.anthropic.family.legacy(body.at("model").text().to_owned())
+    let reminders: Vec<json.Value> = []
+    if body.shift_remove("system") is .Some(system) {
+        for block in providers.anthropic.cloak.into_blocks(system.clone()) {
+            let text = block.at("text").text()
+            if trim.both(text).is_empty() || providers.anthropic.cloak.identity(text) || text.starts_with("x-anthropic-billing-header") { continue }
+            let kept = trim.end(text)
+            let reminder = json.typed("text").with("text", json.take(if modern { kept.to_owned() } else { "<system-reminder>\n$kept\n</system-reminder>" }))
+            if block.find("cache_control") is .Some(cache) { reminder.set("cache_control", cache.to_owned()) }
+            reminders.push(move reminder)
+        }
+    }
+    if !reminders.is_empty() { place_reminders(mut body, move reminders, modern) }
+    for field in ["stream", "max_tokens", "metadata", "context_management", "diagnostics"] { let _ = body.shift_remove(field) }
+}
+
+priv fn place_reminders(mut body: json.Value, move reminders: Vec<json.Value>, modern: bool) {
+    let list = body.ensure("messages")
+    let first = providers.anthropic.cloak.first_user(body.kids[list].items())
+    if modern {
+        let turns: Vec<json.Value> = []
+        for block in move reminders { turns.push(json.object().with_str("role", "system").with("content", json.array([move block]))) }
+        let at = if first is .Some(i) { i + providers.anthropic.cloak.user_run(body.kids[list].kids, i) } else { 0 }
+        providers.anthropic.cloak.splice(mut body.kids[list].kids, at, move turns)
+    } else if first is .Some(i) {
+        let c = body.kids[list].kids[i].ensure("content")
+        let blocks = providers.anthropic.cloak.into_blocks(std.mem.take(mut body.kids[list].kids[i].kids[c]))
+        let at = providers.anthropic.cloak.leading_tool_results(blocks)
+        providers.anthropic.cloak.splice(mut blocks, at, move reminders)
+        body.kids[list].kids[i].kids[c] = json.array(move blocks)
+    } else {
+        let turn = json.object().with_str("role", "user").with("content", json.array(move reminders))
+        providers.anthropic.cloak.splice(mut body.kids[list].kids, 0, [move turn])
+    }
+}
+
+/// What the model refuses in a request translated from another format, which a Claude client would have left out: sampling
+/// settings and a final assistant turn.
+pub fn translated(mut body: json.Value, model: str) {
+    if providers.anthropic.family.rejects_sampling(model) {
+        let _ = body.shift_remove("temperature")
+        let _ = body.shift_remove("top_p")
+    }
+    body.edit_if("messages") { messages => if messages.is_array() { end_without_prefill(mut messages.kids, model) } }
+}
+
+/// Anthropic rejects a final assistant turn that ends in thinking, so trailing thinking blocks are removed. Newer models
+/// reject any final assistant turn, which would continue it as a prefill, so it is dropped. Reference: CLIProxyAPI
+/// stripTrailingClaudeThinkingBlocks and dropUnsupportedClaudeAssistantPrefill.
+pub fn end_without_prefill(mut messages: Vec<json.Value>, model: str) {
+    if messages.is_empty() { return }
+    let last = messages.len() - 1
+    if !messages[last].at("role").is("assistant") { return }
+    let c = messages[last].ensure("content")
+    if messages[last].kids[c].is_array() {
+        let n = messages[last].kids[c].kids.len()
+        while n > 0 && thinking_block(messages[last].kids[c].kids[n - 1]) { n -= 1 }
+        messages[last].kids[c].kids.truncate(n)
+        if n == 0 { messages.truncate(last); return }
+    }
+    if messages.len() > 1 && providers.anthropic.family.rejects_prefill(model) { messages.truncate(last) }
+}
+
+/// A tool declared inside the conversation.
+pub fn added_tool(block: json.Value) -> bool { block.at("type").is("tool_addition") && block.at("tool").at("type").is("tool_definition") }
+
+pub fn deferred(tool: json.Value) -> bool { tool.at("defer_loading").is_true() }
+
+/// Tools a translated request declares mid-conversation join `tools` where the model or account cannot take them in place:
+/// a later definition replaces the earlier one, and a new tool goes ahead of the deferred ones, which tool search only ever
+/// appends to. System turns left empty go. Reference: CLIProxyAPI 4f105a70, whose translator falls back to `tools[]` unless
+/// pinResponsesInlineAdditionalTools opts in.
+pub fn tool_additions_in_tools(mut body: json.Value) {
+    let added: Vec<json.Value> = []
+    body.edit_if("messages") { messages =>
+        if !messages.is_array() { return }
+        for message in mut messages.kids {
+            if !message.at("role").is("system") { continue }
+            message.edit("content") { content =>
+                if !content.is_array() || !content.kids.any({ b => added_tool(b) }) { return }
+                let kept: Vec<json.Value> = []
+                for block in move std.mem.take(mut content.kids) { if added_tool(block) { added.push(move block) } else { kept.push(move block) } }
+                content.kids = move kept
+            }
+        }
+        if added.is_empty() { return }
+        messages.kids.retain { m => !(m.at("role").is("system") && m.at("content").is_array() && m.at("content").items().len() == 0) }
+    }
+    if added.is_empty() { return }
+    let slot = body.ensure("tools")
+    let old: Vec<json.Value> = if body.kids[slot].is_array() { std.mem.take(mut body.kids[slot].kids) } else { [] }
+    let tools: Vec<json.Value> = []
+    let later: Vec<json.Value> = []
+    for tool in move old { if deferred(tool) { later.push(move tool) } else { tools.push(move tool) } }
+    let breakpoint: Option<json.Value> = if tools.is_empty() { .None } else { let last = tools.len() - 1; tools[last].shift_remove("cache_control") }
+    for block in added {
+        let tool = block.at("tool").at("definition").to_value()
+        let hit = tools.find_index { t => same_name(t.at("name"), tool.at("name")) }
+        if hit is .Some(i) { tools[i] = move tool } else { tools.push(move tool) }
+    }
+    if breakpoint is .Some(cache) { let last = tools.len() - 1; tools[last].set("cache_control", cache.clone()) }
+    tools.append_move(move later)
+    body.kids[slot] = json.array(move tools)
+}
+
+/// Whether two members are equal, a missing one counting as null.
+priv fn same_name(a: json.Ref, b: json.Ref) -> bool {
+    if a.kind() != b.kind() { return false }
+    if a.v is .Some(x) { if b.v is .Some(y) { return json.same(x, y) } }
+    true
+}
+
+/// Forced tool use (`tool_choice` `any` or `tool`) that Anthropic would refuse, from any client: the newest models refuse it
+/// outright, so the model chooses instead, keeping any limit on parallel calls; the others refuse it with thinking on, so
+/// thinking is turned off. Reference: CLIProxyAPI NormalizeClaudeToolChoice and disableThinkingIfToolChoiceForced.
+pub fn forced_tools(mut body: json.Value, model: str) {
+    let choice = body.at("tool_choice")
+    if !choice.at("type").is("any") && !choice.at("type").is("tool") { return }
+    if providers.anthropic.family.rejects_forced_tool_use(model) {
+        let auto = json.typed("auto")
+        if choice.at("disable_parallel_tool_use").v is .Some(limit) { auto.set("disable_parallel_tool_use", limit.to_owned()) }
+        body.set("tool_choice", move auto)
+        return
+    }
+    if !body.has("thinking") || body.at("thinking").at("type").is("disabled") { return }
+    let _ = body.shift_remove("thinking")
+    let empty = false
+    body.edit_if("output_config") { c => if c.is_object() { let _ = c.shift_remove("effort"); empty = c.kids.is_empty() } }
+    if empty { let _ = body.shift_remove("output_config") }
+}
+
+/// Runs `f` on each declared tool.
+priv fn each_tool(mut body: json.Value, f: (mut json.Value) -> ()) {
+    body.edit_if("tools") { tools => if tools.is_array() { for tool in mut tools.kids { f(mut tool) } } }
+}
+
+/// Anthropic refuses an empty domain list on web search as ambiguous, while OpenAI clients send one to mean no limit.
+/// Reference: CLIProxyAPI sanitizeClaudeWebSearchDomains.
+pub fn web_search_domains(mut body: json.Value) {
+    each_tool(mut body) { tool =>
+        if tool.at("type").text().starts_with("web_search_") {
+            for field in ["allowed_domains", "blocked_domains"] {
+                if tool.at(field).is_array() && tool.at(field).items().len() == 0 { let _ = tool.shift_remove(field) }
+            }
+        }
+    }
+}
+
+/// Claude Code gives its advisor the request's model ID, `(high)`-style thinking suffix included, and Anthropic refuses that
+/// as an unknown model, after which Claude Code turns the advisor off. Reference: CLIProxyAPI 8bdffcad.
+pub fn advisor_models(mut body: json.Value) {
+    each_tool(mut body) { tool =>
+        if tool.at("type").text().starts_with("advisor_") {
+            if tool.at("model").owned() is .Some(model) {
+                let (base, _) = thinking.split_suffix(model)
+                tool.set("model", json.string(base))
+            }
+        }
+    }
+}
+
+/// Anthropic refuses a tool whose schema names a property outside `^[a-zA-Z0-9_.-]{1,64}$$`, which MCP servers and OpenAI
+/// clients use (`not[labels]`). Clients resend their tools every turn, so one such tool fails the whole conversation. The
+/// model reads schemas as prompt text, so the tool keeps its original schema in its description under an open object schema,
+/// and calls it with the original names. Nothing in history or responses is renamed. Reference: CLIProxyAPI
+/// NormalizeClaudeToolPropertyNamesDoc, commit f0c9c2d0.
+pub fn tool_property_names(mut body: json.Value) {
+    each_tool(mut body) { tool => schema_as_text(mut tool) }
+    body.edit_if("messages") { messages =>
+        if !messages.is_array() { return }
+        for message in mut messages.kids {
+            message.edit_if("content") { content =>
+                if !content.is_array() { return }
+                for part in mut content.kids {
+                    if added_tool(part) { part.edit("tool") { t => t.edit("definition") { d => schema_as_text(mut d) } } }
+                }
+            }
+        }
+    }
+}
+
+priv fn schema_as_text(mut tool: json.Value) {
+    // Anthropic's own tools carry no schema, so only client tools reach this.
+    let .Some(schema) = tool.find("input_schema") else { return }
+    if !schema.is_object() || !rejected_property(schema, 0) { return }
+    let kept = trim.end(tool.at("description").text())
+    let lead = if kept.is_empty() { "" } else { "$kept\n\n" }
+    let description = "${lead}The input object must conform to the following JSON Schema. Use its property names exactly as written, including any characters such as brackets:\n${schema.encode()}"
+    tool.set("description", json.take(move description))
+    tool.set("input_schema", json.typed("object"))
+    // Anthropic cannot enforce a schema it no longer sees.
+    let _ = tool.shift_remove("strict")
+}
+
+priv fn accepted_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    for i in 0..name.len() { let b = name.byte(i); if !std.text.is_ascii_alnum(b) && b != '_' && b != '.' && b != '-' { return false } }
+    true
+}
+
+/// Whether a schema, or a subschema at a JSON Schema position, declares a property name Anthropic refuses. Keyword values
+/// that are data (`const`, `enum`, `default`) are not schemas and are skipped. A schema nested too deep to inspect counts as
+/// refused, so it takes the fallback that keeps the whole schema as text.
+priv fn rejected_property(schema: json.Value, depth: u64) -> bool {
+    if !schema.is_object() { return false }
+    if depth > 256 { return true }
+    for i in 0..schema.kids.len() {
+        let value: view json.Value = schema.kids[i]
+        let bad = match schema.keys[i] {
+            "properties" => {
+                let found = false
+                if value.is_object() { for name in value.keys { if !accepted_name(name) { found = true } } }
+                found || (value.is_object() && any_rejected(value, depth))
+            },
+            "$$defs" | "definitions" | "patternProperties" | "dependentSchemas" | "dependencies" => value.is_object() && any_rejected(value, depth),
+            "allOf" | "anyOf" | "oneOf" | "prefixItems" => value.is_array() && any_rejected(value, depth),
+            "items" => if value.is_array() { any_rejected(value, depth) } else { rejected_property(value, depth + 1) },
+            "additionalProperties" | "unevaluatedProperties" | "additionalItems" | "unevaluatedItems" | "contains"
+            | "propertyNames" | "not" | "if" | "then" | "else" | "contentSchema" => rejected_property(value, depth + 1),
+            _ => false,
+        }
+        if bad { return true }
+    }
+    false
+}
+
+priv fn any_rejected(list: json.Value, depth: u64) -> bool {
+    for value in list.kids { if rejected_property(value, depth + 1) { return true } }
+    false
+}
+
+/// Claude Code asks the models it shows thinking progress for to send that progress, and a request sent as Claude Code
+/// without it would get its thinking redacted. A display the client chose is kept. Reference: CLIProxyAPI
+/// applyClaudeCloakThinkingDisplay.
+pub fn progress_display(mut body: json.Value) {
+    if thinks(body) && body.at("thinking").at("display").v.is_none() && providers.anthropic.family.progress_display(body.at("model").text().to_owned()) {
+        body.set_in("thinking", "display", json.string("updates"))
+    }
+}
+
+/// Sampling settings Anthropic rejects in a request that was not written for it, as a cloaked third-party request may be.
+/// With thinking on, `temperature` must be 1 and `top_p` at least 0.95, and `top_k` is not allowed; the newest models take
+/// neither setting, and no model takes both. Claude Code's own requests are left alone. Reference: CLIProxyAPI
+/// normalizeClaudeSamplingForUpstream.
+pub fn sampling(mut body: json.Value) {
+    let thinking = thinks(body)
+    let rejects = providers.anthropic.family.rejects_sampling(body.at("model").text().to_owned())
+    if rejects || (thinking && body.has("temperature") && body.at("temperature").f64() != .Some(1.0)) { let _ = body.shift_remove("temperature") }
+    if rejects || (thinking && body.has("top_p") && !((body.at("top_p").f64() ?? 0.0) >= 0.95)) || body.has("temperature") { let _ = body.shift_remove("top_p") }
+    if thinking { let _ = body.shift_remove("top_k") }
+}

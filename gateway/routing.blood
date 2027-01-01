@@ -1,0 +1,150 @@
+/// Selection, admission, and leases. Ported from src/gateway/routing.rs.
+namespace gateway
+
+priv struct Ranked {
+    a: account.Loaded
+    tier: u64
+    bucket: u64
+    score: f64
+    busy: u64
+    order: u64
+}
+
+priv fn rank(s: routing.State, c: config.Config, a: account.Loaded, order: u64) -> Ranked {
+    let settings = c.account(a.id)
+    let strategy = c.routing.strategy
+    let bucket: u64 = 0
+    let value = if strategy == .RoundRobin { 0.0 } else { settings.weight }
+    if s.readings.get_view(a.id) is .Some(u) {
+        let resettable = c.banked_resets.when_usage_exhausted && !u.resets.is_empty()
+        if u.exhausted(s.wall) { bucket = 2 }
+        else if u.fullest(s.wall) >= c.routing.avoid_above && !resettable { bucket = 1 }
+        value = score(strategy, u, settings.weight, c.routing.weekly_pacing, s.wall)
+    }
+    let count = s.busy.lookup(a.id) ?? 0
+    if strategy == .FillFirst {
+        value = -(settings.order ?? (std.i64.MAX / 2)).to_f64()
+        count = 0
+    }
+    Ranked { a: a.clone(), tier: providers.kind(a.provider).tier(), bucket, score: value, busy: count, order }
+}
+
+/// Reference: LiteLLM least_busy. Fill-first keeps name order even under load.
+priv fn compare_rank(a: Ranked, b: Ranked, fill: bool) -> Ordering {
+    if a.tier != b.tier { return if a.tier < b.tier { .Less } else { .Greater } }
+    if a.bucket != b.bucket { return if a.bucket < b.bucket { .Less } else { .Greater } }
+    if a.score != b.score { return if a.score > b.score { .Less } else { .Greater } }
+    if a.busy != b.busy { return if a.busy < b.busy { .Less } else { .Greater } }
+    if fill { return std.text.cmp(a.a.id, b.a.id) }
+    if a.order == b.order { .Equal } else if a.order < b.order { .Less } else { .Greater }
+}
+
+priv fn ranked(mut s: routing.State, c: config.Config, ready: [account.Loaded], binding: Option<str>, now: u64) -> Vec<Ranked> {
+    if ready.is_empty() { return [] }
+    let fill = c.routing.strategy == .FillFirst
+    let rotation = s.cursor % ready.len()
+    if !fill { s.cursor = s.cursor.wrapping_add(1) }
+    let rows: Vec<Ranked> = []
+    for i in 0..ready.len() {
+        let order = if i < rotation { ready.len() - (rotation - i) } else { i - rotation }
+        rows.push(rank(s, c, ready[i], order))
+    }
+    rows.sort_by { a, b => compare_rank(a, b, fill) }
+    let .Some(key) = binding else { return rows }
+    let .Some(previous) = s.bindings.get_cloned(key) else { return rows }
+    let .Some(first) = rows.get_view(0) else { return rows }
+    let tier = first.tier
+    for i in 0..rows.len() {
+        let item = rows[i]
+        if item.tier == tier && item.bucket < 2 && item.a.id == previous.account {
+            pin(mut s.bindings, key, previous.account, now)
+            if i != 0 { let row = rows.remove(i) ?? break; rows.insert(0, move row) ?? break }
+            break
+        }
+    }
+    rows
+}
+
+/// A long rest can end early. Never probe an exhausted subscription on paid extra usage.
+priv fn probe(mut s: routing.State, accounts: [account.Loaded], mut group: Pool, now: u64) -> Option<str> {
+    if !group.ready.is_empty() { return .None }
+    for h in group.cooling {
+        if h.quota || h.until.saturating_sub(now) <= PROBE_INTERVAL { continue }
+        let .Some(holds) = s.cooldowns.get_view(h.id) else { continue }
+        if holds.probed is .Some(at) { if now.saturating_sub(at) < PROBE_INTERVAL { continue } }
+        for a in accounts {
+            if a.id == h.id {
+                let i = s.cooldowns.ensure_str(h.id, routing.Cooldowns {})
+                s.cooldowns.with_value_mut(i) { mut hs => hs.probed = .Some(now) }
+                group.ready.push(a.clone())
+                return .Some(h.id.clone())
+            }
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+pub struct Tries { pub subscriptions: u64 = 0, pub keys: u64 = 0 }
+
+priv fn count_try(mut tries: Tries, a: account.Loaded) {
+    if providers.kind(a.provider) == .ApiKey { tries.keys = tries.keys.saturating_add(1) }
+    else { tries.subscriptions = tries.subscriptions.saturating_add(1) }
+}
+
+priv fn used(tries: Tries, a: account.Loaded) -> u64 {
+    if providers.kind(a.provider) == .ApiKey { tries.keys } else { tries.subscriptions }
+}
+
+pub fn busy(mut s: routing.State, id: str) {
+    let count = s.busy.lookup(id) ?? 0
+    s.busy.insert(id.clone(), count.saturating_add(1))
+}
+
+pub fn idle(mut s: routing.State, id: str) {
+    if s.busy.lookup(id) is .Some(n) { s.busy.insert(id.clone(), n.saturating_sub(1)) }
+}
+
+pub fn dispatch(mut s: routing.State, login: u64, now: u64) -> routing.Dispatch {
+    s.dispatches = s.dispatches.saturating_add(1)
+    routing.Dispatch { login, sequence: s.dispatches, started: now }
+}
+
+priv fn prune(mut s: routing.State, now: u64) {
+    s.bindings.retain { _, b => now.saturating_sub(b.used) < PIN_TTL }
+    s.threads.retain { _, b => now.saturating_sub(b.used) < PIN_TTL }
+}
+
+/// Reference: CLIProxyAPI a44702ef. If everyone disables images, keep the original pool.
+priv fn filter_images(mut rows: Vec<Ranked>, c: config.Config, requested: bool) {
+    if !requested { return }
+    let allowed = rows.any { row => c.account(row.a.id).image_generation != .Off }
+    if allowed { rows.retain { row => c.account(row.a.id).image_generation != .Off } }
+}
+
+pub fn choose(mut s: routing.State, c: config.Config, accounts: [account.Loaded], _known: catalog.Catalog, want: routing.Want, now: u64) -> routing.Choice {
+    let (p, name) = route_model(s, accounts, want.model) catch { e => return .None(e) }
+    prune(mut s, now)
+    let group = pool(mut s, c, accounts, p, name, want.writer, want.operation, now)
+    if want.tried.is_empty() { let _ = probe(mut s, accounts, mut group, now) }
+    if group.ready.is_empty() {
+        if recovery(s, group, now) is .Recovers { wait, headers, summary } {
+            return .Recovers { wait, headers: headers.clone(), summary: summary.clone() }
+        }
+        return .None(unavailable(s, group, name, now))
+    }
+    let rows = ranked(mut s, c, group.ready, want.binding, now)
+    filter_images(mut rows, c, want.images)
+    let tries = Tries {}
+    for a in accounts { if want.tried.contains(a.id) { count_try(mut tries, a) } }
+    for row in rows {
+        if want.tried.contains(row.a.id) || used(tries, row.a) >= c.routing.max_attempts { continue }
+        if want.operation == .Generate || want.operation == .WebSocket {
+            if want.binding is .Some(key) { pin(mut s.bindings, key, row.a.id, now) }
+        }
+        busy(mut s, row.a.id)
+        let d = dispatch(mut s, row.a.login, now)
+        return .Take(routing.Lease { account: row.a.clone(), dispatch: d, model: name, binding: want.binding.clone() })
+    }
+    .None(.Upstream { status: 503, message: "no available accounts", retry_after: .None })
+}

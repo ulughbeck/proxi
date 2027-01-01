@@ -1,0 +1,61 @@
+/// The Chat -> Claude cases of tests/translation.rs, with the same names and assertions.
+namespace formats.translation_tests
+
+priv fn claude(body: str) -> json.Value fails { json.Bad, failure.Error } {
+    let ids = ir.Fresh { seed: "test" }
+    let notes: Vec<record.Note> = []
+    formats.translate(.Chat, .Claude, json.parse(body)?, "claude-sonnet-4-6", .None, catalog.Catalog {}, mut ids, mut notes)?.body
+}
+
+test "tool_choice_none_keeps_tools_declared_for_claude" {
+    let v = claude(r#"{"tool_choice":"none","reasoning_effort":"high","tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}],"messages":[{"role":"user","content":"question"},{"role":"assistant","tool_calls":[{"id":"call1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call1","content":"answer"},{"role":"user","content":"summarize without tools"}]}"#)?
+    assert v.at("tools").items()[0].at("name").is("lookup")
+    assert v.at("tool_choice").to_value().encode() == r#"{"type":"none"}"#
+}
+
+test "output_constraints_survive_or_are_rejected" {
+    let v = claude(r#"{"response_format":{"type":"json_object"},"messages":[{"role":"user","content":"q"}]}"#)?
+    assert !v.has("output_config")
+    assert v.at("system").to_value().encode().contains("valid JSON object")
+    let strict = claude(r#"{"messages":[{"role":"user","content":"q"}],"tools":[{"type":"function","function":{"name":"exact","strict":true,"parameters":{"type":"object"}}},{"type":"function","function":{"name":"loose"}}]}"#)?
+    assert strict.at("tools").items()[0].at("strict").is_true()
+    assert !strict.at("tools").items()[1].has("strict")
+    assert claude(r#"{"n":1,"messages":[{"role":"user","content":"q"}]}"#)?.is_object()
+    let refused: Option<json.Value> = try claude(r#"{"n":2,"messages":[{"role":"user","content":"q"}]}"#)
+    assert refused.is_none()
+    let image: Option<json.Value> = try claude(r#"{"messages":[{"role":"assistant","content":[{"type":"image_url","image_url":{"url":"https://example.invalid/a.png"}}]}]}"#)
+    assert image.is_none()
+}
+
+test "translated_claude_requests_mark_the_stable_prefix_for_caching" {
+    let v = claude(r#"{"messages":[{"role":"system","content":"be brief"},{"role":"user","content":"question"},{"role":"assistant","content":"answer"},{"role":"user","content":[{"type":"text","text":"follow"},{"type":"text","text":"up"}]}],"tools":[{"type":"function","function":{"name":"a"}},{"type":"function","function":{"name":"b"}}]}"#)?
+    assert !v.at("tools").items()[0].has("cache_control")
+    assert v.at("tools").items()[1].at("cache_control").at("type").is("ephemeral")
+    assert v.at("system").items()[0].has("cache_control")
+    let last = v.at("messages").items()[2].at("content").items()
+    assert last[1].has("cache_control") && !last[0].has("cache_control")
+    assert std.text.count(v.encode(), "cache_control") == 3
+}
+
+test "blank_text_never_reaches_claude" {
+    let v = claude(r#"{"messages":[{"role":"system","content":" \n "},{"role":"user","content":"question"},{"role":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"run","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c1","content":"  "}]}"#)?
+    assert !v.has("system") && !v.has("tools")
+    let result = v.at("messages").items()[2].at("content").items()[0].encode()
+    assert result.contains("tool_result") && !result.contains("\"text\"")
+}
+
+test "later_system_messages_keep_their_place" {
+    let v = claude(r#"{"messages":[{"role":"system","content":"leading"},{"role":"user","content":"first"},{"role":"assistant","content":"reply"},{"role":"developer","content":"switch to French"},{"role":"user","content":"second"}]}"#)?
+    assert v.at("system").items().len() == 1
+    let last = v.at("messages").items()[2]
+    assert last.at("role").is("user")
+    assert last.at("content").items()[0].at("text").text().contains("switch to French")
+    assert last.at("content").items()[1].at("text").is("second")
+}
+
+test "allowed_tools_and_hosted_tool_choices_reach_claude" {
+    let v = claude(r#"{"tools":[{"type":"function","function":{"name":"read"}},{"type":"function","function":{"name":"write"}}],"messages":[{"role":"user","content":"q"}],"tool_choice":{"type":"allowed_tools","allowed_tools":{"mode":"required","tools":[{"type":"function","function":{"name":"read"}}]}}}"#)?
+    assert v.at("tools").items().len() == 1
+    assert v.at("tools").items()[0].at("name").is("read")
+    assert v.at("tool_choice").at("type").is("any")
+}

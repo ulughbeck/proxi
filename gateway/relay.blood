@@ -1,0 +1,235 @@
+/// An upstream stream relayed to a streaming client, rendered in the client's format unless it is native. Ported from
+/// `StreamState` in src/gateway/stream.rs.
+namespace gateway
+
+/// A piece of an upstream body, or its end.
+pub enum Piece { Bytes(Vec<u8>), Eof, Broken(wire.Broken) }
+
+pub struct Relay {
+    pub reader: Reader
+    priv renderer: Option<formats.Renderer>
+    /// Set for a native Responses relay: whether the client is Codex, which decides what private Codex events it
+    /// receives. See `formats.responses.private_event`.
+    priv codex_client: Option<bool>
+    priv sequence: formats.responses.Sequence
+    /// An error after the commit was counted, so one stream cools its account down once.
+    priv late: bool = false
+    /// Frames for the client, held until the commit.
+    priv frames: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv refused: Option<Refusal> = .None
+}
+
+pub fn relay(move read: Reader, move renderer: Option<formats.Renderer>, c: Call) -> Relay {
+    let private = renderer.is_none() && read.parser.upstream == .Responses
+    Relay { reader: read, renderer, codex_client: if private { .Some(codex_client(c.headers)) } else { .None }, sequence: formats.responses.sequence() }
+}
+
+/// Whether a native event is one the client must not see.
+priv fn Relay.private(r: Relay, read: Read) -> bool {
+    let .Some(codex) = r.codex_client else { return false }
+    if read.item.event is .Some(kind) { if formats.responses.private_event(kind, codex) { return true } }
+    if read.item.value is .Some(v) { v.at("type").str().is_some() && formats.responses.private_event(v.at("type").text().to_owned(), codex) } else { false }
+}
+
+/// Saves a finished answer with the conversation it continues.
+priv fn save(c: Capture, data: str, now: Now) needs { Hub } {
+    if move formats.history.event(c.items, data) is .Some(done) {
+        let slot: Option<formats.history.Save> = .Some(move done)
+        Hub.history { mut h => if move std.mem.replace<Option<formats.history.Save>>(mut slot, .None) is .Some(s) { h.insert(move s, c.owner, c.model, now.mono) } }
+    }
+}
+
+/// Adds what one upstream event means for the client to the frames.
+priv fn Relay.event(mut r: Relay, move read: Read, c: Call, try_: Try, alone: bool, now: Now, mut notes: Vec<Note>)
+    needs { Hub, auth.Sessions, px.Settings } {
+    let failed = read.error.is_some()
+    if read.error is .Some(refusal) && !r.late {
+        r.late = true
+        let error = failed_late(try_, alone, refusal, now, mut notes)
+        // With every account cooling, the client waits for the pool's soonest recovery, not this account's.
+        if r.codex_client.is_some() && error.status() == 429 && read.item.value.is_some() {
+            if pool_recovery(Asking { route: c.route.clone(), writer: c.writer.clone(), operation: .Generate }, now) is .Some((wait, _)) {
+                let value = read.item.value ?? json.null()
+                let waits = fit_waits(mut value, .Some(wait))
+                if fit_resets(mut value, wait, now.wall) || waits { read.item.text = value.encode() }
+                read.item.value = .Some(move value)
+            }
+        }
+    }
+    if std.mem.replace<Option<formats.Renderer>>(mut r.renderer, .None) is .Some(renderer) {
+        let shown = renderer
+        let frames: Vec<ir.Frame> = []
+        for e in read.events { shown.push(e, mut frames) }
+        if read.end.is_some() && !failed { shown.finish(mut frames) }
+        r.renderer = .Some(move shown)
+        for frame in move frames {
+            if c.capture is .Some(capture) && frame.event == .Some("response.completed") { save(capture, frame.data, now) }
+            r.frames.push_str(formats.sse_frame(frame))
+        }
+        return
+    }
+    if r.private(read) { r.sequence.withhold(read.item.value ?? json.null()); return }
+    if read.item.text.is_empty() { return }
+    if r.sequence.has_gap() && read.item.value.is_some() {
+        let value = read.item.value ?? json.null()
+        if r.sequence.renumber(mut value) { read.item.text = value.encode() }
+    }
+    // An empty event marks a stream that ended at EOF, which has no final event of its own to relay.
+    if read.end.is_some() { if c.capture is .Some(capture) { save(capture, read.item.text, now) } }
+    r.frames.push_str(formats.sse_frame(ir.Frame { event: read.item.event.clone(), data: move read.item.text }))
+}
+
+/// Ends the stream with an error. Before the commit, this is a refusal that another account can take. After it,
+/// routing is left as it is: unlike an error event, a dropped stream says little about the account.
+priv fn Relay.fail(mut r: Relay, message: str, move refusal: Refusal, source: ir.Format) {
+    if !r.reader.committed { r.refused = .Some(move refusal); return }
+    let body = formats.error_body(source, 502, message).encode()
+    if source == .Gemini {
+        // google.golang.org/genai decodes a raw Google RPC error JSON frame rather than SSE `event: error`.
+        // Reference: CLIProxyAPI 249ea68d.
+        r.frames.push_str(body)
+        r.frames.push_str("\n\n")
+    } else { r.frames.push_str(formats.sse_frame(ir.Frame { event: .Some("error"), data: move body })) }
+}
+
+/// A piece of a stream the client is, or will be, reading.
+pub fn Turn.stream(mut t: Turn, move piece: Piece, now: Now, mut out: Vec<Action>) needs { Hub, auth.Sessions, px.Settings, px.Journal } {
+    let .Some(r) = std.mem.replace<Option<Relay>>(mut t.relay, .None) else { return }
+    let first = !r.reader.received
+    let steps: Vec<Step> = []
+    match move piece {
+        .Bytes(chunk) => r.reader.push(chunk, mut t.trace, now, mut steps),
+        .Eof => r.reader.eof(mut t.trace, now, mut steps),
+        .Broken(b) => r.reader.broken(.Disconnected(move b), mut t.trace, now, mut steps),
+    }
+    if !steps.is_empty() {
+        let .Some(try_) = t.trying() else { return }
+        let .Some(c) = t.call else { return }
+        let notes: Vec<Note> = []
+        for step in move steps {
+            match move step {
+                .Event(read) => r.event(move read, c, try_, t.candidates.len() == 1, now, mut notes),
+                .Refused(refusal) => r.refused = .Some(move refusal),
+                .Broken(cause) => { let refusal = r.reader.refusal(cause); r.fail(cause.message(), move refusal, t.source) },
+            }
+        }
+        t.trace.notes(move notes, now)
+    }
+    if t.phase == .Committed {
+        let frames = std.mem.replace<std.bytes.Bytes>(mut r.frames, std.bytes.Bytes.new())
+        if !frames.is_empty() { out.push(.Write(frames.into_vec())) }
+        let done = r.reader.done
+        t.relay = .Some(move r)
+        if done { t.sent(now, mut out) } else { out.push(.More) }
+        return
+    }
+    if move std.mem.replace<Option<Refusal>>(mut r.refused, .None) is .Some(refusal) {
+        out.push(.Release)
+        t.refuse(refusal, now, mut out)
+        return
+    }
+    // Harmless events are held until the first one that is not, a terminal or error event, or a bound.
+    let ready = r.reader.committed || r.reader.done || r.reader.waiting() > turn.BOOTSTRAP_BYTES
+    if first && r.reader.received { t.deadline = deadline(now, turn.BOOTSTRAP_WAIT) }
+    t.relay = .Some(move r)
+    if ready { t.commit(now, mut out) } else { out.push(.More) }
+}
+
+/// Gives the client the head and what was held. No other account takes the request after this.
+pub fn Turn.commit(mut t: Turn, now: Now, mut out: Vec<Action>) needs { Hub, auth.Sessions, px.Journal } {
+    let .Some(r) = std.mem.replace<Option<Relay>>(mut t.relay, .None) else { return }
+    r.reader.committed = true
+    let done = r.reader.done
+    let frames = std.mem.replace<std.bytes.Bytes>(mut r.frames, std.bytes.Bytes.new())
+    t.relay = .Some(move r)
+    t.succeed(now)
+    let headers = wire.Headers {}
+    headers.append("content-type", "text/event-stream")
+    headers.append("cache-control", "no-cache")
+    headers.append("x-accel-buffering", "no")
+    t.phase = .Committed
+    t.deadline = .None
+    t.begin_answer(200, move headers, .None, mut out)
+    if !frames.is_empty() { out.push(.Write(frames.into_vec())) }
+    if done { t.sent(now, mut out) } else { out.push(.More) }
+}
+
+/// Collects a stream into one answer. The client sees nothing until the end, but once the upstream has produced output
+/// or started a server-side tool, the request is not replayed elsewhere, as for a stream: that work would be repeated.
+pub struct Gather {
+    pub reader: Reader
+    priv answer: ir.Aggregate = ir.aggregate()
+    pub size: u64 = 0
+    /// Why the upstream stopped, in its own words, for a compaction summary.
+    priv reason: json.Value = json.Value {}
+}
+
+/// Keeps what `formats.compaction.check_summary` reads, which the IR's finish reason hides. Of the upstreams that compact
+/// through a summary, only Claude's can refuse one.
+priv fn Gather.note_reason(mut g: Gather, value: json.Value) {
+    let reason = value.at("delta").at("stop_reason")
+    if g.reader.parser.upstream == .Claude && value.at("type").is("message_delta") && reason.str().is_some() {
+        g.reason = json.object().with("stop_reason", reason.to_value())
+    }
+}
+
+pub fn Turn.gathered(mut t: Turn, move piece: Piece, now: Now, mut out: Vec<Action>) needs { Hub, auth.Sessions, px.Settings, px.Journal } {
+    let .Some(g) = std.mem.replace<Option<Gather>>(mut t.gather, .None) else { return }
+    let steps: Vec<Step> = []
+    match move piece {
+        .Bytes(chunk) => {
+            g.size = g.size.saturating_add(chunk.len())
+            if g.size > turn.MAX_RESPONSE {
+                out.push(.Cancel)
+                t.settled(.Stop(bad_gateway("upstream response exceeds 64 MiB")), now, mut out)
+                return
+            }
+            g.reader.push(chunk, mut t.trace, now, mut steps)
+        },
+        .Eof => g.reader.eof(mut t.trace, now, mut steps),
+        .Broken(b) => g.reader.broken(.Disconnected(move b), mut t.trace, now, mut steps),
+    }
+    if g.reader.received { t.deadline = .None }
+    for step in move steps {
+        match move step {
+            .Event(read) => {
+                if read.error is .Some(refusal) {
+                    t.trace.terminal(t.attempt.at, .UpstreamError, now)
+                    out.push(.Release)
+                    t.stop_late(refusal, now, mut out)
+                    return
+                }
+                for e in read.events { g.answer.push(e) }
+                if read.item.value is .Some(v) { g.note_reason(v) }
+                if read.end.is_none() { continue }
+                out.push(.Release)
+                t.whole(move g, read.item, now, mut out)
+                return
+            },
+            .Refused(refusal) => { out.push(.Release); t.refuse(refusal, now, mut out); return },
+            .Broken(cause) => {
+                out.push(.Release)
+                // As for a stream, any break before the commit leaves the request to another account.
+                if !g.reader.committed { t.refuse(g.reader.refusal(cause), now, mut out); return }
+                let message = cause.message()
+                let error: failure.Error = match move cause { .Disconnected(b) => .Transport(move b), .Invalid(e) => e, .Oversized | .Unterminated => bad_gateway(message) }
+                t.settled(.Stop(move error), now, mut out)
+                return
+            },
+        }
+    }
+    t.gather = .Some(move g)
+    out.push(.More)
+}
+
+/// The upstream finished a collected stream with `last`.
+priv fn Turn.whole(mut t: Turn, move g: Gather, last: formats.Item, now: Now, mut out: Vec<Action>) needs { Hub, auth.Sessions, px.Settings, px.Journal } {
+    let .Some(p) = t.plans.get_view(t.planned()) else { return }
+    let .Some(c) = t.call else { return }
+    let abnormal: Option<failure.Error> = if p.requested == .Compact && p.operation == .Generate { summary_error(p.target, g.reason) } else { .None }
+    // A native client gets the upstream's own final response, with fields the IR does not model.
+    let finished: Option<json.Value> = if p.native { g.reader.parser.response(last) } else { .None }
+    let value = finished ?? formats.render_full(c.source, g.answer.answer(), c.model, p.request, mut t.ids, now.wall.seconds())
+    if move abnormal is .Some(error) { t.unusable(move error, now, mut out); return }
+    t.finished(move value, g.reader.outcome, now, mut out)
+}

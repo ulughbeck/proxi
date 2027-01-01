@@ -1,0 +1,178 @@
+/// OpenAI Responses and Codex input items.
+namespace formats.responses
+
+pub fn idle_parser() -> Parser { Parser {} }
+pub fn idle_renderer() -> Renderer { Renderer {} }
+
+pub fn web_search_tool(kind: str) -> bool {
+    match kind { "web_search" | "web_search_2025_08_26" | "web_search_preview" | "web_search_preview_2025_03_11" => true, _ => false }
+}
+
+/// Chat nests a grammar. Responses carries its definition directly. Reference: CLIProxyAPI 2443e883 and 1d54b2d5.
+pub fn custom_format(tool: json.Value) -> Option<json.Value> {
+    let f = tool.at("format")
+    if !f.is_object() { return .None }
+    if f.at("type").is("grammar") && f.at("grammar").is_object() {
+        return .Some(f.at("grammar").to_value().with_str("type", "grammar"))
+    }
+    .Some(f.to_value())
+}
+
+priv fn tool(t: json.Value) -> Option<ir.Tool> {
+    let name = t.at("name").owned() ?? ""
+    if t.at("type").is("function") {
+        return .Some(ir.Tool { name, description: t.at("description").owned() ?? "",
+            parameters: formats.chat.params_or_empty(t.at("parameters")), strict: t.at("strict").is_true() })
+    }
+    if !t.at("type").is("custom") { return .None }
+    // A freeform tool has to accept a JSON wrapper on other upstreams. Reference: CLIProxyAPI applypatch.Description.
+    let original = (t.at("description").owned() ?? "").replace("This is a FREEFORM tool, so do not wrap the patch in JSON.", "")
+    let description = trim.both(original).to_owned()
+    if !description.is_empty() { description.push("\n\n") }
+    description.push("Call this tool with a JSON object whose `input` field holds the complete raw input.")
+    if custom_format(t) is .Some(f) {
+        if f.at("definition").str() is .Some(definition) {
+            let syntax = if f.at("syntax").str() is .Some(s) { "$s " } else { "" }
+            description.push("\n\nThe `input` argument must follow this ${syntax}grammar:\n$definition")
+        }
+    }
+    let input = json.typed("string").with_str("description", "Raw tool input")
+    let parameters = json.typed("object").with("properties", json.object().with("input", move input)).with("required", json.array([json.string("input")]))
+    .Some(ir.Tool { name, description, parameters })
+}
+
+priv fn non_null(r: json.Ref) -> Option<json.Value> { if r.is_null() { .None } else { .Some(r.to_value()) } }
+
+pub fn parse_request(v: json.Value) -> ir.Request fails { failure.Error } {
+    let notes: Vec<record.Note> = []
+    parse_with_notes(v, mut notes)?
+}
+
+pub fn parse_with_notes(v: json.Value, mut notes: Vec<record.Note>) -> ir.Request fails { failure.Error } {
+    let req = ir.Request {
+        max_tokens: v.at("max_output_tokens").u64(),
+        temperature: v.at("temperature").f64(), top_p: v.at("top_p").f64(),
+        parallel_tool_calls: v.at("parallel_tool_calls").bool(),
+    }
+    let instructions = v.at("instructions").text()
+    if !instructions.is_empty() { req.system.push(instructions.to_owned()) }
+    let reasoning = v.at("reasoning")
+    if reasoning.at("effort").str() is .Some(s) { req.thinking = thinking.from_effort(s) }
+    // An explicit null or none turns summaries off. Reference: CLIProxyAPI responsesSummaryConfig.
+    if reasoning.at("summary").v is .Some(summary) {
+        if summary.is_null() { req.summary = .Some(false) }
+        else if summary.kind == .String {
+            req.summary = match std.text.ascii_lower_str(trim.both(summary.text).to_owned()) {
+                "auto" | "concise" | "detailed" => .Some(true), "none" => .Some(false), _ => .None,
+            }
+        }
+    }
+    let f = v.at("text").at("format")
+    req.response_format = match f.at("type").text() {
+        "json_object" => .Some(.JsonObject),
+        "json_schema" => .Some(.JsonSchema { name: f.at("name").owned() ?? "response",
+            schema: f.at("schema").to_value(), strict: f.at("strict").is_true() }),
+        _ => .None,
+    }
+    for t in v.at("tools").items() {
+        if web_search_tool(t.at("type").text()) {
+            req.web_search = .Some(ir.SearchTool {
+                allowed_domains: non_null(t.at("filters").at("allowed_domains")), user_location: non_null(t.at("user_location")),
+            })
+        } else {
+            if t.at("type").is("custom") { req.custom_tools.insert(t.at("name").owned() ?? "", t.clone()) }
+            if tool(t) is .Some(declared) { req.tools.push(declared.clone()) }
+        }
+    }
+    let choice = v.at("tool_choice")
+    let forced: Option<str> = if choice.at("type").is("function") || choice.at("type").is("custom") { choice.at("name").owned() } else { .None }
+    req.tool_choice = formats.openai.parse_tool_choice(choice, forced)?
+    formats.openai.keep_allowed(mut req, choice)
+    let input = v.at("input")
+    if input.str() is .Some(s) { req.messages.push(ir.Message { role: .User, parts: [.Text(s.to_owned())] }) }
+    if input.is_array() {
+        let items = input.items().to_vec()
+        sanitize_orphan_outputs(mut items)
+        for item in items { parse_item(item, mut req, mut notes) }
+    }
+    req.messages = formats.openai.merge_turns(std.mem.take(mut req.messages))
+    req
+}
+
+priv fn parse_item(item: json.Value, mut req: ir.Request, mut notes: Vec<record.Note>) {
+    let kind = item.at("type").owned() ?? (if item.has("role") { "message" } else { "" })
+    let role: ir.Role = .Assistant
+    let parts: Vec<ir.Part> = []
+    match kind {
+        "message" => {
+            role = match item.at("role").text() { "assistant" => .Assistant, "developer" | "system" => .System, _ => .User }
+            if role == .System && req.messages.is_empty() { formats.openai.parse_system(item.at("content"), mut req); return }
+            parts = content_parts(item.at("content"))
+        },
+        "function_call" | "custom_tool_call" => {
+            let args = if kind == "function_call" { formats.chat.args_string(item.at("arguments")) }
+                else { json.object().with_str("input", item.at("input").text()).encode() }
+            parts.push(.ToolCall { id: item.at("call_id").owned() ?? "", name: item.at("name").owned() ?? "", args })
+        },
+        "function_call_output" | "custom_tool_call_output" => {
+            role = .User
+            if item_call_id(item).is_empty() {
+                let text = orphan(item)
+                parts = content_parts(text.at("content"))
+            } else {
+                let output = item.at("output")
+                let content: Vec<ir.Part> = if output.is_array() || output.kind() == .String { content_parts(output) }
+                    else { [.Text(output.to_value().encode())] }
+                // Reference: CLIProxyAPI 59930ba3.
+                let is_error = std.text.eq_ignore_ascii_case(trim.both(item.at("status").text()), "incomplete")
+                parts.push(.ToolResult { id: item.at("call_id").owned() ?? "", content, is_error })
+            }
+        },
+        "web_search_call" => parts.push(.WebSearch(web_search(item.ref()))),
+        "reasoning" => {
+            let enc = item.at("encrypted_content").text()
+            let prefix = "cpx-claude-redacted:"
+            if enc.starts_with(prefix) { parts.push(.RedactedReasoning(enc[prefix.len()..].clone())) }
+            else {
+                let lines: Vec<str> = []
+                for s in item.at("summary").items() { if s.at("text").str() is .Some(t) { lines.push(t.to_owned()) } }
+                let sig: Option<ir.Sig> = if enc.is_empty() { .None } else { .Some(sig_from_encrypted(enc)) }
+                parts.push(.Reasoning { text: std.text.join(lines, "\n\n"), sig })
+            }
+        },
+        "image_generation_call" => {
+            let prompt = item.at("revised_prompt").text()
+            parts.push(.Text(if prompt.is_empty() { "Generated an image." } else { "Generated an image from this prompt: $prompt" }))
+        },
+        "additional_tools" => {
+            role = .System
+            for t in item.at("tools").items() { if tool(t) is .Some(declared) { parts.push(.ToolAddition(declared.clone())) } }
+            if parts.is_empty() { return }
+        },
+        "tool_search_call" | "tool_search_output" => return,
+        _ => {
+            notes.push(record.note("WARN", "proxi::formats::responses",
+                "dropping a Responses `$kind` input item, which the target has no counterpart for", json.object()))
+            return
+        },
+    }
+    req.messages.push(ir.Message { role, parts })
+}
+
+priv fn content_parts(content: json.Ref) -> Vec<ir.Part> {
+    if content.str() is .Some(s) { return [.Text(s.to_owned())] }
+    let out: Vec<ir.Part> = []
+    for block in content.items() {
+        let before = out.len()
+        match block.at("type").text() {
+            "input_text" | "output_text" | "text" => if block.at("text").str() is .Some(s) { out.push(.Text(s.to_owned())) },
+            "refusal" => if block.at("refusal").str() is .Some(s) { out.push(.Text(s.to_owned())) },
+            "input_file" => if document.from_openai(block) is .Some(doc) { out.push(.Document(doc.clone())) },
+            "input_audio" => if formats.openai.audio(block) is .Some(p) { out.push(p.clone()) },
+            "input_image" => if block.at("image_url").str() is .Some(url) { out.push(.Image(ir.image_from_url(url))) },
+            _ => (),
+        }
+        if out.len() > before && block.at("prompt_cache_breakpoint").at("mode").is("explicit") { out.push(.CacheBreakpoint) }
+    }
+    out
+}

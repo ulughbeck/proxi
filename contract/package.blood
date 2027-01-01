@@ -1,0 +1,2 @@
+/// What every package builds against: values, records and service declarations.
+Package { name: "contract", caps: [] }

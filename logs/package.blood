@@ -1,0 +1,5 @@
+/// logs.sqlite: the writer, the read-only reports, prices and redaction.
+Package {
+    name: "logs", caps: [.Clock, .Fs, .Random, .Stdio], test_caps: [.Process, .Env, .Fs, .Clock, .Stdio, .Scheduler]
+    deps: [Dep { name: "contract" }, Dep { name: "evidence" }, Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }]
+}

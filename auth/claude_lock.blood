@@ -1,0 +1,102 @@
+/// Claude Code's refresh lock, held while proxi refreshes a login they share, so the two never spend one refresh token.
+/// These are `proper-lockfile` locks: directories, held while they exist. A holder touches its lock every five seconds, so
+/// one untouched for a minute is left from a holder that died, and another process may take it. Codex has no lock between
+/// processes and relies on reading the file again. Ported from `Link::lock` and below in src/auth/native.rs.
+namespace auth
+
+const STALE: i64 = 60_000_000_000
+const TOUCH_EVERY: u64 = 5_000_000_000
+const WAIT_AT_MOST: u64 = 15_000_000_000
+
+/// A lock directory and the modification time proxi last gave it. A different time means another process took the lock over
+/// after it looked stale, and it is no longer proxi's to touch or remove.
+pub struct ClientLock { path: str, modified: i64 }
+
+/// The locks to hold while refreshing a login shared through `link`; none for Codex. Waits for a live holder.
+pub fn lock_client(link: account.Link) -> Vec<ClientLock> needs { std.sys.Fs, std.sys.Clock } fails { failure.Error } {
+    let held: Vec<ClientLock> = []
+    if link.format != .ClaudeCode { return held }
+    let dir = std.sys.Fs.resolve(folder_of(link.path)) catch { e => fail home.storage(e) }
+    // Claude Code takes `.oauth_refresh.lock` in its directory, then the older `<directory>.lock`.
+    for path in [std.path.join(dir, ".oauth_refresh.lock"), "$dir.lock"] {
+        let modified = acquire(path) catch { e => { unlock_client(held); fail e } }
+        held.push(ClientLock { path: path.clone(), modified })
+    }
+    held
+}
+
+priv fn modified(path: str) -> Option<i64> needs { std.sys.Fs } {
+    let s: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(path)
+    if s is .Ok(s) { if s.kind is .Dir { return .Some(s.modified.ns) } }
+    .None
+}
+
+/// Takes a lock directory, waiting for a live holder and breaking a stale one. Returns its modification time.
+priv fn acquire(path: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { failure.Error } {
+    let deadline = std.sys.Clock.now().saturating_add(WAIT_AT_MOST)
+    loop {
+        let made: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir(path)
+        match made {
+            .Ok(_) => return modified(path) ?? fail .Storage(failure.os_error(.NotFound)),
+            .Err(e) => if !(e.kind is .Exists) { fail home.storage(e) },
+        }
+        if modified(path) is .Some(at) {
+            // Only an empty directory goes, so a file somebody put there is waited for, not deleted.
+            if std.sys.Clock.wall().ns - at > STALE { if (try std.sys.Fs.remove(path)).is_ok() { continue } }
+        }
+        if std.sys.Clock.now() > deadline { fail .Authentication("$path is held by another process that is refreshing the login") }
+        std.time.sleep(std.time.millis(250))
+    }
+}
+
+/// Gives the held locks a fresh modification time, and lets go of those that are no longer proxi's.
+fn touch(mut held: Vec<ClientLock>) needs { std.sys.Fs, std.sys.Clock, px.Journal } {
+    let kept: Vec<ClientLock> = []
+    for l in move std.mem.take(mut held) {
+        if modified(l.path) != .Some(l.modified) {
+            home.log("WARN", NATIVE, "${l.path} was taken over by another process while proxi held it")
+            continue
+        }
+        let touched: Result<(), std.sys.IoError> = try std.sys.Fs.set_times(l.path, .Omit, .Now)
+        match touched {
+            .Ok(_) => { if modified(l.path) is .Some(at) { l.modified = at } },
+            .Err(e) => home.log("WARN", NATIVE, "could not touch ${l.path}: ${failure.os_error(e.kind)}"),
+        }
+        kept.push(move l)
+    }
+    held = move kept
+}
+
+/// Removes the locks, except one another process took over.
+pub fn unlock_client(held: Vec<ClientLock>) needs { std.sys.Fs } {
+    for i in 0..held.len() {
+        let l = held[held.len() - 1 - i]
+        if modified(l.path) == .Some(l.modified) { let _ = try std.sys.Fs.remove(l.path) }
+    }
+}
+
+const NATIVE: str = "proxi::auth::native"
+
+priv fn shared_locks(move held: Vec<ClientLock>) -> Shared<Mutex<Vec<ClientLock>>> { Shared.new_mutex<Vec<ClientLock>>(move held) }
+
+/// Runs `work` while a second task keeps the locks fresh, then removes them. A refresh can take longer than a minute with
+/// its retries, and Claude Code would then take the lock for abandoned.
+pub fn holding<T>(move held: Vec<ClientLock>, work: () -> T from { work }) -> T needs { std.sys.Fs, std.sys.Clock, px.Journal, std.tasks.Tasks } {
+    if held.is_empty() { return work() }
+    let locks = shared_locks(move held)
+    let done = std.sync.WaitFlag.new()
+    let out = scope {
+        let keeper = fork {
+            while !done.wait_timeout(TOUCH_EVERY) { Shared.with_mutex(locks) { mut l => touch(mut l) } }
+        }
+        let out = work()
+        done.notify_all()
+        keeper.join_ok()
+        out
+    }
+    std.sync.WaitFlag.close(move done)
+    let left = Shared.with_mutex(locks) { mut l => std.mem.take(mut l) }
+    Shared.release_mutex(move locks)
+    unlock_client(left)
+    out
+}

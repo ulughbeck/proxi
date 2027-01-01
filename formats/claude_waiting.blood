@@ -1,0 +1,58 @@
+/// Output that waits for a tool call to end. A Claude stream has one content block open at a time, but an upstream may start
+/// other calls, or text, before the first call's arguments are done. Reference: CLIProxyAPI fecebcca.
+namespace formats.claude
+
+/// Events in the order they came. Each is written once however many calls are open at a time, because the events of one call
+/// are linked: an upstream that opens thousands would otherwise make every end look through all of them.
+pub struct Waiting {
+    events: Vec<Option<ir.Event>> = []
+    /// For each event, the next one of the same call, or 0.
+    next: Vec<u64> = []
+    /// The first and the last waiting event of each call, by key.
+    calls: std.BTreeMap<u64, (u64, u64)> = std.BTreeMap.new()
+    /// Everything before this was written.
+    at: u64 = 0
+}
+
+/// The call whose arguments or end this is.
+priv fn call_of(e: ir.Event) -> Option<u64> { match e { .ToolArgs { key, .. } | .ToolEnd { key } => .Some(key), _ => .None } }
+
+pub fn Waiting.push(mut h: Waiting, e: ir.Event) {
+    let i = h.events.len()
+    if call_of(e) is .Some(key) {
+        let first = i
+        if h.calls.get_cloned(key) is .Some((start, last)) { first = start; h.next[last] = i }
+        h.calls.insert(key, (first, i))
+    }
+    h.events.push(.Some(e.clone()))
+    h.next.push(0)
+}
+
+/// Takes the first event still waiting.
+pub fn Waiting.first(mut h: Waiting) -> Option<ir.Event> {
+    while h.at < h.events.len() {
+        let i = h.at
+        h.at += 1
+        if h.events[i] is .Some(e) { if call_of(e) is .Some(key) { let _ = h.unlink(key) } }
+        let found = std.mem.replace(mut h.events[i], .None)
+        if found.is_some() { return found }
+    }
+    // Only now is nothing linked any more.
+    h.events = []
+    h.next = []
+    h.at = 0
+    .None
+}
+
+/// Takes the first waiting event of this call.
+pub fn Waiting.of(mut h: Waiting, key: u64) -> Option<ir.Event> {
+    let i = h.unlink(key) ?? return .None
+    std.mem.replace(mut h.events[i], .None)
+}
+
+/// The place of the call's first waiting event, which stops being linked. No event of it waits before that one.
+pub fn Waiting.unlink(mut h: Waiting, key: u64) -> Option<u64> {
+    let (first, last) = h.calls.remove(key) ?? return .None
+    if first != last { h.calls.insert(key, (h.next[first], last)) }
+    .Some(first)
+}

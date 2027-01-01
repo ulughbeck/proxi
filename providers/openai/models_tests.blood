@@ -1,0 +1,60 @@
+namespace providers.openai
+
+test "codex_model_none_reasoning_level_marks_zero_allowed" {
+    let m = json.parse(r#"{"slug":"gpt-test-none","supported_reasoning_levels":[{"effort":"none"},{"effort":"low"},{"effort":"high"}]}"#)?
+    let .Some(entry) = codex_entry(m) else { assert false; return }
+    assert entry.at("thinking").to_value().encode() == r#"{"levels":["low","high"],"zero_allowed":true}"#
+}
+
+test "the_model_list_keeps_models_meant_for_pickers" {
+    let replies: Vec<Result<wire.Response, wire.Broken>> = [
+        .Ok(wire.Response { status: 200, body: std.bytes.of_str(r#"{"models":[{"slug":"hidden"},{"slug":"visible","visibility":"list"}]}"#) })
+        .Ok(wire.Response { status: 200, body: std.bytes.of_str(r#"{"models":[]}"#) })
+    ]
+    provide { px.Upstream.Script(move replies) } {
+        let at = provider.Endpoints { base: "mock", token: "" }
+        let entries = list_models(.OpenAiSiwc, at, account.Credentials {}, stamp.seconds(0))?
+        assert entries.len() == 1 && entries[0].at("id").is("visible")
+        let _ = list_models(.OpenAiOAuth, at, account.Credentials {}, stamp.seconds(0))?
+        let reqs = px.UpstreamLog.asked()
+        assert reqs[1].url == "mock/models?client_version=0.180.0"
+        assert reqs[1].headers.text("user-agent") is .Some(s) && s.starts_with("codex-tui/0.180.0 ")
+    }
+}
+
+test "personalized_catalog_keeps_raw_ids_and_reported_capabilities" {
+    let body = r#"{"data":[{"id":"a/b","architecture":{"output_modalities":["text"]},"reasoning":{"supported_efforts":["LOW","none","xhigh"],"supports_max_tokens":true},"top_provider":{"context_length":12},"context_length":13},{"id":"no"}]}"#
+    let replies: Vec<Result<wire.Response, wire.Broken>> = [.Ok(wire.Response { status: 200, body: std.bytes.of_str(body) })]
+    provide { px.Upstream.Script(move replies) } {
+        let at = provider.Endpoints { base: "mock/", token: "" }
+        let entries = providers.openrouter.list_models(at, account.Credentials {}, stamp.seconds(0))?
+        assert entries.len() == 1 && entries[0].at("context_length").u64() is .Some(12)
+        assert entries[0].at("id").is("a/b") && entries[0].at("thinking").at("budget_allowed").is_true()
+        assert entries[0].at("thinking").at("levels").to_value().encode() == r#"["low","xhigh"]"#
+        assert px.UpstreamLog.asked()[0].url == "mock/models/user"
+    }
+}
+
+test "imports_only_api_keys_and_preserves_error_scope_and_retry_hints" {
+    for field in ["api_key", "key", "OPENROUTER_API_KEY"] {
+        let key = providers.openrouter.import_key(json.object().with_str(field, "k"))?
+        assert key.access_token.expose() == "k" && key.expires_at.is_none()
+    }
+    let bad = try providers.openrouter.import_key(json.object().with_str("type", "oauth").with_str("key", "k"))
+    assert bad.is_err()
+    let now = stamp.seconds(0)
+    let headers = wire.Headers {}
+    assert providers.classify(.OpenRouter, 402, headers, json.null(), now).scope == .Account
+    assert !providers.classify(.OpenRouter, 403, headers, json.parse(r#"{"error":{"metadata":{"reasons":[]}}}"#)?, now).retryable
+    let body = json.object().with_str("message", "Tokens per minute limit exceeded")
+    assert providers.classify(.OpenRouter, 429, headers, body, now).retry_after is .Some(t) && t.ns == 60_000_000_000
+}
+
+test "prepares_paid_chat_with_usage_and_reasoning" {
+    let body = json.parse(r#"{"messages":[],"reasoning_effort":"high","reasoning":{"max_tokens":4096},"stream_options":{"other":true}}"#)?
+    let r = provider.Prepare { model: "a/b", headers: wire.Headers {}, body, stream: true, operation: .Generate, session_id: "s", client_session: true, native: false }
+    let prepared = providers.openrouter.prepare(provider.Endpoints { base: "mock/", token: "" }, move r, account.api_key("test-key")?)?
+    assert prepared.request.url == "mock/chat/completions"
+    assert prepared.body.at("reasoning").at("effort").is("high") && !prepared.body.has("reasoning_effort")
+    assert prepared.body.at("stream_options").at("include_usage").is_true()
+}

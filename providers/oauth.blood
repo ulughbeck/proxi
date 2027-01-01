@@ -1,0 +1,239 @@
+/// Shared token exchange and parsing. Reference: src/auth/{oauth,mod}.rs.
+namespace providers.oauth
+
+@derive(Copy, Eq)
+pub enum Encoding { Form, Json }
+
+pub struct Config {
+    pub token_url: str
+    pub client_id: str
+    pub refresh_scope: Option<str> = .None
+    pub resource: Option<str> = .None
+    pub encoding: Encoding = .Form
+    pub redirect_uri: str = ""
+    pub token_state: bool = false
+    pub authorize_url: str = ""
+    pub redirect_parameter: str = "redirect_uri"
+    pub scopes: str = ""
+    pub extra_authorize: Vec<(str, str)> = []
+}
+
+pub fn string(v: json.Ref, key: str) -> Option<str> {
+    let s = trim.both(v.at(key).text())
+    if s.is_empty() { .None } else { .Some(s.to_owned()) }
+}
+
+pub fn timestamp(v: json.Ref) -> Option<stamp.At> {
+    if v.str() is .Some(s) { return try stamp.rfc3339(s) }
+    let .Some(n) = v.i64() else { return .None }
+    let at = if n > 10_000_000_000 { stamp.ms(n) } else { stamp.seconds(n) }
+    at.checked()
+}
+
+/// Claims are hints for expiry and identity. They never establish token validity.
+pub fn claims(token: str) -> json.Value {
+    let first = token.find(".") ?? return json.null()
+    let start = first + 1
+    let end = token.find_from(".", start) ?? token.len()
+    while end > start && token.byte(end - 1) == '=' { end -= 1 }
+    let bytes = std.enc.base64_decode_vec(token[start..end], .UrlNoPad) ?? return json.null()
+    json.parse_bytes(bytes) ?? json.null()
+}
+
+/// Reference: CLIProxyAPI 09b3a579, requestSIWCToken. Accept integral numbers and numeric strings.
+priv fn seconds(v: json.Ref) -> Option<i64> {
+    if v.i64() is .Some(n) { return .Some(n) }
+    let n: f64 = if v.str() is .Some(s) {
+        let text = trim.both(s)
+        if (try std.num.parse_i64(text)).ok() is .Some(i) { return .Some(i) }
+        std.num.parse_f64(text) ?? return .None
+    } else { v.f64() ?? return .None }
+    if n > -9223372036854775808.0 && n < 9223372036854775808.0 && n == std.f64.trunc(n) { .Some(n.to_i64()) } else { .None }
+}
+
+pub fn after(now: stamp.At, seconds: Option<i64>) -> Option<stamp.At> {
+    let .Some(s) = seconds else { return .None }
+    stamp.At { secs: now.secs.checked_add(s) ?? return .None, nanos: now.nanos }.checked()
+}
+
+priv fn expiry(now: stamp.At, seconds: Option<i64>) -> Option<stamp.At> {
+    if (seconds ?? 0) > 0 { after(now, seconds) } else { .None }
+}
+
+pub fn scopes(s: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let ch = std.text.decode_char(s, i)
+        if std.text.is_whitespace(ch.c) {
+            if i > start { words.push(s[start..i].clone()) }
+            start = i + ch.len
+        }
+        i += ch.len
+    }
+    if i > start { words.push(s[start..].clone()) }
+    words
+}
+
+pub fn parse_tokens(v: json.Value, previous: Option<account.Credentials>, now: stamp.At) -> account.Credentials fails { failure.Error } {
+    let access = string(v.ref(), "access_token") ?? fail .Authentication("token endpoint returned no access token")
+    let hints = claims(access)
+    let id = string(v.ref(), "id_token")
+    let identity = if id is .Some(t) { claims(t) } else { hints.clone() }
+    let c = previous.clone() ?? account.Credentials {}
+    c.access_token = std.Redacted.new(move access)
+    if string(v.ref(), "refresh_token") is .Some(t) { c.refresh_token = .Some(std.Redacted.new(t.clone())) }
+    c.expires_at = expiry(now, seconds(v.at("expires_in")))
+    if c.expires_at.is_none() { c.expires_at = timestamp(hints.at("exp")) }
+    if c.expires_at.is_none() { c.expires_at = timestamp(v.at("expired")) }
+    if c.expires_at.is_none() { c.expires_at = timestamp(v.at("expires_at")) }
+    let account_id = string(v.ref(), "account_id")
+    if account_id.is_none() { account_id = string(identity.at("https://api.openai.com/auth"), "chatgpt_account_id") }
+    if account_id.is_none() { account_id = string(v.at("account"), "uuid") }
+    if account_id.is_some() { c.account_id = move account_id }
+    let email = string(v.ref(), "email")
+    if email.is_none() { email = string(identity.ref(), "email") }
+    if email.is_none() { email = string(v.at("account"), "email_address") }
+    if email.is_some() { c.email = move email }
+    c.refreshed_at = .Some(now)
+    c.issued = .Some(account.Issued {
+        id_token: if id is .Some(t) { .Some(std.Redacted.new(t.clone())) } else { .None }
+        scopes: if string(v.ref(), "scope") is .Some(s) { .Some(scopes(s)) } else { .None }
+        earliest_refresh_at: timestamp(v.at("earliest_refresh_at"))
+        refresh_expires_at: expiry(now, v.at("refresh_token_expires_in").i64())
+    })
+    c.validate()?
+    c
+}
+
+pub const SIGN_IN_AGAIN: str = "this account must sign in again"
+pub const ON_HOLD: str = "Anthropic has put this account on hold, so signing in again cannot help"
+pub const OUTCOME_UNKNOWN: str = "this account may need to sign in again"
+const REFUSED: str = "token endpoint rejected the request ("
+
+pub fn is_on_hold(e: failure.Error) -> bool { if e is .Authentication(m) { m.ends_with(ON_HOLD) } else { false } }
+pub fn is_dead_grant(e: failure.Error) -> bool { if e is .Authentication(m) { m.ends_with(SIGN_IN_AGAIN) || m.ends_with(ON_HOLD) } else { false } }
+pub fn is_unknown_outcome(e: failure.Error) -> bool { if e is .Authentication(m) { m.ends_with(OUTCOME_UNKNOWN) } else { false } }
+pub fn is_spent(e: failure.Error) -> bool { is_dead_grant(e) || is_unknown_outcome(e) }
+
+pub fn refusal_code(e: failure.Error) -> Option<str> {
+    let .Authentication(m) = e else { return .None }
+    if !m.starts_with(REFUSED) { return .None }
+    let end = m.find_from(")", REFUSED.len()) ?? return .None
+    .Some(m[REFUSED.len()..end].clone())
+}
+
+pub fn unknown_outcome() -> failure.Error { .Authentication("an earlier refresh may have spent the refresh token; $OUTCOME_UNKNOWN") }
+pub fn dead_grant() -> failure.Error { .Authentication("the refresh token was rejected before; $SIGN_IN_AGAIN") }
+
+priv fn refused(v: json.Value, status: u16) -> failure.Error {
+    let code = v.at("error").owned()
+    if code.is_none() { code = v.at("error").at("code").owned() }
+    if code.is_none() { code = v.at("error").at("type").owned() }
+    let .Some(name) = code else { return .Authentication("token endpoint returned HTTP $status") }
+    let message = "${REFUSED}$name)"
+    match name {
+        "invalid_grant" | "invalid_rapt" | "token_revoked" | "invalid_refresh_token" | "refresh_token_reused" |
+        "refresh_token_expired" | "refresh_token_revoked" | "refresh_token_invalidated" | "token_expired" => {
+            // A restricted-page URI carries a reference code, so keep it out of the message.
+            let held = v.at("error_description").is("account_on_hold") || v.at("error_uri").text().starts_with("https://claude.ai/restricted")
+            message.push(if held { "; $ON_HOLD" } else { "; $SIGN_IN_AGAIN" })
+        },
+        _ => (),
+    }
+    .Authentication(move message)
+}
+
+priv fn request(profile: wire.Profile, config: Config, params: std.BTreeMap<str, str>, unpooled: bool) -> wire.Request {
+    let headers = wire.Headers {}
+    headers.append("accept", "application/json")
+    let body = if config.encoding == .Form {
+        headers.append("content-type", "application/x-www-form-urlencoded")
+        let form = ""
+        params.for_each { k, v =>
+            if !form.is_empty() { form.push("&") }
+            std.url.encode_form(mut form, k)
+            form.push("=")
+            std.url.encode_form(mut form, v)
+        }
+        form
+    } else {
+        headers.append("content-type", "application/json")
+        let object = json.object()
+        params.for_each { k, v => object.set(k, json.string(v)) }
+        object.encode()
+    }
+    wire.Request { url: config.token_url.clone(), profile, headers, body: std.bytes.of_str(body), unpooled,
+        timeout: .Some(std.time.seconds(30)), limit: 1_048_576 }
+}
+
+priv fn send(req: wire.Request, now: stamp.At) -> json.Value needs { px.Upstream } fails { failure.Error } {
+    let res = px.Upstream.call(req) catch { b => {
+        if b.phase == .TooLarge { fail .Upstream { status: 502, message: "upstream response exceeds the configured limit", retry_after: .None } }
+        fail .Transport(b)
+    } }
+    let status = res.status
+    if status >= 200 && status < 300 {
+        if res.body.len() > req.limit { fail .Upstream { status: 502, message: "upstream response exceeds the configured limit", retry_after: .None } }
+        return json.parse_bytes(res.body) catch { json.Bad { .. } => fail .Upstream { status: 502, message: "token endpoint returned an unreadable body", retry_after: .None } }
+    }
+    if status == 429 || status >= 500 {
+        let retry_after: Option<std.time.Duration> = if res.headers.text("retry-after") is .Some(s) { wire.retry_after(s, now) } else { .None }
+        fail .Upstream { status, message: "token endpoint returned HTTP $status", retry_after }
+    }
+    let body = if res.body.len() <= 65536 { json.parse_bytes(res.body) ?? json.null() } else { json.null() }
+    fail refused(body, status)
+}
+
+pub fn request_token(profile: wire.Profile, config: Config, params: std.BTreeMap<str, str>, now: stamp.At) -> json.Value needs { px.Upstream } fails { failure.Error } {
+    send(request(profile, config, params, false), now)?
+}
+
+pub fn exchange_token(profile: wire.Profile, config: Config, code: str, verifier: str, state: str, now: stamp.At) -> json.Value needs { px.Upstream } fails { failure.Error } {
+    let params: std.BTreeMap<str, str> = std.BTreeMap.new()
+    params.insert("grant_type", "authorization_code")
+    params.insert("client_id", config.client_id.clone())
+    params.insert("code", code.clone())
+    params.insert("code_verifier", verifier.clone())
+    params.insert("redirect_uri", config.redirect_uri.clone())
+    if config.token_state { params.insert("state", state.clone()) }
+    if config.resource is .Some(s) { params.insert("resource", s.clone()) }
+    request_token(profile, config, params, now)?
+}
+
+/// Isolate refreshes from stale connections and retry only a rate limit or a failed connection.
+/// Reference: CLIProxyAPI 68cd7572, 2d992d12. Retrying a server error could revoke a shared login.
+pub fn refresh_token(profile: wire.Profile, config: Config, c: account.Credentials, now: stamp.At) -> json.Value needs { px.Upstream, std.sys.Clock, std.Log } fails { failure.Error } {
+    let token = if c.refresh_token is .Some(t) { t.expose().to_owned() } else { "" }
+    if token.is_empty() { fail .Authentication("no refresh token; import fresh credentials or log in again") }
+    let params: std.BTreeMap<str, str> = std.BTreeMap.new()
+    params.insert("grant_type", "refresh_token")
+    params.insert("client_id", config.client_id.clone())
+    params.insert("refresh_token", move token)
+    if config.resource is .Some(s) { params.insert("resource", s.clone()) }
+    if config.refresh_scope is .Some(s) {
+        let wanted = s.clone()
+        if c.issued is .Some(issued) {
+            if issued.scopes is .Some(granted) { if !granted.is_empty() { wanted = std.text.join(granted, " ") } }
+        }
+        params.insert("scope", move wanted)
+    }
+    let req = request(profile, config, params, true)
+    let attempt: i64 = 1
+    loop {
+        let e = match try send(req, now) { .Ok(v) => return v, .Err(err) => err }
+        let retry = match e { .Transport(b) => !b.sent(), .Upstream { status, .. } => status == 429, _ => false }
+        if !retry {
+            if e.status() >= 500 { fail .Authentication("the token endpoint may have rotated the refresh token (${e.message()}); $OUTCOME_UNKNOWN") }
+            fail e
+        }
+        let wait = e.retry_after() ?? std.time.seconds(attempt)
+        if attempt == 3 || wait.ns > 10_000_000_000 { fail e }
+        std.Log.warn("token refresh attempt $attempt failed: ${e.message()}; retrying")
+        std.time.sleep(wait)
+        attempt += 1
+    }
+}
+
+pub struct Device { pub user_code_url: str, pub poll_url: str, pub verification_url: str, pub redirect_uri: str }

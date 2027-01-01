@@ -1,0 +1,257 @@
+/// Rules on a Gemini request's contents that both providers share: tool results in order, turn boundaries, and thought
+/// signatures another account made. Ported from src/providers/google/mod.rs.
+namespace providers.google.contents
+
+priv fn camel_or_snake(part: json.Value, camel: str, snake: str) -> json.Ref {
+    let found = if part.has(camel) { part.at(camel) } else { part.at(snake) }
+    if found.is_object() { found } else { part.at("") }
+}
+
+/// A part's call, or a missing place. Only an object is one.
+pub fn part_call(part: json.Value) -> json.Ref { camel_or_snake(part, "functionCall", "function_call") }
+pub fn part_response(part: json.Value) -> json.Ref { camel_or_snake(part, "functionResponse", "function_response") }
+priv fn is_call(part: json.Value) -> bool { part_call(part).is_object() }
+priv fn is_response(part: json.Value) -> bool { part_response(part).is_object() }
+
+/// The tool results of one model turn while they are gathered.
+priv struct Group {
+    out: Vec<json.Value>
+    /// The ID and name of each call the last model turn made.
+    calls: Vec<(str, str)> = []
+    collected: Vec<json.Value> = []
+    deferred: Vec<json.Value> = []
+}
+
+/// Which unused result answers a call: the one with its ID and name, or its ID, or its name.
+priv fn pick(results: Vec<json.Value>, used: Vec<bool>, id: str, name: str) -> Option<u64> {
+    for way in 0..3 {
+        if (way < 2 && id.is_empty()) || (way != 1 && name.is_empty()) { continue }
+        for i in 0..results.len() {
+            if used[i] { continue }
+            let r = part_response(results[i])
+            let by_id = r.at("id").is(id)
+            let by_name = r.at("name").str().is_some() && trim.both(r.at("name").text()) == name
+            let hit = match way { 0 => by_id && by_name, 1 => by_id, _ => by_name }
+            if hit { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn Group.flush(mut g: Group) {
+    let results = std.mem.take(mut g.collected)
+    if !results.is_empty() {
+        let used: Vec<bool> = Vec.filled(results.len(), false)
+        let ordered: Vec<json.Value> = Vec.with_capacity(results.len())
+        for call in g.calls {
+            if pick(results, used, call.0, call.1) is .Some(i) {
+                used[i] = true
+                ordered.push(results[i].clone())
+            }
+        }
+        let i: u64 = 0
+        for part in move results {
+            if !used[i] { ordered.push(move part) }
+            i += 1
+        }
+        g.out.push(json.object().with_str("role", "user").with("parts", json.array(move ordered)))
+    }
+    g.calls.clear()
+    for content in move std.mem.take(mut g.deferred) { g.out.push(move content) }
+}
+
+/// Merges parallel `functionResponse` parts split across consecutive user/function turns into one `user` turn aligned with
+/// the preceding model turn's `functionCall` order. Non-response turns/parts encountered in the middle stay in order behind
+/// the grouped responses, and empty/non-array/call-bearing turns act as boundaries.
+/// Reference: CLIProxyAPI 13e06420, groupGeminiFunctionResponses.
+pub fn group_responses(mut body: json.Value) {
+    let .Some(at) = body.index("contents") else { return }
+    if !body.kids[at].is_array() || body.kids[at].kids.len() < 2 { return }
+    let contents = std.mem.take(mut body.kids[at].kids)
+    let g = Group { out: Vec.with_capacity(contents.len()) }
+    for content in move contents { g.add(move content) }
+    g.flush()
+    body.kids[at].kids = move g.out
+}
+
+priv fn Group.add(mut g: Group, move content: json.Value) {
+    let model = content.at("role").is("model")
+    if !content.is_object() || model {
+        g.flush()
+        if model {
+            for part in content.at("parts").items() {
+                let call = part_call(part)
+                if call.is_object() { g.calls.push((call.at("id").text().to_owned(), trim.both(call.at("name").text()).to_owned())) }
+            }
+        }
+        g.out.push(move content)
+        return
+    }
+    if g.calls.is_empty() { g.out.push(move content); return }
+    let parts = content.at("parts").items()
+    let boundary = parts.is_empty()
+    let answers = false
+    for part in parts { if is_call(part) { boundary = true } else if is_response(part) { answers = true } }
+    if boundary { g.flush(); g.out.push(move content); return }
+    if !answers { g.deferred.push(move content); return }
+    let i = content.ensure("parts")
+    let others: Vec<json.Value> = []
+    for part in move std.mem.take(mut content.kids[i].kids) {
+        if is_response(part) { g.collected.push(move part) } else { others.push(move part) }
+    }
+    if !others.is_empty() {
+        content.kids[i].kids = move others
+        g.deferred.push(move content)
+    }
+}
+
+priv fn empty_user() -> json.Value { json.object().with_str("role", "user").with("parts", json.array([json.object().with_str("text", "")])) }
+
+/// Reference: CLIProxyAPI EnsureGeminiLeadingUserContent, DropGeminiTrailingThoughtOnlyContent, and
+/// EnsureGeminiBoundaryUserContent, commits 9717e325 and 389ded43.
+pub fn boundaries(mut body: json.Value, generate: bool) {
+    let .Some(at) = body.index("contents") else { return }
+    if !body.kids[at].is_array() || body.kids[at].kids.is_empty() { return }
+    let first = body.kids[at].kids[0].at("role")
+    if first.is("model") || first.is("assistant") { body.kids[at].kids.insert(0, empty_user()) ?? () }
+    if !generate { return }
+    let contents = std.mem.take(mut body.kids[at].kids)
+    while contents.len() > 1 && only_thoughts(contents[contents.len() - 1]) { let _ = contents.try_pop() }
+    if model_text(contents[contents.len() - 1]) { contents.push(empty_user()) }
+    body.kids[at].kids = move contents
+}
+
+priv fn only_thoughts(content: json.Value) -> bool {
+    let parts = content.at("parts").items()
+    if !content.at("role").is("model") || parts.is_empty() { return false }
+    for part in parts { if !part.at("thought").is_true() || is_call(part) || is_response(part) { return false } }
+    true
+}
+
+priv fn model_text(content: json.Value) -> bool {
+    if !content.at("role").is("model") || !content.at("parts").is_array() { return false }
+    for part in content.at("parts").items() { if is_response(part) { return false } }
+    true
+}
+
+/// Aligns outbound Antigravity requests to the Hub wire format: single-part `user` systemInstruction and `output` keys for
+/// string-only function responses. Explicit null systemInstruction values are dropped.
+/// Reference: CLIProxyAPI 38067a29 and 0d8d8d08, NormalizeAntigravityRequestDoc.
+pub fn normalize(mut body: json.Value) {
+    for key in ["systemInstruction", "system_instruction"] {
+        let .Some(i) = body.index(key) else { continue }
+        if body.kids[i].is_null() { let _ = body.swap_remove(key); continue }
+        if !body.kids[i].is_object() { continue }
+        body.kids[i].set("role", json.string("user"))
+        let parts = body.kids[i].at("parts").items()
+        let plain = !parts.is_empty()
+        for part in parts { if part.at("text").str().is_none() { plain = false } }
+        if !plain { continue }
+        let joined = std.text.join([part.at("text").text().to_owned() for part in parts if !part.at("text").text().is_empty()], "\n\n")
+        if joined.is_empty() { let _ = body.swap_remove(key) }
+        else { body.kids[i].set("parts", json.array([json.object().with("text", json.take(move joined))])) }
+    }
+    // Rust indexes the body mutably here, which adds a null `contents` to a request without any.
+    let at = body.ensure("contents")
+    if !body.kids[at].is_array() { return }
+    for content in mut body.kids[at].kids {
+        // Native requests arrive unchecked, so a content may not be an object.
+        content.edit_if("parts") { parts => if parts.is_array() { for part in mut parts.kids { rename_result(mut part) } } }
+    }
+}
+
+priv fn rename_result(mut part: json.Value) {
+    for field in ["functionResponse", "function_response"] {
+        part.edit_if(field) { value =>
+            value.edit_if("response") { response =>
+                if response.is_object() && response.kids.len() == 1 && response.at("result").str().is_some() { response.keys[0] = "output" }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- signatures from another account
+
+const SKIP_SIGNATURE: str = "skip_thought_signature_validator"
+
+/// The request again without its thought signatures, when Google refused one. A signature only verifies for the account or
+/// project that made it, so a conversation that moved to another account carries ones it rejects. Thoughts go with their
+/// signatures, and the first call of each parallel group gets the placeholder Gemini accepts instead.
+/// Reference: CLIProxyAPI ScrubForeignAntigravityThoughtSignaturesForScopeDoc, commit 26f5bf0f, which tracks each
+/// signature's account and strips foreign ones before sending. proxi keeps no signatures of its own, so it strips them only
+/// after Google refuses one.
+pub fn without_signatures(status: u16, error: json.Value, body: json.Value) -> Option<json.Value> {
+    if status != 400 { return .None }
+    let text = std.text.ascii_lower_str(error.encode())
+    // The last one is a function call that carries the signature of a tool call Google ran itself. Reference: CLIProxyAPI
+    // 3fd0027d, clearAntigravityReasoningReplayOnInvalidSignature.
+    let refused = text.contains("thoughtsignature") || text.contains("thought signature") || text.contains("thought_signature") || text.contains("does not match with tool call context")
+    if !refused || !body.at("contents").is_array() { return .None }
+    let repaired = body.clone()
+    // Signatures nested in calls, tool results, and a tool result's own parts are as foreign as a part's, in any turn and in
+    // the system instruction. Reference: CLIProxyAPI scrubAntigravityPartDoc and
+    // scrubAntigravityNestedFunctionResponsePartsDoc, commit 99eb4a3b.
+    // A request without an instruction gets none, so one with nothing to remove stays equal and is not sent again. Reference:
+    // CLIProxyAPI scrubAntigravitySystemInstructionFieldDoc, commit 99eb4a3b. Rust added both keys with null parts:
+    // docs/ports.md item 5.
+    for key in ["systemInstruction", "system_instruction"] { repaired.edit_if(key) { instruction => scrub_parts(mut instruction) } }
+    let at = repaired.ensure("contents")
+    for content in mut repaired.kids[at].kids { scrub_parts(mut content) }
+    for content in mut repaired.kids[at].kids { if content.at("role").is("model") { content.edit_if("parts") { parts => if parts.is_array() { unsign(mut parts.kids) } } } }
+    repaired.kids[at].kids.retain { content => !content.at("role").is("model") || !content.at("parts").is_array() || !content.at("parts").items().is_empty() }
+    if json.same(repaired, body) { .None } else { .Some(repaired) }
+}
+
+priv fn drop_signature(mut object: json.Value) -> bool {
+    let camel = object.swap_remove("thoughtSignature").is_some()
+    let snake = object.swap_remove("thought_signature").is_some()
+    camel || snake
+}
+
+/// Drops a model turn's own signatures, with the thoughts and empty texts that only carried one.
+priv fn unsign(mut parts: Vec<json.Value>) {
+    let in_group = false
+    let kept: Vec<json.Value> = Vec.with_capacity(parts.len())
+    for part in move std.mem.take(mut parts) {
+        let call = false
+        if part.is_object() {
+            let signed = drop_signature(mut part)
+            call = is_call(part)
+            let carrier = signed && part.kids.len() == 1 && part.at("text").is("")
+            if !call && (carrier || part.at("thought").is_true()) { continue }
+            if call && !in_group { part.set("thoughtSignature", json.string(SKIP_SIGNATURE)) }
+        }
+        in_group = call
+        kept.push(move part)
+    }
+    parts = move kept
+}
+
+priv fn scrub_parts(mut holder: json.Value) {
+    holder.edit_if("parts") { parts => if parts.is_array() { for part in mut parts.kids { scrub(mut part, 0) } } }
+}
+
+/// Removes the thought signatures a part carries inside its call, tool result, or `extraContent.google`, and those of a tool
+/// result's nested parts down to a bounded depth. The part's own signature is left to the caller.
+priv fn scrub(mut part: json.Value, depth: u64) {
+    for key in ["functionCall", "function_call", "functionResponse", "function_response", "toolCall", "tool_call", "toolResponse", "tool_response"] {
+        part.edit_if(key) { carrier =>
+            if carrier.is_object() {
+                let _ = drop_signature(mut carrier)
+                if depth < 8 && (key == "functionResponse" || key == "function_response") {
+                    carrier.edit_if("parts") { parts =>
+                        if parts.is_array() {
+                            for nested in mut parts.kids {
+                                let _ = drop_signature(mut nested)
+                                scrub(mut nested, depth + 1)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for key in ["extraContent", "extra_content"] {
+        part.edit_if(key) { extra => extra.edit_if("google") { google => let _ = drop_signature(mut google) } }
+    }
+}

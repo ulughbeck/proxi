@@ -1,0 +1,103 @@
+/// The tests of src/thinking.rs and `model_suffix_parsing` of src/formats/mod.rs.
+namespace formats.tests
+
+/// What upstream model lists report about the models these tests use.
+priv fn listed(model: str) -> json.Value {
+    let c = catalog.Catalog {}
+    c.learn([
+        v(r#"{"id":"gpt-5.5","thinking":{"levels":["low","medium","high","xhigh"]}}"#),
+        v(r#"{"id":"claude-sonnet-4-6","thinking":{"min":1024,"max":64000,"zero_allowed":true,"dynamic_allowed":true,"levels":["low","medium","high","max"]}}"#),
+        v(r#"{"id":"claude-opus-4-6","thinking":{"min":1024,"max":128000,"zero_allowed":true,"dynamic_allowed":true,"levels":["low","medium","high","max"]}}"#),
+        v(r#"{"id":"claude-opus-4-5-20251101","max_completion_tokens":64000,"thinking":{"min":1024,"max":64000,"zero_allowed":true,"levels":["low","medium","high"]}}"#),
+        v(r#"{"id":"claude-sonnet-4-5-20250929","max_completion_tokens":64000,"thinking":{"min":1024,"max":64000,"zero_allowed":true}}"#),
+        v(r#"{"id":"claude-opus-4-1-20250805","thinking":{"min":1024,"max":32000,"zero_allowed":true}}"#),
+        v(r#"{"id":"claude-opus-5-5","thinking":{"dynamic_allowed":true,"levels":["low","medium","high","xhigh","max"]}}"#),
+        v(r#"{"id":"claude-3-5-haiku-20241022","thinking":false}"#),
+        v(r#"{"id":"claude-sonnet-5-5-test","thinking":{"zero_allowed":true,"dynamic_allowed":true,"disable_type":"between_tools","levels":["low","medium","high"]}}"#),
+    ])
+    c.entry(model)
+}
+
+priv fn fitted(to: ir.Upstream, t: thinking.Thinking, model: str) -> Option<thinking.Thinking> { formats.thinking.resolve(to, t, listed(model).ref()) }
+
+priv fn applied(body: str, t: thinking.Thinking, model: str) -> json.Value {
+    let out = v(body)
+    formats.thinking.apply(.Claude, mut out, t, model, listed(model).ref())
+    out
+}
+
+test "gemini_flash_lite_latest_has_the_flash_lite_levels" {
+    // Reference: CLIProxyAPI models.json at 8aaf875c.
+    let support = formats.thinking.gemini_capabilities("gemini-flash-lite-latest", .None)
+    assert eq(support, "levels", r#"["minimal","low","medium","high"]"#) && eq(support, "min", "128") && eq(support, "max", "32768")
+}
+
+test "levels_and_budgets_use_the_reference_conversions" {
+    assert thinking.Level.Medium.budget() == 8192
+    assert thinking.level_of(8192) == .Medium && thinking.level_of(8193) == .High && thinking.level_of(100_000) == .XHigh
+    let given = [thinking.from_suffix(s) for s in ["16000", "none", "-1", "XHigh", "fast"]]
+    assert given == [.Some(.Budget(16_000)), .Some(.Off), .Some(.Auto), .Some(.Level(.XHigh)), .None]
+}
+
+test "intent_is_fitted_to_listed_capabilities" {
+    // Level-only OpenAI model without `max` or `minimal`. It cannot turn reasoning off, and does not choose dynamically.
+    let gpt = [fitted(.Responses, t, "gpt-5.5") for t in [thinking.Thinking.Level(.Max), .Level(.Minimal), .Budget(20_000), .Off, .Auto]]
+    assert gpt == [.Some(.Level(.XHigh)), .Some(.Level(.Low)), .Some(.Level(.High)), .Some(.Level(.Low)), .Some(.Level(.Medium))]
+    let claude = [
+        // Sonnet 4.6 has `max` but not `xhigh`.
+        fitted(.Claude, .Level(.XHigh), "claude-sonnet-4-6"),
+        // Budget-only Claude models, including an undated alias.
+        fitted(.Claude, .Level(.High), "claude-sonnet-4-5"), fitted(.Claude, .Budget(500), "claude-opus-4-1-20250805"),
+        fitted(.Claude, .Auto, "claude-opus-5-5"), fitted(.Claude, .Level(.High), "claude-3-5-haiku-20241022"),
+        fitted(.Responses, .Level(.Max), "gpt-future"), fitted(.Claude, .Level(.Max), "claude-future"), fitted(.Claude, .Off, "claude-opus-4-1-20250805"),
+    ]
+    assert claude == [
+        .Some(.Level(.Max)), .Some(.Budget(thinking.Level.High.budget())), .Some(.Budget(1024)), .Some(.Auto), .None, .Some(.Level(.XHigh)), .Some(.Level(.Max)), .Some(.Off),
+    ]
+}
+
+test "claude_writes_adaptive_effort_or_a_valid_budget" {
+    let budget = applied(r#"{"max_tokens":1500,"output_config":{"effort":"high","format":{"type":"json_schema"}}}"#, .Level(.High), "claude-sonnet-4-5-20250929")
+    assert eq(budget, "thinking", r#"{"type":"enabled","budget_tokens":1024}"#) && eq(budget, "max_tokens", "2048")
+    assert eq(budget, "output_config", r#"{"format":{"type":"json_schema"}}"#)
+    assert json.same(applied("{}", .Level(.XHigh), "claude-opus-4-6"), v(r#"{"thinking":{"type":"adaptive"},"output_config":{"effort":"max"}}"#))
+    // Opus 4.5 lists effort levels but has no adaptive thinking, so it takes a budget.
+    let opus = applied(r#"{"max_tokens":32000}"#, .Level(.High), "claude-opus-4-5-20251101")
+    assert at(opus, "thinking.type").is("enabled") && (at(opus, "thinking.budget_tokens").ref().u64() ?? 0) >= 1024
+    assert json.same(applied(r#"{"thinking":{"type":"enabled","budget_tokens":4000}}"#, .Off, "claude-opus-5-5"), v(r#"{"thinking":{"type":"adaptive","display":"omitted"},"output_config":{"effort":"low"}}"#))
+    assert applied(r#"{"thinking":{"type":"adaptive"},"output_config":{"effort":"high"}}"#, .Level(.High), "claude-3-5-haiku-20241022").encode() == "{}"
+    // Sonnet 5.5 turns thinking off with `between_tools`, whether a list says so or the caller knows it.
+    assert json.same(applied(r#"{"thinking":{"type":"adaptive"},"output_config":{"effort":"high"}}"#, .Off, "claude-sonnet-5-5-test"), v(r#"{"thinking":{"type":"between_tools"}}"#))
+    let body = v(r#"{"thinking":{"type":"disabled"},"output_config":{"effort":"low","format":{}}}"#)
+    formats.thinking.normalize_disabled_claude(mut body, json.null().ref(), true)
+    assert json.same(body, v(r#"{"thinking":{"type":"between_tools"},"output_config":{"format":{}}}"#))
+}
+
+test "claude_fields_parse_into_one_intent" {
+    let read = [formats.thinking.from_claude(v(body)) for body in [
+        r#"{"thinking":{"type":"enabled","budget_tokens":5000}}"#, r#"{"thinking":{"type":"adaptive"}}"#, r#"{"thinking":{"type":"adaptive"},"output_config":{"effort":"max"}}"#,
+        r#"{"thinking":{"type":"disabled"}}"#, r#"{"thinking":{"type":"between_tools"}}"#, "{}",
+    ]]
+    assert read == [.Some(.Budget(5000)), .Some(.Auto), .Some(.Level(.Max)), .Some(.Off), .Some(.Off), .None]
+}
+
+test "write_preserves_sibling_thinking_config_and_chat_reasoning_keys" {
+    let none = json.null()
+    let gemini = v(r#"{"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingBudget":2048,"thinking_budget":1024}}}"#)
+    formats.thinking.write(.Gemini, mut gemini, .Level(.High), "gemini-3-pro", none.ref())
+    assert eq(gemini, "generationConfig.thinkingConfig", r#"{"includeThoughts":true,"thinkingLevel":"high"}"#)
+    let snake = v(r#"{"generation_config":{"thinking_config":{"include_thoughts":true,"thinking_budget":1024}}}"#)
+    formats.thinking.write(.Gemini, mut snake, .Level(.High), "gemini-3-pro", none.ref())
+    assert !snake.has("generationConfig") && eq(snake, "generation_config.thinking_config", r#"{"include_thoughts":true,"thinkingLevel":"high"}"#)
+    let chat = v(r#"{"reasoning":{"exclude":true,"effort":"low"}}"#)
+    formats.thinking.write(.Chat, mut chat, .Budget(4096), "openrouter/model", none.ref())
+    assert eq(chat, "reasoning", r#"{"exclude":true,"max_tokens":4096}"#)
+}
+
+test "model_suffix_parsing" {
+    let (astra, high) = thinking.split_suffix("gpt-6-astra(high)")
+    let (opus, budget) = thinking.split_suffix("claude-opus-4-1(8000)")
+    let (plain, nothing) = thinking.split_suffix("plain")
+    assert [astra, opus, plain] == ["gpt-6-astra", "claude-opus-4-1", "plain"]
+    assert [high, budget, nothing] == [.Some(.Level(.High)), .Some(.Budget(8000)), .None]
+}

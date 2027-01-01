@@ -1,0 +1,144 @@
+/// The page a browser returns to after sign-in: a server on this machine that answers one path and stops at the first
+/// answer. Ported from `BrowserLogin` and `callback` in src/auth/oauth.rs.
+namespace auth
+
+const WAIT_FOR_BROWSER: u64 = 300_000_000_000
+const LARGEST_HEAD: u64 = 16_384
+/// Browsers open connections ahead of need and leave them silent, so a few are kept while others are answered.
+const MOST_OPEN: u64 = 32
+
+/// A browser authorization in progress. The listener is owned by this value; `finish_browser` or `stop_browser` ends it.
+pub linear struct Browser { login: Login, path: str, listener: std.os.Fd }
+
+linear struct Visit { fd: std.os.Fd, head: std.bytes.Bytes }
+
+pub fn Browser.url(b: Browser) -> str { b.login.url.clone() }
+
+/// Listens before returning the link, so a fast browser cannot race the listener.
+pub fn start_browser(c: providers.oauth.Config) -> Browser needs { px.Ids, std.sys.Net } fails { failure.Error } {
+    let l = login(c)
+    let url = std.url.parse(c.redirect_uri) catch { std.Malformed { .. } => fail .Configuration("invalid callback URL") }
+    let (port, path) = callback_place(c.redirect_uri)
+    let _ = url
+    if port == 0 { fail .Configuration("callback port is missing") }
+    let options = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128, v6_only: .None }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), options) catch {
+        e => fail .Configuration("cannot listen for the sign-in callback on port $port (${failure.os_error(e.kind)}); close the program using it, or choose the paste sign-in method")
+    }
+    let ready: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(listener, true)
+    if ready is .Err(e) { std.sys.Net.close_quiet(move listener); fail .Configuration(failure.os_error(e.kind)) }
+    Browser { login: l, path, listener: move listener }
+}
+
+/// The port and path of `http://localhost:1455/auth/callback`; port 0 when it names none.
+fn callback_place(uri: str) -> (u16, str) {
+    let from = (uri.find("://") ?? return (0, "/")) + 3
+    let slash = uri.find_from("/", from) ?? uri.len()
+    let host: str = uri[from..slash].clone()
+    let path: str = if slash < uri.len() { uri[slash..].clone() } else { "/" }
+    let colon = host.rfind(":") ?? return (0, path)
+    ((try std.num.parse_u16(host[colon + 1..])).ok() ?? 0, path)
+}
+
+pub fn stop_browser(move b: Browser) needs { std.sys.Net } {
+    let Browser { login: _, path: _, listener } = move b
+    std.sys.Net.close_quiet(move listener)
+}
+
+/// Waits up to five minutes for the browser to come back, then trades the code for credentials. `cancelled` is asked about
+/// four times a second.
+pub fn finish_browser(move b: Browser, p: provider.Id, at: [provider.Endpoints], cancelled: () -> bool) -> account.Credentials
+    needs { px.Upstream, px.Ids, std.sys.Net, std.sys.Clock, std.Log } fails { failure.Error } {
+    let Browser { login: l, path, listener } = move b
+    let back: Result<Authorization, failure.Error> = try wait_for_browser(l, path, listener, cancelled)
+    std.sys.Net.close_quiet(move listener)
+    exchange(p, at, l, back?)?
+}
+
+/// What a request to the callback means: a page, and the sign-in's outcome when it settles it.
+pub struct Reply { pub status: u16, pub text: str, pub outcome: Option<Result<Authorization, str>> = .None, pub allow: bool = false }
+
+priv fn wait_for_browser(l: Login, path: str, listener: std.os.Fd, cancelled: () -> bool) -> Authorization needs { std.sys.Net, std.sys.Clock } fails { failure.Error } {
+    let deadline = std.sys.Clock.now().saturating_add(WAIT_FOR_BROWSER)
+    let visits = Vec.new_linear<Visit>()
+    let turns: u64 = 0
+    let out: Result<Authorization, failure.Error> = loop {
+        take_visits(listener, mut visits)
+        if serve_visits(l, path, mut visits) is .Some(r) {
+            break match r { .Ok(a) => .Ok(a.clone()), .Err(why) => .Err(.Authentication(why.clone())) }
+        }
+        if std.sys.Clock.now() > deadline { break .Err(.Authentication("sign-in timed out")) }
+        if turns % 12 == 0 && cancelled() { break .Err(.Authentication("sign-in was cancelled")) }
+        turns += 1
+        std.time.sleep(std.time.millis(20))
+    }
+    Vec.drain_with(move visits) { move v => close_visit(move v) }
+    out?
+}
+
+priv fn close_visit(move v: Visit) needs { std.sys.Net } {
+    let Visit { fd, head: _ } = move v
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn take_visits(listener: std.os.Fd, mut visits: Vec<Visit>) needs { std.sys.Net } {
+    while visits.len_linear() < MOST_OPEN {
+        let came: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept_nonblocking(listener)
+        match move came { .Ok(fd) => visits.push_linear(Visit { fd: move fd, head: std.bytes.Bytes.new() }), .Err(_) => return }
+    }
+    // Full of silent connections: the oldest makes room.
+    if visits.try_remove(0) is .Some(v) { close_visit(move v) }
+}
+
+/// Reads what has arrived and answers whole requests. Returns the outcome once one settles the sign-in.
+priv fn serve_visits(l: Login, path: str, mut visits: Vec<Visit>) -> Option<Result<Authorization, str>> needs { std.sys.Net } {
+    let i: u64 = 0
+    while i < visits.len_linear() {
+        let .Some(v) = visits.try_remove(i) else { return .None }
+        let read: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(v.fd, mut v.head, 4096)
+        let waiting = if read is .Err(e) { e.kind is .WouldBlock } else { false }
+        let over = match read { .Ok(n) => n == 0, .Err(_) => !waiting }
+        let head = std.text.from_utf8_lossy(v.head)
+        let whole = head.contains("\r\n\r\n")
+        if whole {
+            let r = reply(l, path, head)
+            respond(v.fd, r, head.starts_with("HEAD "))
+            close_visit(move v)
+            if r.outcome.is_some() { return r.outcome.clone() }
+        } else if over || v.head.len() > LARGEST_HEAD { close_visit(move v) }
+        else { visits.push_linear(move v); visits.swap(i, visits.len_linear() - 1); i += 1 }
+    }
+    .None
+}
+
+priv fn respond(fd: std.os.Fd, r: Reply, head_only: bool) needs { std.sys.Net } {
+    let allow = if r.allow { "allow: GET,HEAD\r\n" } else { "" }
+    let kind = if r.text.is_empty() { "" } else { "content-type: text/plain; charset=utf-8\r\n" }
+    let reason = match r.status { 200 => "OK", 400 => "Bad Request", 404 => "Not Found", _ => "Method Not Allowed" }
+    let text = "HTTP/1.1 ${r.status} $reason\r\n$kind${allow}content-length: ${r.text.len()}\r\nconnection: close\r\n\r\n${if head_only { "" } else { r.text }}"
+    // The page is a few hundred bytes, which an open connection always has room for.
+    let _ = try { std.sys.Net.send(fd, std.bytes.of_str(text))?; std.sys.Net.shutdown_write(fd)? }
+}
+
+/// The answer to one request, given its head.
+pub fn reply(l: Login, path: str, head: str) -> Reply {
+    let words = (head.split("\r\n").get_cloned(0) ?? "").split(" ")
+    let target = words.get_cloned(1) ?? ""
+    let mark = target.find("?") ?? target.len()
+    if target[0..mark] != path { return Reply { status: 404, text: "" } }
+    if words[0] != "GET" && words[0] != "HEAD" { return Reply { status: 405, text: "", allow: true } }
+    let pairs = if mark < target.len() { form_pairs(target[mark + 1..]) } else { [] }
+    for name in ["client_id", "code", "state", "error"] {
+        if pairs.count({ p => p.0 == name }) > 1 { return Reply { status: 400, text: "Failed to deserialize query string: duplicate field `$name`" } }
+    }
+    let state = last_of(pairs, "state")
+    let refused = last_of(pairs, "error").is_some()
+    // OpenRouter omits state on denial. This can reject a login, but never authorize one. Reference: OpenRouter OAuth PKCE,
+    // state parameter.
+    if state != .Some(l.state.clone()) && !(refused && state.is_none()) { return Reply { status: 400, text: "OAuth state mismatch. Return to the terminal." } }
+    let code = last_of(pairs, "code") ?? ""
+    if refused || code.is_empty() {
+        return Reply { status: 400, text: "Sign-in failed. Return to the terminal.", outcome: .Some(.Err(if refused { "authorization was rejected" } else { "authorization code is missing" })) }
+    }
+    Reply { status: 200, text: "Sign-in complete. Return to the terminal.", outcome: .Some(.Ok(l.authorization(code, last_of(pairs, "client_id")))) }
+}

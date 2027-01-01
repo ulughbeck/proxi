@@ -1,0 +1,231 @@
+/// Turns and WebSocket connections driven by hand in virtual time: a test says what the upstream does and when, and
+/// reads what the client got. Workers run at once, on the same clock.
+namespace gateway
+
+/// Every name is this machine, and nothing is connected to.
+layer Here: http.HostLookup { fn resolve(_host: str) -> Vec<str> fails { http.FetchError } { ["127.0.0.1"] } }
+
+layer Unasked: px.Upstream { fn call(_req: wire.Request) -> wire.Response fails { wire.Broken } { fail wire.Broken { phase: .Connect, detail: "no test expects this" } } }
+
+/// Accounts live in `auth.Sessions.Fixed`, so nothing reads their files.
+layer NoFiles: px.Accounts {
+    fn names() -> Vec<str> fails { failure.Error } { [] }
+    fn read(_id: str) -> account.Record fails { failure.Error } { fail .Storage("none") }
+    fn create(_record: account.Record) fails { failure.Error } {}
+    fn replace(_record: account.Record) fails { failure.Error } {}
+    fn remove(_id: str) fails { failure.Error } {}
+    fn lock(_id: str) -> u64 fails { failure.Error } { 1 }
+    fn unlock(_token: u64) {}
+}
+
+/// What a worker needs besides the accounts, the settings, the hub and `net.Codecs`, which only a test may provide.
+layer Bench = { px.Ids.Counting, px.Journal.Memory, std.Log.Null, std.sys.Clock.Test, std.sys.Fs.Empty, Here, Unasked, NoFiles }
+
+priv fn chatgpt_account(id: str) -> account.Loaded { account.Loaded { id: id.clone(), provider: .OpenAiOAuth, account_id: .Some("account") } }
+priv fn claude_account(id: str) -> account.Loaded { account.Loaded { id: id.clone(), provider: .AnthropicApi } }
+priv fn gemini_account(id: str) -> account.Loaded { account.Loaded { id: id.clone(), provider: .GeminiApi } }
+
+/// A hub whose accounts all list `models`.
+pub fn bench_core(accounts: [account.Loaded], models: [str]) -> Core {
+    let s = routing.state(std.crypto.SipKey.from_bytes([7; 16]))
+    for a in accounts { s.listed.insert(a.id.clone(), catalog.Listed { provider: a.provider.name(), read: stamp.seconds(0), ids: models.to_vec() }) }
+    Core { state: s, at: [provider.Endpoints { base: "http://upstream", token: "http://upstream/token" } for _p in provider.ALL] }
+}
+
+pub fn fill_first() -> config.Config { config.Config { routing: config.Routing { strategy: .FillFirst } } }
+
+pub fn sse(events: [str]) -> Vec<u8> {
+    let out = ""
+    for e in events {
+        if (json.parse(e) ?? json.null()).at("type").str() is .Some(kind) { out.push("event: $kind\n") }
+        out.push("data: $e\n\n")
+    }
+    std.bytes.of_str(out)
+}
+
+pub const CREATED: str = r#"{"type":"response.created","response":{"id":"r1"}}"#
+pub const DELTA: str = r#"{"type":"response.output_text.delta","output_index":0,"delta":"hello"}"#
+pub const COMPLETED: str = r#"{"type":"response.completed","response":{"id":"r1","object":"response","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]}],"usage":{"input_tokens":1,"output_tokens":1}}}"#
+pub const OVERLOAD: str = r#"{"type":"error","error":{"type":"server_error","code":"server_is_overloaded","message":"overloaded"}}"#
+
+/// A turn and what came of it so far.
+pub struct Drive {
+    turn: Turn
+    /// The client's answer.
+    pub status: u16 = 0
+    pub headers: wire.Headers = wire.Headers {}
+    pub body: str = ""
+    pub finished: bool = false
+    /// The requests that went upstream.
+    pub opened: Vec<net.Request> = []
+    pub cancels: u64 = 0
+    /// How often the next piece was asked for.
+    pub asks: u64 = 0
+}
+
+pub fn Drive.went_to(d: Drive) -> Vec<str> { tokens_of(d.opened) }
+
+/// The tokens the requests carried, which are the accounts they went to.
+priv fn tokens_of(requests: [net.Request]) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in requests {
+        for name in ["authorization", "x-api-key", "x-goog-api-key"] {
+            if r.headers.get(name) is .Some(token) { out.push(token.to_owned().replace("Bearer ", "").replace("token-", "")) }
+        }
+    }
+    out
+}
+
+/// Starts a request and prepares it for its first account.
+pub fn ask_path(path: str, source: ir.Format, operation: provider.Operation, headers: wire.Headers, body: str) -> Drive
+    needs { Bench, net.Codecs, Hub, auth.Sessions, px.Settings } {
+    let record = trace(px.Journal.enabled(), px.Ids.uuid(), record.Caller {}, path, clock())
+    let raw = Raw { source, operation, headers: headers.clone(), body: std.bytes.of_str(body) }
+    let d = Drive { turn: turn(record, raw, px.Ids.uuid()) }
+    d.go(.Some(.Begin), .None)
+    d
+}
+
+pub fn ask_responses(body: str) -> Drive needs { Bench, net.Codecs, Hub, auth.Sessions, px.Settings } { ask_path("/v1/responses", .Responses, .Generate, wire.Headers {}, body) }
+
+/// Carries a task or an input through to where the turn waits for the upstream, the client or the clock.
+priv fn Drive.go(mut d: Drive, move task: Option<Task>, move input: Option<Input>) needs { Bench, net.Codecs, Hub, auth.Sessions, px.Settings } {
+    let empty = turn(trace(false, "", record.Caller {}, "", clock()), Raw { source: .Chat, operation: .Generate, headers: wire.Headers {}, body: [] }, "")
+    let .Turn { turn: back, actions, .. } = finish_turn(0, Box.new(std.mem.replace<Turn>(mut d.turn, move empty)), move task, move input, net.Proxies {}) else { return }
+    d.turn = back.into_inner()
+    for a in move actions {
+        match move a {
+            .Open(r) => d.opened.push(move r),
+            .Head { status, headers, .. } => { d.status = status; d.headers = move headers },
+            .Write(bytes) => d.body.push(std.text.from_utf8_lossy(bytes)),
+            .Finish => d.finished = true,
+            .Cancel | .Release => d.cancels += 1,
+            .More => d.asks += 1,
+            .Work(_) => (),
+        }
+    }
+}
+
+pub fn Drive.hear(mut d: Drive, move input: Input) needs { Bench, net.Codecs, Hub, auth.Sessions, px.Settings } { d.go(.None, .Some(move input)) }
+
+pub fn Drive.answers(mut d: Drive, status: u16, headers: Vec<(str, str)>) needs { Bench, net.Codecs, Hub, auth.Sessions, px.Settings } {
+    let h = wire.Headers {}
+    for (name, value) in headers { h.append(name, value) }
+    d.hear(.Head { status, headers: h })
+}
+
+/// The upstream accepted the request for a stream.
+pub fn Drive.streams(mut d: Drive) needs { Bench, net.Codecs, Hub, auth.Sessions, px.Settings } { d.answers(200, [("content-type", "text/event-stream")]) }
+pub fn Drive.sends(mut d: Drive, events: [str]) needs { Bench, net.Codecs, Hub, auth.Sessions, px.Settings } { d.hear(.Bytes(sse(events))) }
+
+/// A whole JSON answer.
+pub fn Drive.replies(mut d: Drive, status: u16, body: str) needs { Bench, net.Codecs, Hub, auth.Sessions, px.Settings } {
+    d.answers(status, [("content-type", "application/json")])
+    d.hear(.Bytes(std.bytes.of_str(body)))
+    d.hear(.Eof)
+}
+
+/// Lets time pass, waking the turn exactly when it asked to be.
+pub fn Drive.wait(mut d: Drive, seconds: i64) needs { Bench, net.Codecs, Hub, auth.Sessions, px.Settings } {
+    let end = std.sys.Clock.Test.reading() + std.time.seconds(seconds).ns.to_u64()
+    while d.turn.deadline is .Some(at) {
+        if at > end { break }
+        forward_to(at)
+        d.hear(.Tick)
+    }
+    forward_to(end)
+}
+
+priv fn forward_to(at: u64) needs { std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.advance(std.time.Duration { ns: at.saturating_sub(std.sys.Clock.Test.reading()).to_i64() })
+}
+
+/// Seconds on the virtual clock.
+pub fn seconds_now() -> u64 needs { std.sys.Clock.TestControl } { std.sys.Clock.Test.reading() / 1_000_000_000 }
+
+/// The last state of the turn's record.
+pub fn last_record() -> record.Snapshot needs { px.JournalLog } fails { std.NotFound } {
+    let all = px.JournalLog.records()
+    if all.is_empty() { fail std.NotFound {} }
+    all[all.len() - 1].clone()
+}
+
+/// Accounts whose logins a test replaces while a request is in flight.
+pub shareable service Logins { fn replace(move accounts: Vec<account.Loaded>); }
+
+priv fn saved_logins(move accounts: Vec<account.Loaded>) -> Shared<Mutex<Vec<account.Loaded>>> { Shared.new_mutex<Vec<account.Loaded>>(move accounts) }
+
+/// Tokens name the account and which login it is.
+layer Relogin(move accounts: Vec<account.Loaded>): auth.Sessions, Logins {
+    let state: Shared<Mutex<Vec<account.Loaded>>> = saved_logins(move accounts)
+    fn replace(move accounts: Vec<account.Loaded>) { Shared.with_mutex(state) { mut s => s = accounts.clone() } }
+    fn loaded() -> Vec<account.Loaded> { Shared.with_mutex(state) { mut s => s.clone() } }
+    fn reload() -> auth.Reloaded fails { failure.Error } { auth.Reloaded {} }
+    fn credentials(id: str, _rejected: Option<str>, _request: Option<str>) -> account.Credentials fails { failure.Error } {
+        let found: Option<account.Loaded> = Shared.with_mutex(state) { mut s => s.find { a => a.id == id } }
+        let .Some(a) = found else { fail .Authentication("the account is gone") }
+        account.Credentials { access_token: std.Redacted.new("$id-${a.login}"), account_id: a.account_id.clone(), project_id: .Some("project") }
+    }
+    fn reject_current(_id: str) -> bool { false }
+    fn sync(_id: str) fails { failure.Error } {}
+    fn renew(_id: str, _lead: std.time.Duration) -> bool fails { failure.Error } { false }
+    fn needs_renewal(_id: str, _lead: std.time.Duration) -> bool { false }
+    fn is_spent(_id: str) -> bool { false }
+}
+
+/// A WebSocket client and what it was told.
+pub struct Talk {
+    socket: Socket
+    /// The events the client got.
+    pub said: Vec<json.Value> = []
+    /// The handshakes that went upstream.
+    pub opened: Vec<net.Request> = []
+    /// The events that went upstream.
+    pub sent: Vec<json.Value> = []
+    pub closed: bool = false
+    pub goodbye: Option<(u16, str)> = .None
+    priv trial: bool = false
+}
+
+/// A client that connected just now.
+pub fn talk() -> Talk needs { Bench } {
+    let record = trace(px.Journal.enabled(), px.Ids.uuid(), record.Caller {}, "/v1/responses", clock())
+    Talk { socket: socket(record, wire.Headers {}, px.Ids.uuid(), clock()) }
+}
+
+pub fn Talk.hear(mut t: Talk, move heard: Heard) needs { Bench, net.Codecs, Hub, auth.Sessions, px.Settings } {
+    let empty = socket(trace(false, "", record.Caller {}, "", clock()), wire.Headers {}, "", clock())
+    let .Socket { socket: back, wants, .. } = finish_socket(0, std.mem.replace<Socket>(mut t.socket, move empty), .None, .Some(move heard), net.Proxies {}) else { return }
+    t.socket = move back
+    for w in move wants {
+        match move w {
+            .Open(r) => { t.opened.push(move r); t.trial = true },
+            .Adopt | .Drop | .Rest => t.trial = false,
+            .Up(text) => t.sent.push(json.parse(text) ?? json.null()),
+            .Say(text) => t.said.push(json.parse(text) ?? json.null()),
+            .Close(why) => { t.closed = true; if t.goodbye.is_none() { t.goodbye = move why } },
+            .More | .Work(_) => (),
+        }
+    }
+}
+
+pub fn Talk.asks(mut t: Talk, event: str) needs { Bench, net.Codecs, Hub, auth.Sessions, px.Settings } { t.hear(.Text(event.clone())) }
+
+/// Something from the upstream the turn is on, or from the one being tried.
+pub fn Talk.up(mut t: Talk, move up: Up) needs { Bench, net.Codecs, Hub, auth.Sessions, px.Settings } { t.hear(if t.trial { .Trial(move up) } else { .Main(move up) }) }
+pub fn Talk.upgrades(mut t: Talk) needs { Bench, net.Codecs, Hub, auth.Sessions, px.Settings } { t.up(.Head { status: 101, headers: wire.Headers {} }) }
+pub fn Talk.sends(mut t: Talk, event: str) needs { Bench, net.Codecs, Hub, auth.Sessions, px.Settings } { t.up(.Text(event.clone())) }
+
+pub fn Talk.wait(mut t: Talk, seconds: i64) needs { Bench, net.Codecs, Hub, auth.Sessions, px.Settings } {
+    let end = std.sys.Clock.Test.reading() + std.time.seconds(seconds).ns.to_u64()
+    while t.socket.deadline is .Some(at) {
+        if at > end { break }
+        forward_to(at)
+        t.hear(.Tick)
+    }
+    forward_to(end)
+}
+
+/// The types of the events the client got.
+pub fn Talk.types(t: Talk) -> Vec<str> { [v.at("type").text().to_owned() for v in t.said] }
+pub fn Talk.went_to(t: Talk) -> Vec<str> { tokens_of(t.opened) }

@@ -1,0 +1,126 @@
+namespace home_tests
+
+priv fn login(token: str, email: str = "") -> account.Credentials {
+    account.Credentials {
+        access_token: std.Redacted.new(token.clone()), refresh_token: .Some(std.Redacted.new("refresh-$token"))
+        account_id: .Some("account"), email: if email.is_empty() { .None } else { .Some(email.clone()) }
+    }
+}
+
+priv fn row(id: str, token: str) -> account.Record { account.Record { id: id.clone(), provider: "openai-oauth", credentials: login(token) } }
+
+priv fn mode(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.stat(path)?.mode.to_u32() & 511 }
+
+/// Every file operation that changes something counts one step. From step `last` on nothing happens any more, as for a
+/// process that was killed there; the write at the last step stops half way.
+priv fn counter() -> Shared<Mutex<u64>> { Shared.new_mutex<u64>(0) }
+
+priv fn step(steps: Shared<Mutex<u64>>) -> u64 { Shared.with_mutex(steps) { mut n => n += 1; n } }
+
+priv fn dead(path: str) -> std.sys.IoError { std.sys.IoError { kind: .BrokenPipe, path: path.clone() } }
+
+pub layer Dying(last: u64): std.sys.Fs needs { std.sys.Fs } {
+    let steps: Shared<Mutex<u64>> = counter()
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        if step(steps) >= last { fail dead("open") }
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        let n = step(steps)
+        if n == last { std.sys.Fs.write_all(fd, bytes[0..bytes.len() / 2])? }
+        if n >= last { fail dead("write") }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if step(steps) >= last { fail dead("sync") }
+        std.sys.Fs.sync(fd, how)?
+    }
+    fn rename(r#from: str, to: str) fails { std.sys.IoError } {
+        if step(steps) >= last { fail dead("rename") }
+        std.sys.Fs.rename(r#from, to)?
+    }
+    fn link_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if step(steps) >= last { fail dead("link") }
+        std.sys.Fs.link_os(r#from, to)?
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        if step(steps) >= last { fail dead("remove") }
+        std.sys.Fs.remove(path)?
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        if step(steps) >= last { fail dead("sync_dir") }
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    ..
+}
+
+test "account files are private, and only one is made under a name" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = std.path.join(t.path(), "home/auth")
+        provide { home.Store(dir.clone()) } {
+            assert px.Accounts.names()?.is_empty()
+            px.Accounts.create(row("work", "one"))?
+            assert mode(dir)? == 448 && mode(std.path.join(t.path(), "home"))? == 448 && mode("$dir/work.json")? == 384
+            let again: Result<(), failure.Error> = try px.Accounts.create(row("work", "two"))
+            assert again is .Err(e) && e.message() == "credential storage: File exists (os error 17)"
+            assert px.Accounts.read("work")?.credentials.access_token.expose() == "one"
+            px.Accounts.replace(row("work", "two"))?
+            assert px.Accounts.read("work")?.credentials.access_token.expose() == "two" && mode("$dir/work.json")? == 384
+            // A file removed meanwhile stays removed.
+            px.Accounts.replace(row("gone", "x"))?
+            assert px.Accounts.names()? == ["work"]
+            let held = px.Accounts.lock("work")?
+            assert mode("$dir/work.lock")? == 384
+            px.Accounts.unlock(held)
+            px.Accounts.remove("work")?
+            let none: Result<(), failure.Error> = try px.Accounts.remove("work")
+            assert none is .Err(e) && e.message() == "credential storage: No such file or directory (os error 2)"
+            // Nothing but the lock is left behind.
+            let left = std.sys.Fs.list(dir)?
+            assert left.len() == 1 && left[0].name == "work.lock"
+        }
+    }
+}
+
+test "a process killed at any step of a write leaves the old file or the new one" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("crash")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let old = row("work", "old").encode().pretty()
+        let new = row("work", "new").encode().pretty()
+        let finished = false
+        for step in 1..20 {
+            let dir = "${t.path()}/$step"
+            provide { home.Store(dir.clone()) } { px.Accounts.create(row("work", "old"))? }
+            let done = provide { Dying(step) } { provide { home.Store(dir.clone()) } { (try px.Accounts.replace(row("work", "new"))).is_ok() } }
+            let found = std.sys.Fs.read_text("$dir/work.json")?
+            assert found == old || found == new
+            if done { assert found == new; finished = true }
+            // The same for a new account: all of it, or nothing.
+            let made = provide { Dying(step) } { provide { home.Store(dir.clone()) } { (try px.Accounts.create(row("second", "new"))).is_ok() } }
+            let second: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read("$dir/second.json")
+            assert if second is .Ok(bytes) { std.text.from_utf8_lossy(bytes) == row("second", "new").encode().pretty() } else { !made }
+        }
+        assert finished
+    }
+}
+
+test "stored records require matching names and a known version" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("records")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.write_text("${t.path()}/wrong.json", r#"{"version":1,"id":"different","provider":"openai-oauth","credentials":{"access_token":"access"}}"#)?
+        std.sys.write_text("${t.path()}/broken.json", "{\"version\":1,\n\"id\":}")?
+        provide { home.Store(t.path().clone()) } {
+            let wrong: Result<account.Record, failure.Error> = try px.Accounts.read("wrong")
+            assert wrong is .Err(e) && e.message() == "unsupported or mismatched account record: wrong"
+            let outside: Result<account.Record, failure.Error> = try px.Accounts.read("../../outside")
+            assert outside.is_err()
+            let broken: Result<account.Record, failure.Error> = try px.Accounts.read("broken")
+            assert broken is .Err(e) && e.message() == "invalid JSON: expected value at line 2 column 6"
+            assert px.Accounts.names()? == ["broken", "wrong"]
+        }
+    }
+}

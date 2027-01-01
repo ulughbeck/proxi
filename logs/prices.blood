@@ -1,0 +1,27 @@
+namespace logs
+
+/// Keep yesterday's catalog available while the new list is in flight.
+pub fn refresh_prices() needs { Writer, px.Journal, px.Upstream, std.sys.Clock } fails { failure.Error } {
+    if Writer.latest_price() is .Some(at) {
+        if now().saturating_sub(at) < 86400000 { return }
+    }
+    let request = wire.Request { url: "https://models.dev/api.json", method: .Get, limit: 33554432, timeout: .Some(std.time.seconds(30)) }
+    let response = px.Upstream.call(request) catch { e => {
+        if e.phase == .Timeout { fail .Configuration("models.dev price refresh timed out") }
+        fail .Transport(e)
+    } }
+    if response.status < 200 || response.status >= 300 { fail .Configuration("models.dev returned HTTP ${response.status}${phrase(response.status)}") }
+    let body = json.parse_bytes(response.body) catch { _ => fail .Json("invalid model prices") }
+    let prices = evidence.prices(body, now())
+    if prices.len() == 0 { fail .Configuration("models.dev returned no supported model prices") }
+    px.Journal.set_prices(move prices)
+}
+
+/// Rust prints a status with its phrase. These are the ones a web server or a cache in front of it answers.
+priv fn phrase(status: u16) -> str {
+    match status {
+        301 => " Moved Permanently", 302 => " Found", 307 => " Temporary Redirect", 308 => " Permanent Redirect", 400 => " Bad Request", 401 => " Unauthorized"
+        403 => " Forbidden", 404 => " Not Found", 408 => " Request Timeout", 410 => " Gone", 429 => " Too Many Requests", 451 => " Unavailable For Legal Reasons"
+        500 => " Internal Server Error", 502 => " Bad Gateway", 503 => " Service Unavailable", 504 => " Gateway Timeout", _ => ""
+    }
+}

@@ -1,0 +1,67 @@
+/// `proxi.pid` in the home, holding the running server's process ID so `proxi down` can find it, and the address it listens
+/// on so `proxi doctor` checks that one. A third line, which Rust does not read, says that the server runs under a supervisor.
+/// Removed when the server exits, unless a later server took it over. Ported from
+/// src/cli/service.rs.
+namespace pidfile
+
+const FILE: str = "proxi.pid"
+const SUPERVISED: str = "supervised"
+
+@derive(Copy)
+pub struct Server { pub pid: u32, pub address: std.Option<config.Listen>, pub supervised: bool = false }
+
+/// The text both versions read.
+pub fn text(pid: u32, address: config.Listen, supervised: bool) -> str { "$pid\n${address.text()}\n${if supervised { "$SUPERVISED\n" } else { "" }}" }
+
+/// Says why when the file cannot be written; the server runs anyway.
+pub fn write(home: str, address: config.Listen, supervised: bool) -> std.Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let path = paths.join(home, FILE)
+    try { files.put(path, text(std.sys.Process.pid(), address, supervised))?; .None } catch {
+        std.sys.IoError { kind, .. } => .Some("could not write $path: ${failure.os_error(kind)}")
+    }
+}
+
+pub fn remove(home: str) needs { std.sys.Fs, std.sys.Process } {
+    if read(home) is .Some(s) {
+        if s.pid == std.sys.Process.pid() { let _ = try std.sys.Fs.remove(paths.join(home, FILE)) }
+    }
+}
+
+pub fn read(home: str) -> std.Option<Server> needs { std.sys.Fs } {
+    let text = (try std.sys.Fs.read_text(paths.join(home, FILE))).ok() ?? return .None
+    parse(text)
+}
+
+pub fn parse(text: str) -> std.Option<Server> {
+    let lines = text.lines()
+    let first = trim.both(lines.get_cloned(0) ?? "").to_owned()
+    let pid = (try std.num.parse_u64(if first.starts_with("+") { first[1..].clone() } else { first })).ok() ?? return .None
+    if pid > 0xffff_ffff { return .None }
+    .Some(Server { pid: pid.to_u32(), address: config.listen(trim.both(lines.get_cloned(1) ?? "").to_owned()), supervised: trim.both(lines.get_cloned(2) ?? "") == SUPERVISED })
+}
+
+/// The server of this home, if its process is still a proxi. A server that was killed leaves the file behind, and its ID
+/// may since belong to another program.
+pub fn running(home: str) -> std.Option<Server> needs { machine.Machine, std.sys.Fs } {
+    let s = read(home) ?? return .None
+    let name = asked(["ps", "-p", "${s.pid}", "-o", "comm="]) ?? return .None
+    if name.ends_with("proxi") { .Some(s) } else { .None }
+}
+
+/// Waits for a server whose supervisor was killed to end, which takes it an instant or, with requests running, up to three
+/// seconds. Until then it holds the port and the log, and a new server would be refused where Rust's starts.
+/// A server that never had a supervisor, such as Rust's, will not end by itself.
+pub fn outlast(home: str) needs { machine.Machine, std.sys.Clock, std.sys.Fs } {
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let s = running(home) ?? return
+        if !s.supervised { return }
+        let parent = asked(["ps", "-p", "${s.pid}", "-o", "ppid="]) ?? return
+        if (asked(["ps", "-p", parent, "-o", "comm="]) ?? "").ends_with("proxi") { return }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+priv fn asked(words: Vec<str>) -> std.Option<str> needs { machine.Machine } {
+    (try machine.output(words)).ok().map { move t => trim.both(t).to_owned() }
+}

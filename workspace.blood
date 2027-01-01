@@ -1,0 +1,10 @@
+/// proxi: one package per folder. AGENTS.md says what each holds.
+Workspace {
+    members: ["contract", "tokens", "formats", "providers", "net", "home", "logs", "evidence", "auth", "gateway", "admin", "admin/check", "web/view", "web/wasm", "web/assets", "cli"]
+    toolchain: "0.0.30"
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

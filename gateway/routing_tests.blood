@@ -1,0 +1,166 @@
+namespace gateway
+
+priv fn router() -> routing.State {
+    let seed = std.crypto.SipKey.from_bytes([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+    let s = routing.state(seed)
+    for id in ["a", "b", "c", "key"] {
+        s.listed.insert(id.clone(), catalog.Listed { ids: ["m", "n"], read: stamp.seconds(0), provider: "openai-oauth" })
+    }
+    s
+}
+
+priv fn sub(id: str) -> account.Loaded { account.Loaded { id: id.clone(), provider: .OpenAiOAuth } }
+priv fn key_account() -> account.Loaded { account.Loaded { id: "key", provider: .OpenAiApi } }
+priv fn question() -> routing.Want { routing.Want { model: "m", operation: .Generate } }
+priv fn ask(mut s: routing.State, accounts: [account.Loaded], want: routing.Want, now: u64) -> routing.Lease fails { std.NotFound } {
+    let .Take(lease) = choose(mut s, config.Config {}, accounts, catalog.Catalog {}, want, now) else { fail std.NotFound {} }
+    lease.clone()
+}
+
+test "expiry_preserves_concurrent_failures_but_rejects_earlier_ones" {
+    let h = routing.Cooldown { until: .Some(5), after: 2 }
+    recover(mut h, routing.Dispatch { login: 1, sequence: 7, started: 7 }, 8)
+    assert stale(h, routing.Dispatch { login: 1, sequence: 1, started: 1 }, 9)
+    assert !stale(h, routing.Dispatch { login: 1, sequence: 6, started: 6 }, 9)
+    h.until = .Some(20)
+    recover(mut h, routing.Dispatch { login: 1, sequence: 10, started: 10 }, 11)
+    assert stale(h, routing.Dispatch { login: 1, sequence: 9, started: 9 }, 12)
+    assert !stale(h, routing.Dispatch { login: 1, sequence: 11, started: 11 }, 12)
+}
+
+test "the_wait_rounds_up_once_and_never_shows_a_wrong_hour" {
+    let times: Vec<(i64, str)> = [(0,"0s"), (400,"1s"), (59000,"59s"), (60000,"1m"), (61000,"2m"), (3540000,"59m"),
+        (3541000,"1h00m"), (3600000,"1h00m"), (3601000,"1h01m"), (7170000,"2h00m"), (10799000,"3h00m"), (8220000,"2h17m")]
+    for (ms, text) in times { assert resets_in(std.time.millis(ms)) == " (resets in $text)" }
+}
+
+test "equal_accounts_share_concurrent_requests" {
+    let s = router()
+    let accounts = [sub("a"), sub("b")]
+    let first = ask(mut s, accounts, question(), 0)?
+    s.cursor = 0
+    let second = ask(mut s, accounts, question(), 1)?
+    assert first.account.id == "a" && second.account.id == "b"
+    settle(mut s, second, .Released, 2)
+    assert s.busy.lookup("b") == .Some(0)
+}
+
+test "overlapping_first_turns_reserve_one_account_before_output" {
+    let s = router()
+    let w = question()
+    w.binding = .Some("m:x")
+    let accounts = [sub("a"), sub("b")]
+    let a = ask(mut s, accounts, w, 0)?
+    let b = ask(mut s, accounts, w, 1)?
+    assert a.account.id == b.account.id
+}
+
+test "a_success_sent_before_a_rate_limit_does_not_end_the_cooldown" {
+    let s = router()
+    let accounts = [sub("a")]
+    let a = ask(mut s, accounts, question(), 0)?
+    let b = ask(mut s, accounts, question(), 1)?
+    settle(mut s, b, .Failed(failure.account(429, .Some(std.time.seconds(1)))), 2)
+    settle(mut s, a, .Succeeded, 3)
+    let choice = choose(mut s, config.Config {}, accounts, catalog.Catalog {}, question(), 4)
+    let .Recovers { wait, .. } = choice else { assert false; return }
+    assert wait.ns == 9_999_999_998
+}
+
+test "max_attempts_bounds_each_tier" {
+    let s = router()
+    let c = config.Config { routing: config.Routing { max_attempts: 1 } }
+    let w = question()
+    w.tried = ["a"]
+    let accounts = [sub("a"), sub("b"), key_account()]
+    let .Take(l) = choose(mut s, c, accounts, catalog.Catalog {}, w, 0) else { assert false; return }
+    assert l.account.id == "key"
+    w.tried.push("key")
+    assert choose(mut s, c, accounts, catalog.Catalog {}, w, 1) is .None(_)
+}
+
+test "a_session_returns_to_its_subscription_after_the_cooldown" {
+    let s = router()
+    let w = question()
+    w.binding = .Some("m:x")
+    let accounts = [key_account(), sub("a")]
+    let a = ask(mut s, accounts, w, 0)?
+    assert a.account.id == "a"
+    settle(mut s, a, .Failed(failure.account(429, .None)), 0)
+    let b = ask(mut s, accounts, w, 1)?
+    assert b.account.id == "key"
+    settle(mut s, b, .Succeeded, 2)
+    assert ask(mut s, accounts, w, SECOND)?.account.id == "a"
+}
+
+test "an_account_that_starts_cooling_during_a_request_is_skipped" {
+    let s = router()
+    let accounts = [sub("a"), sub("b")]
+    let notes: Vec<Note> = []
+    let c = config.Config {}
+    let ranked_accounts = candidates(mut s, c, accounts, question(), 0, mut notes)?
+    let tries = Tries {}
+    assert admits(mut s, mut tries, c, ranked_accounts.get(0)?, "m", 1, mut notes)
+    let d = dispatch(mut s, 0, 2)
+    cool_down(mut s, accounts, sub("b"), d, "m", failure.account(429, .None), 3, mut notes)
+    assert !admits(mut s, mut tries, c, ranked_accounts.get(1)?, "m", 4, mut notes)
+}
+
+test "mixed_holds_report_counts_and_the_first_recovery_without_account_names" {
+    let s = router()
+    let accounts = [sub("a"), sub("b"), sub("c"), key_account()]
+    let notes: Vec<Note> = []
+    let c = config.Config {}
+    let d = dispatch(mut s, 0, 0)
+    cool_down(mut s, accounts, sub("a"), d, "m", failure.account(503, .None), 0, mut notes)
+    cool_down(mut s, accounts, sub("b"), d, "m", failure.account(429, .None), 0, mut notes)
+    cool_down(mut s, accounts, sub("c"), d, "m", failure.suspended(403), 0, mut notes)
+    credentials_rejected(mut s, accounts, key_account(), 0, mut notes)
+    let .Recovers { wait, summary, .. } = pool_state(mut s, c, accounts, "m", .None, .Generate, [], 0) else { assert false; return }
+    assert wait.ns == 1_000_000_000
+    assert summary == " (blocked: temporary overload (1), quota cooldown (1), need login (1), suspended (1))"
+    let .Err(e) = try candidates(mut s, c, accounts, question(), 0, mut notes) else { assert false; return }
+    assert e.status() == 503 && e.message() == "no account available for m$summary"
+}
+
+test "a_codex_review_joins_the_account_of_the_thread_it_reviews" {
+    let s = router()
+    let accounts = [sub("a"), sub("b")]
+    let w = question()
+    w.binding = .Some("m:parent")
+    let l = ask(mut s, accounts, w, 0)?
+    settle(mut s, l, .Succeeded, 1)
+    inherit(mut s, "n:review", "parent", 2)
+    w.model = "n"
+    w.binding = .Some("n:review")
+    assert ask(mut s, accounts, w, 3)?.account.id == l.account.id
+}
+
+test "the_model_list_leaves_out_accounts_routing_would_not_use" {
+    let s = router()
+    let c = config.Config { routing: config.Routing { api_keys: .Off } }
+    let accounts = [sub("a"), key_account()]
+    c.accounts.insert("a", config.Account { disabled: true })
+    assert available_models(s, accounts, catalog.Catalog {}, c).is_empty()
+    c.routing.api_keys = .Fallback
+    assert available_models(s, accounts, catalog.Catalog {}, c).len() == 2
+}
+
+test "an exact wait is not rounded a second up" {
+    // Rust answers 1 to a one-second rest, because its clock has moved by the time it looks.
+    for case in [(1_000_000_000i64, 1u64), (999_999_999, 1), (1, 1), (0, 1), (1_000_000_001, 2), (60_000_000_000, 60)] {
+        assert recovery_seconds(std.time.Duration { ns: case.0 }) == case.1
+    }
+}
+
+/// A limit header can name any time. Rounding the wait up to whole seconds used to overflow and end the process.
+test "a_limit_that_resets_in_centuries_is_refused_like_any_other" {
+    let s = router()
+    let far = stamp.parse("9999-12-31T23:59:59Z")?
+    s.readings.insert("a", usage.Usage { windows: [usage.Window { used: 1.0, length: std.time.seconds(18_000), resets_at: far }], observed: .Some(s.wall) })
+    let notes: Vec<Note> = []
+    let message: str = try { let _ = candidates(mut s, config.Config {}, [sub("a")], question(), 0, mut notes)?; "" } catch { e => e.message() }
+    assert message.starts_with("all accounts for m are cooling down (resets in ")
+    for ns in [std.i64.MAX, std.i64.MAX - 1, 9_223_372_036_000_000_000, 1, 0, -1] { assert rounded_up(std.time.Duration { ns }).ns > 0 }
+    assert rounded_up(std.time.seconds(5)).ns == 5_000_000_000 && rounded_up(std.time.Duration { ns: 5_000_000_001 }).ns == 6_000_000_000
+}

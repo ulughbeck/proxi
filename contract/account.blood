@@ -1,0 +1,196 @@
+/// Saved accounts: the files under `auth/`, and what the rest of proxi may know of them. Ported from src/auth/mod.rs
+/// and src/accounts.rs. `home` stores them, `auth` refreshes them.
+namespace account
+
+/// Printing a secret, or encoding it with `std.Json`, gives `<REDACTED>`; only `Record.encode` writes the value.
+pub struct Credentials {
+    pub access_token: std.Redacted<str> = std.Redacted.new("")
+    pub refresh_token: Option<std.Redacted<str>> = .None
+    pub expires_at: Option<stamp.At> = .None
+    pub account_id: Option<str> = .None
+    /// Google Cloud project assigned to this OAuth account by Code Assist.
+    pub project_id: Option<str> = .None
+    pub email: Option<str> = .None
+    pub device_id: Option<str> = .None
+    /// The OAuth client that issued this grant, when the provider has more than one.
+    pub client_id: Option<str> = .None
+    /// Google's account track when it is not the consumer one.
+    pub account_track: Option<str> = .None
+    pub refreshed_at: Option<stamp.At> = .None
+    pub issued: Option<Issued> = .None
+}
+
+/// Token endpoint details a native client stores beside the tokens. Only `earliest_refresh_at` is saved in proxi's file.
+pub struct Issued {
+    pub id_token: Option<std.Redacted<str>> = .None
+    pub scopes: Option<Vec<str>> = .None
+    pub refresh_expires_at: Option<stamp.At> = .None
+    pub earliest_refresh_at: Option<stamp.At> = .None
+}
+
+pub struct Record {
+    pub id: str
+    pub provider: str
+    pub credentials: Credentials
+    /// The native client file this account shares its login with.
+    pub link: Option<Link> = .None
+}
+
+@derive(Eq)
+pub struct Link { pub path: str, pub format: Native }
+
+@derive(Copy, Eq, Show)
+pub enum Native { Codex, ClaudeCode }
+
+/// What clients of proxi may see. Token values and file paths stay in the store.
+@derive(std.Json)
+pub struct Summary {
+    pub id: str
+    pub provider: str
+    pub email: Option<str>
+    pub expires_at: Option<stamp.At>
+    pub shared_with: Option<str>
+}
+
+/// A settings failure does not undo an account that was already saved or removed.
+@derive(std.Json)
+pub struct ConfigUpdate { pub added: Vec<str> = [], pub removed: Vec<str> = [], pub error: Option<str> = .None }
+
+@derive(std.Json)
+pub struct Change { pub account: Summary, pub config: ConfigUpdate }
+
+/// An account the gateway has loaded, without its tokens. `login` changes when its refresh token was replaced from
+/// outside, `generation` whenever its access token changed; routing ends holds by comparing them.
+pub struct Loaded {
+    pub id: str
+    pub provider: provider.Id
+    pub email: Option<str> = .None
+    pub account_id: Option<str> = .None
+    pub generation: u64 = 0
+    pub login: u64 = 0
+    pub needs_sign_in: bool = false
+}
+
+pub fn Native.client(n: Native) -> str { match n { .Codex => "Codex", .ClaudeCode => "Claude Code" } }
+
+pub fn Record.summary(r: Record) -> Summary {
+    let shared: Option<str> = if r.link is .Some(link) { .Some(link.format.client()) } else { .None }
+    Summary { id: r.id.clone(), provider: r.provider.clone(), email: r.credentials.email.clone(), expires_at: r.credentials.expires_at, shared_with: shared }
+}
+
+/// Whether the access token can still be sent: present and not past its expiry.
+pub fn Credentials.works(c: Credentials, now: stamp.At) -> bool {
+    !c.access_token.expose().is_empty() && (if c.expires_at is .Some(at) { now.before(at) } else { true })
+}
+
+pub fn Credentials.needs_refresh(c: Credentials, now: stamp.At) -> bool {
+    c.access_token.expose().is_empty() || (if c.expires_at is .Some(at) { !now.plus(std.time.seconds(300)).before(at) } else { false })
+}
+
+/// Whether a background refresh that keeps `lead` ahead of expiry is due. A server can cap a new token's life inside the
+/// lead; the next refresh then waits for half of what it had left. Reference: CLIProxyAPI 91168178, expiryRefreshDue.
+pub fn Credentials.due(c: Credentials, lead: std.time.Duration, now: stamp.At) -> bool {
+    let .Some(expiry) = c.expires_at else { return false }
+    if c.refresh_token.is_none() { return false }
+    let at = expiry.plus(std.time.Duration { ns: 0 - lead.ns })
+    if c.refreshed_at is .Some(last) {
+        if last.before(expiry) && !last.before(at) {
+            let left = expiry.since(last).ns
+            at = last.plus(std.time.Duration { ns: std.num.min<i64>(std.num.max<i64>(left / 2, 30_000_000_000), left) })
+        }
+    }
+    !now.before(at)
+}
+
+pub fn Credentials.validate(c: Credentials) fails { failure.Error } {
+    let refresh: str = if c.refresh_token is .Some(t) { t.expose().to_owned() } else { "" }
+    if trim.both(c.access_token.expose()).is_empty() && trim.both(refresh).is_empty() {
+        fail .Authentication("credential file contains no subscription tokens")
+    }
+}
+
+/// An API key is stored as a bearer secret that never expires or refreshes.
+pub fn api_key(input: str) -> Credentials fails { failure.Error } {
+    let key: str = trim.both(input).to_owned()
+    let ok = !key.is_empty() && key.len() <= 4096
+    for i in 0..key.len() { if key.byte(i) <= 32 || key.byte(i) > 126 { ok = false } }
+    if !ok { fail .Authentication("API keys must be nonempty printable ASCII without spaces") }
+    Credentials { access_token: std.Redacted.new(key) }
+}
+
+pub fn validate_name(name: str) fails { failure.Error } {
+    let ok = !name.is_empty() && name.len() <= 128
+    for i in 0..name.len() { let b = name.byte(i); if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { ok = false } }
+    if !ok { fail .Invalid("account names must contain 1–128 letters, numbers, hyphens, or underscores") }
+}
+
+// ---------------------------------------------------------------- the file `auth/<id>.json`
+
+/// The record as Rust's serde writes it: this member order, absent options left out. The file is `encode().pretty()`.
+pub fn Record.encode(r: Record) -> json.Value {
+    let c = json.object().with_str("access_token", r.credentials.access_token.expose())
+    if r.credentials.refresh_token is .Some(t) { c.set("refresh_token", json.string(t.expose())) }
+    put_time(mut c, "expires_at", r.credentials.expires_at)
+    put_text(mut c, "account_id", r.credentials.account_id)
+    put_text(mut c, "project_id", r.credentials.project_id)
+    put_text(mut c, "email", r.credentials.email)
+    put_text(mut c, "device_id", r.credentials.device_id)
+    put_text(mut c, "client_id", r.credentials.client_id)
+    put_text(mut c, "account_track", r.credentials.account_track)
+    put_time(mut c, "refreshed_at", r.credentials.refreshed_at)
+    if r.credentials.issued is .Some(issued) {
+        if issued.earliest_refresh_at is .Some(at) { c.set("issued", json.object().with_str("earliest_refresh_at", at.text())) }
+    }
+    let out = json.object().with("version", json.uint(1)).with_str("id", r.id).with_str("provider", r.provider).with("credentials", move c)
+    if r.link is .Some(link) {
+        out.set("link", json.object().with_str("path", link.path).with_str("format", match link.format { .Codex => "codex", .ClaudeCode => "claude-code" }))
+    }
+    out
+}
+
+priv fn put_text(mut v: json.Value, key: str, x: Option<str>) { if x is .Some(s) { v.set(key, json.string(s)) } }
+priv fn put_time(mut v: json.Value, key: str, x: Option<stamp.At>) { if x is .Some(at) { v.set(key, json.take(at.text())) } }
+
+priv fn time(v: json.Ref) -> Option<stamp.At> fails { failure.Error } {
+    if v.is_null() { return .None }
+    if v.str().is_none() { fail .Json("invalid time in an account record") }
+    .Some(stamp.parse(v.text()) catch { std.Malformed { .. } => fail .Json("invalid time in an account record") })
+}
+
+/// An optional string, as serde reads one: anything else is an error, not a missing value.
+priv fn text(v: json.Ref) -> Option<str> fails { failure.Error } {
+    if !v.is_null() && v.str().is_none() { fail .Json("invalid type in an account record") }
+    v.owned()
+}
+
+pub fn decode(v: json.Value, id: str) -> Record fails { failure.Error } {
+    let ok = v.at("version").u64() is .Some(1)
+    if !ok || !v.at("id").is(id) { fail .Configuration("unsupported or mismatched account record: $id") }
+    for key in v.keys {
+        match key { "version" | "id" | "provider" | "credentials" | "link" => (), _ => fail .Json("unknown field `$key`") }
+    }
+    let c = v.at("credentials")
+    let access = text(c.at("access_token"))? ?? fail .Json("missing field `access_token`")
+    let refresh: Option<std.Redacted<str>> = if text(c.at("refresh_token"))? is .Some(t) { .Some(std.Redacted.new(t.clone())) } else { .None }
+    let earliest = time(c.at("issued").at("earliest_refresh_at"))?
+    let credentials = Credentials {
+        access_token: std.Redacted.new(access)
+        refresh_token: refresh
+        expires_at: time(c.at("expires_at"))?
+        account_id: text(c.at("account_id"))?
+        project_id: text(c.at("project_id"))?
+        email: text(c.at("email"))?
+        device_id: text(c.at("device_id"))?
+        client_id: text(c.at("client_id"))?
+        account_track: text(c.at("account_track"))?
+        refreshed_at: time(c.at("refreshed_at"))?
+        issued: if earliest.is_some() { .Some(Issued { earliest_refresh_at: earliest }) } else { .None }
+    }
+    credentials.validate()?
+    let link: Option<Link> = .None
+    if !v.at("link").is_null() {
+        let format: Native = match v.at("link").at("format").text() { "codex" => .Codex, "claude-code" => .ClaudeCode, _ => fail .Json("unknown link format") }
+        link = .Some(Link { path: text(v.at("link").at("path"))? ?? fail .Json("missing field `path`"), format })
+    }
+    Record { id: id.clone(), provider: text(v.at("provider"))? ?? fail .Json("missing field `provider`"), credentials, link }
+}

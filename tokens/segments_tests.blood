@@ -1,0 +1,17 @@
+namespace tokens
+
+test "codex_segments_follow_input_and_schema_order" {
+    let body = json.parse(r#"{"instructions":" hi　","input":[{"content":[{"text":" there "},{"text":" "} ]},{"type":"function_call","name":"x","arguments":{}},{"type":"custom_tool_call","name":"y","input":"raw"},{"type":"custom_tool_call_output","output":[1]},{"type":"other","text":false}],"tools":[{"name":"z","description":" do","parameters":{"a":1}}],"text":{"format":{"name":"s","schema":true}}}"#)?
+    assert segments(body) == "hi\nthere\nx\n{}\ny\nraw\n[1]\nfalse\nz\ndo\n{\"a\":1}\ns\ntrue"
+    assert family("o4-mini") == .O200k && family("o4-mini-high") == .Cl100k
+    assert family("gpt-6-test") == .O200k && family("gpt-4") == .Cl100k
+}
+
+test "local_count_matches_bpe_segments_including_tools" {
+    let body = json.parse(r#"{"instructions":"Read carefully","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hello world"}]}],"tools":[{"type":"function","name":"lookup","description":"Search","parameters":{"type":"object"}}]}"#)?
+    let vocab = load(family("gpt-5.4"))
+    let expected = "Read carefully\nhello world\nlookup\nSearch\n{\"type\":\"object\"}"
+    assert segments(body) == expected && vocab.count_body(body) == vocab.count(expected)
+    assert family("gpt-6-astra") == .O200k
+    assert vocab.count_body(json.object().with_str("input", "hello world")) == vocab.count("hello world")
+}

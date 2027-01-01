@@ -1,0 +1,108 @@
+/// One port for everything: the gateway answers its own paths, and the rest belong to the dashboard. Ported from the router
+/// in src/gateway/mod.rs.
+namespace front
+
+/// Threads for the dashboard's requests, so a slow report never takes one from the gateway.
+const DESKS: u64 = 8
+
+pub layer Exchange.Front: http.Exchange
+    needs { admin.Dashboard, gateway.Door, gateway.Hub, gateway.Peers, mount.Visits, auth.Sessions, px.Ids, px.Journal, px.Settings, std.sys.Clock }
+{
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { mount.routes(mut b)? }
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if meta.body_plan is .Worker { .. } { mount.Visits.arrive(meta.request_id, gateway.Peers.address(meta.conn_id.raw())) }
+        if gateway.gate(req, gateway.Peers.address(meta.conn_id.raw()), meta.start_ns) is .Some(refused) { return .Reply(refused) }
+        if !(meta.body_plan is .Worker { .. }) && gateway.route(req.method(), std.text.from_utf8_lossy(req.path())).is_none() && large(req) { return .Reply(from_memory(req)) }
+        .Proceed
+    }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        gateway.outcome(meta, req, gateway.Peers.address(meta.conn_id.raw())) ?? .Reply(from_memory(req))
+    }
+    fn on_upgrade(_meta: http.RequestMeta, flight: http.FlightId, move conn: http.DetachedConn) -> Option<http.DetachedConn> {
+        gateway.upgraded(flight, move conn)
+    }
+}
+
+/// Whether a request brings more than the dashboard would take, or does not say how much. On a path without a body of its own,
+/// nobody has shown a key or a password yet, so such a body is not read.
+priv fn large(req: http.Request) -> bool {
+    let headers = gateway.sent(req).headers
+    headers.has("transfer-encoding") || ((try std.num.parse_u64(headers.get("content-length") ?? "")).ok() ?? 0) > admin.body_limit("/")
+}
+
+/// The answer of a path that needs no body: the health check, a file of the page, or nothing there.
+priv fn from_memory(req: http.Request) -> http.Response needs { admin.Dashboard } {
+    gateway.health(req) ?? mount.instant(req) ?? http.Response.empty(404)
+}
+
+/// The dashboard's workers, made before anything listens, since a host may allow too few threads. Past their queue the server
+/// answers 503 by itself, so it is long: with the usual 64, a burst of guesses got the owner refused.
+pub fn pool() -> http.WorkerPool needs { std.tasks.Tasks } fails { stop.Stop } {
+    http.WorkerPool.new(http.WorkerConfig { workers: DESKS, offload: http.OffloadOptions { max_in_flight: mount.MOST } }) catch { _ => fail stop.of("too few threads for the dashboard") }
+}
+
+/// Runs the server on this thread and its workers beside it, until a signal ends it and its requests are done.
+pub fn run(move server: http.BoundServer, handle: http.ServerHandle, pool: http.WorkerPool, signals: std.sys.SignalWatcher, proxies: net.Proxies)
+    needs {
+        admin.Dashboard, gateway.Hub, http.HostLookup, mount.Hangups, net.Boring, net.Codecs, auth.Sessions, px.Accounts, px.Ids, px.Journal, px.Settings, px.Upstream, std.Log, std.os.Libc
+        std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.tasks.Tasks
+    }
+    fails { stop.Stop }
+{
+    let jobs = gateway.Crew.new()
+    let results = std.sync.Channel.unbounded<gateway.Done>()
+    defer jobs.release()
+    defer results.release()
+    let ended: Result<(), stop.Stop> = scope {
+        let workers = fork { gateway.work(gateway.WORKERS, jobs, results, handle, proxies) }
+        let logins = fork { admin.Dashboard.run() }
+        let ended = provide { mount.Visits.Local, http.SseHub.None } {
+            scope {
+                let desks = fork { provide { mount.WorkerHandler.Dashboard } { pool.run() } }
+                let ended = provide { net.Transport.Live(net.Config {}), gateway.Door.Local, gateway.Peers.Local, http.Ticker.None, http.WorkerLane.FromPool(pool) } {
+                    provide { Exchange.Front, gateway.PipeLane.Gateway(jobs, results), mount.PipeLane.Later, gateway.Net.Noted } {
+                        try { listen(move server, signals)? }
+                    }
+                }
+                admin.Dashboard.stop()
+                pool.close()
+                desks.join_ok()
+                ended
+            }
+        }
+        logins.join_ok()
+        jobs.close()
+        results.close()
+        workers.join_ok()
+        ended
+    }
+    ended?
+}
+
+priv fn listen(move server: http.BoundServer, signals: std.sys.SignalWatcher)
+    needs { http.Exchange, http.PipeLane, http.SseHub, http.Ticker, http.WorkerLane, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals } fails { stop.Stop }
+{
+    try { provide { Signals.Seldom } { server.run_on_signals(signals)? } } catch {
+        std.sys.IoError { kind, .. } => fail stop.of(failure.os_error(kind)),
+        conflict => fail stop.of("the server's routes conflict: $conflict"),
+    }
+}
+
+/// The server asks for signals on every turn of its loop, each time with a system call. One that came keeps its loop awake, so it
+/// is enough to look now and then.
+layer Signals.Seldom: std.sys.Signals needs { std.sys.Signals, std.sys.Clock } {
+    let looked: Mutex<u64> = long_ago()
+    defer forget(move looked)
+    fn try_recv(w: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        let now = std.sys.Clock.now()
+        if !looked.with({ mut at => if now - at < 5_000_000 { return false }; at = now; true }) { return .None }
+        let got = std.sys.Signals.try_recv(w)?
+        // The server takes all there are, so the next look comes at once.
+        if got.is_some() { looked.with({ mut at => at = 0 }) }
+        got
+    }
+    ..
+}
+
+priv fn long_ago() -> Mutex<u64> { Mutex.new<u64>(0) }
+priv fn forget(move m: Mutex<u64>) { let _ = Mutex.into_inner(move m) }

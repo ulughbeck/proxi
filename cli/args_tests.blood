@@ -1,0 +1,40 @@
+/// Help pages and argument errors against what the Rust binary printed for the same words, styles included. The cases are
+/// every page, the errors worth naming, and generated command lines.
+namespace args_tests
+
+test "pages and errors are Rust's" {
+    provide { std.sys.Host } {
+        let bad: Vec<str> = []
+        let count: u64 = 0
+        for line in std.sys.Fs.read_text("cli/goldens/args.jsonl")?.lines() {
+            if line.is_empty() { continue }
+            let want = json.parse(line)?
+            let words: Vec<args.Word> = []
+            for w in want.at("args").items() {
+                words.push(if w.str() is .Some(text) { args.Word { text: text.to_owned() } } else { args.word(std.enc.hex_decode_vec(w.at("hex").text())?) })
+            }
+            let got: (str, u64) = try { let _ = args.parse(words)?; ("accepted", 0) } catch { usage.Page { text, code } => (text.clone(), code.to_u64()) }
+            if got.0 != want.at("text").text() || got.1 != (want.at("code").u64() ?? 99) { bad.push(want.at("args").to_value().encode()) }
+            count += 1
+        }
+        assert count > 300
+        assert bad == []
+    }
+}
+
+test "accepted options become values" {
+    let words: Vec<args.Word> = [args.Word { text: t.clone() } for t in ["login", "openai-api", "--import", "--name", "work"]]
+    let c = args.parse(words)?
+    assert c is .Login { provider: .Some(p), name: .Some(n), manual: false, device: false, source: .Found } && p == "openai-api" && n == "work"
+    let up: Vec<args.Word> = [args.Word { text: t.clone() } for t in ["up", "--listen=[::1]:8", "-d"]]
+    assert args.parse(up)? is .Up { listen: .Some(at), detach: true, keep_alive: false } && at.text() == "[::1]:8"
+    let stats: Vec<args.Word> = [args.Word { text: t.clone() } for t in ["stats", "--ip", "0:0::1", "--group-by", "agent", "--limit", "+7"]]
+    assert args.parse(stats)? is .Stats { filter, group: .Agent } && filter.ip == .Some("::1") && filter.limit == 7 && filter.since == "24h" && !filter.json
+}
+
+test "a mistyped name is matched by Jaro similarity, the closest last" {
+    assert suggest.near("alignmentScorr", ["test", "possible", "values", "alignmentStart", "alignmentScore"]) == ["alignmentStart", "alignmentScore"]
+    assert suggest.near("te", ["test", "temp", "possible", "values"]) == ["test", "temp"]
+    assert suggest.near("hahaahahah", ["test", "possible", "values"]).is_empty()
+    assert suggest.jaro("", "") == 1.0 && suggest.jaro("a", "") == 0.0
+}

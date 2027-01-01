@@ -1,0 +1,286 @@
+/// Google's error bodies: whom a refusal blames, and how long it asks to wait. Ported from src/providers/google/mod.rs.
+namespace providers.google.errors
+
+const ERROR_INFO: str = "type.googleapis.com/google.rpc.ErrorInfo"
+const RETRY_INFO: str = "type.googleapis.com/google.rpc.RetryInfo"
+const LOCALIZED: str = "type.googleapis.com/google.rpc.LocalizedMessage"
+
+/// The `error.status` the Gemini format sets on a turn that ended abnormally with no output; keep it equal to the one in
+/// `formats/gemini.blood`.
+const ZERO_OUTPUT: str = "PROXI_ZERO_OUTPUT"
+
+pub fn classify(status: u16, headers: wire.Headers, body: json.Value, body_first: bool, now: stamp.At) -> failure.Failure {
+    let error = error_of(body)
+    // Google reports a rejected API key as 400, although other accounts can still serve the request.
+    if status == 400 {
+        for detail in error.at("details").items() { if detail.at("reason").is("API_KEY_INVALID") { return failure.account(401, .None) } }
+    }
+    if status == 404 || (status == 400 && error.at("status").is("NOT_FOUND")) {
+        // Antigravity sometimes answers a model it has with a bare 404. docs/ports.md item 3.
+        if body_first { if transient.missing(status, headers, body, now) is .Some(m) {
+            return failure.Failure { status, retryable: true, scope: .Model, retry_after: m.stated }
+        } }
+        return failure.unsupported_model(status)
+    }
+    // The model answered with nothing, which is not the account's fault. The empty close is a 502 and the abnormal finish a
+    // 422, as `formats/gemini.blood` sets them. A real 502 from a gateway still cools the account. Reference: CLIProxyAPI
+    // 7e82d0d1.
+    if (status == 502 || status == 422) && error.at("status").is(ZERO_OUTPUT) { return failure.once(status) }
+    // A policy reason decides before the status does, since Google sends them with several statuses.
+    // Reference: CLIProxyAPI 14cc6ad1 and ParseAntigravityPolicyError, commit b90c5a58.
+    if policy_denial(body) is .Some(denial) {
+        if !denial.account { return failure.request(status) }
+        // The sign-in and its tokens still work, but Google refuses inference until the account is reviewed, verified, or
+        // made eligible again.
+        let appeal = denial.appeal ?? "none"
+        let cut = appeal.len()
+        for i in 0..appeal.len() { if appeal.byte(i) == '?' || appeal.byte(i) == '#' { cut = i; break } }
+        let about = json.object().with_str("appeal_url", appeal[..cut]).with_str("reason", denial.reason)
+        return failure.Failure { note: .Some(record.note("WARN", "proxi::providers::google", "Google refuses this account", about)), ..failure.suspended(status) }
+    }
+    if status == 400 || status == 422 { return failure.request(status) }
+    let header = stated_by_header(headers, now)
+    let f = failure.from_status(status, header)
+    if status == 429 && (error.at("status").is("RESOURCE_EXHAUSTED") || capacity_exhausted(body)) { f.scope = .Model }
+    if status == 429 || status == 503 {
+        // Reference: CLIProxyAPI ParseGoogleRetryAfter (ed1c23f9) for the public API, and ParseRetryDelayWithHeaders
+        // (84b838e1, ae3d80f7) for Antigravity, where the body's hints come before the header and apply to HTTP 503
+        // capacity responses too.
+        let positive: Option<std.time.Duration> = if header is .Some(d) { if d.ns > 0 { header } else { .None } } else { .None }
+        f.retry_after = if structured_delay(body) is .Some(d) { .Some(d) }
+            else if body_first { first(message_delay(body), positive) }
+            else { first(positive, message_delay(body)) }
+    }
+    f
+}
+
+priv fn first(a: Option<std.time.Duration>, b: Option<std.time.Duration>) -> Option<std.time.Duration> { if a.is_some() { a } else { b } }
+
+pub fn stated_by_header(headers: wire.Headers, now: stamp.At) -> Option<std.time.Duration> {
+    if headers.text("retry-after") is .Some(text) { wire.retry_after(text, now) } else { .None }
+}
+
+/// The error of a Google error body. Streaming endpoints wrap it in an array, where it need not be the first element.
+/// Reference: CLIProxyAPI 0b5e85c4.
+pub fn error_of(body: json.Value) -> json.Ref {
+    if body.at("error").is_object() { return body.at("error") }
+    let items = body.items()
+    for i in 0..items.len() {
+        let own = items[i].at("error")
+        if filled(own) { return own }
+        if items[i].find("response") is .Some(response) { if filled(response.at("error")) { return response.at("error") } }
+    }
+    if items.is_empty() { body.at("") } else { items[0].at("error") }
+}
+
+priv fn filled(r: json.Ref) -> bool { if r.v is .Some(v) { v.is_object() && !v.kids.is_empty() } else { false } }
+
+/// A refusal by policy, and whether it is about the account or about this request on any account, such as an unsupported
+/// client or a required AI policy.
+pub struct Denial { pub reason: str, pub account: bool, pub appeal: Option<str> = .None }
+
+priv fn account_reason(reason: str) -> bool {
+    match reason {
+        "TOS_VIOLATION"
+        // Reference: CLIProxyAPI 720de54a.
+        | "TOS_VIOLATION_CONTACT_SUPPORT" | "WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT" | "VALIDATION_REQUIRED" | "ACCOUNT_SUSPENDED"
+        | "SERVICE_SUSPENDED" | "USER_SUSPENDED" | "ACCOUNT_DISABLED" | "USER_DISABLED" | "PROJECT_DISABLED"
+        | "GEMINI_ENTERPRISE_LICENSE_NOT_VALID" | "GEMINI_ENTERPRISE_LICENSE_REQUIRED" | "INELIGIBLE_ACCOUNT" | "INELIGIBLE_BYOM_DOWNGRADE"
+        | "ACCOUNT_NOT_ELIGIBLE_FOR_FREE_TIER" | "BILLING_DISABLED" | "CONSUMER_INVALID" | "SERVICE_DISABLED" | "SECURITY_POLICY_VIOLATED"
+        | "ACCOUNT_STATE_INVALID" | "USER_PROJECT_DENIED" => true,
+        _ => false,
+    }
+}
+
+priv fn request_reason(reason: str) -> bool {
+    match reason { "UNSUPPORTED_CLIENT" | "AI_POLICY_REQUIRED" | "AI_POLICY_SOFT_BLOCK_BANNER" | "AI_POLICY_SOFT_BLOCK_CLI" => true, _ => false }
+}
+
+/// Calls `f` with every error detail, under `error`, `response.error` or the body's own `details`, until it returns true.
+priv fn any_detail(body: json.Value, f: json.Value -> bool) -> bool {
+    let n = if body.is_array() { body.kids.len() } else { 1 }
+    for i in 0..n {
+        let root = if body.is_array() { body.kids[i].ref() } else { body.ref() }
+        for details in [root.at("error").at("details"), root.at("response").at("error").at("details"), root.at("details")] {
+            for detail in details.items() { if f(detail) { return true } }
+        }
+    }
+    false
+}
+
+/// The reason and kind of a policy refusal in an error body, preferring an account refusal.
+///
+/// Reference: CLIProxyAPI classifyAntigravityPolicyReason and VisitGoogleRPCErrorInfo, commits b90c5a58 and d41b2b83.
+/// Deviations: CLIProxyAPI also ends the request on `TOS_VIOLATION` and `VALIDATION_REQUIRED` and pauses the pool
+/// (e96d4c48), but other accounts stay usable, so proxi tries them. Expired-token and API-key reasons are left to the 401
+/// refresh and `API_KEY_INVALID` handling, and spend or credit reasons to the quota cooldowns, since proxi never uses paid
+/// credits.
+pub fn policy_denial(body: json.Value) -> Option<Denial> {
+    let found: Option<Denial> = .None
+    let _ = any_detail(body) { info =>
+        if !info.at("@type").is(ERROR_INFO) { false } else {
+            let reason = providers.google.words.upper(info.at("reason").text())
+            // An enforcement ID marks a service suspension whatever reason it carries.
+            let enforced = !trim.both(info.at("metadata").at("service_suspended_enforcement_id").text()).is_empty()
+            if account_reason(reason) || enforced {
+                found = .Some(Denial { reason: if account_reason(reason) { move reason } else { "SERVICE_SUSPENDED" }, account: true, appeal: info.at("metadata").at("appeal_url").owned() })
+                true
+            } else {
+                if found.is_none() && request_reason(reason) { found = .Some(Denial { reason, account: false }) }
+                false
+            }
+        }
+    }
+    found
+}
+
+/// A terms-of-service suspension as the client sees it once no account is left: a 403 with its appeal link, free of the
+/// token Google puts in it. Reference: CLIProxyAPI ParseStructuredTOSViolationBody and BuildErrorResponseBodyWithError,
+/// commit 7d3e9b88.
+pub fn denied(body: json.Value) -> Option<failure.Denied> {
+    let .Some(denial) = policy_denial(body) else { return .None }
+    let terms = match denial.reason { "TOS_VIOLATION" | "TOS_VIOLATION_CONTACT_SUPPORT" | "WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT" => true, _ => false }
+    if !terms { return .None }
+    let link = redact.credentials(trim.both(denial.appeal ?? ""))
+    let said = trim.both(error_of(body).at("message").text())
+    let message = if said.is_empty() { "account suspended for ${denial.reason}" } else { redact.credentials(said) }
+    .Some(failure.Denied { status: 403, code: "tos_violation", reason: denial.reason.clone(), message, appeal_url: if link.is_empty() { .None } else { .Some(link) } })
+}
+
+/// The wait in a RetryInfo detail, or else in an ErrorInfo's quota reset delay, in either field spelling.
+/// Reference: CLIProxyAPI 251c401d.
+pub fn structured_delay(body: json.Value) -> Option<std.time.Duration> {
+    let details = error_of(body).at("details").items()
+    for detail in details { if detail.at("@type").is(RETRY_INFO) { if detail_delay(detail) is .Some(d) { return .Some(d) } } }
+    for detail in details { if detail.at("@type").is(ERROR_INFO) { if detail_delay(detail) is .Some(d) { return .Some(d) } } }
+    .None
+}
+
+/// The wait one RetryInfo or ErrorInfo detail states.
+pub fn detail_delay(detail: json.Value) -> Option<std.time.Duration> {
+    if detail.at("@type").is(RETRY_INFO) { return first(google_duration(detail.at("retryDelay").text()), google_duration(detail.at("retry_delay").text())) }
+    if !detail.at("@type").is(ERROR_INFO) { return .None }
+    let metadata = detail.at("metadata")
+    first(google_duration(metadata.at("quotaResetDelay").text()), google_duration(metadata.at("quota_reset_delay").text()))
+}
+
+/// A wait the error message states in words, such as "Please retry in 41.2s" or "Resets in 3h", or else one a
+/// LocalizedMessage detail states. Reference: CLIProxyAPI parseGoogleMessageRetryDelay, commit 60be7d9e.
+pub fn message_delay(body: json.Value) -> Option<std.time.Duration> {
+    let error = error_of(body)
+    let waits = worded(error.at("message").text())
+    if waits.is_empty() {
+        for detail in error.at("details").items() {
+            if !detail.at("@type").is(LOCALIZED) { continue }
+            waits = worded(detail.at("message").text())
+            if !waits.is_empty() { break }
+        }
+    }
+    waits.get_cloned(0)
+}
+
+/// Every wait a text states, in order: `after`, `retry in` or `reset(s) in`, a space, and a duration, as whole words.
+pub fn worded(text: str) -> Vec<std.time.Duration> {
+    let b: [u8] = text
+    let out: Vec<std.time.Duration> = []
+    let at: u64 = 0
+    while at < b.len() {
+        let start = lead(text, at)
+        if start == 0 { at += 1; continue }
+        let end = duration_end(b, start)
+        if end == start || word_follows(text, end) { at += 1; continue }
+        if google_duration(text[start..end]) is .Some(d) { out.push(d) }
+        at = end
+    }
+    out
+}
+
+/// Whether `want`, in lowercase, is at `at` in any case.
+priv fn literal(b: [u8], at: u64, want: str) -> bool {
+    if at + want.len() > b.len() { return false }
+    for i in 0..want.len() { if std.text.ascii_lower(b[at + i]) != want.byte(i) { return false } }
+    true
+}
+
+/// The end of the whitespace at `at`, or 0 when there is none.
+priv fn spaces(text: str, at: u64) -> u64 {
+    let end = at
+    while end < text.len() {
+        let c = std.text.decode_char(text, end)
+        if !std.text.is_whitespace(c.c) { break }
+        end += c.len
+    }
+    if end == at { 0 } else { end }
+}
+
+/// Where the duration starts if the words that announce one are at `at`, or 0.
+priv fn lead(text: str, at: u64) -> u64 {
+    let b: [u8] = text
+    let c = std.text.ascii_lower(b[at])
+    if (c != 'a' && c != 'r') || redact.after_word(text, at) { return 0 }
+    if literal(b, at, "after") { return spaces(text, at + 5) }
+    let verb: u64 = if literal(b, at, "retry") { 5 } else if literal(b, at, "resets") { 6 } else if literal(b, at, "reset") { 5 } else { return 0 }
+    let word = spaces(text, at + verb)
+    if word == 0 || !literal(b, word, "in") { 0 } else { spaces(text, word + 2) }
+}
+
+priv fn number_end(b: [u8], from: u64) -> u64 {
+    let at = from
+    while at < b.len() && std.text.is_ascii_digit(b[at]) { at += 1 }
+    if at == from || at + 1 >= b.len() || b[at] != '.' || !std.text.is_ascii_digit(b[at + 1]) { return at }
+    at += 1
+    while at < b.len() && std.text.is_ascii_digit(b[at]) { at += 1 }
+    at
+}
+
+/// The end of a duration at `from`: numbers with units, of which only the first may be hours.
+priv fn duration_end(b: [u8], from: u64) -> u64 {
+    let end = from
+    loop {
+        let unit = number_end(b, end)
+        if unit == end || unit >= b.len() { break }
+        let c = std.text.ascii_lower(b[unit])
+        if c == 'm' { end = if unit + 1 < b.len() && std.text.ascii_lower(b[unit + 1]) == 's' { unit + 2 } else { unit + 1 } }
+        else if c == 's' || (c == 'h' && end == from) { end = unit + 1 }
+        else { break }
+    }
+    end
+}
+
+priv fn word_follows(text: str, at: u64) -> bool {
+    if at >= text.len() { return false }
+    let c = std.text.decode_char(text, at)
+    redact.after_word(text, at + c.len)
+}
+
+/// Whether Google ran out of capacity for the model, in an ErrorInfo under `error`, `response.error`, or the body's own
+/// `details`. Reference: CLIProxyAPI hasAntigravityModelCapacityExhausted, commit a9eeb938.
+priv fn capacity_exhausted(body: json.Value) -> bool {
+    any_detail(body) { detail =>
+        let kind = detail.at("@type").text()
+        (kind.is_empty() || kind == ERROR_INFO) && std.text.eq_ignore_ascii_case(trim.both(detail.at("reason").text()), "MODEL_CAPACITY_EXHAUSTED")
+    }
+}
+
+/// A positive duration written as Go writes them, such as `41.2s`, `1h30m` or `500ms`.
+pub fn google_duration(text: view str) -> Option<std.time.Duration> {
+    let owned: str = trim.both(text).to_owned()
+    let b: [u8] = owned
+    let seconds: f64 = 0.0
+    let at: u64 = 0
+    while at < b.len() {
+        let unit = at
+        while unit < b.len() && (std.text.is_ascii_digit(b[unit]) || b[unit] == '.') { unit += 1 }
+        if unit == at || unit == b.len() { return .None }
+        let .Some(number) = providers.google.words.number(owned[at..unit]) else { return .None }
+        let c = std.text.ascii_lower(b[unit])
+        let milli = c == 'm' && unit + 1 < b.len() && std.text.ascii_lower(b[unit + 1]) == 's'
+        let scale: f64 = if milli { 0.001 } else if c == 'h' { 3600.0 } else if c == 'm' { 60.0 } else if c == 's' { 1.0 } else { return .None }
+        seconds += number * scale
+        at = unit + (if milli { 2 } else { 1 })
+    }
+    // Rust refuses more seconds than a u64 holds.
+    if !(seconds < 18446744073709551616.0) { return .None }
+    let ns = std.f64.round_ties_even(seconds * 1e9).to_i64()
+    if ns == 0 { .None } else { .Some(std.time.Duration { ns }) }
+}

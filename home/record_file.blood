@@ -1,0 +1,140 @@
+/// One account file, read with serde's rules and errors. `account.Record.encode` writes it. Ported from the derives in
+/// src/auth/{mod,native}.rs.
+namespace home
+
+const FIELDS: str = "expected one of `version`, `id`, `provider`, `credentials`, `link`"
+
+/// The record in the file of account `id`.
+pub fn read_record(src: [u8], id: str) -> account.Record fails { failure.Error } {
+    let c = home.reader.Cursor { src: src.to_vec() }
+    let (version, r) = try { let read = record(mut c)?; c.end()?; read } catch { e => fail .Json(e.text(src)) }
+    if version != 1 || r.id != id { fail .Configuration("unsupported or mismatched account record: $id") }
+    r.credentials.validate()?
+    r
+}
+
+priv fn record(mut c: home.reader.Cursor) -> (u8, account.Record) fails { home.reader.Broken } {
+    let f = c.open("struct AccountRecord", ["version", "id", "provider", "credentials", "link"])?
+    let read: Result<(u8, account.Record), home.reader.Broken> = try record_fields(mut c, mut f)
+    c.finish(f, move read)?
+}
+
+priv fn record_fields(mut c: home.reader.Cursor, mut f: home.reader.Fields) -> (u8, account.Record) fails { home.reader.Broken } {
+    let version: Option<u8> = .None
+    let id: Option<str> = .None
+    let provider: Option<str> = .None
+    let held: Option<account.Credentials> = .None
+    let link: Option<account.Link> = .None
+    while c.field(mut f)? is .Some(name) {
+        match name {
+            "version" => { c.value(mut f, name)?; version = .Some(c.byte()?) },
+            "id" => { c.value(mut f, name)?; id = .Some(c.text("a string")?) },
+            "provider" => { c.value(mut f, name)?; provider = .Some(c.text("a string")?) },
+            "credentials" => { c.value(mut f, name)?; held = .Some(credentials(mut c)?) },
+            "link" => { c.value(mut f, name)?; if !c.null()? { link = .Some(read_link(mut c)?) } },
+            _ => fail home.reader.Broken { why: "unknown field `$name`, $FIELDS" },
+        }
+    }
+    let v = version ?? fail f.lack("version")
+    (v, account.Record { id: id ?? fail f.lack("id"), provider: provider ?? fail f.lack("provider"), credentials: held ?? fail f.lack("credentials"), link })
+}
+
+priv fn credentials(mut c: home.reader.Cursor) -> account.Credentials fails { home.reader.Broken } {
+    let f = c.open("struct Credentials", ["access_token", "refresh_token", "expires_at", "account_id", "project_id", "email", "device_id", "client_id", "account_track", "refreshed_at", "issued"])?
+    let read: Result<account.Credentials, home.reader.Broken> = try credentials_fields(mut c, mut f)
+    c.finish(f, move read)?
+}
+
+priv fn credentials_fields(mut c: home.reader.Cursor, mut f: home.reader.Fields) -> account.Credentials fails { home.reader.Broken } {
+    let out = account.Credentials {}
+    while c.field(mut f)? is .Some(name) {
+        match name {
+            "access_token" => { c.value(mut f, name)?; out.access_token = std.Redacted.new(c.text("a string")?) },
+            "refresh_token" => { c.value(mut f, name)?; if words(mut c)? is .Some(t) { out.refresh_token = .Some(std.Redacted.new(t.clone())) } },
+            "expires_at" => { c.value(mut f, name)?; out.expires_at = time(mut c)? },
+            "account_id" => { c.value(mut f, name)?; out.account_id = words(mut c)? },
+            "project_id" => { c.value(mut f, name)?; out.project_id = words(mut c)? },
+            "email" => { c.value(mut f, name)?; out.email = words(mut c)? },
+            "device_id" => { c.value(mut f, name)?; out.device_id = words(mut c)? },
+            "client_id" => { c.value(mut f, name)?; out.client_id = words(mut c)? },
+            "account_track" => { c.value(mut f, name)?; out.account_track = words(mut c)? },
+            "refreshed_at" => { c.value(mut f, name)?; out.refreshed_at = time(mut c)? },
+            "issued" => { c.value(mut f, name)?; if !c.null()? { out.issued = .Some(issued(mut c)?) } },
+            _ => { c.colon()?; c.ignore()? },
+        }
+    }
+    if !f.seen.contains("access_token") && !(f.list && f.next > 0) { fail f.lack("access_token") }
+    out
+}
+
+priv fn issued(mut c: home.reader.Cursor) -> account.Issued fails { home.reader.Broken } {
+    let f = c.open("struct Issued", ["earliest_refresh_at"])?
+    let read: Result<account.Issued, home.reader.Broken> = try issued_fields(mut c, mut f)
+    c.finish(f, move read)?
+}
+
+priv fn issued_fields(mut c: home.reader.Cursor, mut f: home.reader.Fields) -> account.Issued fails { home.reader.Broken } {
+    let out = account.Issued {}
+    while c.field(mut f)? is .Some(name) {
+        if name == "earliest_refresh_at" { c.value(mut f, name)?; out.earliest_refresh_at = time(mut c)? }
+        else { c.colon()?; c.ignore()? }
+    }
+    out
+}
+
+priv fn read_link(mut c: home.reader.Cursor) -> account.Link fails { home.reader.Broken } {
+    let f = c.open("struct Link", ["path", "format"])?
+    let read: Result<account.Link, home.reader.Broken> = try read_link_fields(mut c, mut f)
+    c.finish(f, move read)?
+}
+
+priv fn read_link_fields(mut c: home.reader.Cursor, mut f: home.reader.Fields) -> account.Link fails { home.reader.Broken } {
+    let path: Option<str> = .None
+    let format: Option<account.Native> = .None
+    while c.field(mut f)? is .Some(name) {
+        match name {
+            "path" => { c.value(mut f, name)?; path = .Some(c.text("path string")?) },
+            "format" => { c.value(mut f, name)?; format = .Some(native(mut c)?) },
+            _ => { c.colon()?; c.ignore()? },
+        }
+    }
+    account.Link { path: path ?? fail f.lack("path"), format: format ?? fail f.lack("format") }
+}
+
+/// serde takes `"codex"`, and also `{"codex": null}`.
+priv fn native(mut c: home.reader.Cursor) -> account.Native fails { home.reader.Broken } {
+    let map = c.value_ahead()? == '{'
+    if map {
+        c.at += 1
+        c.space()
+        if c.done() { fail c.ahead("EOF while parsing an object") }
+        if c.peek() == '}' { fail c.ahead("expected value") }
+        if c.peek() != '"' { fail c.ahead("key must be a string") }
+    } else if c.peek() != '"' { fail c.ahead("expected value") }
+    let name = c.string()?
+    let format: account.Native = match name {
+        "codex" => .Codex, "claude-code" => .ClaudeCode,
+        _ => fail c.error("unknown variant `$name`, expected `codex` or `claude-code`"),
+    }
+    if map {
+        c.colon()?
+        if c.value_ahead()? != 'n' { fail c.wrong("unit") }
+        c.word("ull")?
+        c.space()
+        if c.done() { fail c.error("EOF while parsing an object") }
+        if c.peek() != '}' { fail c.error("expected value") }
+        c.at += 1
+    }
+    format
+}
+
+priv fn words(mut c: home.reader.Cursor) -> Option<str> fails { home.reader.Broken } { if c.null()? { .None } else { .Some(c.text("a string")?) } }
+
+priv fn time(mut c: home.reader.Cursor) -> Option<stamp.At> fails { home.reader.Broken } {
+    if c.null()? { .None } else { .Some(instant(mut c)?) }
+}
+
+priv fn instant(mut c: home.reader.Cursor) -> stamp.At fails { home.reader.Broken } {
+    let text = c.text("an RFC 3339 formatted date and time string")?
+    (stamp.parse(text) catch { std.Malformed { .. } => fail c.error("input contains invalid characters") })
+}

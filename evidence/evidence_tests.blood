@@ -1,0 +1,28 @@
+namespace evidence
+
+test "captured_content_masks_secrets_by_name_and_by_shape" {
+    let value = json.parse(r#"{"input":[{"content":"ANTHROPIC_API_KEY=sk-ant-api03-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nAuthorization: Bearer eyJhhhhhhhhhhhhhhhhhhhh.eyJpppppppppppppppppppp.ssssssssssssssssssss\n-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----\nkeep this"}],"api_key":"plain","x-goog-api-key":"google-key","thoughtSignature":"private-thought-state"}"#)?
+    let out = captured(value)
+    assert out.at("api_key").is("[redacted]")
+    assert out.at("thoughtSignature").is("[redacted]")
+    assert out.at("x-goog-api-key").is("[redacted]")
+    assert out.at("input").items()[0].at("content").is("ANTHROPIC_API_KEY=[redacted]\nAuthorization: [redacted]\n[redacted]\nkeep this")
+}
+
+test "digest_hashes_conversation_items_after_the_fixed_fields" {
+    let (fields, s) = digest(json.parse(r#"{"tools":[1,2],"input":[{"a":1},{"b":2}],"reasoning":{"effort":"high"}}"#)?, false)
+    assert s.len() == 3 && s[0].0 == "tools" && s[1].0 == "input[0]" && s[2].0 == "input[1]"
+    assert fields.at("input").at("items").u64() == .Some(2)
+    assert fields.at("tools").at("items").u64() == .Some(2)
+    assert fields.at("reasoning").at("hash").text().len() == 16
+}
+
+test "gemini_envelopes_keep_the_same_prompt_evidence_as_the_public_api" {
+    let v = json.parse(r#"{"systemInstruction":{"parts":[{"text":"instructions"}]},"contents":[{"role":"user","parts":[{"text":"question"}]}],"generationConfig":{"temperature":0.5}}"#)?
+    let (a, s) = digest(v, false)
+    let (b, t) = digest(json.object().with_str("project", "x").with("request", move v), false)
+    assert json.same(a, b) && s == t && s.len() == 2
+    assert s[0].0 == "systemInstruction" && s[1].0 == "contents[0]"
+    assert a.at("contents").at("items").u64() == .Some(1)
+    assert a.at("generationConfig").at("hash").text().len() == 16
+}

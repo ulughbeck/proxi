@@ -1,0 +1,66 @@
+/// The dashboard's front page numbers and the server log. Ported from src/management/mod.rs.
+namespace admin
+
+/// The start of a window written as `30m`, `24h`, or `7d`, in milliseconds since the epoch. A window is at most 366 days.
+priv fn since(text: str, now_ms: i64) -> Option<i64> {
+    let unit: i64 = if text.ends_with("m") { 60 } else if text.ends_with("h") { 3600 } else if text.ends_with("d") { 86_400 } else { return .None }
+    let .Some(n) = whole(text[..text.len() - 1]) else { return .None }
+    if n < 1 || n > 31_622_400 / unit { return .None }
+    .Some(now_ms - n * unit * 1000)
+}
+
+priv fn overview(desk: Shared<Mutex<Desk>>, call: Call, c: config.Config) -> Reply needs { px.Reports, px.Control, std.sys.Clock } fails { Refused } {
+    let q = query(call.query, ["since"])
+    if q.repeated is .Some(name) { return typed_reply(400, "text/plain; charset=utf-8", "Failed to deserialize query string: duplicate field `$name`") }
+    let from = since(q.get("since") ?? "24h", stamp.wall(std.sys.Clock.wall()).ms()) ?? fail bad("Use a duration such as 1h, 24h, or 7d")
+    let stats = px.Reports.stats(StatsFilter { since: from }, .Model) catch { e => fail from_logs(e) }
+    let accounts = px.Control.accounts()
+    let enabled: u64 = 0
+    let signed_out: Vec<str> = []
+    for a in accounts {
+        if c.account(a.id).disabled { continue }
+        enabled += 1
+        if a.needs_sign_in { signed_out.push(a.email.clone() ?? a.id.clone()) }
+    }
+    // Behind a reverse proxy the Host names the proxy, so the address the server listens on is shown when known.
+    let listen: str = if px.Control.listening() is .Some(l) { l.text() } else if call.headers.get("host") is .Some(h) { h.to_owned() } else { "" }
+    ok(Overview { uptime_seconds: (px.Control.uptime().ns / 1_000_000_000).to_u64(), listen, account_count: accounts.len(), enabled_count: enabled, signed_out, stats })
+}
+
+priv fn log_filter(text: str) -> LogFilter fails { Refused } {
+    let invalid = bad("Invalid log query")
+    let q = query(text, ["after", "before", "limit", "level", "search"])
+    if q.repeated.is_some() { fail invalid.clone() }
+    let after: Option<i64> = .None
+    let before: Option<i64> = .None
+    let limit: u64 = 200
+    if q.get("after") is .Some(n) { after = .Some(whole(n) ?? fail invalid.clone()) }
+    if q.get("before") is .Some(n) { before = .Some(whole(n) ?? fail invalid.clone()) }
+    if q.get("limit") is .Some(n) { limit = count(n) ?? fail invalid.clone() }
+    if (after ?? 0) < 0 || (before ?? 1) <= 0 || (after.is_some() && before.is_some()) || limit < 1 || limit > 1000 { fail invalid.clone() }
+    let level: Option<str> = .None
+    if q.get("level") is .Some(name) {
+        for known in ["TRACE", "DEBUG", "INFO", "WARN", "ERROR"] { if std.text.eq_ignore_ascii_case(known, name) { level = .Some(known.clone()) } }
+        if level.is_none() { fail invalid.clone() }
+    }
+    LogFilter { after, before, limit, level, search: search(q, invalid)? }
+}
+
+priv fn log_lines(call: Call) -> Reply needs { px.Reports } fails { Refused } {
+    let filter = log_filter(call.query)?
+    let page = px.Reports.lines(filter) catch { e => fail from_logs(e) }
+    // Rust writes this answer in another order than a page of lines.
+    if !page.available { return json_reply(200, r#"{"available":false,"lines":[],"has_more":false,"has_older":false}"#) }
+    for line in mut page.lines { sort_members(mut line.fields) }
+    ok(page)
+}
+
+/// Rust keeps a line's fields in a map sorted by name, whatever order they were stored in.
+priv fn sort_members(mut v: json.Value) {
+    if !v.is_object() { return }
+    let order = [i for i in 0..v.keys.len()]
+    order.sort_by { a, b => std.text.cmp(v.keys[a], v.keys[b]) }
+    let sorted = json.object()
+    for i in order { sorted.set(v.keys[i], v.kids[i].clone()) }
+    v = move sorted
+}

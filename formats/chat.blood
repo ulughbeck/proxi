@@ -1,0 +1,404 @@
+/// OpenAI Chat Completions, the request direction in. Ported from src/formats/chat.rs.
+namespace formats.chat
+
+pub fn parse_request(v: json.Value) -> ir.Request fails { failure.Error } {
+    let req = ir.Request {
+        include_usage: v.at("stream_options").at("include_usage").is_true(),
+        max_tokens: first_u64(v.at("max_completion_tokens"), v.at("max_tokens")),
+        temperature: v.at("temperature").f64(),
+        top_p: v.at("top_p").f64(),
+        parallel_tool_calls: v.at("parallel_tool_calls").bool(),
+    }
+    // Claude rejects empty stop sequences. Reference: CLIProxyAPI 36c837c6.
+    let stop = v.at("stop")
+    if !stop.text().is_empty() { req.stop.push(stop.text().to_owned()) }
+    for s in stop.items() { if s.kind == .String && !s.text.is_empty() { req.stop.push(s.text.clone()) } }
+
+    if v.at("reasoning").at("max_tokens").u64() is .Some(budget) {
+        req.thinking = .Some(.Budget(std.num.min<u64>(budget, 4294967295)))
+    }
+    let flat = v.at("reasoning_effort")
+    let effort = if flat.str().is_some() { flat } else { v.at("reasoning").at("effort") }
+    if effort.str() is .Some(text) { req.thinking = thinking.from_effort(text) }
+    if req.thinking.is_none() { req.thinking = google_extra_thinking(v) }
+
+    let format = v.at("response_format")
+    if format.at("type").is("json_object") { req.response_format = .Some(.JsonObject) }
+    if format.at("type").is("json_schema") {
+        let js = format.at("json_schema")
+        req.response_format = .Some(.JsonSchema {
+            name: js.at("name").owned() ?? "response",
+            schema: js.at("schema").to_value(),
+            strict: js.at("strict").is_true(),
+        })
+    }
+
+    if !v.at("messages").is_array() { fail failure.Error.Invalid("`messages` must be an array") }
+    let turns: Vec<ir.Message> = []
+    for m in v.at("messages").items() { parse_message(m, mut req, mut turns) }
+    req.messages = formats.openai.merge_turns(move turns)
+
+    for t in v.at("tools").items() {
+        if t.at("type").is("custom") {
+            let flat = custom_definition(t).to_value()
+            flat.set("type", json.string("custom"))
+            req.tools.push(custom_tool(t))
+            req.custom_tools.insert(flat.at("name").owned() ?? "", flat.clone())
+            continue
+        }
+        let f = if t.at("type").is("function") { t.at("function") } else { t.ref() }
+        if f.at("name").owned() is .Some(name) {
+            req.tools.push(ir.Tool {
+                name: name.clone(),
+                description: f.at("description").owned() ?? "",
+                parameters: params_or_empty(f.at("parameters")),
+                strict: f.at("strict").is_true(),
+            })
+        }
+    }
+    req.tool_choice = formats.openai.parse_tool_choice(v.at("tool_choice"), forced_tool(v.at("tool_choice")))?
+    formats.openai.keep_allowed(mut req, v.at("tool_choice"))
+    req
+}
+
+priv fn forced_tool(choice: json.Ref) -> Option<str> {
+    if !choice.at("type").is("custom") { return choice.at("function").at("name").owned() }
+    let nested = choice.at("custom").at("name")
+    if nested.v.is_some() { nested.owned() } else { choice.at("name").owned() }
+}
+
+priv fn first_u64(a: json.Ref, b: json.Ref) -> Option<u64> { if a.u64() is .Some(n) { .Some(n) } else { b.u64() } }
+
+priv fn parse_message(m: json.Value, mut req: ir.Request, mut turns: Vec<ir.Message>) {
+    let content = m.at("content")
+    let role = m.at("role")
+    if role.is("system") || role.is("developer") {
+        // Only the leading instructions are the system prompt; later ones keep their place.
+        if turns.is_empty() {
+            formats.openai.parse_system(content, mut req)
+        } else {
+            turns.push(ir.Message { role: .System, parts: content_parts(content) })
+        }
+    } else if role.is("assistant") {
+        turns.push(ir.Message { role: .Assistant, parts: assistant_parts(m) })
+    } else if role.is("tool") || role.is("function") {
+        let id = m.at("tool_call_id").owned() ?? (m.at("name").owned() ?? "")
+        let result: ir.Part = .ToolResult { id, content: content_parts(content), is_error: false }
+        turns.push(ir.Message { role: .User, parts: [move result] })
+    } else {
+        turns.push(ir.Message { role: .User, parts: content_parts(content) })
+    }
+}
+
+priv fn assistant_parts(m: json.Value) -> Vec<ir.Part> {
+    let parts: Vec<ir.Part> = []
+    for key in ["reasoning_content", "reasoning"] {
+        let text = m.at(key).text()
+        if !text.is_empty() {
+            parts.push(.Reasoning { text: text.to_owned(), sig: .None })
+            break
+        }
+    }
+    let details = m.at("reasoning_details").items()
+    if details.len() > 0 { parts.push(.Reasoning { text: "", sig: .Some(.Chat(details.to_vec())) }) }
+    let content = content_parts(m.at("content"))
+    if formats.openai.has_breakpoints(content) {
+        parts.append_move(move content)
+    } else {
+        let text = text_of(m.at("content"))
+        if !text.is_empty() { parts.push(.Text(move text)) }
+    }
+    let refusal = m.at("refusal").text()
+    if !refusal.is_empty() { parts.push(.Text(refusal.to_owned())) }
+    for tc in m.at("tool_calls").items() {
+        let id = tc.at("id").owned() ?? ""
+        if tc.at("type").is("custom") {
+            // A custom call carries raw input, which the tool takes inside a JSON object.
+            let call = custom_definition(tc)
+            let args = json.object().with_str("input", call.at("input").text()).encode()
+            parts.push(.ToolCall { id, name: call.at("name").owned() ?? "", args })
+        } else {
+            let f = tc.at("function")
+            parts.push(.ToolCall { id, name: f.at("name").owned() ?? "", args: args_string(f.at("arguments")) })
+        }
+    }
+    parts
+}
+
+/// Chat nests a custom tool under `custom`; the Responses shape is flat. Reference: CLIProxyAPI 2443e883.
+pub fn custom_definition(tool: json.Value) -> json.Ref {
+    if tool.at("custom").is_object() { tool.at("custom") } else { tool.ref() }
+}
+
+/// A freeform tool as a function whose one argument is `input`. Reference: CLIProxyAPI applypatch.Description.
+priv fn custom_tool(t: json.Value) -> ir.Tool {
+    let tool = custom_definition(t)
+    let original: str = tool.at("description").owned() ?? ""
+    let cleaned = original.replace("This is a FREEFORM tool, so do not wrap the patch in JSON.", "")
+    let description = trim.both(cleaned).to_owned()
+    if !description.is_empty() { description.push("\n\n") }
+    description.push("Call this tool with a JSON object whose `input` field holds the complete raw input.")
+    let format = tool.at("format")
+    let flat = if format.at("type").is("grammar") && format.at("grammar").is_object() { format.at("grammar") } else { format }
+    if flat.at("definition").str() is .Some(definition) {
+        let syntax: str = if flat.at("syntax").str() is .Some(name) { "$name " } else { "" }
+        description.push("\n\nThe `input` argument must follow this ${syntax}grammar:\n$definition")
+    }
+    let input = json.typed("string").with_str("description", "Raw tool input")
+    let parameters = json.typed("object").with("properties", json.object().with("input", move input))
+        .with("required", json.array([json.string("input")]))
+    ir.Tool { name: tool.at("name").owned() ?? "", description, parameters }
+}
+
+priv fn content_parts(v: json.Ref) -> Vec<ir.Part> {
+    let parts: Vec<ir.Part> = []
+    match v.kind() {
+        .String => parts.push(.Text(v.text().to_owned())),
+        .Null => (),
+        .Array => for item in v.items() {
+            if content_part(item) is .Some(part) {
+                parts.push(part.clone())
+                if item.at("prompt_cache_breakpoint").at("mode").is("explicit") { parts.push(.CacheBreakpoint) }
+            }
+        },
+        _ => parts.push(.Text(v.to_value().encode())),
+    }
+    parts
+}
+
+priv fn content_part(it: json.Value) -> Option<ir.Part> {
+    match it.at("type").text() {
+        "text" | "input_text" => {
+            let .Some(text) = it.at("text").owned() else { return .None }
+            .Some(.Text(text))
+        },
+        "input_audio" => {
+            formats.openai.audio(it)
+        },
+        "file" => {
+            let .Some(file) = it.find("file") else { return .None }
+            let .Some(doc) = document.from_openai(file) else { return .None }
+            .Some(.Document(doc))
+        },
+        "image_url" => {
+            let nested = it.at("image_url").at("url")
+            let url = if nested.str().is_some() { nested } else { it.at("image_url") }
+            if url.str().is_none() { return .None }
+            .Some(.Image(ir.image_from_url(url.text())))
+        },
+        _ => if it.kind == .String { .Some(.Text(it.text.clone())) } else { .None },
+    }
+}
+
+/// Reads Google's `thinking_config` from `extra_body` or top-level `google`.
+/// Reference: CLIProxyAPI ffa55112, extractOpenAIGoogleThinkingFields.
+priv fn google_extra_thinking(body: json.Value) -> Option<thinking.Thinking> {
+    for google in [body.at("extra_body").at("google"), body.at("extra_body").at("extra_body").at("google"), body.at("google")] {
+        for key in ["thinking_config", "thinkingConfig"] {
+            let config = google.at(key)
+            for level in ["thinking_level", "thinkingLevel"] {
+                if config.at(level).str() is .Some(text) {
+                    if thinking.from_effort(text) is .Some(t) { return .Some(t) }
+                }
+            }
+            for name in ["thinking_budget", "thinkingBudget"] {
+                if config.at(name).i64() is .Some(b) {
+                    return .Some(if b < 0 { .Auto } else if b == 0 { .Off } else { .Budget(std.num.min<u64>(b.to_u64(), 4294967295)) })
+                }
+            }
+        }
+    }
+    .None
+}
+
+// ------------------------------------------------------------ helpers the formats share
+
+pub fn text_of(v: json.Ref) -> str {
+    match v.kind() {
+        .String => v.text().to_owned(),
+        .Null => "",
+        .Array => {
+            let out = ""
+            for it in v.items() {
+                let nested = it.at("text")
+                let place = if nested.str().is_some() { nested } else { it.ref() }
+                if place.str() is .Some(t) {
+                    if !out.is_empty() { out.push("\n") }
+                    out.push(t)
+                }
+            }
+            out
+        },
+        _ => v.to_value().encode(),
+    }
+}
+
+pub fn args_string(v: json.Ref) -> str {
+    match v.kind() { .String => v.text().to_owned(), .Null => "{}", _ => v.to_value().encode() }
+}
+
+/// A tool's parameter schema, or an empty object schema when it has none.
+pub fn params_or_empty(v: json.Ref) -> json.Value {
+    if v.is_object() { v.to_value() } else { json.typed("object").with("properties", json.object()) }
+}
+
+// --------------------------------------------------------------- upstream out
+
+/// Reference: CLIProxyAPI OpenAICompatExecutor, commit 9717e325.
+pub fn build_request(req: ir.Request, model: str, entry: json.Ref) -> json.Value {
+    // Reference: CLIProxyAPI ShouldNormalizeOpenAIToolResultsForModel. Unknown capabilities keep images.
+    let inputs = entry.at("input_modalities").items()
+    let omit_images = inputs.len() > 0 && !inputs.any({ kind => kind.is("image") })
+    let messages: Vec<json.Value> = Vec.with_capacity(req.system.len() + req.messages.len())
+    for system in req.system { messages.push(json.object().with_str("role", "system").with_str("content", system)) }
+    for message in req.messages { push_message(message, omit_images, mut messages) }
+    let out = json.object().with_str("model", model).with("messages", json.array(move messages)).with("stream", json.bool(true))
+        .with("stream_options", json.object().with("include_usage", json.bool(true)))
+    if req.max_tokens is .Some(n) { out.set("max_tokens", json.uint(n)) }
+    if req.temperature is .Some(t) { out.set("temperature", json.float(t)) }
+    if req.top_p is .Some(p) { out.set("top_p", json.float(p)) }
+    if req.parallel_tool_calls is .Some(b) { out.set("parallel_tool_calls", json.bool(b)) }
+    if !req.stop.is_empty() { out.set("stop", json.array([json.string(s) for s in req.stop])) }
+    if !req.tools.is_empty() {
+        out.set("tools", json.array([function(json.object().with_str("name", t.name).with_str("description", t.description)
+            .with("parameters", t.parameters.clone()).with("strict", json.bool(t.strict))) for t in req.tools]))
+        out.set("tool_choice", match req.tool_choice {
+            .Auto => json.string("auto"),
+            .None => json.string("none"),
+            .Required => json.string("required"),
+            .Tool(name) => function(json.object().with_str("name", name)),
+        })
+    }
+    if req.response_format is .Some(format) {
+        out.set("response_format", match format {
+            .JsonObject => json.typed("json_object"),
+            .JsonSchema { name, schema, strict } => json.typed("json_schema").with("json_schema",
+                json.object().with_str("name", name).with("schema", schema.clone()).with("strict", json.bool(strict))),
+        })
+    }
+    if req.thinking is .Some(t) { formats.thinking.write(.Chat, mut out, t, model, entry) }
+    out
+}
+
+priv fn function(move definition: json.Value) -> json.Value { json.typed("function").with("function", move definition) }
+priv fn text_item(text: str) -> json.Value { json.typed("text").with_str("text", text) }
+
+priv fn wire_content(parts: Vec<ir.Part>) -> Vec<json.Value> {
+    let out: Vec<json.Value> = []
+    for part in parts {
+        match part {
+            .Text(text) | .Refusal(text) => out.push(text_item(text)),
+            .Audio { data, format } => out.push(formats.openai.audio_part(data, format)),
+            .Image(image) => out.push(json.typed("image_url").with("image_url", json.object().with("url", json.take(image.to_url())))),
+            .Document(d) => {
+                let file = d.openai()
+                let _ = file.swap_remove("type")
+                out.push(json.typed("file").with("file", move file))
+            },
+            .WebSearch(search) => out.push(text_item(search.text())),
+            _ => (),
+        }
+    }
+    out
+}
+
+priv struct Relay { id: str, media: Vec<json.Value> }
+
+priv fn push_message(message: ir.Message, omit_images: bool, mut messages: Vec<json.Value>) {
+    let content = wire_content(message.parts)
+    let calls: Vec<json.Value> = []
+    let details: Vec<json.Value> = []
+    let reasoning = ""
+    // Chat tool messages carry only text, so tool-result images and files follow in a user message. Reference: CLIProxyAPI
+    // insertRelayedToolMediaMessages, commit d039fe22.
+    let relayed: Vec<Relay> = []
+    let outputs: u64 = 0
+    for part in message.parts {
+        match part {
+            .ToolCall { id, name, args } => calls.push(json.object().with_str("id", id).with_str("type", "function")
+                .with("function", json.object().with_str("name", name).with_str("arguments", args))),
+            .Reasoning { text, sig } => {
+                reasoning.push(text)
+                if sig is .Some(s) { if s is .Chat(values) { for v in values { details.push(v.clone()) } } }
+            },
+            .ToolResult { id, content: parts, .. } => {
+                let media = push_result(id, parts, omit_images, mut messages)
+                outputs += 1
+                if !media.is_empty() { relayed.push(Relay { id: id.clone(), media }) }
+            },
+            _ => (),
+        }
+    }
+    if !relayed.is_empty() {
+        let items = relay(move relayed, outputs)
+        // Only a user turn of non-blank text absorbs the relay; one with its own media keeps it separate.
+        let text_only = content.all({ item => item.at("type").is("text") })
+            && content.any({ item => !trim.both(item.at("text").text().to_owned()).is_empty() })
+        if message.role == .User && text_only {
+            items.append_move(move content)
+            content = move items
+        } else { messages.push(json.object().with_str("role", "user").with("content", json.array(move items))) }
+    }
+    // Some Chat upstreams reject an assistant message without content, even when it carries tool calls. Reference: CLIProxyAPI
+    // ConvertClaudeRequestToOpenAI, commit b6ba51bc.
+    if content.is_empty() && message.role != .Assistant { return }
+    let role = match message.role { .User => "user", .Assistant => "assistant", .System => "system" }
+    let wire = json.object().with_str("role", role).with("content", if content.is_empty() { json.string("") } else { json.array(move content) })
+    if !calls.is_empty() { wire.set("tool_calls", json.array(move calls)) }
+    if !details.is_empty() { wire.set("reasoning_details", json.array(move details)) }
+    else if !reasoning.is_empty() { wire.set("reasoning_content", json.take(move reasoning)) }
+    messages.push(move wire)
+}
+
+/// Adds the tool message, and returns the media it can't carry.
+priv fn push_result(id: str, parts: Vec<ir.Part>, omit_images: bool, mut messages: Vec<json.Value>) -> Vec<json.Value> {
+    let texts: Vec<str> = []
+    let media: Vec<json.Value> = []
+    for item in move wire_content(parts) {
+        if omit_images && item.at("type").is("image_url") { texts.push("[image omitted: unsupported by upstream]") }
+        else if item.at("type").is("text") { texts.push(item.at("text").text().to_owned()) }
+        else { media.push(move item) }
+    }
+    let text = std.text.join(texts, "\n")
+    if !media.is_empty() && trim.both(text).is_empty() { text = relay_text(media).stand_in }
+    messages.push(json.object().with_str("role", "tool").with_str("tool_call_id", id).with("content", json.take(move text)))
+    media
+}
+
+priv fn relay(move relayed: Vec<Relay>, outputs: u64) -> Vec<json.Value> {
+    let labels = relayed.len() > 1 || outputs > 1
+    let items: Vec<json.Value> = []
+    for r in move relayed {
+        let Relay { id, media } = move r
+        if labels && !id.is_empty() { items.push(text_item("Tool call $id:")) }
+        items.append_move(move media)
+    }
+    let all: Vec<json.Value> = [text_item(relay_text(items).notice)]
+    all.append_move(move items)
+    all
+}
+
+priv struct RelayText { notice: str, stand_in: str }
+
+/// The relay notice and the tool message's stand-in text for relayed tool media. Reference: CLIProxyAPI
+/// responsesToolResultRelayNoticeText and responsesToolResultRelayPlaceholder, commit d039fe22.
+priv fn relay_text(media: Vec<json.Value>) -> RelayText {
+    let image = media.any({ item => item.at("type").is("image_url") })
+    let file = media.any({ item => item.at("type").is("file") })
+    if file && !image {
+        return RelayText {
+            notice: "Documents returned by the preceding tool call(s):",
+            stand_in: "[Tool returned document content; the documents follow in the next user message.]",
+        }
+    }
+    if file {
+        return RelayText {
+            notice: "Media returned by the preceding tool call(s):",
+            stand_in: "[Tool returned media content; the attachments follow in the next user message.]",
+        }
+    }
+    RelayText {
+        notice: "Images returned by the preceding tool call(s):",
+        stand_in: "[Tool returned image content; the images follow in the next user message.]",
+    }
+}

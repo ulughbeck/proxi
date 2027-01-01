@@ -1,0 +1,77 @@
+namespace net
+
+@derive(Copy)
+@repr(transparent)
+priv struct Ctx { priv raw: u64 }
+@derive(Copy)
+@repr(transparent)
+priv struct Ssl { priv raw: u64 }
+@derive(Copy)
+@repr(transparent)
+priv struct Method { priv raw: u64 }
+
+@derive(Copy)
+@repr(transparent)
+priv struct Bio { priv raw: u64 }
+pub shareable extern service Boring {
+    priv fn mem() -> Method = "BIO_s_mem"
+    priv fn new_bio(method: Method) -> Option<Bio> = "BIO_new"
+    priv fn free_bio(b: Bio) -> i32 = "BIO_free"
+    priv fn attach(s: Ssl, r: Bio, w: Bio) = "SSL_set_bio"
+    priv fn pending(b: Bio) -> u64 = "BIO_ctrl_pending"
+    priv fn b_read(b: Bio, @ptr mut data: [u8], n: i32) -> i32 = "BIO_read"
+    priv fn b_write(b: Bio, @ptr data: [u8], n: i32) -> i32 = "BIO_write"
+    priv fn clear_errors() = "ERR_clear_error"
+    priv fn error(s: Ssl, n: i32) -> i32 = "SSL_get_error"
+    priv fn method() -> Method = "TLS_method"
+    priv fn init(method: Method) -> Option<Ctx> = "SSL_CTX_new"
+    priv fn release(ctx: Ctx) = "SSL_CTX_free"
+    priv fn create(ctx: Ctx) -> Option<Ssl> = "SSL_new"
+    priv fn free(ssl: Ssl) = "SSL_free"
+    priv fn min_version(ctx: Ctx, v: u16) -> i32 = "SSL_CTX_set_min_proto_version"
+    priv fn max_version(ctx: Ctx, v: u16) -> i32 = "SSL_CTX_set_max_proto_version"
+    priv fn groups(ctx: Ctx, names: std.ffi.CStr) -> i32 = "SSL_CTX_set1_curves_list"
+    priv fn sigs(ctx: Ctx, names: std.ffi.CStr) -> i32 = "SSL_CTX_set1_sigalgs_list"
+    priv fn ciphers(ctx: Ctx, names: std.ffi.CStr) -> i32 = "SSL_CTX_set_cipher_list"
+    priv fn suites(ctx: Ctx, @ptr ids: [u16], @ptr flags: Option<[u32]>, n: u64) -> i32 = "SSL_CTX_set1_tls13_ciphers"
+    priv fn grease(ctx: Ctx, enabled: i32) = "SSL_CTX_set_grease_enabled"
+    priv fn permute(ctx: Ctx, enabled: i32) = "SSL_CTX_set_permute_extensions"
+    priv fn ocsp(ctx: Ctx) = "SSL_CTX_enable_ocsp_stapling"
+    priv fn sct(ctx: Ctx) = "SSL_CTX_enable_signed_cert_timestamps"
+    priv fn verify(ctx: Ctx, mode: i32, callback: u64) = "SSL_CTX_set_verify"
+    priv fn trust(ctx: Ctx) -> i32 = "px_roots"
+    priv fn param(ssl: Ssl) -> Option<Method> = "SSL_get0_param"
+    priv fn ip(p: Method, address: std.ffi.CStr) -> i32 = "X509_VERIFY_PARAM_set1_ip_asc"
+    priv fn protocol(ssl: Ssl) -> i32 = "px_alpn"
+    priv fn keepalive(fd: i32, seconds: i32) -> i32 = "px_keepalive"
+    priv fn buffered(ssl: Ssl) -> i32 = "SSL_pending"
+    priv fn sni(ssl: Ssl, name: std.ffi.CStr) -> i32 = "SSL_set_tlsext_host_name"
+    priv fn host(ssl: Ssl, name: std.ffi.CStr) -> i32 = "SSL_set1_host"
+    priv fn alpn(ssl: Ssl, wire: [u8]) -> i32 = "SSL_set_alpn_protos"
+    priv fn connect(ssl: Ssl) -> i32 = "SSL_connect"
+    priv fn write(ssl: Ssl, @ptr data: [u8], size: i32) -> i32 = "SSL_write"
+    priv fn read(ssl: Ssl, @ptr mut data: [u8], size: i32) -> i32 = "SSL_read"
+    priv fn version(ssl: Ssl) -> i32 = "SSL_version"
+}
+
+// Reference: src/transport.rs build and CLIProxyAPI 04727dfc. Ordering is observable on the wire.
+priv fn profile(ctx: Ctx, name: str) -> bool needs { Boring } {
+    if name == "standard" || name == "http1" { return true }
+    let node = name == "node"
+    if !node && name != "chrome" { return false }
+    if Boring.min_version(ctx, 0x0303) != 1 || Boring.max_version(ctx, 0x0304) != 1 { return false }
+    Boring.ocsp(ctx)
+    Boring.sct(ctx)
+    Boring.grease(ctx, if node { 0 } else { 1 })
+    Boring.permute(ctx, if node { 0 } else { 1 })
+    let ids: [u16; 3] = [0x1301, 0x1302, 0x1303]
+    if Boring.suites(ctx, ids, .None, 3) != 1 { return false }
+    if node {
+        Boring.groups(ctx, c"X25519MLKEM768:X25519:P-256:P-384") == 1 &&
+        Boring.sigs(ctx, c"mldsa65:mldsa87:mldsa44:ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256:ecdsa_secp384r1_sha384:rsa_pss_rsae_sha384:rsa_pkcs1_sha384:rsa_pss_rsae_sha512:rsa_pkcs1_sha512:ed25519:ecdsa_secp521r1_sha512:rsa_pkcs1_sha1") == 1 &&
+        Boring.ciphers(ctx, c"ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES128-SHA:ECDHE-RSA-AES128-SHA:ECDHE-ECDSA-AES256-SHA:ECDHE-RSA-AES256-SHA:AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA") == 1
+    } else {
+        Boring.groups(ctx, c"X25519:P-256:P-384") == 1 &&
+        Boring.ciphers(ctx, c"ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA:AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA") == 1
+    }
+}

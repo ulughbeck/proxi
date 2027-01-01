@@ -1,0 +1,144 @@
+namespace providers.openai
+
+pub fn input_items(mut body: json.Value) {
+    if body.at("input").str() is .Some(text) {
+        let message = formats.history.message("user", text)
+        body.set("input", json.array([move message]))
+    }
+}
+
+/// Reference: CLIProxyAPI ConvertOpenAIResponsesRequestToCodex.
+priv fn preview(mut tool: json.Value) {
+    if !tool.is_object() && !tool.is_null() { return }
+    let i = tool.ensure("type")
+    if tool.kids[i].is("web_search_preview") || tool.kids[i].is("web_search_preview_2025_03_11") {
+        tool.kids[i] = json.string("web_search")
+    }
+}
+
+priv fn preview_tools(mut v: json.Value) {
+    v.edit_if("tools") { mut tools => if tools.is_array() { for tool in mut tools.kids { preview(mut tool) } } }
+}
+
+pub fn backend_compatible(mut body: json.Value) {
+    let _ = body.swap_remove("prompt_cache_options")
+    let _ = body.swap_remove("context_management")
+    match std.text.ascii_lower_str(trim.both(body.at("service_tier").text()).to_owned()) {
+        "priority" | "fast" => body.set("service_tier", json.string("priority")),
+        "ultrafast" => body.set("service_tier", json.string("ultrafast")),
+        _ => { let _ = body.swap_remove("service_tier") },
+    }
+    body.edit_if("input") { mut items =>
+        if items.is_array() {
+            for item in mut items.kids {
+                if !item.is_object() { continue }
+                let _ = item.swap_remove("prompt_cache_breakpoint")
+                for key in ["content", "output"] {
+                    item.edit_if(key) { mut parts =>
+                        if parts.is_array() { for part in mut parts.kids { let _ = part.swap_remove("prompt_cache_breakpoint") } }
+                    }
+                }
+                if item.at("role").is("system") { item.set("role", json.string("developer")) }
+                if item.at("type").is("function_call") && item.at("arguments").str() is .Some(s) && trim.both(s).is_empty() {
+                    item.set("arguments", json.string("{}"))
+                }
+            }
+        }
+    }
+    preview_tools(mut body)
+    body.edit_if("tool_choice") { mut choice => if choice.is_object() { preview(mut choice); preview_tools(mut choice) } }
+}
+
+/// Reference: CLIProxyAPI 3401d71e and feeed5ea, NormalizeCodexInputAudioDoc and codexInputAudioMIMEType.
+priv fn audio(mut part: json.Value) {
+    if !part.at("type").is("input_audio") || !trim.both(part.at("audio_url").text()).is_empty() { return }
+    let nested = part.at("input_audio")
+    let data = providers.shared.string(nested.at("data")) ?? providers.shared.string(part.at("data")) ?? return
+    let url = if data.len() >= 5 && data.is_char_boundary(5) && std.text.eq_ignore_ascii_case(data[0..5], "data:") { data }
+    else {
+        let name = providers.shared.string(nested.at("format")) ?? providers.shared.string(nested.at("mime_type")) ??
+            providers.shared.string(part.at("format")) ?? providers.shared.string(part.at("mime_type")) ?? ""
+        let format = std.text.ascii_lower_str(name)
+        let mime = if format.contains("/") { format } else {
+            match format {
+                "" | "wav" => "audio/wav", "mp3" | "mpeg" => "audio/mpeg", "m4a" | "mp4" => "audio/mp4",
+                "pcm16" | "pcm" => "audio/pcm", "g711_ulaw" | "g711_alaw" => "audio/basic", _ => "audio/$format",
+            }
+        }
+        "data:$mime;base64,$data"
+    }
+    part = json.typed("input_audio").with_str("audio_url", url)
+}
+
+/// Every update has its own effort. Reference: CLIProxyAPI f03f4cd8, normalizeNativeResponsesEffortDoc.
+priv fn fit(mut item: json.Value, entry: json.Value) {
+    let .Some(wanted) = thinking.from_effort(item.at("reasoning").at("effort").text()) else { return }
+    let .Some(fitted) = formats.thinking.resolve(.Responses, wanted, entry.ref()) else { return }
+    let level = match fitted {
+        .Off | .Budget(0) => "none", .Auto => return, .Level(l) => l.name(), .Budget(n) => thinking.level_of(n).name(),
+    }
+    if !item.at("reasoning").at("effort").is(level) { item.set_in("reasoning", "effort", json.string(level)) }
+}
+
+pub fn audio_and_efforts(mut body: json.Value, entry: json.Value) {
+    fit(mut body, entry)
+    body.edit("input") { mut items =>
+        if items.is_array() {
+            for item in mut items.kids {
+                item.edit_if("content") { mut parts => if parts.is_array() { for part in mut parts.kids { audio(mut part) } } }
+                if item.at("type").is("configuration_update") { fit(mut item, entry) }
+            }
+        }
+    }
+}
+
+pub fn wrapped(item: json.Value) -> bool {
+    item.at("type").is("reasoning") && item.at("encrypted_content").text().starts_with("cpx-")
+}
+
+pub fn unstored(mut item: json.Value) {
+    if !item.at("type").is("item_reference") {
+        let _ = item.swap_remove("id")
+        let _ = item.swap_remove("status")
+    }
+}
+
+/// Reference: CLIProxyAPI 01b24f1f. A one-token probe still needs a limit of at least 16.
+pub fn clamp_limit(mut body: json.Value) {
+    if body.at("max_output_tokens").u64() is .Some(n) && n < 16 { body.set("max_output_tokens", json.uint(16)) }
+}
+
+pub fn drop_markers(mut body: json.Value) {
+    body.edit("input") { mut items =>
+        if items.is_array() { items.kids.retain { i => !i.at("type").is("compaction_trigger") && !wrapped(i) } }
+    }
+}
+
+/// Plan usage rejects per-turn configuration. Reference: CLIProxyAPI stripCodexSIWCUnsupportedFields, CollapseConfigurationUpdates.
+pub fn siwc(mut body: json.Value, entry: json.Value) {
+    body.set("store", json.bool(false))
+    body.set("stream", json.bool(true))
+    for key in ["max_completion_tokens", "temperature", "prompt_cache_retention", "prompt_cache_options", "previous_response_id",
+                "safety_identifier", "stream_options", "background", "generate"] { let _ = body.swap_remove(key) }
+    clamp_limit(mut body)
+    if body.at("instructions").str() is .Some(s) && trim.both(s).is_empty() { let _ = body.swap_remove("instructions") }
+    input_items(mut body)
+    audio_and_efforts(mut body, entry)
+    let last: Option<str> = .None
+    for item in body.at("input").items() {
+        if item.at("type").is("configuration_update") {
+            if providers.shared.string(item.at("reasoning").at("effort")) is .Some(s) { last = .Some(std.text.ascii_lower_str(s)) }
+        }
+    }
+    if last is .Some(s) { body.set_in("reasoning", "effort", json.string(s)) }
+    body.edit("input") { mut items =>
+        if items.is_array() {
+            items.kids.retain { i => !i.at("type").is("compaction_trigger") && !i.at("type").is("configuration_update") && !wrapped(i) }
+            for item in mut items.kids {
+                if item.at("role").is("system") { item.set("role", json.string("developer")) }
+                unstored(mut item)
+            }
+        }
+    }
+    providers.openai.schema.body(mut body)
+}

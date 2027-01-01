@@ -1,0 +1,343 @@
+/// A point in time as proxi's files and APIs write it, with chrono's range and reading rules, since the Rust version
+/// writes and reads the same files.
+namespace stamp
+
+/// Unix time. `nanos` passes 999,999,999 only inside a leap second, as in chrono. Compare with `before`; plain nanoseconds
+/// would not hold the year 9999 that some logins carry.
+@derive(Copy, Eq, Ord, Show)
+pub struct At { pub secs: i64, pub nanos: u32 = 0 }
+
+const BILLION: i64 = 1_000_000_000
+
+pub fn seconds(n: i64) -> At { At { secs: n } }
+pub fn ms(n: i64) -> At { nanos(std.i64.div_floor(n, 1000), std.i64.rem_floor(n, 1000) * 1_000_000) }
+/// Nanoseconds since 1970, as `std.sys.Clock.wall` gives them.
+pub fn wall(t: std.time.Timestamp) -> At { nanos(0, t.ns) }
+
+priv fn nanos(secs: i64, extra: i64) -> At {
+    At { secs: secs.saturating_add(std.i64.div_floor(extra, BILLION)), nanos: std.i64.rem_floor(extra, BILLION).to_u32() }
+}
+
+pub fn At.seconds(t: At) -> i64 { t.secs }
+/// Milliseconds since 1970, rounded down.
+pub fn At.ms(t: At) -> i64 { t.secs.saturating_mul(1000).saturating_add((t.nanos / 1_000_000).to_i64()) }
+
+pub fn At.before(a: At, b: At) -> bool { a.secs < b.secs || (a.secs == b.secs && a.nanos < b.nanos) }
+
+/// `t` moved by `d`, stopping at the ends of time rather than trapping.
+pub fn At.plus(t: At, d: std.time.Duration) -> At {
+    let extra = t.nanos.to_i64() + std.i64.rem_floor(d.ns, BILLION)
+    nanos(t.secs.saturating_add(std.i64.div_floor(d.ns, BILLION)), extra)
+}
+
+/// How long after `earlier` this is; negative when it is before. It stops at 292 years either way.
+pub fn At.since(t: At, earlier: At) -> std.time.Duration {
+    let secs = t.secs.saturating_sub(earlier.secs)
+    std.time.Duration { ns: secs.saturating_mul(BILLION).saturating_add(t.nanos.to_i64() - earlier.nanos.to_i64()) }
+}
+
+// ---------------------------------------------------------------- writing
+
+/// Year, month and day of a day count since 1970. Howard Hinnant's `civil_from_days`.
+priv fn civil(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468
+    let era = std.i64.div_floor(z, 146_097)
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    (yoe + era * 400 + (if month <= 2 { 1 } else { 0 }), month, doy - (153 * mp + 2) / 5 + 1)
+}
+
+priv fn pad(mut out: str, n: i64, width: u64) { out.push_u64_pad_start(n.to_u64(), width, std.text.Char('0')) }
+
+/// The last instant chrono can hold, in the year 262142, and the first.
+const LAST: i64 = 8_210_266_876_799
+const FIRST: i64 = -8_334_601_228_800
+
+/// `None` outside the years chrono holds, where Rust gets no time either.
+pub fn At.checked(t: At) -> Option<At> { if t.secs < FIRST || t.secs > LAST { .None } else { .Some(t) } }
+
+/// As chrono serializes `DateTime<Utc>`: no fraction, or 3, 6 or 9 digits, and `Z`.
+pub fn At.text(t: At) -> str {
+    let secs = std.num.clamp<i64>(t.secs, FIRST, LAST)
+    let days = std.i64.div_floor(secs, 86_400)
+    let left = secs - days * 86_400
+    let (year, month, day) = civil(days)
+    let out = ""
+    if year < 0 { out.push("-") } else if year > 9999 { out.push("+") }
+    pad(mut out, if year < 0 { 0 - year } else { year }, 4)
+    out.push("-")
+    pad(mut out, month, 2)
+    out.push("-")
+    pad(mut out, day, 2)
+    out.push("T")
+    pad(mut out, left / 3600, 2)
+    out.push(":")
+    pad(mut out, left / 60 % 60, 2)
+    out.push(":")
+    let leap = t.nanos >= 1_000_000_000
+    pad(mut out, left % 60 + (if leap { 1 } else { 0 }), 2)
+    let part = t.nanos % 1_000_000_000
+    if part != 0 {
+        let digits = ""
+        pad(mut digits, part.to_i64(), 9)
+        out.push(".")
+        out.push(digits[0..if part % 1_000_000 == 0 { 3u64 } else if part % 1000 == 0 { 6u64 } else { 9u64 }])
+    }
+    out.push("Z")
+    out
+}
+
+// ---------------------------------------------------------------- reading
+
+/// Walks text the way chrono's scanners do. Every step may fail; nothing here indexes past the end.
+priv struct Scan { text: str, at: u64 = 0 }
+
+priv fn bad(at: u64) -> std.Malformed { std.Malformed { at } }
+
+priv fn peek(s: Scan) -> u8 { if s.at < s.text.len() { s.text.byte(s.at) } else { 0 } }
+
+/// Skips Unicode white space and says whether there was any.
+priv fn skip(mut s: Scan) -> bool {
+    let from = s.at
+    while s.at < s.text.len() {
+        let c = std.text.decode_char(s.text, s.at)
+        if !std.text.is_whitespace(c.c) { break }
+        s.at += c.len
+    }
+    s.at > from
+}
+
+priv fn space(mut s: Scan) fails { std.Malformed } { if !skip(mut s) { fail bad(s.at) } }
+
+priv fn eat(mut s: Scan, c: u8) fails { std.Malformed } { if s.at < s.text.len() && peek(s) == c { s.at += 1 } else { fail bad(s.at) } }
+
+/// Between `least` and `most` digits.
+priv fn number(mut s: Scan, least: u64, most: u64) -> i64 fails { std.Malformed } {
+    let n: i64 = 0
+    let from = s.at
+    while s.at < s.text.len() && s.at - from < most && std.text.is_ascii_digit(peek(s)) {
+        // A year this long is out of range anyway.
+        if n > 1_000_000_000_000 { fail bad(s.at) }
+        n = n * 10 + (peek(s) - '0').to_i64()
+        s.at += 1
+    }
+    if s.at - from < least { fail bad(s.at) }
+    n
+}
+
+/// A fraction of a second, cut after nine digits.
+priv fn fraction(mut s: Scan) -> i64 fails { std.Malformed } {
+    let from = s.at
+    let n = number(mut s, 1, 9)?
+    for _ in s.at - from..9 { n = n * 10 }
+    while std.text.is_ascii_digit(peek(s)) { s.at += 1 }
+    n
+}
+
+@derive(Copy)
+priv enum Colon { None, Required, Loose }
+
+/// `+hh:mm`, in seconds. `minus` also takes U+2212, as RFC 3339 allows.
+priv fn offset(mut s: Scan, colon: Colon, zulu: bool, minus: bool) -> i64 fails { std.Malformed } {
+    if zulu && (peek(s) == 'Z' || peek(s) == 'z') { s.at += 1; return 0 }
+    let negative = peek(s) == '-'
+    if negative || peek(s) == '+' { s.at += 1 }
+    else if minus && s.text.matches_at(s.at, "\u{2212}") { negative = true; s.at += 3 }
+    else { fail bad(s.at) }
+    let hours = number(mut s, 2, 2)?
+    match colon {
+        .None => (),
+        .Required => eat(mut s, ':')?,
+        .Loose => while peek(s) == ':' || skip(mut s) { if peek(s) == ':' { s.at += 1 } },
+    }
+    let minutes = number(mut s, 2, 2)?
+    if minutes > 59 { fail bad(s.at) }
+    let total = hours * 3600 + minutes * 60
+    if total >= 86_400 { fail bad(s.at) }
+    if negative { 0 - total } else { total }
+}
+
+@derive(Copy)
+priv struct Fields { year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64 = 0, nanos: i64 = 0, offset: i64 = 0 }
+
+priv fn days_in(year: i64, month: i64) -> i64 {
+    match month {
+        2 => if std.i64.rem_floor(year, 4) == 0 && (std.i64.rem_floor(year, 100) != 0 || std.i64.rem_floor(year, 400) == 0) { 29 } else { 28 },
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// Days since 1970. Howard Hinnant's `days_from_civil`.
+priv fn day_number(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = std.i64.div_floor(y, 400)
+    let yoe = y - era * 400
+    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+
+priv fn build(f: Fields) -> At fails { std.Malformed } {
+    let ok = f.year >= -262_143 && f.year <= 262_142 && f.month >= 1 && f.month <= 12 && f.day >= 1
+        && f.hour <= 23 && f.minute <= 59 && f.second <= 60
+    if !ok || f.day > days_in(f.year, f.month) { fail bad(0) }
+    // A leap second is second 59 with a second more of nanoseconds.
+    let leap: i64 = if f.second == 60 { 1 } else { 0 }
+    let secs = day_number(f.year, f.month, f.day) * 86_400 + f.hour * 3600 + f.minute * 60 + f.second - leap - f.offset
+    if secs < FIRST || secs > LAST { fail bad(0) }
+    At { secs, nanos: (f.nanos + leap * BILLION).to_u32() }
+}
+
+/// What serde reads into a `DateTime<Utc>`: RFC 3339, loosely. Reference: chrono 0.4.45 `parse_rfc3339_relaxed`.
+pub fn parse(text: str) -> At fails { std.Malformed } {
+    let s = Scan { text: text.clone() }
+    let _ = skip(mut s)
+    let sign = peek(s)
+    let signed = sign == '-' || sign == '+'
+    if signed { s.at += 1 }
+    let year = number(mut s, 1, if signed { std.u64.MAX } else { 4 })?
+    if sign == '-' { year = 0 - year }
+    let month = part(mut s, '-')?
+    let day = part(mut s, '-')?
+    if peek(s) != 'T' && peek(s) != 't' && peek(s) != ' ' { fail bad(s.at) }
+    s.at += 1
+    let _ = skip(mut s)
+    let hour = number(mut s, 1, 2)?
+    let minute = part(mut s, ':')?
+    let second = part(mut s, ':')?
+    let nanos: i64 = 0
+    if peek(s) == '.' { s.at += 1; nanos = fraction(mut s)? }
+    let _ = skip(mut s)
+    let shift: i64 = 0
+    let end = s.text.floor_char_boundary(s.at + 3)
+    if end == s.at + 3 && std.text.eq_ignore_ascii_case(s.text[s.at..end], "UTC") { s.at = end } else { shift = offset(mut s, .Loose, true, true)? }
+    let _ = skip(mut s)
+    if s.at != s.text.len() { fail bad(s.at) }
+    build(Fields { year, month, day, hour, minute, second, nanos, offset: shift })?
+}
+
+/// Spaces, `c`, spaces and one or two digits.
+priv fn part(mut s: Scan, c: u8) -> i64 fails { std.Malformed } {
+    let _ = skip(mut s)
+    eat(mut s, c)?
+    let _ = skip(mut s)
+    number(mut s, 1, 2)?
+}
+
+/// RFC 3339 as `DateTime::parse_from_rfc3339` takes it.
+pub fn rfc3339(text: str) -> At fails { std.Malformed } {
+    let s = Scan { text: text.clone() }
+    let year = number(mut s, 4, 4)?
+    eat(mut s, '-')?
+    let month = number(mut s, 2, 2)?
+    eat(mut s, '-')?
+    let day = number(mut s, 2, 2)?
+    if peek(s) != 'T' && peek(s) != 't' && peek(s) != ' ' { fail bad(s.at) }
+    s.at += 1
+    let hour = number(mut s, 2, 2)?
+    eat(mut s, ':')?
+    let minute = number(mut s, 2, 2)?
+    eat(mut s, ':')?
+    let second = number(mut s, 2, 2)?
+    let nanos: i64 = 0
+    if peek(s) == '.' { s.at += 1; nanos = fraction(mut s)? }
+    let shift = offset(mut s, .Required, true, true)?
+    if s.at != s.text.len() { fail bad(s.at) }
+    build(Fields { year, month, day, hour, minute, second, nanos, offset: shift })?
+}
+
+const MONTHS: [str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+/// From Thursday, the day 1970 began on.
+const DAYS: [str; 7] = ["thu", "fri", "sat", "sun", "mon", "tue", "wed"]
+const ZONES: [(str, i64); 11] = [("gmt", 0), ("ut", 0), ("z", 0), ("edt", -4), ("est", -5), ("cdt", -5), ("cst", -6), ("mdt", -6), ("mst", -7), ("pdt", -7), ("pst", -8)]
+
+/// Which of `names` stands at the scanner, in any case, and steps over it.
+priv fn name(mut s: Scan, names: [str]) -> Option<i64> {
+    let end = s.at + 3
+    if end > s.text.len() || s.text.floor_char_boundary(end) != end { return .None }
+    for i in 0..names.len() {
+        if std.text.eq_ignore_ascii_case(s.text[s.at..end], names[i]) { s.at = end; return .Some(i.to_i64()) }
+    }
+    .None
+}
+
+/// An HTTP or mail date, such as `Tue, 15 Nov 1994 08:12:31 GMT`, with every form chrono takes: no weekday, short years,
+/// no seconds, old zone names and comments. Reference: chrono 0.4.45 `parse_rfc2822`.
+pub fn rfc2822(text: str) -> Option<At> { try read_rfc2822(text) }
+
+priv fn read_rfc2822(text: str) -> At fails { std.Malformed } {
+    let s = Scan { text: text.clone() }
+    let _ = skip(mut s)
+    let weekday = name(mut s, DAYS)
+    if weekday.is_some() { eat(mut s, ',')?; let _ = skip(mut s) }
+    let day = number(mut s, 1, 2)?
+    space(mut s)?
+    let month = name(mut s, MONTHS) ?? fail bad(s.at)
+    space(mut s)?
+    let from = s.at
+    let year = number(mut s, 2, std.u64.MAX)?
+    let digits = s.at - from
+    if digits == 2 { year += if year < 50 { 2000 } else { 1900 } } else if digits == 3 { year += 1900 }
+    space(mut s)?
+    let hour = number(mut s, 2, 2)?
+    let _ = skip(mut s)
+    eat(mut s, ':')?
+    let _ = skip(mut s)
+    let minute = number(mut s, 2, 2)?
+    let second: i64 = 0
+    let back = s.at
+    let _ = skip(mut s)
+    if peek(s) == ':' { s.at += 1; second = number(mut s, 2, 2)? } else { s.at = back }
+    space(mut s)?
+    let shift = zone(mut s)?
+    while comment(mut s) {}
+    if s.at != s.text.len() { fail bad(s.at) }
+    let at = build(Fields { year, month: month + 1, day, hour, minute, second, offset: shift })?
+    if weekday is .Some(w) { if std.i64.rem_floor(day_number(year, month + 1, day), 7) != w { fail bad(0) } }
+    at
+}
+
+priv fn zone(mut s: Scan) -> i64 fails { std.Malformed } {
+    let end = s.at
+    while end < s.text.len() && std.text.is_ascii_alpha(s.text.byte(end)) { end += 1 }
+    if end == s.at { return offset(mut s, .None, false, false)? }
+    let word: str = s.text[s.at..end].clone()
+    s.at = end
+    for z in ZONES { if std.text.eq_ignore_ascii_case(word, z.0) { return z.1 * 3600 } }
+    // Any other single letter but J is a military zone, which RFC 2822 says to read as UTC.
+    if word.len() == 1 && word != "j" && word != "J" { return 0 }
+    fail bad(s.at)
+}
+
+/// Steps over `(...)` with the spaces before it, or stays put.
+priv fn comment(mut s: Scan) -> bool {
+    let back = s.at
+    let _ = skip(mut s)
+    let depth: u64 = 0
+    let escaped = false
+    while s.at < s.text.len() {
+        let c = peek(s)
+        s.at += 1
+        if depth == 0 { if c != '(' { break }; depth = 1; continue }
+        if escaped { escaped = false; continue }
+        if c == '\\' { escaped = true }
+        else if c == '(' { depth += 1 }
+        else if c == ')' { depth -= 1; if depth == 0 { return true } }
+    }
+    s.at = back
+    false
+}
+
+impl std.Json for At {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, x.text()) }
+    fn from_json(bytes: [u8], mut at: u64) -> At fails { std.json.Bad } {
+        let start = at
+        let text = std.json.get_str(bytes, mut at)?
+        parse(text) catch { std.Malformed { .. } => fail std.json.Bad { at: start, field: .None, expected: "an RFC 3339 time", found: .Other } }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> At fails { std.json.Bad } { std.Json.from_json<At>(bytes, mut at)? }
+    fn absent() -> At fails { std.json.Bad } { fail std.json.Bad { at: 0, field: .None, expected: "an RFC 3339 time", found: .Missing } }
+}

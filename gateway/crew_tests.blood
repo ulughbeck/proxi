@@ -1,0 +1,40 @@
+namespace gateway
+
+priv fn errand(id: u64) -> Job needs { std.sys.Clock } { Job { work: Box.new(.Heavy { id, turn: Box.new(turn(trace(false, "", record.Caller {}, "", clock()), Raw { source: .Chat, operation: .Generate, headers: wire.Headers {}, body: [] }, "")), input: .ClientGone }) } }
+priv fn id_of(j: Option<Job>) -> u64 { if j is .Some(job) { if job.work.view() is .Heavy { id, .. } { return id } }; 0 }
+
+test "the worker that became idle last gets the next job, and a job nobody waits for is kept" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let crew = Crew.new()
+        defer crew.release()
+        assert crew.send(errand(1)) && crew.send(errand(2))
+        // Nobody was idle, so both are still there, in order.
+        assert id_of(crew.next(0)) == 1 && id_of(crew.next(1)) == 2
+        let got = scope {
+            let first = fork { id_of(crew.next(0)) }
+            std.time.sleep(std.time.millis(30))
+            let second = fork { id_of(crew.next(1)) }
+            std.time.sleep(std.time.millis(30))
+            let sent = crew.send(errand(3))
+            let b = second.join_ok()
+            let again = crew.send(errand(4))
+            (first.join_ok(), b, sent && again)
+        }
+        assert got == (4, 3, true)
+    }
+}
+
+test "a crew that closes still does what was sent, and lets idle workers go" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let crew = Crew.new()
+        defer crew.release()
+        assert crew.send(errand(7))
+        let idle = scope {
+            let waiting = fork { crew.next(0); crew.next(0).is_none() }
+            std.time.sleep(std.time.millis(30))
+            crew.close()
+            waiting.join_ok()
+        }
+        assert idle && !crew.send(errand(8)) && crew.next(1).is_none()
+    }
+}

@@ -1,0 +1,112 @@
+/// `proxi requests` and `proxi stats`: request history and usage from the log database, without reading accounts or
+/// settings. Ported from src/cli/reports.rs.
+namespace reports
+
+const NOT_THERE: str = "open logs; start `proxi up` to create them"
+
+/// A failure to read the log at `path`, with the causes SQLite gives Rust.
+pub fn unreadable(path: str, e: failure.Error) -> stop.Stop needs { std.sys.Fs } {
+    if e.message() != NOT_THERE { return stop.from(e) }
+    if other_file(path) { return stop.Stop { text: "file is not a database", causes: ["Error code 26: file is not a database"] } }
+    stop.Stop { text: NOT_THERE, causes: ["unable to open database file: $path", "Error code 14: unable to open database file"] }
+}
+
+/// Whether something other than a database is there.
+priv fn other_file(path: str) -> bool needs { std.sys.Fs } {
+    let head = (try std.sys.Fs.read(path)).ok() ?? return false
+    !head.is_empty() && !starts(head, b"SQLite format 3\x00")
+}
+
+priv fn starts(bytes: [u8], prefix: [u8]) -> bool { bytes.len() >= prefix.len() && std.slice.eq(bytes[..prefix.len()], prefix) }
+
+priv fn query(f: args.Filter) -> admin.StatsFilter needs { std.sys.Clock } {
+    let now = stamp.wall(std.sys.Clock.wall()).ms()
+    admin.StatsFilter {
+        since: logs.since(f.since, now) ?? now, client: f.client.clone(), ip: f.ip.clone(), model: f.model.clone(), limit: f.limit
+    }
+}
+
+priv fn cell(v: json.Ref) -> str {
+    if v.is_null() { return "-" }
+    v.owned() ?? v.to_value().encode()
+}
+
+/// An address with the name of its device.
+priv fn device(ip: json.Ref, names: Map<str, str>) -> str {
+    if names.get_view(ip.text()) is .Some(name) { "${cell(ip)} ($name)" } else { cell(ip) }
+}
+
+/// Columns as wide as their widest cell, two spaces apart.
+pub fn table(rows: Vec<Vec<str>>) -> str {
+    let widths: Vec<u64> = []
+    for row in rows {
+        for i in 0..row.len() {
+            let n = std.text.char_count(row[i])
+            if i < widths.len() { widths[i] = std.num.max<u64>(widths[i], n) } else { widths.push(n) }
+        }
+    }
+    let out = ""
+    for row in rows {
+        let cells = [("${row[i]}${std.text.repeat(" ", widths[i] - std.text.char_count(row[i]))}") for i in 0..row.len()]
+        out.push(trim.end(std.text.join(cells, "  ")))
+        out.push("\n")
+    }
+    out
+}
+
+/// `2026-10-27 17:37:53`, or nothing without a time.
+priv fn started(at: json.Ref) -> str {
+    let ms = at.i64() ?? return ""
+    let t = stamp.seconds(stamp.ms(ms).seconds()).checked() ?? return ""
+    t.text().replace("T", " ").replace("Z", "")
+}
+
+pub fn requests(path: str, id: Option<str>, f: args.Filter)
+    needs { px.Reports, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { stop.Stop }
+{
+    if id is .Some(wanted) {
+        let trace = logs.trace(path, wanted) catch { e => fail unreadable(path, e) }
+        return say.line(trace.pretty())?
+    }
+    if f.json {
+        let all = logs.requests(path, query(f)) catch { e => fail unreadable(path, e) }
+        return say.line(json.array(move all).pretty())?
+    }
+    let rows = logs.summaries(path, query(f)) catch { e => fail unreadable(path, e) }
+    let names = px.Reports.devices([r.at("client_ip").text().to_owned() for r in rows if r.at("client_ip").str().is_some()])
+    let lines: Vec<Vec<str>> = [["TIME (UTC)", "REQUEST ID", "CLIENT", "IP", "MODEL", "RESULT", "MS"]]
+    // The log returns the newest rows first so the limit keeps them. The table ends with the newest, beside the prompt.
+    rows.reverse()
+    for r in rows {
+        lines.push([started(r.at("started_at")), cell(r.at("id")), cell(r.at("client")), device(r.at("client_ip"), names), cell(r.at("model")), cell(r.at("outcome")), cell(r.at("duration_ms"))])
+    }
+    say.raw(table(lines))?
+}
+
+pub fn stats(path: str, f: args.Filter, group: admin.GroupBy)
+    needs { px.Reports, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { stop.Stop }
+{
+    let stats = px.Reports.stats(query(f), group) catch { e => fail unreadable(path, e) }
+    if group == .Ip {
+        let names = px.Reports.devices([g.at("group").text().to_owned() for g in stats.groups if g.at("group").str().is_some()])
+        for g in mut stats.groups {
+            let name = names.get_cloned(g.at("group").text())
+            if name is .Some(n) { g.set("device", json.string(n)) }
+        }
+    }
+    if f.json { return say.line(json.object().with("groups", json.array(stats.groups.clone())).pretty())? }
+    // The first column is named for what the rows are grouped by, such as MODEL or ACCOUNT.
+    let title = match group { .Ip => "IP", .Client => "CLIENT", .Model => "MODEL", .Agent => "AGENT", .Account => "ACCOUNT" }
+    let lines: Vec<Vec<str>> = [[title, "REQUESTS", "OK", "FAILED", "INPUT", "OUTPUT", "CACHE HIT", "TTFT P50 MS", "TTFT P95 MS", "TPS", "COST USD"]]
+    for g in stats.groups {
+        let who = if g.at("device").str() is .Some(name) { "${cell(g.at("group"))} ($name)" } else { cell(g.at("group")) }
+        lines.push([
+            who, cell(g.at("requests")), cell(g.at("completed")), cell(g.at("failed")), cell(g.at("input_tokens")), cell(g.at("output_tokens"))
+            if g.at("cache_hit_rate").f64() is .Some(rate) { "${std.text.fmt_f64_fixed_ties_even(rate * 100.0, 0)}%" } else { "-" }
+            cell(g.at("p50_first_output_ms")), cell(g.at("p95_first_output_ms"))
+            if g.at("output_tokens_per_second").f64() is .Some(rate) { std.text.fmt_f64_fixed_ties_even(rate, 0) } else { "-" }
+            if g.at("cost_usd").f64() is .Some(usd) { std.text.fmt_f64_fixed_ties_even(usd, 4) } else { "-" }
+        ])
+    }
+    say.raw(table(lines))?
+}

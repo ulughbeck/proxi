@@ -1,0 +1,5 @@
+/// The dashboard's `/admin` API, its files, and the quota hub. Reaches the gateway only through `px.Control`.
+Package {
+    name: "admin", caps: [], test_caps: [.Clock, .Random]
+    deps: [Dep { name: "contract" }, Dep { name: "home" }, Dep { name: "auth" }, Dep { name: "providers" }, Dep { name: "assets" }]
+}

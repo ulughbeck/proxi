@@ -1,0 +1,335 @@
+namespace web.view
+
+// The Dashboard tab: alerts, the last day's totals, quota pools with their charts, cost by model
+// and the models table.
+
+/// Sums a stats column over all model groups. Unknown when no group knows it.
+priv fn total(groups: [StatGroup], pick: (StatGroup) -> Option<f64>) -> Option<f64> {
+    let sum = 0.0
+    let known = false
+    for g in groups {
+        if pick(g) is .Some(v) {
+            sum += v
+            known = true
+        }
+    }
+    if known { .Some(sum) } else { .None }
+}
+
+/// Two charts fit side by side from here on.
+pub fn dashboard_wide(s: Screen) -> bool { s.width >= 1140.0 }
+
+priv fn tone(provider: str) -> str {
+    if provider.starts_with("anthropic") { return "anthropic" }
+    if provider.starts_with("openai") { return "openai" }
+    if provider.starts_with("gemini") { return "gemini" }
+    "other"
+}
+
+priv fn stat(mut b: html.Buffer, name: str, value: str, title: str, bad: bool) {
+    b.element_with("div", { mut t =>
+        t.attr("class", "pool-stat")
+        if !title.is_empty() { t.attr("title", title) }
+    }, { mut b =>
+        b.element("dt", [], dash(name))
+        if bad { b.element("dd", [("class", "problem")], dash(value)) } else { b.element("dd", [], dash(value)) }
+    })
+}
+
+/// Each account's own quota, so a full pool does not hide an empty account.
+priv fn members(mut b: html.Buffer, g: Group, s: Screen) needs { Locale } {
+    // The account closest to running out comes first.
+    let left: Vec<f64> = []
+    for a in g.accounts { left.push(a.remaining ?? 101.0) }
+    let order = order(left.view_of())
+    b.open("ul", [("class", "pool-members"), ("aria-label", "Accounts")])
+    for i in order {
+        let a: view Member = g.accounts[i]
+        let left = a.remaining ?? 0.0
+        let level = if a.remaining.is_none() || left >= 30.0 { "meter " } else if left >= 15.0 { "meter warn" } else { "meter bad" }
+        b.open("li", [at("title", a.id)])
+        leaf(mut b, "span", "pool-member-name", dash(a.name))
+        b.element_with("span", { mut t =>
+            t.attr("class", level)
+            t.attr("aria-hidden", "true")
+        }, { mut b =>
+            b.element_with("span", { mut t =>
+                t.attr("class", "meter-fill")
+                t.attr("data-style", "width: ${plain(left)}%;")
+            }, { mut _b => () })
+        })
+        b.element("strong", [], if a.remaining.is_some() { tenth_percent(a.remaining) } else { "—" })
+        if a.resets_at is .Some(reset) {
+            b.element("span", [("class", "pool-member-reset"), at("title", day_time(reset, s))], "resets ${relative(reset, s)}")
+        } else {
+            b.element("span", [("class", "pool-member-reset")], "No recent reading")
+        }
+        b.close("li")
+    }
+    b.close("ul")
+}
+
+priv fn pool_total(mut b: html.Buffer, g: Group) needs { Locale } {
+    b.open("p", [("class", "pool-total")])
+    b.element("strong", [], if g.remaining.is_some() { tenth_percent(g.remaining) } else { "—" })
+    b.element("span", [], "of ${tenth_percent(.Some(g.capacity))}")
+    b.close("p")
+}
+
+priv fn pool(mut b: html.Buffer, g: Group, h: History, m: Model, seq: u64, last_odd: bool) needs { Locale } {
+    let s = m.screen
+    let open = !m.closed_pools.contains(g.provider)
+    let count = g.accounts.len()
+    // Only running out before quota comes back is a problem.
+    let early = if g.empty_at is .Some(e) && g.next_reset is .Some(r) { r > e } else { false }
+    let hover: Option<f64> = if m.hover is .Some(hv) && hv.provider == g.provider { .Some(hv.at) } else { .None }
+    let cls = "pool pool-${tone(g.provider)}${if open { "" } else { " closed" }}${if last_odd { " last-odd" } else { "" }}"
+    b.open("article", [at("data-pool", g.provider), at("class", cls), at("data-key", "${g.provider}:${m.pools_built}")])
+    b.open("div", [("class", "pool-head")])
+    b.open("div", [("class", "pool-lead")])
+    b.open("div", [("class", "pool-title")])
+    b.element("h3", [], g.label)
+    leaf(mut b, "span", "pool-accounts", "${count_text(.Some(count.to_f64()))} ${if count == 1 { "account" } else { "accounts" }}")
+    if (g.missing_accounts ?? 0.0) > 0.0 { leaf(mut b, "span", "pool-missing", "${count_text(g.missing_accounts)} without readings") }
+    b.close("div")
+    if open { pool_total(mut b, g) }
+    b.close("div")
+    if !open { pool_total(mut b, g) }
+    b.open("dl", [("class", "pool-stats")])
+    if open || early {
+        if g.empty_at is .Some(e) {
+            let gone = (g.remaining ?? 0.0) <= 0.0
+            stat(mut b, "Pool empty", if gone { "now" } else { relative(e, s) }, day_time(e, s), early)
+        } else {
+            let last = last_known(g.projected.view_of())
+            stat(mut b, "Pool empty", if last is .Some(at) { "Not by ${day_month(at, s)}" } else { "—" }, "", early)
+        }
+    }
+    if open {
+        stat(mut b, "Burn over ${plain(h.hours)} h", if g.burn_per_hour is .Some(v) { "${tenth(.Some(v))}%/h" } else { "—" }, "", false)
+    }
+    if g.next_reset is .Some(r) {
+        stat(mut b, "Next reset", relative(r, s), day_time(r, s), false)
+    } else {
+        stat(mut b, "Next reset", "—", "", false)
+    }
+    b.close("dl")
+    b.element_with("button", { mut t =>
+        t.attr("type", "button")
+        t.attr("class", "icon-button pool-toggle")
+        t.attr("aria-expanded", if open { "true" } else { "false" })
+        t.attr("aria-label", "${if open { "Hide" } else { "Show" }} ${g.label} chart")
+        t.attr("data-act", "pool-toggle:${g.provider}")
+    }, { mut b => icon(mut b, "0 0 16 16", "m4 6 4 4 4-4") })
+    b.close("div")
+    if open {
+        pool_chart(mut b, g, h, s, hover, seq)
+        members(mut b, g, s)
+    }
+    b.close("article")
+}
+
+priv fn count_text(x: Option<f64>) -> str needs { Locale } { count(x) }
+
+/// The time of the last projected point that has a value.
+priv fn last_known(points: [Point]) -> Option<f64> {
+    let at: Option<f64> = .None
+    for p in points { if p.remaining.is_some() { at = .Some(p.at) } }
+    at
+}
+
+priv const POOL_RANGE: f64 = 14.0 * DAY_MS
+
+priv fn quota_controls(mut b: html.Buffer, m: Model) {
+    b.open("div", [("class", "pool-controls")])
+    segmented(mut b, "Quota window", "quota-window", m.quota_window, [("week", "Weekly"), ("session", "Session")], false, false)
+    leaf(mut b, "span", "pool-control-label", "Burn over")
+    segmented(mut b, "Burn rate window", "quota-hours", "${m.quota_hours}", [("1", "1 h"), ("3", "3 h"), ("6", "6 h"), ("24", "24 h")], false, false)
+    // A history that could not be loaded has no range to name.
+    if m.history is .Some(h) && h.from > 0.0 {
+        let older = if h.earliest is .Some(e) { e < h.from } else { false }
+        range_nav(mut b, "quota-nav", "${day_month(h.from, m.screen)} – ${day_month(h.from + POOL_RANGE - 1.0, m.screen)}", older, m.quota_weeks > 0, m.quota_weeks == 0)
+    } else {
+        range_nav(mut b, "quota-nav", "", false, m.quota_weeks > 0, m.quota_weeks == 0)
+    }
+    b.close("div")
+}
+
+/// The Quota section and its pools.
+priv fn quota_pools(mut b: html.Buffer, m: Model) needs { Locale } {
+    b.open("section", [("class", "section")])
+    b.open("div", [("class", "section-head")])
+    b.element("h2", [], "Quota")
+    quota_controls(mut b, m)
+    b.close("div")
+    b.open("div", [("class", "pool-groups")])
+    if m.history is .Some(h) {
+        if !h.available {
+            leaf(mut b, "p", "muted", "Quota history is not available.")
+        } else if h.groups.is_empty() {
+            leaf(mut b, "p", "muted", "No enabled subscription quota pools.")
+        }
+        // With an odd number of charts, the cost tile takes the place beside the last one.
+        let closed: u64 = 0
+        let last_closed: u64 = 0
+        for i in 0..h.groups.len() {
+            if m.closed_pools.contains(h.groups[i].provider) {
+                closed += 1
+                last_closed = i
+            }
+        }
+        for i in 0..h.groups.len() { pool(mut b, h.groups[i], h, m, i, closed % 2 == 1 && i == last_closed) }
+    } else {
+        leaf(mut b, "p", "muted", "Loading quota history…")
+    }
+    b.close("div")
+    b.close("section")
+}
+
+/// Where the money went: the models that cost the most, as bars against the first.
+priv fn spend(mut b: html.Buffer, groups: [StatGroup]) {
+    let paid: Vec<u64> = []
+    for i in 0..groups.len { if (groups[i].cost_usd ?? 0.0) > 0.0 { paid.push(i) } }
+    let cheapest_last: Vec<f64> = []
+    for i in paid { cheapest_last.push(0.0 - (groups[i].cost_usd ?? 0.0)) }
+    let by_cost = order(cheapest_last.view_of())
+    let unsorted = std.mem.take(mut paid)
+    for k in by_cost { paid.push(unsorted[k]) }
+    let shown = std.num.min(paid.len(), if paid.len() > 8 { 7 } else { 8 })
+    let names: Vec<str> = []
+    let costs: Vec<f64> = []
+    for k in 0..shown {
+        names.push(or_text(groups[paid[k]].group, "Unknown model"))
+        costs.push(groups[paid[k]].cost_usd ?? 0.0)
+    }
+    if paid.len() > shown {
+        let rest = 0.0
+        for k in shown..paid.len() { rest += groups[paid[k]].cost_usd ?? 0.0 }
+        names.push("${paid.len() - shown} other models")
+        costs.push(rest)
+    }
+    let most = 0.0
+    for c in costs { if c > most { most = c } }
+    b.open("section", [("class", "spend")])
+    b.open("div", [("class", "pool-title")])
+    b.element("h2", [], "Cost by model")
+    leaf(mut b, "span", "pool-accounts", "Last 24 hours")
+    b.close("div")
+    if names.is_empty() {
+        leaf(mut b, "p", "muted", "Nothing spent yet.")
+    } else {
+        b.open("ul", [("class", "spend-models")])
+        for k in 0..names.len() {
+            b.open("li", [])
+            leaf_titled(mut b, "span", "spend-name", names[k], names[k])
+            b.open("span", [("class", "spend-bar"), ("aria-hidden", "true")])
+            b.element("span", [("data-style", "width: ${plain(costs[k] / most * 100.0)}%;")], "")
+            b.close("span")
+            b.element("strong", [], money(.Some(costs[k])))
+            b.close("li")
+        }
+        b.close("ul")
+    }
+    b.close("section")
+}
+
+priv fn tokens_cell(mut b: html.Buffer, n: Option<f64>) needs { Locale } {
+    if n.is_some() { leaf_titled(mut b, "td", "num", compact(n), count(n)) } else { leaf(mut b, "td", "num", "—") }
+}
+
+priv fn overview(mut b: html.Buffer, m: Model, data: Overview) needs { Locale } {
+    let none: Vec<StatGroup> = []
+    let groups: [StatGroup] = if data.stats is .Some(stats) { stats.groups.view_of() } else { none.view_of() }
+    let requests = total(groups) { g => g.requests }
+    let failed = total(groups) { g => g.failed }
+    let input = total(groups) { g => g.input_tokens }
+    let output = total(groups) { g => g.output_tokens }
+    // What needs someone now, above everything else. Each pool already says when it runs out.
+    b.open("div", [("id", "dashboard-alerts")])
+    for name in data.signed_out {
+        b.open("p", [("class", "warning")])
+        b.text("$name is signed out and serves no requests. ")
+        b.element("a", [("href", "/providers"), ("data-act", "tab:providers")], "Sign in again")
+        b.close("p")
+    }
+    b.close("div")
+    let enabled = data.enabled_count ?? 0.0
+    let all = data.account_count ?? 0.0
+    section_open(mut b, "Last 24 hours", if enabled < all { "${count(.Some(enabled))} of ${count(.Some(all))} accounts enabled" } else { "" })
+    section_body(mut b)
+    b.open("dl", [("class", "metrics")])
+    metric(mut b, "Est. cost", money(total(groups) { g => g.cost_usd }), "", "")
+    metric(mut b, "Requests", count(.Some(requests ?? 0.0)), "", "")
+    let failures = failed ?? 0.0
+    if failures > 0.0 {
+        metric_open(mut b, "Failed", "")
+        b.element("a", [("href", "/logs"), ("aria-label", "${count(failed)} failed, show them in Logs"), ("data-act", "failed-link")], count(failed))
+        let share = failures / (requests ?? 0.0) * 100.0
+        metric_close(mut b, if std.f64.is_finite(share) { "${std.text.fmt_f64_fixed(share, 1)}%" } else { "" })
+    } else {
+        metric(mut b, "Failed", "0", "", "")
+    }
+    metric(mut b, "Input tokens", compact(input), if input.is_some() { count(input) } else { "" }, "")
+    metric(mut b, "Output tokens", compact(output), if output.is_some() { count(output) } else { "" }, "")
+    b.close("dl")
+    section_close(mut b)
+    b.open("div", [("id", "quota-pools")])
+    quota_pools(mut b, m)
+    b.close("div")
+    spend(mut b, groups)
+    section_open(mut b, "Models", "")
+    section_body(mut b)
+    let cols: Vec<Col> = [
+        col("Model"), col_num("Requests"), col_num("Failed"), col_num("Input tokens"), col_num("Output tokens"),
+        col_num("Cache reads"), col_num("Cache writes"),
+        Col { label: "Cache hit rate", kind: "num", title: "Cache reads divided by input tokens, using attempts where both counts are known" },
+        col_num("p50 duration"), col_num("Est. cost"),
+    ]
+    table_open(mut b, cols.view_of())
+    for g in groups {
+        b.open("tr", [])
+        cell(mut b, "", g.group ?? "Unknown model", "")
+        td(mut b, "num", count(g.requests))
+        b.open("td", [("class", "num")])
+        // A few failures are normal, so only a real share of them is marked.
+        if (g.failed ?? 0.0) > (g.requests ?? 0.0) * 0.02 { leaf(mut b, "span", "problem", count(g.failed)) } else { b.element("span", [], count(g.failed)) }
+        b.close("td")
+        tokens_cell(mut b, g.input_tokens)
+        tokens_cell(mut b, g.output_tokens)
+        tokens_cell(mut b, g.cache_read_tokens)
+        tokens_cell(mut b, g.cache_write_tokens)
+        td(mut b, "num", percent(g.cache_hit_rate))
+        td(mut b, "num", ms(g.p50_duration_ms))
+        td(mut b, "num", money(g.cost_usd))
+        b.close("tr")
+    }
+    table_close(mut b, groups.len, 10, "No requests in the last 24 hours.")
+    section_close(mut b)
+}
+
+/// Everything inside the Dashboard tab.
+pub fn dashboard(mut b: html.Buffer, m: Model) needs { Locale } {
+    let open: u64 = 0
+    if m.history is .Some(h) {
+        for g in h.groups { if !m.closed_pools.contains(g.provider) { open += 1 } }
+    }
+    // The classes follow the pools, so they appear with the first drawing of them.
+    let layout = if m.overview.is_none() {
+        ""
+    } else if dashboard_wide(m.screen) && open % 2 == 1 {
+        "wide paired"
+    } else if dashboard_wide(m.screen) {
+        "wide"
+    } else if open % 2 == 1 {
+        "paired"
+    } else {
+        ""
+    }
+    b.open("div", [("id", "overview-content"), at("class", layout)])
+    if m.overview is .Some(data) {
+        overview(mut b, m, data)
+    } else if m.overview_waited {
+        leaf(mut b, "p", "muted", "Loading gateway overview…")
+    }
+    b.close("div")
+}

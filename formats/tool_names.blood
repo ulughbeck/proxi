@@ -1,0 +1,106 @@
+/// Names for tools whose own names an upstream refuses. Ported from src/formats/translate.rs.
+namespace formats
+
+priv fn name_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b == '-' }
+
+priv fn valid_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    for i in 0..name.len() { if !name_byte(name.byte(i)) { return false } }
+    true
+}
+
+/// Gives tools whose names the upstreams refuse a name they take. Reference: CLIProxyAPI 08437a67.
+pub fn shorten_tool_names(mut req: ir.Request) {
+    let taken: std.BTreeSet<str> = std.BTreeSet.new()
+    let all: Vec<str> = []
+    for t in req.tools { if valid_name(t.name) { let _ = taken.insert(t.name.clone()) }; all.push(t.name.clone()) }
+    for m in req.messages { for p in m.parts { if p is .ToolCall { name, .. } { all.push(name.clone()) } } }
+    let names: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for name in all {
+        if valid_name(name) || names.contains(name) { continue }
+        let clean = ""
+        for c in name.chars() {
+            let u: u32 = c
+            if u < 128 && name_byte(u.to_u8()) { clean.push_scalar(u) } else { clean.push("_") }
+        }
+        // The server part stays while the cleaned name fits, so two servers' tools keep distinct names.
+        if clean.len() > 64 && clean.starts_with("mcp__") {
+            let tail = clean.rfind("__") ?? 0
+            let tool: str = clean[tail + 2..].clone()
+            if !tool.is_empty() { clean = mcp_name(tool) }
+        }
+        if clean.len() > 64 { clean = clean[0..64].clone() }
+        let short = clean.clone()
+        let n: u64 = 1
+        while taken.contains(short) {
+            let suffix = "_$n"
+            let keep = std.num.min<u64>(clean.len(), 64 - suffix.len())
+            short = "${clean[0..keep]}$suffix"
+            n += 1
+        }
+        let _ = taken.insert(short.clone())
+        names.insert(name.clone(), short)
+    }
+    if names.is_empty() { return }
+    for t in mut req.tools { if names.get_cloned(t.name) is .Some(short) { t.name = short.clone() } }
+    for m in mut req.messages {
+        for p in mut m.parts {
+            let renamed = rename(p, names)
+            if renamed is .Some(q) { p = q.clone() }
+        }
+    }
+    if req.tool_choice is .Tool(name) { if names.get_cloned(name) is .Some(short) { req.tool_choice = .Tool(short.clone()) } }
+    names.for_each { name, short => req.tool_names.insert(short.clone(), name.clone()) }
+}
+
+priv fn rename(p: ir.Part, names: std.BTreeMap<str, str>) -> Option<ir.Part> {
+    match p {
+        .ToolCall { id, name, args } =>
+            if names.get_cloned(name) is .Some(short) { return .Some(.ToolCall { id: id.clone(), name: short.clone(), args: args.clone() }) },
+        .ToolAddition(tool) =>
+            if names.get_cloned(tool.name) is .Some(short) { return .Some(.ToolAddition(ir.Tool { name: short.clone(), ..tool.clone() })) },
+        _ => (),
+    }
+    .None
+}
+
+priv fn hex(b: u8) -> bool { std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') }
+
+/// The name of an MCP tool without its `mcp__<server>__` prefix, and without a gateway's instance ID when it is still too
+/// long: `^(?:mcp_)?([a-z][a-z0-9-]*?)-[0-9a-f]{6,}(?:-[0-9a-f]+)*_(.+)$`. Reference: CLIProxyAPI gatewayToolNamePattern.
+priv fn mcp_name(tool: str) -> str {
+    let full = "mcp__$tool"
+    if full.len() <= 64 { return full }
+    for start in [if tool.starts_with("mcp_") { 4u64 } else { 0u64 }, 0u64] {
+        let i = start
+        while i < tool.len() {
+            let b = tool.byte(i)
+            if i > start && b == '-' {
+                if instance_end(tool, i) is .Some(end) {
+                    let server = tool[start..i].clone()
+                    let rest = tool[end + 1..].clone()
+                    return if 5 + server.len() + 1 + rest.len() <= 64 { "mcp__${server}_$rest" } else { full }
+                }
+            }
+            let ok = (b >= 'a' && b <= 'z') || (i > start && (b == '-' || std.text.is_ascii_digit(b)))
+            if !ok { break }
+            i += 1
+        }
+    }
+    full
+}
+
+/// Where `-<6+ hex>(-<hex>)*` from `at` ends, when `_` and something follow.
+priv fn instance_end(tool: str, at: u64) -> Option<u64> {
+    let i = at
+    let first = true
+    while i < tool.len() && tool.byte(i) == '-' {
+        let from = i + 1
+        let to = from
+        while to < tool.len() && hex(tool.byte(to)) { to += 1 }
+        if to - from < (if first { 6u64 } else { 1u64 }) { return .None }
+        first = false
+        i = to
+    }
+    if i + 1 < tool.len() && tool.byte(i) == '_' { .Some(i) } else { .None }
+}

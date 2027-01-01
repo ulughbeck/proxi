@@ -1,0 +1,137 @@
+/// `config.toml` while a program runs: its values as last read, reloads when somebody edits it, and proxi's own edits.
+/// Ported from src/config.rs and the settings part of src/gateway/upkeep.rs.
+namespace home
+
+const NOT_TEXT: str = "stream did not contain valid UTF-8"
+const UPKEEP: str = "proxi::gateway::upkeep"
+/// How old `current` may be before the file is looked at again.
+const LOOK_EVERY: u64 = 2_000_000_000
+
+/// The account sections in the settings file.
+pub shareable service Sections {
+    fn path() -> str;
+    /// Gives each account named a section, and removes the sections of the others. Returns the names added and removed.
+    fn sync(names: Vec<str>) -> (Vec<str>, Vec<str>) fails { failure.Error };
+}
+
+/// Reads the file, or returns the defaults when it does not exist. An error in it names the file and place.
+pub fn load_config(path: str) -> config.Config needs { std.sys.Fs } fails { failure.Error } {
+    let .Some(text) = settings_text(path)? else { return config.Config {} }
+    parse_config(text) catch { e => fail in_file(path, e) }
+}
+
+/// Writes a file with the default settings when none exists, so they are there to edit. Returns whether it wrote one.
+pub fn create_default(path: str) -> bool needs { std.sys.Fs } fails { failure.Error } {
+    // A home that is a file is an error, unlike settings that are already there.
+    try { std.sys.Fs.make_dir_all(folder(path))? } catch { e => fail storage(e) }
+    try {
+        if std.sys.Fs.exists(path)? { return false }
+        // It may hold client keys later. The defaults alone need not wait for the disk.
+        write_file(path, DEFAULT_FILE, .No, true)?
+        true
+    } catch { e => if e.kind is .Exists { false } else { fail storage(e) } }
+}
+
+priv fn in_file(path: str, e: failure.Error) -> failure.Error { match e { .Configuration(m) => .Configuration("$path: $m"), _ => e.clone() } }
+
+/// The file's text, or none when there is no file.
+priv fn settings_text(path: str) -> Option<str> needs { std.sys.Fs } fails { failure.Error } {
+    let bytes = std.sys.Fs.read(path) catch { e => { if e.kind is .NotFound { return .None }; fail storage(e) } }
+    .Some(std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail .Storage(NOT_TEXT) })
+}
+
+/// A file's modification time and size, which change when it is written.
+@derive(Copy, Eq)
+struct Stamp { modified: i64, len: u64 }
+
+priv fn file_stamp(path: str) -> Option<Stamp> needs { std.sys.Fs } {
+    let s: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    if s is .Ok(s) { .Some(Stamp { modified: s.modified.ns, len: s.len }) } else { .None }
+}
+
+struct Loaded { value: config.Config, seen: Option<Stamp>, looked: u64 }
+
+priv fn loaded(path: str) -> Shared<Mutex<Loaded>> needs { std.sys.Fs, std.sys.Clock } {
+    let seen = file_stamp(path)
+    let value = (try load_config(path)).ok() ?? config.Config {}
+    Shared.new_mutex<Loaded>(Loaded { value, seen, looked: std.sys.Clock.now() })
+}
+
+priv fn turnstile() -> Shared<Mutex<u64>> { Shared.new_mutex<u64>(0) }
+
+/// The settings in the file at `path`. A file that does not load at the start counts as the defaults, so a program that
+/// must not run on them calls `load_config` first. Later, a file that does not load keeps the previous settings.
+pub layer ConfigFile(move path: str): px.Settings, Sections needs { std.sys.Fs, std.sys.Clock, px.Journal } {
+    let state: Shared<Mutex<Loaded>> = loaded(path)
+    /// Held over every read-change-write and reload, so that two edits in this process do not lose one.
+    let writing: Shared<Mutex<u64>> = turnstile()
+    fn current() -> config.Config {
+        let now = std.sys.Clock.now()
+        let due = Shared.with_mutex(state) { mut s => if now.saturating_sub(s.looked) >= LOOK_EVERY { s.looked = now; true } else { false } }
+        if due { Shared.with_mutex(writing) { mut _w => reload(path, state) } }
+        Shared.with_mutex(state) { mut s => s.value.clone() }
+    }
+    fn text() -> str fails { failure.Error } {
+        // A file that is not text is the user's to fix, unlike one that cannot be read.
+        settings_text(path) catch { e => { if e is .Storage(m) { if m == NOT_TEXT { fail .Configuration(NOT_TEXT) } }; fail e } } ?? ""
+    }
+    fn replace(expected: str, text: str) -> bool fails { failure.Error } {
+        Shared.with_mutex(writing) { mut _w =>
+            if (settings_text(path)? ?? "") != expected { return false }
+            write_settings(path, text)?
+            // Taken as read: an edit of the same length within one tick of the file's clock still applies.
+            let seen = file_stamp(path)
+            Shared.with_mutex(state) { mut s => s.seen = seen }
+            apply(path, state, text, false)
+            true
+        }
+    }
+    fn path() -> str { path.clone() }
+    fn sync(names: Vec<str>) -> (Vec<str>, Vec<str>) fails { failure.Error } {
+        Shared.with_mutex(writing) { mut _w =>
+            let .Some(old) = settings_text(path)? else { return ([], []) }
+            let done = sync_text(old, names) catch { e => fail in_file(path, e) }
+            if done.text is .Some(new) {
+                write_settings(path, new)?
+                reload(path, state)
+            }
+            (done.added.clone(), done.removed.clone())
+        }
+    }
+}
+
+/// Reads the file again when it changed.
+priv fn reload(path: str, state: Shared<Mutex<Loaded>>) needs { std.sys.Fs, std.sys.Clock, px.Journal } {
+    let seen = file_stamp(path)
+    let same = Shared.with_mutex(state) { mut s => if s.seen == seen { true } else { s.seen = seen; false } }
+    if same { return }
+    let read: Result<Option<str>, failure.Error> = try settings_text(path)
+    match read {
+        .Ok(text) => apply(path, state, text ?? "", true),
+        .Err(e) => log("WARN", UPKEEP, "keeping the previous settings: ${e.message()}"),
+    }
+}
+
+/// Makes `text` the settings in use, unless it does not hold any.
+priv fn apply(path: str, state: Shared<Mutex<Loaded>>, text: str, reloaded: bool) needs { std.sys.Clock, px.Journal } {
+    let parsed: Result<config.Config, failure.Error> = try parse_config(text)
+    match parsed {
+        .Err(e) => log("WARN", UPKEEP, "keeping the previous settings: ${in_file(path, e).message()}"),
+        .Ok(value) => {
+            let previous = Shared.with_mutex(state) { mut s => std.mem.replace(mut s.value, value.clone()) }
+            // These are set up once when `up` starts.
+            if previous.server.listen != value.server.listen || previous.server.log != value.server.log { log("WARN", UPKEEP, "restart `proxi up` to apply changes to [server]") }
+            // Trusted proxies apply at once; the rest of [observability] is set up when `up` starts.
+            let (a, b) = (previous.observability, value.observability)
+            if a.capture_content != b.capture_content || a.retention_days != b.retention_days || a.max_requests != b.max_requests {
+                log("WARN", UPKEEP, "restart `proxi up` to apply changes to [observability]")
+            }
+            if reloaded { log("INFO", UPKEEP, "settings reloaded from $path") }
+        },
+    }
+}
+
+/// Replaces the settings file and keeps the permissions it had, rather than a temporary file's. A new one is private.
+priv fn write_settings(path: str, text: str) needs { std.sys.Fs } fails { failure.Error } {
+    try { std.sys.Fs.make_dir_all(folder(path))?; std.sys.Fs.write(path, std.bytes.of_str(text))? } catch { e => fail storage(e) }
+}

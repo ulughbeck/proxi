@@ -1,0 +1,213 @@
+/// Ported from tests/management_settings.rs, under its names. "Switching an account changes the next request" needs a
+/// whole gateway and is a black-box scenario; here the switch shows in `px.Settings.current()`, which routing reads.
+namespace admincheck
+
+/// The file `proxi` writes at first start, with a password and more after it.
+priv fn settings_with(suffix: str) -> str { "${home.DEFAULT_FILE.replace("password = \"\"", "password = \"test-dashboard-password\"")}$suffix" }
+
+/// A subscription and an API key, as the Rust tests save them.
+priv fn save_two() needs { px.Accounts, px.Control } fails { failure.Error } {
+    let r = saved("test-account", .OpenAiOAuth)
+    r.credentials.email = .Some("test@example.invalid")
+    px.Accounts.create(r)?
+    px.Accounts.create(account.Record { id: "api-account", provider: "openai-api", credentials: account.api_key("sk-temporary-test-key")? })?
+    px.Control.reload()?
+}
+
+test "config writes preserve client keys reject stale and invalid updates" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("proxi-admin")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = "${dir.path()}/config.toml"
+        std.sys.write_text(file, settings_with("\n[keys]\nwork = \"do-not-return-this\"\n"))?
+        provide { std.sys.Clock.Test, px.Journal.Memory, px.Ids.Counting, px.Reports.Closed, home.Store("${dir.path()}/auth"), home.ConfigFile(file.clone()), Upstream.Plain, std.Log.Null, auth.Sessions.Fixed([], Map.new()), auth.Interfaces.Fixed([]), px.Control.Fixed(here()), admin.Dashboard.Live(page_only(), nowhere(), admin.Places {}) } {
+            let page = sign_in(PASSWORD)
+            let loaded = ask("GET", "/admin/config", page)
+            assert loaded.status == 200 && loaded.text.contains("work")
+            assert !loaded.text.contains("do-not-return-this") && !loaded.text.contains(PASSWORD)
+            let before = std.sys.Fs.read_text(file)?
+            let invalid = loaded.json()
+            invalid.set("unknown", json.string("value"))
+            assert ask("PUT", "/admin/config", page, invalid.encode()).status == 400
+            assert std.sys.Fs.read_text(file)? == before
+
+            let update = loaded.json()
+            update.set("keys", json.array([json.object().with_str("name", "work").with_str("key", " ")]))
+            update.set_in("observability", "capture_content", json.bool(true))
+            let written = ask("PUT", "/admin/config", page, update.encode())
+            assert written.status == 200
+            assert !written.text.contains("do-not-return-this") && !written.text.contains(PASSWORD)
+            assert written.json().at("restart_required").to_value().encode() == r#"["observability"]"#
+            let stored = std.sys.Fs.read_text(file)?
+            assert stored.contains("do-not-return-this") && stored.contains("password = \"test-dashboard-password\"")
+            assert px.Settings.current().keys.len() == 1 && px.Settings.current().observability.capture_content
+
+            // `update` still names the revision from before the write.
+            assert ask("PUT", "/admin/config", page, update.encode()).status == 409
+            assert std.sys.Fs.read_text(file)? == stored
+            let zero = ask("GET", "/admin/config", page).json()
+            zero.set_in("observability", "retention_days", json.uint(0))
+            assert ask("PUT", "/admin/config", page, zero.encode()).status == 400
+            assert std.sys.Fs.read_text(file)? == stored
+        }
+    }
+}
+
+test "routing writes update live settings and refuse unknown accounts" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("proxi-admin")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = "${dir.path()}/config.toml"
+        std.sys.write_text(file, settings_with(""))?
+        provide { std.sys.Clock.Test, px.Journal.Memory, px.Ids.Counting, px.Reports.Closed, home.Store("${dir.path()}/auth"), home.ConfigFile(file.clone()), Upstream.Plain, std.Log.Null, auth.Sessions.Fixed([], Map.new()), auth.Interfaces.Fixed([]), px.Control.Fixed(here()), admin.Dashboard.Live(page_only(), nowhere(), admin.Places {}) } {
+            save_two()?
+            let page = sign_in(PASSWORD)
+            let c = ask("GET", "/admin/config", page).json()
+            assert c.at("accounts").items().len() == 1 && c.at("accounts").items()[0].at("id").is("test-account")
+            assert c.at("banked_resets").at("when_usage_exhausted").is_true() && c.at("banked_resets").at("when_reset_expiring").is_true()
+            c.set_in("routing", "strategy", json.string("balanced"))
+            c.set_in("banked_resets", "when_usage_exhausted", json.bool(false))
+            c.set("accounts", json.array([json.object().with_str("id", "test-account").with("weight", json.float(3.0)).with("order", json.uint(1))]))
+            let r = ask("PUT", "/admin/config", page, c.encode())
+            assert r.status == 200
+            assert r.json().at("routing").at("strategy").is("balanced")
+            assert r.json().at("accounts").items()[0].at("weight").to_value().encode() == "3.0"
+            let live = px.Settings.current()
+            assert live.routing.strategy == .Balanced && !live.banked_resets.when_usage_exhausted && live.banked_resets.when_reset_expiring
+            assert live.account("test-account").weight == 3.0
+
+            let unknown = r.json()
+            let _ = unknown.shift_remove("restart_required")
+            unknown.set("accounts", json.array([json.object().with_str("id", "not-saved").with("weight", json.uint(1))]))
+            let before = std.sys.Fs.read_text(file)?
+            let refused = ask("PUT", "/admin/config", page, unknown.encode())
+            assert refused.status == 400 && refused.json().at("error").is("account list includes an account that is not saved")
+            assert std.sys.Fs.read_text(file)? == before
+        }
+    }
+}
+
+test "provider switches update both kinds without overwriting other settings" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("proxi-admin")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = "${dir.path()}/config.toml"
+        std.sys.write_text(file, settings_with("\n# preserve provider settings\n[accounts.api-account]\nweight = 7\norder = 2\n"))?
+        provide { std.sys.Clock.Test, px.Journal.Memory, px.Ids.Counting, px.Reports.Closed, home.Store("${dir.path()}/auth"), home.ConfigFile(file.clone()), Upstream.Plain, std.Log.Null, auth.Sessions.Fixed([], Map.new()), auth.Interfaces.Fixed([]), px.Control.Fixed(here()), admin.Dashboard.Live(page_only(), nowhere(), admin.Places {}) } {
+            save_two()?
+            let page = sign_in(PASSWORD)
+            let revision = ask("GET", "/admin/config", page).json().at("revision").text().to_owned()
+            let credentials = std.sys.Fs.read_text("${dir.path()}/auth/api-account.json")?
+            for id in ["test-account", "api-account"] {
+                let r = ask("PATCH", "/admin/accounts/$id", page, r#"{"disabled":true}"#)
+                assert r.status == 200 && r.json().at("previous_revision").is(revision) && r.json().at("id").is(id)
+                revision = r.json().at("revision").text().to_owned()
+                assert px.Settings.current().account(id).disabled
+            }
+            let rows = ask("GET", "/admin/providers", page).json()
+            assert rows.at("accounts").items().len() == 2
+            for a in rows.at("accounts").items() { assert a.at("disabled").is_true() }
+            assert ask("GET", "/admin/quota", page).text == r#"{"accounts":[{"id":"test-account","provider":"openai-oauth","email":"test@example.invalid","disabled":true,"usage":null}]}"#
+            let c = ask("GET", "/admin/config", page).json()
+            assert c.at("accounts").items().len() == 1
+            // Settings edits change weight and order, and leave enabled states alone.
+            c.set("accounts", json.array([json.object().with_str("id", "test-account").with("weight", json.float(3.0)).with("order", json.null()).with("disabled", json.bool(false))]))
+            assert ask("PUT", "/admin/config", page, c.encode()).status == 200
+            let live = px.Settings.current()
+            assert live.account("test-account").disabled && live.account("api-account").disabled
+            assert live.account("api-account").weight == 7.0 && (live.account("api-account").order ?? 0) == 2
+            let text = std.sys.Fs.read_text(file)?
+            assert text.contains("# preserve provider settings")
+            assert std.sys.Fs.read_text("${dir.path()}/auth/api-account.json")? == credentials
+            assert ask("PATCH", "/admin/accounts/missing", page, r#"{"disabled":true}"#).status == 404
+            assert std.sys.Fs.read_text(file)? == text
+            assert ask("PATCH", "/admin/accounts/api-account", page, r#"{"disabled":false}"#).status == 200
+            assert !px.Settings.current().account("api-account").disabled
+        }
+    }
+}
+
+test "quota history requires admin and only counts enabled subscriptions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("proxi-admin")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.write_text("${dir.path()}/config.toml", settings_with("\n[accounts.test-account]\nweight = 2.5\n"))?
+        provide { std.sys.Clock.Test, Journal.Switch(false), px.Ids.Counting, px.Reports.Closed, home.Store("${dir.path()}/auth"), home.ConfigFile("${dir.path()}/config.toml"), Upstream.Plain, std.Log.Null, auth.Sessions.Fixed([], Map.new()), auth.Interfaces.Fixed([]), px.Control.Fixed(here()), admin.Dashboard.Live(page_only(), nowhere(), admin.Places {}) } {
+            save_two()?
+            // Far enough from the epoch for a month of history.
+            std.sys.Clock.Test.advance(std.time.seconds(100 * 86_400))
+            assert ask("GET", "/admin/quota/history", Page {}).status == 401
+            let page = sign_in(PASSWORD)
+            let h = ask("GET", "/admin/quota/history?window=session&hours=6", page).json()
+            assert h.at("available").kind() == .False && h.at("earliest").is_null() && h.at("ended").items().is_empty()
+            assert h.at("hours").u64() is .Some(6)
+            assert h.at("groups").items().len() == 1
+            let g = h.at("groups").items()[0]
+            assert g.at("provider").is("openai-oauth")
+            assert g.at("accounts").to_value().encode() == r#"[{"id":"test-account","name":"test@example.invalid","remaining":null,"resets_at":null}]"#
+            assert g.at("capacity").to_value().encode() == "250.0" && g.at("missing_accounts").u64() is .Some(1)
+            assert g.at("remaining").is_null() && g.at("projected").items().is_empty()
+            let from = (h.at("generated_at").i64() ?? 0) - 30 * 86_400_000
+            assert (ask("GET", "/admin/quota/history?hours=24&from=$from", page).json().at("from").i64() ?? 0) == from
+            for q in ["window=other", "hours=2", "hours=bad", "from=bad"] { assert ask("GET", "/admin/quota/history?$q", page).status == 400 }
+            assert ask("PATCH", "/admin/accounts/test-account", page, r#"{"disabled":true}"#).status == 200
+            assert ask("GET", "/admin/quota/history", page).json().at("groups").items().is_empty()
+        }
+    }
+}
+
+test "malformed request bodies get a json error" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let settings = config.Config { dashboard: config.Dashboard { password: .Some(std.Redacted.new(PASSWORD.clone())) } }
+        provide { std.sys.Clock.Test, px.Journal.Memory, px.Ids.Counting, px.Reports.Closed, px.Accounts.Memory([]), px.Settings.Fixed(settings), Sections.Unused, Upstream.Plain, std.Log.Null, auth.Sessions.Fixed([], Map.new()), auth.Interfaces.Fixed([]), px.Control.Fixed(here()), admin.Dashboard.Live(page_only(), nowhere(), admin.Places {}) } {
+            let page = sign_in(PASSWORD)
+            for body in ["{not json", r#"{"provider":7}"#] {
+                let r = ask("POST", "/admin/accounts", page, body)
+                assert r.status == 400 && r.json().at("error").is("Invalid request body")
+            }
+        }
+    }
+}
+
+/// From the tests inside src/management/settings.rs, over the real file.
+test "blank_client_key_keeps_the_secret_and_views_only_names" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("proxi-admin")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = "${dir.path()}/config.toml"
+        std.sys.write_text(file, "[dashboard]\npassword = \"$PASSWORD\"\n[keys]\nlaptop = 'secret-value'\n# kept note\n")?
+        provide { std.sys.Clock.Test, px.Journal.Memory, px.Ids.Counting, px.Reports.Closed, home.Store("${dir.path()}/auth"), home.ConfigFile(file.clone()), Upstream.Plain, std.Log.Null, auth.Sessions.Fixed([], Map.new()), auth.Interfaces.Fixed([]), px.Control.Fixed(here()), admin.Dashboard.Live(page_only(), nowhere(), admin.Places {}) } {
+            let page = sign_in(PASSWORD)
+            let c = ask("GET", "/admin/config", page).json()
+            c.set("keys", json.array([json.object().with_str("name", "laptop").with_str("key", "  ")]))
+            assert ask("PUT", "/admin/config", page, c.encode()).status == 200
+            let stored = std.sys.Fs.read_text(file)?
+            assert stored.contains("laptop = \"secret-value\"") && stored.contains("# kept note")
+            let view = ask("GET", "/admin/config", page).text
+            assert view.contains("laptop") && !view.contains("secret-value")
+        }
+    }
+}
+
+test "routing_edit_preserves_other_sections_and_validates_selected_values" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("proxi-admin")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = "${dir.path()}/config.toml"
+        std.sys.write_text(file, "# keep this note\n[dashboard]\npassword = \"$PASSWORD\"\n[keys]\nwork = 'hidden'\n\n[routing]\nstrategy = 'balanced' # how accounts rank\n\n[accounts.one]\nweight = 2\ndisabled = false\n")?
+        provide { std.sys.Clock.Test, px.Journal.Memory, px.Ids.Counting, px.Reports.Closed, home.Store("${dir.path()}/auth"), home.ConfigFile(file.clone()), Upstream.Plain, std.Log.Null, auth.Sessions.Fixed([], Map.new()), auth.Interfaces.Fixed([]), px.Control.Fixed(here()), admin.Dashboard.Live(page_only(), nowhere(), admin.Places {}) } {
+            px.Accounts.create(saved("one", .OpenAiOAuth))?
+            let page = sign_in(PASSWORD)
+            let c = ask("GET", "/admin/config", page).json()
+            c.set("routing", json.parse(r#"{"strategy":"fill-first","avoid_above":0.8,"weekly_pacing":true,"extra_usage":"fallback","api_keys":"off","max_attempts":2}"#)?)
+            c.set("accounts", json.parse(r#"[{"id":"one","weight":4.0,"order":1}]"#)?)
+            assert ask("PUT", "/admin/config", page, c.encode()).status == 200
+            let stored = std.sys.Fs.read_text(file)?
+            // A whole save writes every kept key again, in double quotes.
+            assert stored.contains("# keep this note") && stored.contains("strategy = \"fill-first\" # how accounts rank") && stored.contains("work = \"hidden\"")
+            let read = home.load_config(file)?
+            assert read.account("one").weight == 4.0 && read.account("one").order == .Some(1) && !read.account("one").disabled
+            assert read.routing.strategy == .FillFirst && read.routing.avoid_above == 0.8 && read.routing.max_attempts == 2
+        }
+    }
+}

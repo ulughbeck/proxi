@@ -1,0 +1,214 @@
+/// The in-source tests of src/providers/anthropic/{alias,cch,cloak,compression,policy}.rs, with the same names and assertions.
+namespace providers.anthropic.rules_tests
+
+priv fn is_json(v: json.Ref, want: str) -> bool fails { json.Bad } { json.same(v.to_value(), json.parse(want)?) }
+
+test "client_tools_get_stable_mcp_names_and_answers_name_them_as_declared" {
+    let body = json.parse(r#"{"tools":[{"name":"shell","input_schema":{"type":"object"}},{"type":"custom","name":"apply_patch","input_schema":{"type":"object"}},{"name":"mcp__github__search","input_schema":{"type":"object"}},{"type":"web_search_20250305","name":"web_search"}],"tool_choice":{"type":"tool","name":"shell"},"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"shell","input":{}}]}]}"#)?
+    let notes: Vec<record.Note> = []
+    let aliases = providers.anthropic.alias.alias_tools(mut body, "client-key", mut notes)
+    let tools = body.at("tools").items()
+    let shell: str = tools[0].at("name").text().to_owned()
+    assert providers.anthropic.alias.mcp_name(shell) && shell.ends_with("_shell")
+    assert !tools[1].has("type") && tools[1].at("name").text().ends_with("_apply_patch")
+    assert tools[2].at("name").is("mcp__github__search") && tools[3].at("name").is("web_search")
+    assert body.at("tool_choice").at("name").is(shell)
+    assert body.at("messages").items()[0].at("content").items()[0].at("name").is(shell)
+    // The same caller gets the same names on every request; another caller gets others.
+    let again = json.parse(r#"{"tools":[{"name":"shell","input_schema":{"type":"object"}}]}"#)?
+    let other = again.clone()
+    let _ = providers.anthropic.alias.alias_tools(mut again, "client-key", mut notes)
+    let _ = providers.anthropic.alias.alias_tools(mut other, "another-key", mut notes)
+    assert again.at("tools").items()[0].at("name").is(shell) && !other.at("tools").items()[0].at("name").is(shell)
+
+    assert providers.anthropic.alias.restore(aliases, shell) == .Some("shell")
+    assert providers.anthropic.alias.restore(aliases, "mcp__github__search").is_none()
+    // A model that repeats the server or changes the word still names the tool.
+    let server: str = shell[5..shell.find_from("__", 5)?].clone()
+    let repeated = "mcp__${server}__${shell[5..]}"
+    assert providers.anthropic.alias.restore(aliases, repeated) == .Some("shell")
+    assert providers.anthropic.alias.restore(aliases, "mcp__${server}__other_shell") == .Some("shell")
+    let use_ = json.typed("tool_use").with_str("id", "t2").with_str("name", shell)
+    let event = json.typed("content_block_start").with("content_block", use_)
+    assert providers.anthropic.alias.restore_value(mut event, aliases) && event.at("content_block").at("name").is("shell")
+}
+
+priv fn view_of(text: str) -> str { std.text.from_utf8(providers.anthropic.cch.normalize(text) ?? []) ?? "" }
+
+test "a_tool_keeps_its_name_when_every_alias_is_taken_and_the_log_says_so" {
+    let notes: Vec<record.Note> = []
+    let one = json.parse(r#"{"tools":[{"name":"shell"}]}"#)?
+    let _ = providers.anthropic.alias.alias_tools(mut one, "client-key", mut notes)
+    let alias: str = one.at("tools").items()[0].at("name").text().to_owned()
+    assert notes.is_empty()
+    // `mcp__<server>__<word>_shell` with every word.
+    let server: str = alias[0..alias.find_from("__", 5)? + 2].clone()
+    let tools = [json.object().with("name", json.take("$server${w}_shell")) for w in providers.anthropic.words.WORDS]
+    tools.push(json.object().with_str("name", "shell"))
+    tools.push(json.object().with_str("name", "bash"))
+    let body = json.object().with("tools", json.array(tools))
+    let _ = providers.anthropic.alias.alias_tools(mut body, "client-key", mut notes)
+    assert body.at("tools").items()[2048].at("name").is("shell") && body.at("tools").items()[2049].at("name").text().ends_with("_bash")
+    assert notes.len() == 1 && notes[0].level == "WARN" && notes[0].target == "proxi::providers::anthropic::alias"
+    assert notes[0].fields.at("message").is("no free alias left for tool shell; it keeps its name")
+}
+
+test "the_hash_view_matches_claude_code" {
+    let body = r#"{"model":"claude-opus-5-5","max_tokens":10,"messages":[{"role":"user","content":"{\"model\":\"x\"}"}],"metadata":{"model":"m","fallbacks":[1],"fallback_credit_token":"t"},"stream":true}"#
+    assert view_of(body) == r#"{"model":"","messages":[{"role":"user","content":"{\"model\":\"x\"}"}],"metadata":{"model":"",},"stream":true}"#
+    // A single trailing excluded member takes its preceding comma.
+    assert view_of(r#"{"a":1,"max_tokens":2}"#) == r#"{"a":1}"#
+    assert view_of(r#"{"max_tokens":2}"#) == "{}"
+}
+
+const BILLED: str = "x-anthropic-billing-header: cc_version=2.1.321.abc; cc_entrypoint=cli;"
+
+priv fn billed(text: str) -> json.Value { json.object().with("system", json.array([json.typed("text").with_str("text", text)])) }
+priv fn first_text(body: json.Value) -> str { body.at("system").items()[0].at("text").text().to_owned() }
+
+test "requests_are_signed_over_their_final_bytes" {
+    let body = json.object().with_str("model", "claude-opus-5-5").with("system", billed(BILLED).at("system").to_value()).with("messages", json.array([]))
+    providers.anthropic.cch.mark(mut body, "2.1.354", "cli")
+    assert first_text(body) == "$BILLED cch=proxi;"
+    let signed = std.text.from_utf8(providers.anthropic.cch.sign(std.bytes.of_str(body.encode()))?)?
+    let at = signed.find("cch=")? + 4
+    let digits: str = signed[at..at + 5].clone()
+    // The signature is the hash of the body with zeros in its place.
+    let zeroed = signed.replace("cch=$digits;", "cch=00000;")
+    let expected = std.hash.xxh64(providers.anthropic.cch.normalize(zeroed) ?? [], 0x4D65_9218_E32A_3268) & 0xF_FFFF
+    assert digits == std.text.fmt_hex_u64(expected, 5)
+    // An existing signature is replaced, and a system prompt without a billing block gets one.
+    let old = billed("$BILLED cch=0a1b2;")
+    providers.anthropic.cch.mark(mut old, "2.1.354", "cli")
+    assert first_text(old) == "$BILLED cch=proxi;"
+    let plain = json.parse(r#"{"system":"be brief","messages":[{"role":"user","content":"hi"}]}"#)?
+    providers.anthropic.cch.mark(mut plain, "2.1.354", "cli")
+    assert first_text(plain).ends_with("cc_entrypoint=cli; cch=proxi;") && plain.at("system").items()[1].at("text").is("be brief")
+    let none = json.parse(r#"{"messages":[]}"#)?
+    providers.anthropic.cch.mark(mut none, "2.1.354", "cli")
+    assert !none.has("system")
+}
+
+test "the_marker_in_a_message_is_left_alone" {
+    // Claude Code sends `messages` before `system`, so a conversation about proxi holds the marker first.
+    let said = json.typed("text").with_str("text", "const MARKER = \"${providers.anthropic.cch.MARKER}\"")
+    let messages = json.array([json.object().with_str("role", "user").with("content", json.array([move said]))])
+    let body = json.object().with("messages", messages.clone()).with("system", billed(BILLED).at("system").to_value())
+    providers.anthropic.cch.mark(mut body, "2.1.354", "cli")
+    let signed = json.parse_bytes(providers.anthropic.cch.sign(std.bytes.of_str(body.encode()))?)?
+    assert json.same(signed.at("messages").to_value(), messages)
+    assert providers.anthropic.cch.signature(first_text(signed)).is_some()
+    // A body with the marker only in a message has nothing to sign.
+    let unmarked = json.object().with("messages", move messages).with_str("system", "be brief").encode()
+    assert std.text.from_utf8(providers.anthropic.cch.sign(std.bytes.of_str(unmarked))?)? == unmarked
+}
+
+/// Claude Code 2.1.321 sent cc_version=2.1.321.20d for the prompt "say ok". Reference: CLIProxyAPI b4e7dbd2.
+test "the_fingerprint_matches_a_claude_code_2_1_321_capture" { assert providers.anthropic.cloak.cc_fingerprint("say ok", "2.1.321") == "20d" }
+
+test "only_large_bodies_that_shrink_are_compressed" {
+    let small: Vec<u8> = Vec.filled(4095, 'a')
+    assert providers.anthropic.compression.gzip(small).is_none()
+    let body = "compressible input ".repeat(400)
+    let .Some(packed) = providers.anthropic.compression.gzip(body) else { assert false; return }
+    assert std.text.from_utf8(std.compress.gzip.decompress(packed, 100_000)?)? == body
+    // Bytes with no repetition grow under gzip.
+    assert providers.anthropic.compression.gzip(std.rand.stream_bytes(7, 8192)).is_none()
+    // Only when the settings ask for it.
+    assert providers.compress(.AnthropicApi, config.Config {}, body).is_none()
+    let on = config.Config { claude: config.Claude { compress_requests: true } }
+    assert providers.compress(.AnthropicOAuth, on, body) is .Some(c) && c.0 == "gzip"
+}
+
+priv fn refusal(kind: str, message: str) -> json.Value { json.typed("error").with("error", json.typed(kind).with_str("message", message)) }
+
+test "only_refusals_of_the_encoding_are_retried" {
+    let invalid = "invalid_request_error"
+    assert providers.anthropic.compression.refused(415, json.null())
+    for e in [
+        refusal(invalid, "Unsupported Content-Encoding \"gzip\""), refusal("request_body_encoding_unsupported", "unsupported encoding"),
+        json.object().with_str("code", "request_body_encoding_invalid"), refusal(invalid, "header 'content-encoding' is not accepted"),
+    ] { assert providers.anthropic.compression.refused(400, e) }
+    for e in [
+        refusal(invalid, "prompt is too long"), refusal(invalid, "tools.0.input_schema.properties.content-encoding: invalid schema"),
+        refusal(invalid, "Tool parameter 'content-encoding' is not supported"),
+        refusal(invalid, "tools.0.input_schema.properties.request_body_encoding: invalid schema"), json.null(),
+    ] { assert !providers.anthropic.compression.refused(400, e) }
+    assert !providers.anthropic.compression.refused(413, refusal(invalid, "Unsupported Content-Encoding"))
+}
+
+test "a_tool_with_property_names_anthropic_refuses_keeps_its_schema_as_text" {
+    let schema = r#"{"type":"object","properties":{"query":{"type":"string"},"filter":{"type":"object","properties":{"not[labels]":{"type":"array"}}}}}"#
+    let body = json.parse(r#"{"tools":[{"name":"search","description":"Search issues.","strict":true},{"name":"plain","input_schema":{"type":"object","properties":{"a.b-c_1":{"enum":["x[y]"]}}}},{"type":"web_search_20250305","name":"web_search"}],"messages":[{"role":"user","content":[{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"later","input_schema":{"$defs":{"d":{"properties":{"a b":{}}}}}}}}]}]}"#)?
+    let parsed = json.parse(schema)?
+    body.edit("tools") { tools => tools.kids[0].set("input_schema", parsed.clone()) }
+    let plain = body.at("tools").items()[1].clone()
+    let hosted = body.at("tools").items()[2].clone()
+    providers.anthropic.policy.tool_property_names(mut body)
+    let search = body.at("tools").items()[0].clone()
+    assert is_json(search.at("input_schema"), r#"{"type":"object"}"#)? && !search.has("strict")
+    let description = search.at("description").text()
+    assert description.starts_with("Search issues.\n\n") && description.ends_with(schema)
+    // Accepted names and enum data are left alone, and server tools have no schema to check.
+    assert json.same(body.at("tools").items()[1], plain) && json.same(body.at("tools").items()[2], hosted)
+    let later = body.at("messages").items()[0].at("content").items()[0].at("tool").at("definition").to_value()
+    assert is_json(later.at("input_schema"), r#"{"type":"object"}"#)?
+}
+
+test "any_client_forcing_a_tool_gets_what_the_model_accepts" {
+    let forced = r#"{"model":"m","max_tokens":2048,"thinking":{"type":"enabled","budget_tokens":1024},"output_config":{"effort":"high"},"tool_choice":{"type":"tool","name":"extract"},"tools":[{"name":"extract","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"hi"}]}"#
+    let newest = json.parse(forced)?
+    providers.anthropic.policy.forced_tools(mut newest, "claude-opus-5-5")
+    assert is_json(newest.at("tool_choice"), r#"{"type":"auto"}"#)? && newest.at("thinking").at("type").is("enabled")
+    // Older models take the forced tool, but not with thinking on.
+    let older = json.parse(forced)?
+    providers.anthropic.policy.forced_tools(mut older, "claude-sonnet-4-6")
+    assert older.at("tool_choice").at("name").is("extract") && !older.has("thinking") && !older.has("output_config")
+}
+
+test "empty_web_search_domain_lists_are_left_out" {
+    let body = json.parse(r#"{"tools":[{"type":"web_search_20250305","name":"web_search","allowed_domains":[],"blocked_domains":["a.example"]}]}"#)?
+    providers.anthropic.policy.web_search_domains(mut body)
+    assert is_json(body.at("tools"), r#"[{"type":"web_search_20250305","name":"web_search","blocked_domains":["a.example"]}]"#)?
+}
+
+priv fn translated(extra: str, model: str) -> json.Value fails { json.Bad, failure.Error } {
+    let text = "{\"model\":\"x\",\"temperature\":0.2,\"parallel_tool_calls\":false,$extra\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"read_file\"}},\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"parameters\":{\"type\":\"object\"}}}],\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+    let ids = ir.Fresh { seed: "test" }
+    let none = json.null()
+    let out = formats.claude.build_request(formats.chat.parse_request(json.parse(text)?)?, model, none.ref(), mut ids)
+    providers.anthropic.policy.translated(mut out, model)
+    providers.anthropic.policy.forced_tools(mut out, model)
+    out
+}
+
+test "translated_requests_drop_sampling_and_forced_tools_the_model_rejects" {
+    let auto = r#"{"type":"auto","disable_parallel_tool_use":true}"#
+    for model in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1"] {
+        let out = translated("", model)?
+        assert out.at("temperature").is_null() && is_json(out.at("tool_choice"), auto)?
+    }
+    // Opus 4.8 keeps forced tools but rejects sampling; Sonnet 4.6 accepts both.
+    let opus = translated("", "claude-opus-4-8")?
+    assert opus.at("temperature").is_null() && opus.at("tool_choice").at("name").is("read_file")
+    let sonnet = translated("", "claude-sonnet-4-6")?
+    assert sonnet.at("temperature").f64() == .Some(0.2) && sonnet.at("tool_choice").at("type").is("tool")
+    assert sonnet.at("tool_choice").at("disable_parallel_tool_use").is_true()
+    // With thinking on, a forced choice becomes auto but keeps the parallel-call limit.
+    let thinking = translated("\"reasoning_effort\":\"high\",", "claude-sonnet-4-6")?
+    assert thinking.at("thinking").at("type").is("adaptive") && thinking.at("temperature").is_null()
+    assert is_json(thinking.at("tool_choice"), auto)?
+}
+
+test "newer_models_drop_a_final_assistant_turn" {
+    for model in ["claude-fable-5-1", "claude-opus-5-5", "claude-haiku-5-5", "claude-sonnet-4-6", "vertex/claude-sonnet-5"] { assert providers.anthropic.family.rejects_prefill(model) }
+    for model in ["claude-sonnet-4-5-20250929", "claude-opus-4-8", "claude-haiku-4-5", "claude-3-7-sonnet-20250219"] { assert !providers.anthropic.family.rejects_prefill(model) }
+    let turns = r#"[{"role":"user","content":[{"type":"text","text":"q"}]},{"role":"assistant","content":[{"type":"text","text":"partial"},{"type":"thinking","thinking":"t","signature":"s"}]}]"#
+    let newer = json.parse(turns)?
+    providers.anthropic.policy.end_without_prefill(mut newer.kids, "claude-opus-5-5")
+    assert newer.kids.len() == 1
+    // An older model keeps the prefill, without the trailing thinking it cannot end on.
+    let older = json.parse(turns)?
+    providers.anthropic.policy.end_without_prefill(mut older.kids, "claude-opus-4-8")
+    assert is_json(older.kids[1].at("content"), r#"[{"type":"text","text":"partial"}]"#)?
+}

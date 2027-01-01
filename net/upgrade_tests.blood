@@ -1,0 +1,36 @@
+namespace net
+
+/// A socket that takes a thousand bytes at a time.
+layer Net.Narrow: std.sys.Net needs { std.sys.Net } {
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let some = std.bytes.Bytes.new()
+        some.push_bytes(tx.view_range(from, std.num.min<u64>(tx.len(), from + 1000)))
+        std.sys.Net.send_from(fd, some, 0)?
+    }
+    ..
+}
+
+test "a client is still heard after the last of a long answer went out" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live } {
+        let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001 }, port: 0 }, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = std.sys.Net.connect(.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001 }, port: std.sys.Net.local_port(listener)? }, .None)?
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Clock.sleep(std.time.millis(50))
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let u = Upgraded { socket: Socket { fd: std.sys.Net.accept_nonblocking(listener)?, token: 7 }, io: Duplex {} }
+        defer u.close(mut poll)
+        provide { Net.Narrow } {
+            u.send(1, Vec.filled<u8>(1500, 97).view_of())?
+            assert u.step(mut poll, true)?
+            assert u.queued() > 0
+            u.flush(mut poll)?
+            assert u.queued() == 0
+        }
+        std.sys.Net.send(client, "x")?
+        let ready: Vec<std.sys.PollEvent> = []
+        let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(1_000_000_000))?
+        assert ready.len() == 1 && ready[0].token.raw == 7
+    }
+}

@@ -1,0 +1,379 @@
+/// The command line as values. Parses as clap does with Rust's derive: the same errors, tips and usage lines, in the same
+/// order. Reference: clap_builder 4.6.2, `Parser::parse` and `Validator`.
+namespace args
+
+pub enum Command {
+    Up { listen: Option<config.Listen>, detach: bool, keep_alive: bool }
+    Down
+    Web
+    Logs { lines: u64, follow: bool }
+    Login { provider: Option<str>, name: Option<str>, manual: bool, device: bool, source: Source }
+    Logout { name: Option<str> }
+    Doctor { listen: Option<config.Listen> }
+    Requests { id: Option<str>, filter: Filter }
+    Stats { filter: Filter, group: admin.GroupBy }
+}
+
+/// What `--import` asks for.
+pub enum Source { Without, Found, File(str) }
+
+/// The filter `requests` and `stats` share. `since` is still text, since what it means depends on the clock.
+pub struct Filter {
+    pub since: str
+    pub client: Option<str>
+    pub ip: Option<str>
+    pub model: Option<str>
+    pub limit: u32
+    pub json: bool
+}
+
+/// One argument. Text that is not UTF-8 is shown with replacement characters and refused where text is needed.
+pub struct Word { pub text: str, pub valid: bool = true }
+
+pub fn word(bytes: [u8]) -> Word {
+    let text = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => return Word { text: std.text.from_utf8_lossy(bytes), valid: false } }
+    Word { text }
+}
+
+/// An option as given: its position in the command and its value.
+priv struct Given { at: u64, value: Option<Word> }
+
+priv struct Parser {
+    command: spec.Command
+    given: Vec<Given>
+    /// An option whose value may still follow, or a value not yet checked. Its errors wait for the next option, as clap's do.
+    pending: Option<Given>
+}
+
+pub fn parse(words: [Word]) -> Command fails { usage.Page } {
+    let root = spec.root()
+    let after_dashes = false
+    for i in 0..words.len() {
+        let w = words[i]
+        if !after_dashes {
+            if w.valid { if spec.commands().find({ c => c.name == w.text }) is .Some(c) { return command(c, words[i + 1..])? } }
+            if w.text == "--" { after_dashes = true; continue }
+            if w.text.starts_with("--") { root_long(root, w, words[i + 1..])? }
+            if w.text.starts_with("-") && w.text.len() > 1 { root_short(root, w)? }
+        }
+        fail stray(root, w, after_dashes)
+    }
+    fail usage.Page { text: usage.help(root), code: 2 }
+}
+
+priv fn root_long(root: spec.Command, w: Word, rest: [Word]) fails { usage.Page } {
+    let (name, value) = split(w.text)
+    for i in 0..root.options.len() {
+        if root.options[i].long != name { continue }
+        if value is .Some(v) { fail surplus(root, root.options[i], v, [i], false) }
+        fail shown(root, name)
+    }
+    // Rust looks for the option in the commands named later on the line.
+    if suggest.nearest(name, [f.long.clone() for f in root.options]) is .Some(best) {
+        fail unknown(root, "--$name", .Some(best.clone()), "", [position(root, best) ?? 0])
+    }
+    let nearest: Option<(u64, str)> = .None
+    for c in spec.commands() {
+        let .Some(best) = suggest.nearest(name, [f.long.clone() for f in c.options if !f.long.is_empty()]) else { continue }
+        for i in 0..rest.len() {
+            if rest[i].text != c.name { continue }
+            let sooner = if nearest is .Some(n) { i < n.0 } else { true }
+            if sooner { nearest = .Some((i, "'${style.valid("${c.name} --$best")}' exists")) }
+            break
+        }
+    }
+    fail unknown(root, "--$name", .None, if nearest is .Some(n) { n.1.clone() } else { "" }, [])
+}
+
+priv fn root_short(root: spec.Command, w: Word) fails { usage.Page } {
+    let first = letter(w.text, 1)
+    if first == "h" { fail shown(root, "help") }
+    if first == "V" { fail shown(root, "version") }
+    fail unknown(root, "-$first", .None, "", [])
+}
+
+/// The character at `at`, or the rest when the text ends in bytes that are no character.
+priv fn letter(s: str, at: u64) -> str {
+    if at >= s.len() { return "" }
+    let end = at + std.text.decode_char(s, at).len
+    s[at..end].clone()
+}
+
+priv fn position(c: spec.Command, long: str) -> Option<u64> { c.options.find_index { f => f.long == long } }
+
+priv fn split(text: str) -> (str, Option<str>) {
+    let at = text.find("=") ?? return (text[2..].clone(), .None)
+    (text[2..at].clone(), .Some(text[at + 1..].clone()))
+}
+
+/// Help or the version, which end parsing without an error.
+priv fn shown(c: spec.Command, long: str) -> usage.Page {
+    usage.Page { text: if long == "help" { usage.help(c) } else { "proxi ${build.VERSION}\n" }, code: 0 }
+}
+
+priv fn unknown(c: spec.Command, shown: str, similar: Option<str>, tip: str, used: Vec<u64>) -> usage.Page {
+    let tips = ""
+    if similar is .Some(s) { tips.push("\n${usage.tip("a similar argument exists: '${style.valid("--$s")}'")}") }
+    if !tip.is_empty() { tips.push(if tips.is_empty() { "\n${usage.tip(tip)}" } else { usage.tip(tip) }) }
+    usage.error("unexpected argument '${style.invalid(shown)}' found", tips, usage.line(c, used))
+}
+
+priv fn surplus(c: spec.Command, f: spec.Flag, value: str, used: Vec<u64>, grouped: bool) -> usage.Page {
+    usage.error("unexpected value '${style.invalid(value)}' for '${style.literal(usage.name(f))}' found; no more were expected", "", usage.joined(c, used, grouped))
+}
+
+/// A word where `proxi` expects a command.
+priv fn stray(root: spec.Command, w: Word, after_dashes: bool) -> usage.Page {
+    if after_dashes && w.valid && spec.commands().any({ c => c.name == w.text }) {
+        let tip = "subcommand '${style.valid(w.text)}' exists; to use it, remove the '${style.invalid("--")}' before it"
+        return unknown(root, w.text, .None, tip, [])
+    }
+    let names = suggest.near(w.text, [c.name.clone() for c in spec.commands()])
+    let tips = ""
+    if !names.is_empty() {
+        let quoted = std.text.join([("'${style.valid(n)}'") for n in names], ", ")
+        tips = "\n${usage.tip(if names.len() == 1 { "a similar subcommand exists: $quoted" } else { "some similar subcommands exist: $quoted" })}"
+    }
+    usage.error("unrecognized subcommand '${style.invalid(w.text)}'", tips, usage.line(root, []))
+}
+
+// ---------------------------------------------------------------- one command
+
+priv fn command(c: spec.Command, words: [Word]) -> Command fails { usage.Page } {
+    let p = Parser { command: c.clone(), given: [], pending: .None }
+    let after_dashes = false
+    // Whether the pending option still takes the next word.
+    let open = false
+    let positionals: Vec<u64> = [i for i in 0..c.options.len() if c.options[i].long.is_empty()]
+    let next: u64 = 0
+    for w in words {
+        if !after_dashes {
+            if w.text == "--" { after_dashes = true; continue }
+            if w.text.starts_with("--") { open = long(mut p, w)?; continue }
+            if w.text.starts_with("-") && w.text.len() > 1 { open = short(mut p, w)?; continue }
+            if open {
+                if p.pending is .Some(g) { let at = g.at; p.pending = .Some(Given { at, value: .Some(w.clone()) }) }
+                open = false
+                continue
+            }
+        }
+        let .Some(at) = positionals.get_cloned(next) else {
+            let _ = try settle(mut p)
+            fail unknown(c, w.text, .None, "", [])
+        }
+        settle(mut p)?
+        p.pending = .Some(Given { at, value: .Some(w.clone()) })
+        next += 1
+        open = false
+    }
+    settle(mut p)?
+    conflicts(p)?
+    typed(p)
+}
+
+/// Checks and records the pending option.
+priv fn settle(mut p: Parser) fails { usage.Page } {
+    let g = std.mem.replace(mut p.pending, .None)
+    if g is .Some(g) { record(mut p, g.clone())? }
+}
+
+priv fn record(mut p: Parser, move g: Given) fails { usage.Page } {
+    let f = p.command.options[g.at].clone()
+    if f.reads != .Nothing && !f.bare && g.value.is_none() { fail missing(f) }
+    if f.long == "help" { fail shown(p.command, "help") }
+    let at = g.at
+    let value = g.value.clone()
+    if p.given.any({ x => x.at == at }) {
+        p.given.retain { x => x.at != at }
+        fail usage.error("the argument '${style.invalid(usage.name(f))}' cannot be used multiple times", "", usage.line(p.command, []))
+    }
+    p.given.push(move g)
+    if value is .Some(v) { verify(p.command, f, v)? }
+}
+
+/// Reads one `--option`. Gives whether its value may be the next word.
+priv fn long(mut p: Parser, w: Word) -> bool fails { usage.Page } {
+    let (name, value) = split(w.text)
+    let .Some(at) = p.command.options.find_index({ f => f.long == name && !name.is_empty() }) else { fail unknown_long(mut p, name) }
+    let f = p.command.options[at].clone()
+    if f.reads == .Nothing {
+        if value is .Some(v) {
+            // The option before it may be wrong too, but this error comes first.
+            let used = [g.at for g in p.given]
+            let grouped = used.any { i => !p.command.options[i].apart }
+            used.push(at)
+            fail surplus(p.command, f, v, used, grouped)
+        }
+        settle(mut p)?
+        record(mut p, Given { at, value: .None })?
+        return false
+    }
+    settle(mut p)?
+    if value is .Some(v) {
+        record(mut p, Given { at, value: .Some(Word { text: v.clone(), valid: w.valid }) })?
+        return false
+    }
+    p.pending = .Some(Given { at, value: .None })
+    true
+}
+
+priv fn unknown_long(mut p: Parser, name: str) -> usage.Page {
+    let _ = try settle(mut p)
+    let used = [g.at for g in p.given]
+    if suggest.nearest(name, [f.long.clone() for f in p.command.options if !f.long.is_empty()]) is .Some(best) {
+        let at = position(p.command, best) ?? 0
+        if !used.contains(at) { used.push(at) }
+        return unknown(p.command, "--$name", .Some(best.clone()), "", used)
+    }
+    unknown(p.command, "--$name", .None, as_value(p.command, "--$name"), used)
+}
+
+/// The tip for a word that looks like an option where the command also takes a plain one.
+priv fn as_value(c: spec.Command, shown: str) -> str {
+    let takes = c.options.any { f => f.long.is_empty() }
+    if takes { "to pass '${style.invalid(shown)}' as a value, use '${style.valid("-- $shown")}'" } else { "" }
+}
+
+/// Reads `-d`, or several letters behind one dash.
+priv fn short(mut p: Parser, w: Word) -> bool fails { usage.Page } {
+    let i: u64 = 1
+    while i < w.text.len() {
+        let c = letter(w.text, i)
+        i += c.len()
+        let .Some(at) = p.command.options.find_index({ f => f.short == c && !c.is_empty() }) else {
+            let _ = try settle(mut p)
+            fail unknown(p.command, "-$c", .None, as_value(p.command, "-$c"), [])
+        }
+        settle(mut p)?
+        record(mut p, Given { at, value: .None })?
+    }
+    false
+}
+
+priv fn missing(f: spec.Flag) -> usage.Page {
+    let values = if f.reads == .Group { "\n  [possible values: ${usage.groups(true)}]" } else { "" }
+    usage.error("a value is required for '${style.invalid(usage.name(f))}' but none was supplied$values", "", "")
+}
+
+/// Refuses a value of the wrong kind, with the text Rust's parsers give.
+priv fn verify(c: spec.Command, f: spec.Flag, w: Word) fails { usage.Page } {
+    if f.reads == .Path { if w.text.is_empty() { fail missing(f) }; return }
+    if f.reads == .Group {
+        if spec.GROUPS.any({ g => g == w.text }) { return }
+        if w.text.is_empty() { fail missing(f) }
+        let tips = if suggest.nearest(w.text, [g.clone() for g in spec.GROUPS]) is .Some(best) { "\n${usage.tip("a similar value exists: '${style.valid(best)}'")}" } else { "" }
+        let message = "invalid value '${style.invalid(w.text)}' for '${style.literal(usage.name(f))}'\n  [possible values: ${usage.groups(true)}]"
+        fail usage.error(message, tips, "")
+    }
+    if !w.valid { fail usage.error("invalid UTF-8 was detected in one or more arguments", "", usage.line(c, [])) }
+    let reason = refusal(f.reads, w.text)
+    if !reason.is_empty() { fail usage.error("invalid value '${style.invalid(w.text)}' for '${style.literal(usage.name(f))}': $reason", "", "") }
+}
+
+/// Why a value is refused, or "".
+priv fn refusal(reads: spec.Reads, text: str) -> str {
+    match reads {
+        .Socket => if config.listen(text).is_some() { "" } else { "invalid socket address syntax" },
+        .Ip => if (try std.sys.IpAddr.parse(text)).is_ok() { "" } else { "invalid IP address syntax" },
+        .Count => match whole(text) { .Ok(_) => "", .Err(e) => e.clone() },
+        .Rows => match whole(text) {
+            .Ok(n) => if n >= 1 && n <= 10_000 && !text.starts_with("-") { "" } else if n > std.i64.MAX.to_u64() { TOO_LARGE } else { "${signed(text, n)} is not in 1..=10000" },
+            .Err(e) => if text.starts_with("-") { below(text) } else { e.clone() },
+        },
+        .Since => if logs.since(text, 0).is_some() { "" } else { "use a duration such as 30m, 24h, or 7d, up to 366d" },
+        .Nothing | .Text | .Path | .Group => "",
+    }
+}
+
+const TOO_LARGE: str = "number too large to fit in target type"
+const NOT_A_DIGIT: str = "invalid digit found in string"
+
+/// An unsigned number as Rust's `usize` reads one, with its error text.
+priv fn whole(text: str) -> Result<u64, str> {
+    if text.is_empty() { return .Err("cannot parse integer from empty string") }
+    let digits: view str = if text.starts_with("+") { text[1..] } else { text[..] }
+    if digits.is_empty() { return .Err(NOT_A_DIGIT) }
+    let n: u64 = 0
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        if !std.text.is_ascii_digit(b) { return .Err(NOT_A_DIGIT) }
+        n = n.checked_mul(10) catch { std.Overflow { .. } => return .Err(first_fault(digits, i)) }
+        n = n.checked_add((b - '0').to_u64()) catch { std.Overflow { .. } => return .Err(first_fault(digits, i)) }
+    }
+    .Ok(n)
+}
+
+/// Rust stops at the digit that overflows, so a letter after it goes unnoticed.
+priv fn first_fault(_digits: str, _at: u64) -> str { TOO_LARGE }
+
+/// `--limit` reads a signed number first, so a negative one is out of range and not malformed.
+priv fn below(text: str) -> str {
+    match whole(text[1..]) {
+        .Ok(n) => if text.len() > 1 && text.byte(1) == '+' { NOT_A_DIGIT } else if n > std.i64.MAX.to_u64() + 1 { "number too small to fit in target type" } else { "${signed(text, n)} is not in 1..=10000" },
+        .Err(e) => if e == TOO_LARGE { "number too small to fit in target type" } else { NOT_A_DIGIT },
+    }
+}
+
+priv fn signed(text: str, n: u64) -> str { if text.starts_with("-") && n > 0 { "-$n" } else { "$n" } }
+
+priv fn conflicts(p: Parser) fails { usage.Page } {
+    let options = p.command.options
+    for g in p.given {
+        let mine = options[g.at]
+        let against: Vec<u64> = []
+        for other in p.given {
+            if other.at == g.at { continue }
+            let theirs = options[other.at]
+            if mine.conflicts.contains(theirs.long) || theirs.conflicts.contains(mine.long) { against.push(other.at) }
+        }
+        if against.is_empty() { continue }
+        let names = [style.invalid(usage.name(options[i])) for i in against]
+        let rest = if names.len() == 1 { " '${names[0]}'" } else { ":\n  ${std.text.join(names, "\n  ")}" }
+        let used = [x.at for x in p.given if !against.contains(x.at)]
+        fail usage.error("the argument '${style.invalid(usage.name(mine))}' cannot be used with$rest", "", usage.line(p.command, used))
+    }
+}
+
+// ---------------------------------------------------------------- values
+
+priv fn text(p: Parser, value_name: str) -> Option<str> {
+    for g in p.given {
+        if p.command.options[g.at].value == value_name { return if g.value is .Some(w) { .Some(w.text.clone()) } else { .None } }
+    }
+    .None
+}
+
+priv fn has(p: Parser, long: str) -> bool {
+    for g in p.given { if p.command.options[g.at].long == long { return true } }
+    false
+}
+
+priv fn filter(p: Parser) -> Filter {
+    let ip: Option<str> = if text(p, "IP") is .Some(t) { match try std.sys.IpAddr.parse(t) { .Ok(ip) => .Some(ip.text()), .Err(_) => .None } } else { .None }
+    Filter {
+        since: text(p, "SINCE") ?? "24h", client: text(p, "CLIENT"), ip, model: text(p, "MODEL")
+        limit: (whole(text(p, "LIMIT") ?? "100").ok() ?? 100).to_u32(), json: has(p, "json")
+    }
+}
+
+priv fn typed(p: Parser) -> Command {
+    let listen: Option<config.Listen> = if text(p, "LISTEN") is .Some(t) { config.listen(t) } else { .None }
+    match p.command.name {
+        "up" => .Up { listen, detach: has(p, "detach"), keep_alive: has(p, "keep-alive") },
+        "down" => .Down,
+        "web" => .Web,
+        "logs" => .Logs { lines: whole(text(p, "LINES") ?? "50").ok() ?? 50, follow: !has(p, "no-follow") },
+        "login" => .Login {
+            provider: text(p, "PROVIDER"), name: text(p, "NAME"), manual: has(p, "manual"), device: has(p, "device")
+            source: if text(p, "FILE") is .Some(f) { .File(f.clone()) } else if has(p, "import") { .Found } else { .Without }
+        },
+        "logout" => .Logout { name: text(p, "NAME") },
+        "doctor" => .Doctor { listen },
+        "requests" => .Requests { id: text(p, "ID"), filter: filter(p) },
+        _ => .Stats { filter: filter(p), group: group(text(p, "GROUP_BY") ?? "ip") },
+    }
+}
+
+priv fn group(name: str) -> admin.GroupBy {
+    match name { "client" => .Client, "model" => .Model, "agent" => .Agent, "account" => .Account, _ => .Ip }
+}

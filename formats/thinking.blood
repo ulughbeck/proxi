@@ -1,0 +1,245 @@
+/// Fits reasoning to a model and writes it into a body. Ported from src/thinking.rs. `entry` is the model's catalog entry,
+/// null when no upstream lists it.
+namespace formats.thinking
+
+/// Anthropic `thinking` and `output_config.effort`.
+pub fn from_claude(body: json.Value) -> Option<thinking.Thinking> {
+    let effort: Option<thinking.Thinking> = if body.at("output_config").at("effort").str() is .Some(e) { thinking.from_effort(e) } else { .None }
+    match body.at("thinking").at("type").text() {
+        // `between_tools` is how Sonnet 5.5 turns thinking off.
+        "disabled" | "between_tools" => .Some(.Off),
+        "adaptive" => .Some(effort ?? .Auto),
+        "enabled" => if body.at("thinking").at("budget_tokens").u64() is .Some(budget) {
+            .Some(if budget == 0 { .Off } else { .Budget(std.num.min<u64>(budget, 4294967295)) })
+        } else { .Some(effort ?? .Auto) },
+        _ => effort,
+    }
+}
+
+/// The OpenAI effort name for this intent, if it has one.
+pub fn effort(t: thinking.Thinking) -> Option<str> {
+    match t { .Off => .Some("none"), .Auto => .None, .Level(l) => .Some(l.name()), .Budget(b) => .Some(if b == 0 { "none" } else { thinking.level_of(b).name() }) }
+}
+
+/// Resolves and writes the intent, replacing any reasoning settings already in `body`.
+pub fn apply(to: ir.Upstream, mut body: json.Value, t: thinking.Thinking, model: str, entry: json.Ref) {
+    if resolve(to, t, entry) is .Some(fitted) { write(to, mut body, fitted, model, entry) } else { clear(to, mut body) }
+}
+
+priv fn clear(to: ir.Upstream, mut body: json.Value) {
+    if body.kind != .Object { return }
+    match to {
+        .Chat => { let _ = body.swap_remove("reasoning_effort"); let _ = body.swap_remove("reasoning") },
+        .Responses => body.edit_if("reasoning") { r => let _ = r.swap_remove("effort") },
+        .Claude => { let _ = body.swap_remove("thinking"); remove_effort(mut body) },
+        .Gemini => for key in ["generationConfig", "generation_config"] {
+            body.edit_if(key) { config => let _ = config.swap_remove("thinkingConfig"); let _ = config.swap_remove("thinking_config") }
+        },
+    }
+}
+
+/// Renders resolved intent in one upstream format. Fields unrelated to reasoning are kept.
+pub fn write(to: ir.Upstream, mut body: json.Value, t: thinking.Thinking, model: str, entry: json.Ref) {
+    if body.kind != .Object { return }
+    match to {
+        .Chat => write_chat(mut body, t),
+        .Responses => if effort(t) is .Some(name) { body.set_in("reasoning", "effort", json.string(name)) } else { clear(to, mut body) },
+        .Claude => write_claude(mut body, t, entry),
+        .Gemini => write_gemini(mut body, t, model, entry),
+    }
+}
+
+priv fn write_chat(mut body: json.Value, t: thinking.Thinking) {
+    let _ = body.swap_remove("reasoning_effort")
+    let budget: Option<u64> = if t is .Budget(b) { .Some(b) } else { .None }
+    if budget.is_some() || t == .Auto {
+        // Reference: OpenRouter maps adaptive thinking to reasoning.enabled.
+        body.edit("reasoning") { r =>
+            let _ = r.swap_remove("effort")
+            let _ = r.swap_remove(if budget.is_some() { "enabled" } else { "max_tokens" })
+            if budget is .Some(b) { r.set("max_tokens", json.uint(b)) } else { r.set("enabled", json.bool(true)) }
+        }
+        return
+    }
+    let keep = false
+    body.edit_if("reasoning") { r =>
+        if r.kind == .Object {
+            for key in ["effort", "max_tokens", "enabled"] { let _ = r.swap_remove(key) }
+            keep = !r.kids.is_empty()
+        }
+    }
+    if !keep { let _ = body.swap_remove("reasoning") }
+    if effort(t) is .Some(name) { body.set("reasoning_effort", json.string(name)) }
+}
+
+priv fn write_gemini(mut body: json.Value, t: thinking.Thinking, model: str, entry: json.Ref) {
+    let known = thinking.model_of(entry)
+    if known is .Unsupported { clear(.Gemini, mut body); return }
+    let levels = if known is .Known(s) { s.levels.clone() } else { gemini_levels(model) }
+    let zero = if known is .Known(s) { s.zero_allowed } else { false }
+    let leveled = !levels.is_empty()
+    let support = thinking.Support { levels }
+    let level: Option<thinking.Level> = match t {
+        .Auto => .None,
+        .Off => if leveled { .Some(support.levels[0]) } else { .None },
+        .Level(l) => if leveled { .Some(nearest(support, l)) } else { .None },
+        .Budget(b) => if !leveled { .None } else if b == 0 { .Some(support.levels[0]) } else { .Some(nearest(support, thinking.level_of(b))) },
+    }
+    if t == .Off && leveled && zero { clear(.Gemini, mut body); return }
+    let (key, value): (str, json.Value) = if level is .Some(l) { ("thinkingLevel", json.string(l.name())) } else {
+        ("thinkingBudget", match t { .Auto => json.int(-1), .Off => json.uint(0), .Level(l) => json.uint(l.budget()), .Budget(b) => json.uint(b) })
+    }
+    // Keep the spelling the client used.
+    let outer = if body.has("generation_config") && !body.has("generationConfig") { "generation_config" } else { "generationConfig" }
+    body.edit(outer) { generation =>
+        if generation.kind != .Object { generation = json.object() }
+        let inner = if generation.has("thinking_config") && !generation.has("thinkingConfig") { "thinking_config" } else { "thinkingConfig" }
+        generation.edit(inner) { config =>
+            if config.kind != .Object { config = json.object() }
+            for old in ["thinkingBudget", "thinkingLevel", "thinking_budget", "thinking_level"] { let _ = config.swap_remove(old) }
+            config.set(key, value.clone())
+        }
+    }
+}
+
+priv fn bare_name(model: str) -> view str { if model.starts_with("models/") { model[7..] } else { model } }
+
+/// Fallback levels for unlisted Gemini models. Listed models use their own capabilities.
+/// Reference: CLIProxyAPI v8.0.46 internal/registry/models/models.json and thinking.ValidateConfig. Neon follows 88ef67a1,
+/// and `gemini-flash-lite-latest` follows its levels in models.json at 8aaf875c.
+priv fn gemini_levels(model: str) -> Vec<thinking.Level> {
+    let name = bare_name(model)
+    if name.starts_with("gemini-flash-lite-latest") { return [.Minimal, .Low, .Medium, .High] }
+    if !name.starts_with("gemini-3") && !name.starts_with("gemini-4") { return [] }
+    if name.starts_with("gemini-3.1-flash-image") || name.starts_with("gemini-3.1-flash-lite") { return [.Minimal, .High] }
+    if name.starts_with("gemini-3-pro") { return [.Low, .High] }
+    if name.starts_with("gemini-4-hydrogen") || name.starts_with("gemini-4-neon") { return [.Low, .Medium, .High, .XHigh] }
+    if name.starts_with("gemini-3.8") || name.starts_with("gemini-4") || name.starts_with("gemini-3.1-pro") { return [.Low, .Medium, .High] }
+    [.Minimal, .Low, .Medium, .High]
+}
+
+/// Enriches a live Gemini model entry without adding models the account did not list. `supported` is the list's own flag.
+/// Reference: CLIProxyAPI internal/registry/models/models.json, commits 9717e325 and 8aaf875c.
+pub fn gemini_capabilities(model: str, supported: Option<bool>) -> json.Value {
+    if supported is .Some(false) { return json.bool(false) }
+    let name = bare_name(model)
+    let levels = gemini_levels(name)
+    let (min, max, zero): (u64, u64, bool) = if name.starts_with("gemini-2.5-pro") { (128, 32_768, false) }
+        else if name.starts_with("gemini-2.5-flash") { (0, 24_576, true) }
+        else if !levels.is_empty() { (128, if name.starts_with("gemini-3.8") || name.starts_with("gemini-4") { 65_535 } else { 32_768 }, false) }
+        // A flag proves support, but it does not describe an unknown model's controls.
+        else { return if supported is .Some(flag) { json.bool(flag) } else { json.null() } }
+    json.object().with("min", json.uint(min)).with("max", json.uint(max)).with("zero_allowed", json.bool(zero)).with("dynamic_allowed", json.bool(true))
+        .with("levels", json.array([json.string(l.name()) for l in levels]))
+}
+
+priv fn rank(l: thinking.Level) -> i64 {
+    match l { .Minimal => 0, .Low => 1, .Medium => 2, .High => 3, .XHigh => 4, .Max => 5 }
+}
+
+/// The supported level nearest to `level`, preferring the lower one on a tie, and the other high level above `high`.
+pub fn nearest(s: thinking.Support, level: thinking.Level) -> thinking.Level {
+    if s.levels.contains(level) || s.levels.is_empty() { return level }
+    if level == .XHigh && s.levels.contains(.Max) { return .Max }
+    if level == .Max && s.levels.contains(.XHigh) { return .XHigh }
+    let best = s.levels[0]
+    for l in s.levels { if std.i64.abs(rank(l) - rank(level)) < std.i64.abs(rank(best) - rank(level)) { best = l } }
+    best
+}
+
+/// Fits the intent to the model, as CLIProxyAPI ValidateConfig does. `None` means send no reasoning settings.
+pub fn resolve(target: ir.Upstream, wanted: thinking.Thinking, entry: json.Ref) -> Option<thinking.Thinking> {
+    let want: thinking.Thinking = if wanted == .Budget(0) { .Off } else { wanted }
+    match thinking.model_of(entry) {
+        .Unsupported => .None,
+        .Unknown => .Some(if target == .Responses && want == .Level(.Max) { .Level(.XHigh) } else { want }),
+        .Known(s) => {
+            let budgets = s.levels.is_empty()
+            let fitted: thinking.Thinking = match want {
+                .Off => .Off,
+                .Auto => if s.dynamic_allowed { .Auto }
+                    else if budgets { .Budget(std.num.max<u64>(((s.min + s.max) & 0xffff_ffff) / 2, s.min)) }
+                    else { .Level(nearest(s, .Medium)) },
+                .Level(l) => if budgets { .Budget(l.budget()) } else { .Level(nearest(s, l)) },
+                .Budget(b) => if budgets || s.budget_allowed { .Budget(b) } else { .Level(nearest(s, thinking.level_of(b))) },
+            }
+            .Some(match fitted {
+                .Budget(b) => if s.max > 0 && s.max >= s.min { .Budget(std.num.clamp<u64>(b, s.min, s.max)) } else { fitted },
+                .Off => if s.zero_allowed || target == .Claude { .Off }
+                    else if budgets { .Budget(s.min) } else { .Level(s.levels[0]) },
+                .Auto | .Level(_) => fitted,
+            })
+        },
+    }
+}
+
+priv fn remove_effort(mut body: json.Value) {
+    let empty = false
+    body.edit_if("output_config") { config =>
+        if config.is_object() {
+            let _ = config.swap_remove("effort")
+            empty = config.kids.is_empty()
+        }
+    }
+    if empty { let _ = body.swap_remove("output_config") }
+}
+
+/// Renders resolved intent in a Claude request.
+pub fn write_claude(mut body: json.Value, wanted: thinking.Thinking, entry: json.Ref) {
+    let model = thinking.model_of(entry)
+    let budget_only = if model is .Known(s) { s.levels.is_empty() || !s.dynamic_allowed } else { false }
+    let want: thinking.Thinking = match wanted {
+        .Level(l) => if budget_only { .Budget(l.budget()) } else { wanted },
+        .Budget(b) => if budget_only { wanted } else { .Level(thinking.level_of(b)) },
+        .Off | .Auto => wanted,
+    }
+    match want {
+        .Off => { body.set("thinking", json.typed("disabled")); remove_effort(mut body) },
+        .Auto => if budget_only { write_budget(mut body, 8192, entry) }
+            else { body.set("thinking", json.typed("adaptive")); remove_effort(mut body) },
+        .Budget(b) => if b == 0 { body.set("thinking", json.typed("disabled")); remove_effort(mut body) }
+            else { write_budget(mut body, b, entry) },
+        .Level(l) => {
+            body.set("thinking", json.typed("adaptive"))
+            let effort: thinking.Level = if l == .Minimal { .Low } else if model is .Known(s) { nearest(s, l) } else { l }
+            body.edit("output_config") { config => config.set("effort", json.string(effort.name())) }
+        },
+    }
+    normalize_disabled_claude(mut body, entry, false)
+}
+
+/// Anthropic requires 1024 <= budget_tokens < max_tokens.
+priv fn write_budget(mut body: json.Value, budget: u64, entry: json.Ref) {
+    let max = std.num.max<u64>(body.at("max_tokens").u64() ?? default_max_tokens(entry), 2048)
+    body.set("max_tokens", json.uint(max))
+    body.set("thinking", json.typed("enabled").with("budget_tokens", json.uint(std.num.clamp<u64>(budget, 1024, max - 1024))))
+    remove_effort(mut body)
+}
+
+/// Maps a disable request to what the model accepts: `between_tools` on a model that turns thinking off that way, which
+/// `between_tools` also says when no list describes the model, or the lowest setting of a model that cannot turn thinking
+/// off, as its upstream lists. Reference: CLIProxyAPI disableThinking.
+pub fn normalize_disabled_claude(mut body: json.Value, entry: json.Ref, between_tools: bool) {
+    if !body.at("thinking").at("type").is("disabled") { return }
+    let model = thinking.model_of(entry)
+    let between = between_tools || (if model is .Known(s) { s.between_tools } else { false })
+    if between {
+        // `between_tools` takes no other thinking fields, and only some efforts, so the model's default is used.
+        body.set("thinking", json.typed("between_tools"))
+        remove_effort(mut body)
+    } else if model is .Known(s) { if !s.zero_allowed { disable_claude_thinking(mut body, s.levels) } }
+}
+
+/// The lowest thinking a Claude model accepts: adaptive at its lowest effort. The client asked for no thinking, so none is
+/// shown.
+pub fn disable_claude_thinking(mut body: json.Value, levels: Vec<thinking.Level>) {
+    body.set("thinking", json.typed("adaptive").with_str("display", "omitted"))
+    let lowest: thinking.Level = .Low
+    for l in levels { if rank(l) > 0 { lowest = l; break } }
+    body.set_in("output_config", "effort", json.string(lowest.name()))
+}
+
+/// Default Anthropic `max_tokens` when the client gives none. Capped so a non-streamed request stays valid.
+pub fn default_max_tokens(entry: json.Ref) -> u64 {
+    std.num.min<u64>(entry.at("max_completion_tokens").u64() ?? 64000, 64000)
+}

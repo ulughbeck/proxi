@@ -1,0 +1,103 @@
+/// The clock rules of a WebSocket connection. Ported from the tests in tests/websocket.rs that wait.
+namespace gateway
+
+const TURN: str = r#"{"type":"response.create","model":"gpt-5.4","input":"question"}"#
+
+priv fn two() -> Vec<account.Loaded> { [chatgpt_account("idle"), chatgpt_account("ready")] }
+
+test "an_account_silent_after_the_first_turn_gives_way_to_another" {
+    provide { Hub.Live(bench_core(two(), ["gpt-5.4"])), auth.Sessions.Fixed(two(), Map.new()), px.Settings.Fixed(fill_first()), net.Codecs, Bench } {
+        let t = talk()
+        t.asks(TURN)
+        t.upgrades()
+        assert t.sent.len() == 1
+        t.wait(119)
+        assert t.went_to() == ["idle"]
+        t.wait(1)
+        // Longer than an upstream may stay silent after it takes a turn.
+        assert t.went_to() == ["idle", "ready"] && t.said.is_empty()
+        t.upgrades()
+        for e in [CREATED, DELTA, COMPLETED] { t.sends(e) }
+        assert t.types() == ["response.created", "response.output_text.delta", "response.completed"] && !t.closed
+    }
+}
+
+test "a_turn_after_a_long_pause_gets_a_fresh_idle_deadline" {
+    provide { Hub.Live(bench_core(two(), ["gpt-5.4"])), auth.Sessions.Fixed(two(), Map.new()), px.Settings.Fixed(fill_first()), net.Codecs, Bench } {
+        let t = talk()
+        t.asks(TURN)
+        t.upgrades()
+        for e in [CREATED, DELTA, COMPLETED] { t.sends(e) }
+        // Longer than the idle limit for a turn passes with no turn running.
+        t.wait(600)
+        assert !t.closed
+        t.asks(TURN)
+        assert t.sent.len() == 2
+        t.wait(299)
+        for e in [CREATED, DELTA, COMPLETED] { t.sends(e) }
+        assert t.types().len() == 6 && !t.closed
+    }
+}
+
+test "a turn whose upstream stops sending ends the connection after five minutes" {
+    provide { Hub.Live(bench_core(two(), ["gpt-5.4"])), auth.Sessions.Fixed(two(), Map.new()), px.Settings.Fixed(fill_first()), net.Codecs, Bench } {
+        let t = talk()
+        t.asks(TURN)
+        t.upgrades()
+        t.sends(DELTA)
+        t.wait(200)
+        // A heartbeat proves the connection alive.
+        t.up(.Alive)
+        t.wait(299)
+        assert !t.closed
+        t.wait(1)
+        assert t.closed && t.types() == ["response.output_text.delta", "error"]
+        assert last_record()?.request.outcome == .UpstreamError
+    }
+}
+
+test "a client that says nothing for a minute is let go" {
+    provide { Hub.Live(bench_core(two(), ["gpt-5.4"])), auth.Sessions.Fixed(two(), Map.new()), px.Settings.Fixed(fill_first()), net.Codecs, Bench } {
+        let t = talk()
+        t.wait(59)
+        assert !t.closed
+        t.wait(1)
+        assert t.closed && t.types() == ["error"] && t.opened.is_empty()
+    }
+}
+
+test "a refused later turn moves to another account while its frames are held" {
+    provide { Hub.Live(bench_core(two(), ["gpt-5.4"])), auth.Sessions.Fixed(two(), Map.new()), px.Settings.Fixed(fill_first()), net.Codecs, Bench } {
+        let t = talk()
+        t.asks(TURN)
+        t.upgrades()
+        for e in [DELTA, COMPLETED] { t.sends(e) }
+        t.asks(TURN)
+        t.sends(CREATED)
+        assert t.types().len() == 2
+        t.sends(OVERLOAD)
+        assert t.went_to() == ["idle", "ready"] && t.types().len() == 2
+        t.upgrades()
+        for e in [CREATED, DELTA, COMPLETED] { t.sends(e) }
+        assert t.types().len() == 5 && !t.closed
+        // Held longer than ten seconds, a turn is the client's, and no other account takes it.
+        t.asks(TURN)
+        t.sends(CREATED)
+        t.wait(10)
+        assert t.types().len() == 6
+        t.sends(OVERLOAD)
+        assert t.went_to().len() == 2
+    }
+}
+
+test "a frame's status counts as the provider reads it" {
+    provide { Hub.Live(bench_core(two(), ["gpt-5.4"])), auth.Sessions.Fixed(two(), Map.new()), px.Settings.Fixed(fill_first()), net.Codecs, Bench } {
+        let t = talk()
+        t.asks(TURN)
+        t.upgrades()
+        t.sends(DELTA)
+        // A usage limit under a 503 ends the session as a limit does, without the code that says an upstream is overloaded.
+        t.sends(r#"{"type":"error","status":503,"error":{"type":"service_unavailable_error","code":"usage_limit_reached","message":"no"}}"#)
+        assert t.closed && t.types() == ["response.output_text.delta", "error"] && t.goodbye.is_none()
+    }
+}

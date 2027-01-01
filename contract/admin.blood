@@ -1,0 +1,306 @@
+/// The `/admin` API: every request and response body, shared by `admin` and `web.view`. Member order is Rust's. Ported
+/// from src/management and src/observability/report.rs. An error is `{"error": message}` with its status.
+namespace admin
+
+/// A management failure: a status and the text the dashboard shows.
+pub struct Refused { pub status: u16, pub message: str }
+
+// ---------------------------------------------------------------- session: POST /admin/session, GET /admin/bootstrap
+
+@derive(std.Json)
+pub struct SignIn { pub password: str }
+/// Sent back in `x-proxi-admin` with every other request.
+@derive(std.Json)
+pub struct Bootstrap { pub token: str }
+
+// ---------------------------------------------------------------- overview and doctor
+
+@derive(std.Json)
+pub struct Overview {
+    pub uptime_seconds: u64
+    pub listen: str
+    pub account_count: u64
+    pub enabled_count: u64
+    pub signed_out: Vec<str>
+    pub stats: Stats
+}
+
+@derive(std.Json)
+pub struct Stats { pub groups: Vec<json.Value> }
+
+/// Lines are ready to show and never hold credentials.
+@derive(std.Json)
+pub struct Check { pub name: str, pub label: str, pub lines: Vec<str> = [], pub problem: Option<str> = .None }
+
+/// Checks in proxy-then-account order.
+@derive(std.Json)
+pub struct Report { pub checks: Vec<Check> }
+
+// ---------------------------------------------------------------- accounts and sign-ins
+
+@derive(std.Json)
+pub struct Provider {
+    pub id: str
+    pub label: str
+    /// `api-key` or `subscription`.
+    pub kind: str
+    pub oauth: bool
+    pub device: bool
+}
+
+@derive(std.Json)
+pub struct AccountRow {
+    @std.Json(flatten) pub account: account.Summary
+    pub disabled: bool
+}
+
+@derive(std.Json)
+pub struct Providers { pub providers: Vec<Provider>, pub accounts: Vec<AccountRow> }
+
+@derive(std.Json)
+pub struct AddKey { pub provider: str, pub name: Option<str> = .None, pub key: str }
+
+/// Exactly one of `path` and `source`; `source` is `codex` or `claude-code`.
+@derive(std.Json)
+pub struct Import { pub provider: Option<str> = .None, pub name: Option<str> = .None, pub path: Option<str> = .None, pub source: Option<str> = .None }
+
+/// `method` is `browser`, `manual`, or `device`.
+@derive(std.Json)
+pub struct StartLogin { pub provider: str, pub name: Option<str> = .None, pub method: str }
+@derive(std.Json)
+pub struct StartedLogin { pub id: str, pub status: str, pub method: str, pub url: str, pub user_code: Option<str> = .None }
+@derive(std.Json)
+pub struct CompleteLogin { pub redirect: str }
+
+pub enum LoginStatus {
+    Pending { cancellable: bool }
+    Complete { account: account.Summary, warning: Option<str> }
+    Failed(str)
+    Cancelled
+}
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct AccountWrite { pub disabled: bool }
+@derive(std.Json)
+pub struct AccountWritten { pub id: str, pub disabled: bool, pub previous_revision: str, pub revision: str }
+
+// ---------------------------------------------------------------- settings: GET and PUT /admin/config
+
+@derive(std.Json)
+pub struct Routing {
+    pub strategy: str
+    pub avoid_above: f64
+    pub weekly_pacing: bool
+    pub extra_usage: str
+    pub api_keys: str
+    pub max_attempts: u64
+}
+@derive(std.Json)
+pub struct BankedResets {
+    pub when_usage_exhausted: bool
+    pub redeem_if_reset_farther_than: str
+    pub when_reset_expiring: bool
+    pub before_expiry_above: f64
+}
+@derive(std.Json)
+pub struct AccountConfig { pub id: str, pub provider: str, pub email: Option<str>, pub weight: f64, pub order: Option<i64> }
+@derive(std.Json)
+pub struct Server { pub listen: str, pub log: str }
+@derive(std.Json)
+pub struct KeyName { pub name: str }
+@derive(std.Json)
+pub struct Observability { pub capture_content: bool, pub retention_days: u32, pub max_requests: u32, pub trusted_proxies: Vec<str> }
+
+@derive(std.Json)
+pub struct ConfigView {
+    /// SHA-256 of `proxi-config-v1\0` and the file, in hex. A write names the one it read.
+    pub revision: str
+    pub routing: Routing
+    pub banked_resets: BankedResets
+    /// Subscription accounts. API keys take no part in the routing strategy.
+    pub accounts: Vec<AccountConfig>
+    pub server: Server
+    pub keys: Vec<KeyName>
+    pub observability: Observability
+}
+@derive(std.Json)
+pub struct SavedConfig {
+    @std.Json(flatten) pub view: ConfigView
+    /// `server` and `observability`, when their saved values need a restart.
+    pub restart_required: Vec<str>
+}
+
+@derive(std.Json)
+pub struct AccountConfigInput { pub id: str, pub weight: f64, pub order: Option<i64> = .None }
+/// A blank `key` keeps the saved one.
+@derive(std.Json)
+pub struct KeyInput { pub name: str, pub key: Option<str> = .None }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ConfigWrite {
+    pub revision: str
+    pub routing: Routing
+    pub banked_resets: BankedResets
+    pub accounts: Vec<AccountConfigInput>
+    pub server: Server
+    pub keys: Vec<KeyInput>
+    pub observability: Observability
+}
+
+// ---------------------------------------------------------------- quota
+
+@derive(std.Json)
+pub struct Quota { pub accounts: Vec<QuotaAccount> }
+@derive(std.Json)
+pub struct QuotaAccount { pub id: str, pub provider: str, pub email: Option<str>, pub disabled: bool, pub usage: Option<QuotaUsage> }
+@derive(std.Json)
+pub struct QuotaUsage {
+    pub polled: Option<stamp.At>
+    pub observed: Option<stamp.At>
+    /// Current windows, shortest first.
+    pub windows: Vec<QuotaWindow>
+    pub banked_resets: u64
+    pub reset_expires_at: Option<stamp.At>
+}
+@derive(std.Json)
+pub struct QuotaWindow { pub label: str, pub remaining_percent: f64, pub used: f64, pub length_seconds: u64, pub resets_at: stamp.At }
+
+/// GET /admin/quota/history. Times are milliseconds.
+@derive(std.Json)
+pub struct History {
+    pub available: bool
+    /// The oldest stored reading.
+    pub earliest: Option<i64>
+    pub generated_at: i64
+    pub from: i64
+    pub hours: u32
+    pub groups: Vec<HistoryGroup>
+    pub ended: Vec<EndedWindow>
+}
+@derive(std.Json)
+pub struct HistoryGroup {
+    pub provider: str
+    pub label: str
+    pub accounts: Vec<Member>
+    pub missing_accounts: u64
+    pub capacity: f64
+    pub remaining: Option<f64>
+    pub burn_per_hour: Option<f64>
+    pub next_reset: Option<i64>
+    pub empty_at: Option<i64>
+    pub recorded: Vec<Point>
+    pub projected: Vec<Point>
+}
+/// One account's share of a pool, as a percentage of its own quota whatever its weight.
+@derive(std.Json)
+pub struct Member { pub id: str, pub name: str, pub remaining: Option<f64>, pub resets_at: Option<i64> }
+@derive(Copy, std.Json)
+pub struct Point { pub at: i64, pub remaining: Option<f64> }
+@derive(std.Json)
+pub struct EndedWindow { pub account: str, pub length_seconds: u64, pub resets_at: i64, pub used: f64 }
+
+// ---------------------------------------------------------------- requests and the server log
+
+@derive(std.Json)
+pub struct AttemptSummary {
+    pub number: i64
+    pub provider: str
+    pub account: str
+    pub model: str
+    pub outcome: str
+    pub status: Option<i64> = .None
+    pub error: Option<str> = .None
+    pub started_at: Option<i64> = .None
+    pub first_output_ms: Option<i64> = .None
+    pub upstream_request_id: Option<str> = .None
+    pub duration_ms: Option<i64> = .None
+    pub cache_write_tokens: Option<u64> = .None
+    pub prefix_reused: Option<u64> = .None
+    pub prefix_changed: Option<str> = .None
+}
+@derive(std.Json)
+pub struct RequestSummary {
+    pub id: str
+    /// `<started_at>:<id>`.
+    pub cursor: str
+    pub started_at: i64
+    pub client: str
+    pub client_ip: Option<str>
+    pub device: Option<str>
+    pub user_agent: Option<str>
+    pub tailscale_user: Option<str>
+    pub model: Option<str>
+    pub path: str
+    pub transport: str
+    pub operation: Option<str>
+    pub stream: bool
+    pub status: Option<i64>
+    pub outcome: str
+    pub duration_ms: Option<i64>
+    pub first_output_ms: Option<i64>
+    pub input_tokens: Option<i64>
+    pub output_tokens: Option<i64>
+    pub cache_read_tokens: Option<i64>
+    pub cache_write_tokens: Option<i64>
+    pub session_id: Option<str>
+    pub affinity: Option<json.Value>
+    pub estimated_usd: Option<f64>
+    pub attempts: Vec<AttemptSummary>
+}
+@derive(std.Json)
+pub struct RequestList { pub available: bool, pub requests: Vec<RequestSummary>, pub has_older: bool, pub has_more: bool }
+/// At most 500 distinct IDs.
+@derive(std.Json)
+pub struct UpdateQuery { pub ids: Vec<str> }
+@derive(std.Json)
+pub struct Updates { pub available: bool, pub requests: Vec<RequestSummary> }
+@derive(std.Json)
+pub struct RequestDetail { pub request: RequestSummary, pub events: Vec<json.Value>, pub logs: Vec<json.Value>, pub logs_truncated: bool }
+
+@derive(std.Json)
+pub struct LogLine { pub id: i64, pub at: i64, pub level: str, pub request_id: Option<str>, pub fields: json.Value }
+@derive(std.Json)
+pub struct LogPage { pub available: bool, pub has_more: bool, pub has_older: bool, pub lines: Vec<LogLine> }
+
+/// What `Reports` is asked for. Times are milliseconds.
+pub struct RequestFilter {
+    pub before: Option<Cursor> = .None
+    pub after: Option<Cursor> = .None
+    pub search: Option<str> = .None
+    pub failed: bool = false
+    pub limit: u64 = 50
+}
+pub struct Cursor { pub started_at: i64, pub id: str }
+pub struct LogFilter {
+    pub after: Option<i64> = .None
+    pub before: Option<i64> = .None
+    pub limit: u64 = 200
+    pub level: Option<str> = .None
+    pub search: Option<str> = .None
+}
+pub struct StatsFilter {
+    pub since: i64
+    pub client: Option<str> = .None
+    pub ip: Option<str> = .None
+    pub model: Option<str> = .None
+    pub limit: u32 = 1000
+}
+@derive(Copy, Eq, Show)
+pub enum GroupBy { Ip, Client, Model, Agent, Account }
+
+// ---------------------------------------------------------------- the quota hub: /v0/management
+
+/// The upstream URL of a hub read names the reading wanted; nothing is relayed.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct HubCall {
+    pub auth_index: str
+    pub method: str
+    pub url: str
+    /// Read and dropped: caller headers never reach an upstream.
+    pub header: Map<str, str> = Map.new()
+    pub data: Option<str> = .None
+}
+@derive(std.Json)
+pub struct HubReply { pub status_code: u16, pub header: json.Value, pub body: str }

@@ -1,0 +1,223 @@
+/// Which site a request names, read as browsers and Rust's `url` crate read a URL (WHATWG), so `Host` and `Origin`
+/// compare equal exactly when Rust's do. `std.url` follows RFC 3986, which leaves `127.1` a name.
+namespace admin
+
+/// A host after normalization. An address keeps its value, so `localhost` rules can test it.
+@derive(Eq)
+pub enum Host { Name(str), Address(std.sys.IpAddr) }
+
+pub struct Site {
+    host: Host
+    /// `None` for the scheme's default port.
+    port: Option<u16>
+    /// Nothing but host and port: no credentials, path, query or fragment.
+    bare: bool
+}
+
+@derive(Copy, Eq)
+pub enum Scheme { Http, Https }
+
+pub fn Scheme.port(s: Scheme) -> u16 { match s { .Http => 80, .Https => 443 } }
+
+/// The `Host` header under `scheme`, or `None` when it holds more than a host and a port.
+priv fn authority(headers: wire.Headers, scheme: Scheme) -> Option<Site> {
+    let .Some(value) = headers.get("host") else { return .None }
+    let .Some(site) = site(squeeze(value), scheme) else { return .None }
+    if site.bare { .Some(site.clone()) } else { .None }
+}
+
+/// An `Origin` header with its scheme. Only HTTP and HTTPS pages count.
+priv fn origin(value: str) -> Option<(Scheme, Site)> {
+    let text = squeeze(value)
+    let .Ok(colon) = try text.find(":") else { return .None }
+    let scheme: Scheme = if std.text.eq_ignore_ascii_case(text[..colon], "http") { .Http } else if std.text.eq_ignore_ascii_case(text[..colon], "https") { .Https } else { return .None }
+    let .Some(site) = site(text[colon + 1..], scheme) else { return .None }
+    .Some((scheme, site.clone()))
+}
+
+/// A URL without the spaces and controls around it, and without tabs and line breaks anywhere.
+priv fn squeeze(value: str) -> str {
+    let b: [u8] = value
+    let from: u64 = 0
+    let to = b.len()
+    while from < to && b[from] <= 32 { from += 1 }
+    while to > from && b[to - 1] <= 32 { to -= 1 }
+    let inner: str = value[from..to].clone()
+    inner.replace("\t", "").replace("\n", "").replace("\r", "")
+}
+
+/// What follows `http:`. Any number of slashes may lead, as browsers allow.
+priv fn site(text: str, scheme: Scheme) -> Option<Site> {
+    let b: [u8] = text
+    let start: u64 = 0
+    while start < b.len() && slash(b[start]) { start += 1 }
+    let end = start
+    let sign: Option<u64> = .None
+    while end < b.len() && !slash(b[end]) && b[end] != '?' && b[end] != '#' {
+        if b[end] == '@' { sign = .Some(end) }
+        end += 1
+    }
+    let plain = true
+    if sign is .Some(at) {
+        // A lone colon is an empty name and no password.
+        plain = at == start || (at == start + 1 && b[start] == ':')
+        start = at + 1
+    }
+    let colon = start
+    let inside = false
+    while colon < end && (inside || b[colon] != ':') {
+        if b[colon] == '[' { inside = true } else if b[colon] == ']' { inside = false }
+        colon += 1
+    }
+    let .Some(host) = host(text[start..colon]) else { return .None }
+    let port: u32 = 0
+    for i in colon + 1..end {
+        if !std.text.is_ascii_digit(b[i]) { return .None }
+        port = port * 10 + (b[i] - '0').to_u32()
+        if port > 65535 { return .None }
+    }
+    let named = end > colon + 1 && port != scheme.port().to_u32()
+    .Some(Site { host: host.clone(), port: if named { .Some(port.to_u16()) } else { .None }, bare: plain && rootless(text[end..]) })
+}
+
+priv fn slash(b: u8) -> bool { b == '/' || b == '\\' }
+
+/// Whether what follows the port still means the path `/`, dot segments resolved.
+priv fn rootless(rest: str) -> bool {
+    if rest.contains("?") || rest.contains("#") { return false }
+    if rest.is_empty() { return true }
+    let inner: str = rest[1..].clone()
+    let parts = std.text.ascii_lower_str(inner.replace("\\", "/")).replace("%2e", ".").split("/")
+    let path: Vec<str> = []
+    for i in 0..parts.len() {
+        let last = i + 1 == parts.len()
+        if parts[i] == ".." { let _ = path.pop() ?? ""; if last { path.push("") } }
+        else if parts[i] == "." { if last { path.push("") } }
+        else { path.push(parts[i].clone()) }
+    }
+    path.len() == 1 && path[0].is_empty()
+}
+
+priv fn host(text: str) -> Option<Host> {
+    if text.starts_with("[") {
+        if !text.ends_with("]") || text.len() < 4 || text.contains("%") { return .None }
+        let .Ok(ip) = try std.sys.Ipv6Addr.parse(text[1..text.len() - 1]) else { return .None }
+        return .Some(.Address(.V6(ip)))
+    }
+    let .Some(name) = domain(text) else { return .None }
+    if name.is_empty() { return .None }
+    if !ends_in_number(name) { return .Some(.Name(name.clone())) }
+    let .Some(ip) = ipv4(name) else { return .None }
+    .Some(.Address(.V4(ip)))
+}
+
+/// The name in lowercase ASCII, percent escapes decoded and other scripts in Punycode.
+priv fn domain(text: str) -> Option<str> {
+    let raw: Vec<u8> = []
+    let b: [u8] = text
+    let i: u64 = 0
+    while i < b.len() {
+        let high: Option<u8> = if b[i] == '%' && i + 2 < b.len() { hex(b[i + 1]) } else { .None }
+        let low: Option<u8> = if high.is_some() { hex(b[i + 2]) } else { .None }
+        if low is .Some(l) { raw.push((high ?? 0) * 16 + l); i += 3 } else { raw.push(b[i]); i += 1 }
+    }
+    let .Ok(name) = try std.text.from_utf8_slice(raw) else { return .None }
+    let ascii = true
+    for c in raw { if c >= 128 { ascii = false } }
+    let lower = std.text.ascii_lower_str(name)
+    let out = lower.clone()
+    if !ascii || lower.starts_with("xn--") || lower.contains(".xn--") {
+        let options = std.url.IdnaOptions { verify_dns_length: false, use_std3_ascii_rules: false, check_hyphens: false }
+        let .Ok(punycode) = try std.url.domain_to_ascii_with(name, options) else { return .None }
+        out = punycode.clone()
+    }
+    for i in 0..out.len() { if forbidden(out.byte(i)) { return .None } }
+    .Some(out)
+}
+
+priv fn hex(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') } else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10) } else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10) } else { .None }
+}
+
+/// WHATWG's forbidden domain code points.
+priv fn forbidden(b: u8) -> bool {
+    b <= 32 || b == 127 || match b {
+        '#' | '/' | ':' | '<' | '>' | '?' | '@' | '[' | '\\' | ']' | '^' | '`' | '{' | '|' | '}' | '%' => true,
+        _ => false,
+    }
+}
+
+/// Whether the last label makes the whole name an IPv4 address or nothing.
+priv fn ends_in_number(name: str) -> bool {
+    let parts = name.split(".")
+    let last = parts.len() - 1
+    if parts[last].is_empty() {
+        if last == 0 { return false }
+        last -= 1
+    }
+    let digits = !parts[last].is_empty()
+    for i in 0..parts[last].len() { if !std.text.is_ascii_digit(parts[last].byte(i)) { digits = false } }
+    digits || number(parts[last]) != .Invalid
+}
+
+@derive(Copy, Eq)
+priv enum Number { Invalid, TooLarge, Value(u64) }
+
+/// One part of an IPv4 address: decimal, `0x` hexadecimal, or octal with a leading zero.
+priv fn number(part: str) -> Number {
+    if part.is_empty() { return .Invalid }
+    let radix: u64 = 10
+    let at: u64 = 0
+    if part.starts_with("0x") { radix = 16; at = 2 } else if part.len() >= 2 && part.starts_with("0") { radix = 8; at = 1 }
+    let n: u64 = 0
+    let large = false
+    for i in at..part.len() {
+        let .Some(digit) = hex(part.byte(i)) else { return .Invalid }
+        if digit.to_u64() >= radix { return .Invalid }
+        if !large { n = n * radix + digit.to_u64() }
+        if n > 0xFFFF_FFFF { large = true }
+    }
+    if large { .TooLarge } else { .Value(n) }
+}
+
+priv fn ipv4(name: str) -> Option<std.sys.Ipv4Addr> {
+    let parts = name.split(".")
+    let count = parts.len()
+    if count > 1 && parts[count - 1].is_empty() { count -= 1 }
+    if count > 4 { return .None }
+    let bits: u64 = 0
+    for i in 0..count {
+        let .Value(n) = number(parts[i]) else { return .None }
+        if i + 1 < count {
+            if n > 255 { return .None }
+            bits += n << (8 * (3 - i))
+        } else {
+            if n > (0xFFFF_FFFF >> (8 * i)) { return .None }
+            bits += n
+        }
+    }
+    .Some(std.sys.Ipv4Addr.from_bits(bits.to_u32()))
+}
+
+/// Whether an address means this machine, also as an IPv4 address written in IPv6.
+pub fn loopback(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(a) => (a.addr >> 24) == 127,
+        .V6(a) => (a.hi == 0 && a.lo == 1) || (a.hi == 0 && (a.lo >> 32) == 0xFFFF && ((a.lo >> 24) & 0xFF) == 127),
+    }
+}
+
+pub fn Host.is_local(h: Host) -> bool {
+    match h { .Name(name) => name == "localhost", .Address(ip) => loopback(ip) }
+}
+
+priv fn reads_local(text: str) -> bool { if site(squeeze(text), .Http) is .Some(s) { s.host.is_local() && s.bare } else { false } }
+
+test "hosts are read as browsers read them" {
+    for text in ["localhost", "LOCALHOST:7769", "127.0.0.1", "127.1", "0x7f.1", "2130706433", "017700000001", "[::1]:80", "[::ffff:127.0.0.1]", "local%68ost", "//localhost", "@localhost", ":@localhost", "localhost/", "localhost/a/.."] {
+        assert reads_local(text)
+    }
+    for text in ["", "localhost.", "a@localhost", "localhost/a", "localhost?", "localhost#", "localhost:", "rebound.example", "127.0.0.1.example", "[::2]", "[::1", "128.0.0.1", "localhost:70000", "local host", "1.2.3.4.5", "256.0.0.1"] {
+        assert reads_local(text) == (text == "localhost:")
+    }
+}

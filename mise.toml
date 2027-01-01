@@ -1,45 +1,64 @@
 [tools]
+# Always the newest release, however new it is. The `blood` task moves workspace.blood and package.lock along with it.
+blood = { version = "latest", minimum_release_age = "0s" }
+# BoringSSL's build, and the C compiler for the browser module and the Linux binaries.
 cmake = "3.31.6"
-rust = { version = "stable", components = "rustfmt,clippy" }
+zig = "0.17.1"
 
 [vars]
 # Key the clients started here send. Proxi checks it only when it is in .proxi/config.toml's [clients.keys].
 local_key = "proxi-local"
 
 [tasks.fmt]
-description = "Format Rust code"
-run = "cargo fmt"
+description = "Tidy the source files and apply the linter's fixes"
+depends = ["prepare"]
+run = ["scripts/format.sh --fix", "blood lint --fix"]
+
+[tasks.format]
+hide = true
+run = "scripts/format.sh"
 
 [tasks.lint]
-description = "Check formatting and Clippy warnings"
-run = ["cargo fmt --check", "cargo clippy --locked --all-targets -- -D warnings"]
+description = "Check formatting, types, ownership and lint warnings"
+depends = ["format", "prepare"]
+run = [
+    "blood check",
+    # Advice does not fail the check, so it is left out. `blood lint` prints it.
+    "mkdir -p target && { blood lint >target/lint.log 2>&1 || { grep -v ': advice ' target/lint.log; exit 1; }; }",
+]
 
 [tasks.test]
 description = "Run local tests"
-run = "cargo test --locked"
+depends = ["prepare"]
+run = "blood test --all-reaching"
+
+[tasks.scripts]
+description = "Run the build and deploy scripts with stand-ins for what they start"
+run = "bash scripts/tests.sh"
 
 [tasks.check]
 description = "Run all project checks"
-depends = ["lint", "test"]
+depends = ["lint", "test", "scripts"]
 
 [tasks.build]
 description = "Build the release binary"
-run = "cargo build --release --locked"
+run = "bash scripts/build.sh"
+depends = ["prepare"]
 
 [tasks.deploy]
 description = "Check, then install proxi here and on the ssh hosts given or in PROXI_DEPLOY_HOSTS"
 depends = ["check"]
-tools = { zig = "0.17.1", "cargo:cargo-zigbuild" = "0.24.1" }
 run = "bash scripts/deploy.sh"
 
 [tasks.clean]
 description = "Remove this project's .proxi folder and the build output"
-run = ["rm -rf '{{config_root}}/.proxi'", "cargo clean"]
+run = "rm -rf '{{config_root}}'/.proxi '{{config_root}}'/.blood '{{config_root}}'/target '{{config_root}}'/net/vendor '{{config_root}}'/web/dist '{{config_root}}'/web/assets/generated.blood"
 
 [tasks.proxi]
 alias = "run"
 description = "Run the proxi CLI with this project's .proxi folder as its home"
-run = "cargo run --locked --"
+depends = ["prepare"]
+run = "blood build proxi.main --dev -o target/dev/proxi >/dev/null && exec target/dev/proxi"
 raw = true
 env = { PROXI_HOME = "{{config_root}}/.proxi" }
 
@@ -48,3 +67,28 @@ description = "Run Claude Code through the proxi started by `mise run proxi up`"
 run = "claude"
 raw = true
 env = { ANTHROPIC_BASE_URL = "http://127.0.0.1:7769", ANTHROPIC_AUTH_TOKEN = "{{vars.local_key}}", CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY = "1" }
+
+# What every task needs before it compiles. Each part is skipped while its sources are unchanged.
+[tasks.prepare]
+hide = true
+depends = ["vendor", "web"]
+
+[tasks.blood]
+hide = true
+description = "Move to the newest Blood release"
+run = "bash scripts/blood.sh"
+
+[tasks.vendor]
+hide = true
+description = "Build BoringSSL, the decompressors and the brotli command for this machine"
+# Its scripts see for themselves whether anything changed, by content: after a copy from another machine, times say nothing.
+run = "scripts/vendor.sh"
+
+[tasks.web]
+hide = true
+description = "Build the dashboard into the files the binary embeds"
+depends = ["blood", "vendor"]
+sources = ["web/build.sh", "web/site/*", "web/view/*", "web/wasm/*", "web/zigbin/*", "contract/*.blood", "workspace.blood", "mise.toml", "net/native/*"]
+# The manifest too: a new checkout of the development copy has a placeholder in place of the other file.
+outputs = ["web/dist/manifest.json", "web/assets/generated.blood"]
+run = "web/build.sh"

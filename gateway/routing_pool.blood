@@ -1,0 +1,201 @@
+/// A pool partitions the accounts that can serve a model before ranking or spending a reset.
+namespace gateway
+
+const PROBE_INTERVAL: u64 = 900_000_000_000
+
+priv struct Cooling {
+    id: str
+    until: u64
+    quota: bool
+    status: u16
+    account_wide: bool
+}
+
+priv struct Pool {
+    ready: Vec<account.Loaded> = []
+    cooling: Vec<Cooling> = []
+    unauthorized: Vec<str> = []
+    suspended: Vec<str> = []
+    writer: Option<str> = .None
+}
+
+pub enum PoolState {
+    Open
+    Retried
+    Recovers { wait: std.time.Duration, headers: Vec<wire.Header>, summary: str }
+    Stuck
+}
+
+pub fn routable(c: config.Config, a: account.Loaded) -> bool {
+    !c.account(a.id).disabled && !(providers.kind(a.provider) == .ApiKey && c.routing.api_keys == .Off)
+}
+
+pub fn serves(s: routing.State, a: account.Loaded, model: str) -> bool {
+    if s.listed.get_view(a.id) is .Some(list) {
+        if list.ids.contains(model) { return true }
+        if providers.lists_every_model(a.provider) { return false }
+    }
+    providers.accepts_model(a.provider, model)
+}
+
+pub fn listed_variants(s: routing.State, id: str, model: str) -> Vec<str> {
+    let .Some(list) = s.listed.get_view(id) else { return [] }
+    list.variants.get_cloned(model) ?? []
+}
+
+/// A listed namespace is part of the model name, even when it names a provider.
+pub fn route_model(s: routing.State, accounts: [account.Loaded], model: str) -> (Option<provider.Id>, str) fails { failure.Error } {
+    let slash = model.find("/") ?? return (.None, model.clone())
+    for a in accounts {
+        if s.listed.get_view(a.id) is .Some(list) {
+            if list.ids.contains(model) { return (.None, model.clone()) }
+        }
+    }
+    let .Some(p) = provider.find(model[0..slash]) else {
+        for a in accounts { if serves(s, a, model) { return (.None, model.clone()) } }
+        fail .Invalid("unknown provider prefix")
+    }
+    let name: str = model[slash + 1..].clone()
+    if !providers.accepts_model(p, name) && providers.accepts_model(p, model) { return (.Some(p), model.clone()) }
+    (.Some(p), name)
+}
+
+priv fn cooling(s: routing.State, id: str, model: str, exhausted: Option<stamp.At>, now: u64) -> Option<Cooling> {
+    let until = now
+    if exhausted is .Some(at) { until = now.saturating_add(std.num.max<i64>(0, at.since(s.wall).ns).to_u64()) }
+    let status: u16 = 429
+    let wide = false
+    if s.cooldowns.get_view(id) is .Some(hs) {
+        if hs.models.get_view(model) is .Some(h) {
+            if (h.until ?? 0) >= until { until = h.until ?? 0; status = h.status }
+        }
+        if (hs.account.until ?? 0) >= until {
+            until = hs.account.until ?? 0
+            status = hs.account.status
+            wide = true
+        }
+    }
+    if until <= now { return .None }
+    .Some(Cooling { id: id.clone(), until, quota: exhausted.is_some(), status, account_wide: wide })
+}
+
+priv fn pool(mut s: routing.State, c: config.Config, accounts: [account.Loaded], p: Option<provider.Id>, model: str,
+    writer: Option<str>, op: provider.Operation, now: u64) -> Pool {
+    let result = Pool {}
+    let operation: provider.Operation = if op == .WebSocket { .Generate } else { op }
+    for a in accounts {
+        if !routable(c, a) || !providers.handles(a.provider, operation) { continue }
+        if p is .Some(id) { if id != a.provider { continue } } else if !serves(s, a, model) { continue }
+        renewed(mut s, a, now)
+        if writer is .Some(id) { if a.id == id { result.writer = .Some(id.clone()) } }
+        if s.suspended.contains(a.id) { result.suspended.push(a.id.clone()); continue }
+        if s.unauthorized.contains(a.id) { result.unauthorized.push(a.id.clone()); continue }
+        let exhausted: Option<stamp.At> = .None
+        if c.routing.extra_usage == .Never {
+            if s.readings.get_view(a.id) is .Some(u) { exhausted = exhausted_until(u, s.wall) }
+        }
+        if cooling(s, a.id, model, exhausted, now) is .Some(h) { result.cooling.push(h.clone()) }
+        else { result.ready.push(a.clone()) }
+    }
+    if result.writer is .Some(id) {
+        result.ready.retain { a => a.id == id }
+        result.cooling.retain { h => h.id == id }
+        result.unauthorized.retain { name => name == id }
+        result.suspended.retain { name => name == id }
+    }
+    result
+}
+
+/// Count each account once by the hold that ends last. Reference: CLIProxyAPI 47db84b.
+priv fn blocking_summary(p: Pool) -> str {
+    let overload: u64 = 0
+    let quota: u64 = 0
+    let other: u64 = 0
+    for h in p.cooling {
+        match h.status { 429 => quota += 1, 502 | 503 | 529 => overload += 1, _ => other += 1 }
+    }
+    let reasons: Vec<str> = []
+    for (reason, count) in [("temporary overload", overload), ("quota cooldown", quota),
+        ("need login", p.unauthorized.len()), ("suspended", p.suspended.len()), ("other", other)] {
+        if count > 0 { reasons.push("$reason ($count)") }
+    }
+    if reasons.len() < 2 { return "" }
+    let text = std.text.join(reasons, ", ")
+    " (blocked: $text)"
+}
+
+/// Only an account-wide limit ending at the first recovery speaks for the wait.
+priv fn recovery(s: routing.State, p: Pool, now: u64) -> PoolState {
+    if p.cooling.is_empty() { return .Stuck }
+    let soonest = std.u64.MAX
+    for h in p.cooling { soonest = std.num.min<u64>(soonest, h.until) }
+    let headers: Vec<wire.Header> = []
+    if p.writer.is_none() {
+        for h in p.cooling {
+            if h.until == soonest && h.account_wide {
+                if s.cooldowns.get_view(h.id) is .Some(hs) { headers = hs.account.plan_limit.clone() }
+                break
+            }
+        }
+    }
+    .Recovers { wait: std.time.nanos(soonest.saturating_sub(now)), headers, summary: blocking_summary(p) }
+}
+
+/// Reference: CLIProxyAPI 4da9f685 earliestPoolCooldownForModelAt.
+pub fn pool_state(mut s: routing.State, c: config.Config, accounts: [account.Loaded], model: str,
+    writer: Option<str>, op: provider.Operation, tried: [str], now: u64) -> PoolState {
+    let (p, name) = route_model(s, accounts, model) ?? return .Stuck
+    let group = pool(mut s, c, accounts, p, name, writer, op, now)
+    for a in group.ready {
+        let seen = for id in tried { if id == a.id { break true } } else { false }
+        if !seen { return .Open }
+    }
+    if !group.ready.is_empty() { return .Retried }
+    recovery(s, group, now)
+}
+
+/// The whole seconds a client should wait, rounded up. Rust writes `as_secs() + 1`, which is the same there: its clock has
+/// always moved a little since the cooldown began. Here one step reads the clock once, so a wait can be exact, and one of
+/// 1 s would become 2.
+pub fn recovery_seconds(wait: std.time.Duration) -> u64 {
+    std.num.max<u64>(std.num.max<i64>(wait.ns, 0).to_u64().saturating_add(999_999_999) / SECOND, 1)
+}
+
+/// `recovery_seconds` as a duration. It stops at the longest one, since an upstream can name a reset centuries away.
+pub fn rounded_up(wait: std.time.Duration) -> std.time.Duration { std.time.nanos(recovery_seconds(wait).saturating_mul(SECOND)) }
+
+/// Claude Code ignores Retry-After, so the time also goes in the message.
+/// Reference: CLIProxyAPI e458999b toClaudeErrorWithRetryAfter.
+pub fn resets_in(wait: std.time.Duration) -> str {
+    let seconds = std.num.max<i64>(wait.ns, 0).to_u64().saturating_add(999_999_999) / SECOND
+    if seconds < 60 { return " (resets in ${seconds}s)" }
+    let minutes = (seconds + 59) / 60
+    if minutes < 60 { return " (resets in ${minutes}m)" }
+    let pad = if minutes % 60 < 10 { "0" } else { "" }
+    " (resets in ${minutes / 60}h${pad}${minutes % 60}m)"
+}
+
+priv fn unavailable(s: routing.State, p: Pool, model: str, now: u64) -> failure.Error {
+    let prefix = if p.writer is .Some(id) { "this conversation was compacted on $id, the only account that can read it, and $id" } else { "" }
+    if recovery(s, p, now) is .Recovers { wait, headers, summary } {
+        let retry_after = rounded_up(wait)
+        if !summary.is_empty() {
+            return .Upstream { status: 503, message: "no account available for $model$summary", retry_after: .Some(retry_after) }
+        }
+        let message = if p.writer.is_some() { "$prefix is cooling down${resets_in(wait)}" } else { "all accounts for $model are cooling down${resets_in(wait)}" }
+        if !headers.is_empty() { return .PlanLimit { message, retry_after, headers: headers.clone() } }
+        return .Upstream { status: 429, message, retry_after: .Some(retry_after) }
+    }
+    let summary = blocking_summary(p)
+    if !summary.is_empty() { return .Upstream { status: 401, message: "no account available for $model$summary", retry_after: .None } }
+    if !p.unauthorized.is_empty() {
+        let message = if p.writer.is_some() { "$prefix must sign in again" } else { "all accounts for $model need to sign in again; run `proxi login`" }
+        return .Upstream { status: 401, message, retry_after: .None }
+    }
+    if !p.suspended.is_empty() {
+        let message = if p.writer.is_some() { "$prefix is suspended by its provider" }
+            else { "all accounts for $model are suspended by their provider; they return to rotation when you sign in to them again" }
+        return .Upstream { status: 403, message, retry_after: .None }
+    }
+    .Upstream { status: 503, message: "no saved account serves $model", retry_after: .None }
+}

@@ -1,0 +1,258 @@
+/// Browser, pasted and device sign-ins that the dashboard starts and then polls. Ported from
+/// src/management/accounts.rs. What Rust runs as an aborted task here notices that its sign-in was cancelled.
+namespace admin
+
+priv const LOGIN_LIMIT: u64 = 16
+priv const LOGIN_NS: u64 = 900_000_000_000
+
+/// Every sign-in of the last quarter hour, oldest first.
+pub struct Logins { pub all: Vec<SignInFlow> = [] }
+
+pub struct SignInFlow {
+    pub id: str
+    pub provider: provider.Id
+    pub name: Option<str>
+    /// `browser`, `manual`, or `device`.
+    pub method: str
+    pub created: u64
+    /// What a pasted redirect is checked against. Taken when one is submitted.
+    pub login: Option<auth.Login> = .None
+    pub stage: Stage = .Pending
+}
+
+pub enum Stage {
+    Pending
+    /// The credentials arrived and are being written, so it can no longer be cancelled.
+    Saving
+    Complete { account: account.Summary, warning: Option<str> }
+    Failed(str)
+    Cancelled
+}
+
+pub fn Stage.active(s: Stage) -> bool { s is .Pending | .Saving }
+
+/// Work for `Dashboard.run`: the part of a sign-in that waits for a person or an upstream.
+pub linear enum Job {
+    Browser { id: str, browser: auth.Browser }
+    Device { id: str, config: providers.oauth.Config, device: providers.oauth.Device, challenge: auth.Challenge }
+    Exchange { id: str, login: auth.Login, authorization: auth.Authorization }
+}
+
+pub fn Logins.prune(mut l: Logins, now: u64) { l.all.retain { s => now.saturating_sub(s.created) < LOGIN_NS } }
+
+pub fn Logins.index(l: Logins, id: str) -> Option<u64> {
+    for i in 0..l.all.len() { if l.all[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Whether there is room once the oldest finished sign-in has gone.
+pub fn Logins.add(mut l: Logins, move flow: SignInFlow, now: u64) -> bool {
+    l.prune(now)
+    if l.all.len() >= LOGIN_LIMIT {
+        for i in 0..l.all.len() { if !l.all[i].stage.active() { let _ = l.all.try_remove(i); break } }
+    }
+    if l.all.len() >= LOGIN_LIMIT { return false }
+    l.all.push(move flow)
+    true
+}
+
+priv fn at_of(at: [provider.Endpoints], p: provider.Id) -> provider.Endpoints {
+    for i in 0..provider.ALL.len() { if provider.ALL[i] == p && i < at.len() { return at[i].clone() } }
+    providers.endpoints(p)
+}
+
+priv struct Started { reply: StartedLogin, job: Option<Job> }
+
+/// POST `/admin/logins`. Only a browser or device sign-in leaves work behind.
+priv fn start_login(desk: Shared<Mutex<Desk>>, jobs: std.sync.Channel<Job>, call: Call, at: [provider.Endpoints]) -> Reply
+    needs { px.Accounts, px.Upstream, px.Ids, std.sys.Clock, std.sys.Net }
+    fails { Refused }
+{
+    let input = login_input(call) catch { e => fail unread(e) }
+    let p = provider.find(input.provider) ?? fail bad("Unknown provider")
+    let own = at_of(at, p)
+    let device = providers.device(p, own)
+    if providers.sign_in(p, own, .None).is_none() && device.is_none() { fail bad("Use the API key form for this provider") }
+    let id = px.Ids.uuid()
+    let method: str = match input.method { "manual" | "browser" | "device" => input.method.clone(), _ => fail bad("Method must be browser, manual, or device") }
+    if input.name is .Some(name) {
+        if (try account.validate_name(name)).is_err() { fail bad("Account names must use 1–128 letters, numbers, hyphens, or underscores") }
+    }
+    let config = auth.sign_in(p, at, input.name) catch { e => fail bad(e.message()) }
+    let flow = SignInFlow { id: id.clone(), provider: p, name: input.name.clone(), method: method.clone(), created: 0 }
+    if method == "manual" {
+        let c = config ?? fail bad("This provider has no browser sign-in")
+        let login = auth.login(c)
+        let url = login.url.clone()
+        flow.login = .Some(login)
+        keep(desk, move flow)?
+        return ok(StartedLogin { id, status: "pending", method, url })
+    }
+    if method == "browser" {
+        let c = config ?? fail bad("This provider has no browser sign-in")
+        let browser = auth.start_browser(c) catch { _ => fail bad("Could not start browser sign-in") }
+        let url = browser.url()
+        if (try keep(desk, move flow)).is_err() { auth.stop_browser(move browser); fail conflict(FULL) }
+        hand_over(jobs, .Browser { id: id.clone(), browser: move browser })
+        return ok(StartedLogin { id, status: "pending", method, url })
+    }
+    let c = config ?? fail bad("This provider has no device sign-in")
+    let d = device ?? fail bad("This provider has no device sign-in")
+    let challenge = auth.start_device(p, c, d) catch { _ => fail bad("Could not start device sign-in") }
+    keep(desk, move flow)?
+    let started = StartedLogin { id: id.clone(), status: "pending", method, url: challenge.verification_url.clone(), user_code: .Some(challenge.user_code.clone()) }
+    hand_over(jobs, .Device { id, config: c, device: d, challenge })
+    ok(started)
+}
+
+const FULL: str = "Too many sign-ins are active"
+
+priv fn login_input(call: Call) -> StartLogin fails { Unread } {
+    let f = body(call, ["provider", "name", "method"])?
+    StartLogin { provider: f.text("provider")?, name: f.maybe_text("name")?, method: f.text("method")? }
+}
+
+priv fn keep(desk: Shared<Mutex<Desk>>, move flow: SignInFlow) needs { std.sys.Clock } fails { Refused } {
+    let now = std.sys.Clock.now()
+    flow.created = now
+    let kept = Shared.with_mutex(desk) { mut d => d.logins.add(flow.clone(), now) }
+    if !kept { fail conflict(FULL) }
+}
+
+/// The queue holds more than there can be sign-ins, so it is full only after `stop`.
+priv fn hand_over(jobs: std.sync.Channel<Job>, move job: Job) needs { std.sys.Net } {
+    match move jobs.try_send(move job) {
+        .Ok(_) => (),
+        .Err(.Full { item }) | .Err(.Closed { item }) => drop_job(move item),
+    }
+}
+
+/// Gives up the listener a job may own.
+priv fn drop_job(move job: Job) needs { std.sys.Net } {
+    match move job {
+        .Browser { browser, .. } => auth.stop_browser(move browser),
+        .Device { .. } => (),
+        .Exchange { .. } => (),
+    }
+}
+
+/// Whether a sign-in no longer wants its credentials: cancelled, or gone after its quarter hour.
+priv fn unwanted(desk: Shared<Mutex<Desk>>, id: str) -> bool {
+    Shared.with_mutex(desk) { mut d => if d.logins.index(id) is .Some(i) { !(d.logins.all[i].stage is .Pending) } else { true } }
+}
+
+/// Waits for the person or the upstream, then saves the account.
+priv fn run_job(desk: Shared<Mutex<Desk>>, move job: Job, at: [provider.Endpoints])
+    needs { px.Accounts, px.Control, px.Upstream, px.Ids, home.Sections, std.sys.Clock, std.sys.Net, std.Log }
+{
+    match move job {
+        .Browser { id, browser } => {
+            if flow(desk, id) is .Some(f) { finish(desk, f, try auth.finish_browser(move browser, f.provider, at, { => unwanted(desk, id) })) }
+            else { auth.stop_browser(move browser) }
+        },
+        .Device { id, config, device, challenge } => {
+            if flow(desk, id) is .Some(f) { finish(desk, f, try auth.finish_device(f.provider, config, device, challenge, { => unwanted(desk, id) })) }
+        },
+        .Exchange { id, login, authorization } => {
+            if flow(desk, id) is .Some(f) {
+                finish(desk, f, try auth.exchange(f.provider, at, login, authorization))
+            }
+        },
+    }
+}
+
+/// The sign-in as it is now, while it still waits.
+priv fn flow(desk: Shared<Mutex<Desk>>, id: str) -> Option<SignInFlow> {
+    let found: Option<SignInFlow> = Shared.with_mutex(desk) { mut d => if d.logins.index(id) is .Some(i) { .Some(d.logins.all[i].clone()) } else { Option<SignInFlow>.None } }
+    if found is .Some(f) { if f.stage is .Pending { return .Some(f.clone()) } }
+    .None
+}
+
+/// Moves a sign-in on, unless it left the stage it was in.
+priv fn advance(desk: Shared<Mutex<Desk>>, id: str, from_pending: bool, stage: Stage) -> bool {
+    Shared.with_mutex(desk) { mut d =>
+        let index = d.logins.index(id) ?? return false
+        if (d.logins.all[index].stage is .Pending) != from_pending { return false }
+        d.logins.all[index].stage = stage.clone()
+        true
+    }
+}
+
+priv fn finish(desk: Shared<Mutex<Desk>>, f: SignInFlow, result: Result<account.Credentials, failure.Error>) needs { px.Accounts, px.Control, home.Sections } {
+    let .Ok(credentials) = result else {
+        let _ = advance(desk, f.id, true, .Failed("Sign-in failed. Start a new sign-in and try again."))
+        return
+    }
+    if !advance(desk, f.id, true, .Saving) { return }
+    let stage: Stage = match try auth.save(f.provider, credentials.clone(), f.name) {
+        .Ok(change) => {
+            let shown = reloaded(change)
+            .Complete { account: shown.account.clone(), warning: shown.config.error.clone() }
+        },
+        .Err(_) => .Failed("Could not save the signed-in account."),
+    }
+    let _ = advance(desk, f.id, false, stage)
+}
+
+/// The sign-in with this ID, once the old ones are gone.
+priv fn find_flow(desk: Shared<Mutex<Desk>>, id: str) -> SignInFlow needs { std.sys.Clock } fails { Refused } {
+    let now = std.sys.Clock.now()
+    let found: Option<SignInFlow> = Shared.with_mutex(desk) { mut d =>
+        d.logins.prune(now)
+        if d.logins.index(id) is .Some(i) { .Some(d.logins.all[i].clone()) } else { Option<SignInFlow>.None }
+    }
+    found ?? fail refuse(404, "Sign-in session not found")
+}
+
+priv fn login_status(desk: Shared<Mutex<Desk>>, id: str) -> Reply needs { std.sys.Clock } fails { Refused } {
+    let f = find_flow(desk, id)?
+    let out = json.object().with_str("id", f.id)
+    match f.stage {
+        .Pending => { out.set("status", json.string("pending")); out.set("cancellable", json.bool(true)) },
+        .Saving => { out.set("status", json.string("pending")); out.set("cancellable", json.bool(false)) },
+        .Complete { account, warning } => {
+            out.set("status", json.string("complete"))
+            out.set("account", (try json.parse(std.json.encode(account))).ok() ?? json.null())
+            out.set("error", if warning is .Some(w) { json.string(w) } else { json.null() })
+        },
+        .Failed(error) => { out.set("status", json.string("failed")); out.set("error", json.string(error)) },
+        .Cancelled => out.set("status", json.string("cancelled")),
+    }
+    json_reply(200, out.encode())
+}
+
+/// POST `/admin/logins/{id}/complete`: the address the browser ended on, pasted by hand.
+priv fn complete_login(desk: Shared<Mutex<Desk>>, jobs: std.sync.Channel<Job>, id: str, call: Call) -> Reply needs { std.sys.Clock, std.sys.Net } fails { Refused } {
+    let redirect = try { body(call, ["redirect"])?.text("redirect")? } catch { e => fail unread(e) }
+    let f = find_flow(desk, id)?
+    if f.method != "manual" { fail bad("Only manual sign-in accepts a redirect") }
+    if !(f.stage is .Pending) { fail conflict("Sign-in is no longer pending") }
+    let login = f.login ?? fail conflict("Sign-in was already submitted")
+    let authorization = login.from_redirect(redirect) catch { _ => fail bad("Redirect is invalid or has expired") }
+    // Another request may have submitted or cancelled it since it was read.
+    let taken = Shared.with_mutex(desk) { mut d =>
+        let index = d.logins.index(id) ?? return false
+        if !(d.logins.all[index].stage is .Pending) || d.logins.all[index].login.is_none() { return false }
+        d.logins.all[index].login = .None
+        true
+    }
+    if !taken { fail conflict("Sign-in was already submitted") }
+    hand_over(jobs, .Exchange { id: id.clone(), login, authorization })
+    ok(LoginStage { id: id.clone(), status: "pending" })
+}
+
+@derive(std.Json)
+priv struct LoginStage { id: str, status: str }
+
+priv fn cancel_login(desk: Shared<Mutex<Desk>>, id: str) -> Reply needs { std.sys.Clock } fails { Refused } {
+    let _ = find_flow(desk, id)?
+    let status = Shared.with_mutex(desk) { mut d =>
+        let index = d.logins.index(id) ?? return ""
+        if d.logins.all[index].stage is .Saving { return "" }
+        if d.logins.all[index].stage is .Pending { d.logins.all[index].stage = .Cancelled }
+        d.logins.all[index].login = .None
+        match d.logins.all[index].stage { .Complete { .. } => "complete", .Failed(_) => "failed", .Cancelled => "cancelled", _ => "pending" }
+    }
+    if status.is_empty() { fail conflict("The account is being saved") }
+    ok(LoginStage { id: id.clone(), status })
+}

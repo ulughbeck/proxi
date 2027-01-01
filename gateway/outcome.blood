@@ -1,0 +1,230 @@
+/// What a finished attempt means for its account and for the request. Ported from src/gateway/attempt.rs and the
+/// failure half of routing.rs.
+namespace gateway
+
+const ATTEMPT: str = "proxi::gateway::attempt"
+
+/// One account's try, as failures need to know it.
+pub struct Try {
+    pub who: account.Loaded
+    pub model: str
+    pub dispatch: routing.Dispatch
+    /// A server error leaves the account in use: no other account can take the request, or it is a side request, such as
+    /// compaction or token counting, whose failure says nothing about generating on the account. The request still moves
+    /// to another account if there is one. Reference: CLIProxyAPI isResponsesCompactAvailabilityNeutralError.
+    pub keep: bool
+}
+
+/// What the gateway does after one account's attempt fails.
+pub enum After {
+    /// Another account may succeed.
+    Next(failure.Error)
+    /// Return this error to the client.
+    Stop(failure.Error)
+}
+
+pub fn After.error(a: After) -> failure.Error { match a { .Next(e) => e.clone(), .Stop(e) => e.clone() } }
+
+priv fn about(t: Try, status: u16, level: Level, target: str, message: str) -> Note {
+    .Line { level, target: target.clone(), fields: json.object().with_str("account", t.who.id).with_str("model", t.model)
+        .with("status", json.uint(status.to_u64())).with_str("message", message) }
+}
+
+/// The provider's reading of an error, with what it had to say about it logged.
+pub fn read(who: account.Loaded, status: u16, headers: wire.Headers, body: json.Value, now: Now, mut notes: Vec<Note>) -> failure.Failure {
+    let f = providers.classify(who.provider, status, headers, body, now.wall)
+    if f.note is .Some(said) { notes.push(.Said(said.clone())) }
+    f
+}
+
+/// Cools the account down when another account may succeed. With `keep`, a short server error does not cool it, since
+/// that says little about the account and would turn away every request for a while. Reference: LiteLLM, which never
+/// cools down a model's only deployment.
+pub fn failed(t: Try, f: failure.Failure, move error: failure.Error, now: Now, mut notes: Vec<Note>) -> After needs { Hub, auth.Sessions } {
+    let message = error.message()
+    if !f.retryable {
+        notes.push(about(t, f.status, .Info, ROUTING, "upstream refused the request: $message"))
+        return .Stop(move error)
+    }
+    if t.keep && transient(f.status) {
+        notes.push(about(t, f.status, .Warn, ROUTING, "$message; the account stays in use"))
+    } else {
+        notes.push(about(t, f.status, .Warn, ROUTING, "$message; trying another account"))
+        rest(t, f, now, mut notes)
+    }
+    .Next(move error)
+}
+
+priv fn rest(t: Try, f: failure.Failure, now: Now, mut notes: Vec<Note>) needs { Hub, auth.Sessions } {
+    let accounts = auth.Sessions.loaded()
+    Hub.core { mut c =>
+        c.state.wall = now.wall
+        let found = f
+        // Only a generic Antigravity 404 leaves its rest open. docs/ports.md item 3.
+        if f.status == 404 && f.scope == .Model && f.retry_after.is_none() { found.retry_after = .Some(c.rests.rest(t.who.id, t.model, now.wall)) }
+        cool_down(mut c.state, accounts, t.who, t.dispatch, t.model, found, now.mono, mut notes)
+    }
+}
+
+pub fn succeed(t: Try, binding: Option<str>, now: Now, mut notes: Vec<Note>) needs { Hub, auth.Sessions } {
+    let accounts = auth.Sessions.loaded()
+    Hub.core { mut c =>
+        c.state.wall = now.wall
+        succeeded(mut c.state, accounts, t.who, t.model, binding, t.dispatch, now.mono, mut notes)
+        c.rests.clear(t.who.id, t.model)
+    }
+}
+
+/// A token the upstream rejected where it could not be refreshed at once, as after output began or within a
+/// WebSocket turn. The account's next request refreshes it, so the account does not cool down. Returns false
+/// when the credentials cannot be refreshed. Reference: CLIProxyAPI feb63984.
+pub fn token_rejected(who: account.Loaded, status: u16, mut notes: Vec<Note>) -> bool needs { auth.Sessions } {
+    if status != 401 || !auth.Sessions.reject_current(who.id) { return false }
+    notes.push(line(.Warn, ROUTING, who.id, "upstream rejected the token; the next request refreshes it"))
+    true
+}
+
+/// An error after output began. The client keeps what it received, so the request is not tried elsewhere, but
+/// later requests avoid the account as after any other failure. Reference: CLIProxyAPI wrapStreamResult.
+pub fn failed_late(t: Try, alone: bool, refusal: Refusal, now: Now, mut notes: Vec<Note>) -> failure.Error needs { Hub, auth.Sessions } {
+    let f = read(t.who, refusal.status, refusal.headers, refusal.body, now, mut notes)
+    let error: failure.Error = .Upstream { status: f.status, message: refusal.message.clone(), retry_after: f.retry_after }
+    if token_rejected(t.who, refusal.status, mut notes) { return error }
+    if f.retryable && !(alone && transient(f.status)) {
+        notes.push(about(t, f.status, .Warn, ROUTING, "${refusal.message} after output began"))
+        rest(t, f, now, mut notes)
+    }
+    error
+}
+
+/// The error a client reads for an account refusal the provider describes, such as a terms-of-service suspension.
+/// It replaces the upstream body even for a native client, since that body can carry the appeal link's token.
+pub fn denial(p: provider.Id, f: failure.Failure, status: u16, body: json.Value, source: ir.Format) -> Option<failure.Error> {
+    if f.scope != .Credentials { return .None }
+    let .Some(d) = providers.denied(p, status, body) else { return .None }
+    let shown = formats.denial_body(source, d)
+    .Some(.Relayed { status: d.status, message: d.message.clone(), body: move shown, retry_after: .None, headers: [] })
+}
+
+/// An upstream's error response.
+pub struct Rejection { pub status: u16, pub headers: wire.Headers, pub body: json.Value }
+
+/// What a rejected attempt records: the upstream's message, or its status when the body has none.
+pub fn Rejection.message(r: Rejection, p: provider.Id) -> str { upstream_message(r.body) ?? "${p.name()} returned HTTP ${r.status}" }
+
+/// Keeps the upstream's error message. A native client receives the upstream error body unchanged.
+pub fn rejected(t: Try, native: bool, source: ir.Format, move r: Rejection, now: Now, mut notes: Vec<Note>) -> After needs { Hub, auth.Sessions } {
+    let p = t.who.provider
+    let f = read(t.who, r.status, r.headers, r.body, now, mut notes)
+    let message = r.message(p)
+    let error: failure.Error = if denial(p, f, r.status, r.body, source) is .Some(e) { e.clone() }
+        else if native && r.body.is_object() { .Relayed { status: f.status, message, body: move r.body, retry_after: f.retry_after, headers: [] } }
+        else { .Upstream { status: f.status, message, retry_after: f.retry_after } }
+    failed(t, f, move error, now, mut notes)
+}
+
+/// An error event arrived before any output, so the client has received nothing yet.
+pub fn refused(t: Try, source: ir.Format, refusal: Refusal, now: Now, mut notes: Vec<Note>) -> After needs { Hub, auth.Sessions } {
+    // An in-stream error has headers only when the event carries them. The response's headers came with its HTTP 200.
+    let p = t.who.provider
+    let f = read(t.who, refusal.status, refusal.headers, refusal.body, now, mut notes)
+    let error: failure.Error = if denial(p, f, refusal.status, refusal.body, source) is .Some(e) { e.clone() }
+        else { .Upstream { status: f.status, message: refusal.message.clone(), retry_after: f.retry_after } }
+    // An expired token can surface inside an HTTP 200 stream. The account's next request refreshes it rather
+    // than the account resting, unless the 401 is a policy denial that no refresh fixes. Reference: CLIProxyAPI
+    // 0a9e8414, which redials the same account at once; proxi fails over instead.
+    if refusal.status == 401 && f.scope != .Credentials && token_rejected(t.who, 401, mut notes) { return .Next(move error) }
+    failed(t, f, move error, now, mut notes)
+}
+
+/// Which accounts could still take a request.
+pub struct Asking {
+    /// The model as the client routed it, with its provider prefix.
+    pub route: str
+    /// The one account that can read the conversation, if it was compacted on one.
+    pub writer: Option<str>
+    pub operation: provider.Operation
+}
+
+pub fn pool_now(a: Asking, tried: [str], now: Now) -> PoolState needs { Hub, auth.Sessions, px.Settings } {
+    let accounts = auth.Sessions.loaded()
+    let settings = px.Settings.current()
+    let found: PoolState = .Stuck
+    Hub.core { mut c =>
+        c.state.wall = now.wall
+        found = pool_state(mut c.state, settings, accounts, a.route, a.writer, a.operation, tried, now.mono)
+    }
+    found
+}
+
+/// How long until a pool with no uncooled account for the model has one again, and the plan-limit headers when an
+/// account-wide cooldown sets that time. `None` while any account can take the request, or when no wait helps.
+/// Reference: CLIProxyAPI 4da9f685 earliestPoolCooldownForModelAt.
+pub fn pool_recovery(a: Asking, now: Now) -> Option<(std.time.Duration, Vec<wire.Header>)> needs { Hub, auth.Sessions, px.Settings } {
+    if pool_now(a, [], now) is .Recovers { wait, headers, .. } { .Some((wait, headers.clone())) } else { .None }
+}
+
+/// When every attempt ended in a rate limit and no account for the model is left uncooled, the client waits for
+/// the pool's soonest recovery, not for what the last upstream said. Reference: CLIProxyAPI 4da9f685
+/// annotatePoolCooldownTerminalError.
+pub fn pool_cooldown_error(move error: failure.Error, a: Asking, tried: [str], now: Now) -> failure.Error needs { Hub, auth.Sessions, px.Settings } {
+    let status = error.status()
+    if status == 502 || status == 503 { return pool_overload_error(move error, a, tried, now) }
+    if status != 429 { return error }
+    let .Some((wait, headers)) = pool_recovery(a, now) else { return error }
+    let reset = resets_in(wait)
+    let retry_after = rounded_up(wait)
+    match move error {
+        // A native client keeps the upstream's own error body, with the plan-limit headers alongside it.
+        .Relayed { status: code, message, body, .. } => {
+            if body.at("error").at("message").owned() is .Some(text) { body.set_in("error", "message", json.string("$text$reset")) }
+            let _ = fit_waits(mut body, .Some(wait))
+            let _ = fit_resets(mut body, wait, now.wall)
+            .Relayed { status: code, message: "$message$reset", body: move body, retry_after: .Some(retry_after), headers }
+        },
+        // The pool's headers speak for its soonest recovery. Without any, the error keeps its own.
+        .PlanLimit { message, headers: own, .. } => .PlanLimit { message: "$message$reset", retry_after, headers: if headers.is_empty() { move own } else { headers } },
+        .Upstream { status: code, message, .. } => {
+            if headers.is_empty() { .Upstream { status: code, message: "$message$reset", retry_after: .Some(retry_after) } }
+            else { .PlanLimit { message: "$message$reset", retry_after, headers } }
+        },
+        other => if headers.is_empty() { other } else { .PlanLimit { message: "${other.message()}$reset", retry_after, headers } },
+    }
+}
+
+/// An overloaded upstream's Retry-After speaks only for the account that answered. When an account the request
+/// has not been to can take it now, the client should not wait at all; when every account is cooling, it waits
+/// for the soonest recovery. Reference: CLIProxyAPI df35c451 annotatePoolCooldownTerminalErrorWithAttempted.
+priv fn pool_overload_error(move error: failure.Error, a: Asking, tried: [str], now: Now) -> failure.Error needs { Hub, auth.Sessions, px.Settings } {
+    let wait: Option<std.time.Duration> = .None
+    let summary = ""
+    match pool_now(a, tried, now) {
+        .Open => (),
+        .Recovers { wait: until, summary: text, .. } => { wait = .Some(until); summary = text.clone() },
+        .Retried | .Stuck => return error,
+    }
+    if error.retry_after().is_none() && summary.is_empty() { return error }
+    let retry_after: Option<std.time.Duration> = if wait is .Some(d) { .Some(rounded_up(d)) } else { .None }
+    match move error {
+        .Upstream { status, message, .. } => .Upstream { status, message: "$message$summary", retry_after },
+        // The relayed body can name the same stale wait. Reference: CLIProxyAPI 187dc5e6.
+        .Relayed { status, message, body, headers, .. } => {
+            let _ = fit_waits(mut body, wait)
+            append_blocking_summary(mut body, summary)
+            .Relayed { status, message: "$message$summary", body: move body, retry_after, headers: move headers }
+        },
+        other => other,
+    }
+}
+
+/// Usage the upstream reported with a response or an event.
+pub fn observed(who: account.Loaded, reading: Option<usage.Usage>) needs { Hub, px.Journal } {
+    let .Some(u) = reading else { return }
+    let latest: Option<usage.Usage> = .None
+    Hub.core { mut c =>
+        observe_usage(mut c.state, who, u)
+        latest = c.state.readings.get_cloned(who.id)
+    }
+    if providers.kind(who.provider) != .Subscription || !px.Journal.enabled() { return }
+    if latest is .Some(now) { if usage.sample(who.id, who.provider.name(), now) is .Some(s) { px.Journal.quota(s.clone()) } }
+}

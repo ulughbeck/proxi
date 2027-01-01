@@ -1,0 +1,69 @@
+/// The banked resets proxi asked for, kept in resets.json: a restart must not forget that one may already be spent. Rust keeps
+/// only confirmed ones, in memory.
+namespace gateway
+
+priv enum Ended { Confirmed, Unspent, Unknown }
+
+/// Notes the spend, in memory and on disk, before anything is sent. Returns its request ID, and whether it was asked for before.
+/// The ID is empty when the account is gone.
+priv fn begin_claim(a: account.Loaded, revision: u64, reset: usage.BankedReset) -> (str, bool)
+    needs { Hub, px.Ids, px.Journal, std.sys.Clock, std.sys.Fs } {
+    let fresh = px.Ids.uuid()
+    let now = std.sys.Clock.now()
+    let request: str = ""
+    let again = false
+    Hub.core { mut core =>
+        if (core.jobs.revision.lookup(a.id) ?? 0) == revision {
+            let claim = routing.Claim { reset: reset.clone(), request: fresh.clone(), retry: now.saturating_add(RESET_SETTLE), until: now.saturating_add(RESET_SETTLE) }
+            if core.state.claims.get_view(a.id) is .Some(old) {
+                if now < old.retry { claim.request = old.request.clone(); claim.retry = old.retry; again = true }
+            }
+            request = claim.request.clone()
+            core.state.claims.insert(a.id.clone(), move claim)
+        }
+    }
+    if !request.is_empty() { save_claims() }
+    (request, again)
+}
+
+priv fn end_claim(a: account.Loaded, revision: u64, how: Ended) needs { Hub, px.Journal, std.sys.Clock, std.sys.Fs } {
+    let now = std.sys.Clock.now()
+    Hub.core { mut core =>
+        // An account removed meanwhile was forgotten, and its name may be another's now.
+        if (core.jobs.revision.lookup(a.id) ?? 0) == revision && core.state.claims.contains(a.id) {
+            if how is .Unspent { let _ = core.state.claims.remove(a.id) } else {
+                let claim = (core.state.claims.lookup(a.id) ?? return).clone()
+                if how is .Confirmed { claim.retry = 0 }
+                // The vendor's reading can lag from now on.
+                claim.until = now.saturating_add(RESET_SETTLE)
+                core.state.claims.insert(a.id.clone(), claim)
+            }
+        }
+    }
+    save_claims()
+}
+
+priv fn claims_file() -> str needs { Hub } {
+    let home: str = ""
+    Hub.core { mut c => home = c.home.clone() }
+    if home.is_empty() { "" } else { "$home/resets.json" }
+}
+
+/// Reads what an earlier run saved. Call it once the accounts are loaded.
+pub fn load_claims() needs { Hub, auth.Sessions, px.Journal, std.sys.Clock, std.sys.Fs } {
+    let path = claims_file()
+    if path.is_empty() { return }
+    let now = clock()
+    let found = home.load_claims(path, [a.id.clone() for a in auth.Sessions.loaded()], now.wall, now.mono, RESET_SETTLE)
+    Hub.core { mut c => found.for_each { id, claim => c.state.claims.insert(id.clone(), claim.clone()) } }
+}
+
+/// Only the holder of the "redeeming" gate writes, so an older copy never replaces a newer one.
+priv fn save_claims() needs { Hub, px.Journal, std.sys.Clock, std.sys.Fs } {
+    let path = claims_file()
+    if path.is_empty() { return }
+    let now = clock()
+    let claims: Map<str, routing.Claim> = Map.new()
+    Hub.core { mut c => c.state.claims.for_each { id, claim => if now.mono < claim.until { claims.insert(id.clone(), claim.clone()) } } }
+    home.save_claims(path, claims, now.wall, now.mono)
+}

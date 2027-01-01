@@ -1,0 +1,166 @@
+/// Look up attempts in ID order on the same snapshot as the requests. On another connection
+/// retention could have deleted the attempts between the two reads.
+namespace logs
+
+/// The sums over one request's attempts, or over those of one account. What nobody reported stays unknown.
+priv struct Sums {
+    /// Which of the requests asked for.
+    turn: u64
+    account: str = ""
+    /// The account made the last attempt. A request without attempts is its own.
+    served: bool = true
+    input: Option<i64> = .None
+    output: Option<i64> = .None
+    cached: Option<i64> = .None
+    written: Option<i64> = .None
+    cost: Option<f64> = .None
+    unpriced: i64 = 0
+    /// Input and cached input of the attempts that reported both.
+    hit_input: Option<i64> = .None
+    hit_reads: Option<i64> = .None
+}
+
+priv struct Tried { number: i64, account: str, input: Option<i64>, output: Option<i64>, cached: Option<i64>, written: Option<i64>, usd: Option<f64> }
+
+const COLUMNS: str = "request_id,number,account,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,estimated_usd"
+/// Requests looked at to see how close together the IDs are, and the most attempts in the table for each of them that a scan
+/// may pass. A lookup costs as much as reading about five rows.
+const SAMPLE: u64 = 16
+const APART: u64 = 5
+
+/// The requests in the order of their IDs. Their first eight bytes settle almost every pair.
+priv fn by_id(turns: [Turn]) -> Vec<u64> {
+    let keys: Vec<(u64, u64)> = Vec.with_capacity(turns.len())
+    for i in 0..turns.len() {
+        let id: [u8] = turns[i].id
+        let head: u64 = 0
+        for j in 0..8 { head = (head << 8) | (if j < id.len() { id[j].to_u64() } else { 0 }) }
+        keys.push((head, i))
+    }
+    keys.sort_by { a, b => if a.0 != b.0 { if a.0 < b.0 { .Less } else { .Greater } } else { std.text.cmp(turns[a.1].id, turns[b.1].id) } }
+    [i for (_, i) in keys]
+}
+
+priv fn attempts(mut db: bsqlite.Database, turns: [Turn], by_account: bool) -> Vec<Sums> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let part = by_id(turns)
+    let out: Vec<Sums> = []
+    let tried: Vec<Tried> = []
+    if dense(mut db, turns, part)? {
+        // The table is in the order of the IDs too, so both are walked once.
+        let i: u64 = 0
+        let low = turns[part[0]].id.clone()
+        let high = turns[part[part.len() - 1]].id.clone()
+        each(mut db, "SELECT $COLUMNS FROM attempts WHERE request_id>=?1 AND request_id<=?2 ORDER BY request_id,number", [text(low), text(high)]) { st =>
+            let id = word(st, 0) ?? ""
+            while i < part.len() && std.text.cmp(turns[part[i]].id, id) == .Less {
+                add_up(part[i], mut tried, by_account, mut out)
+                i += 1
+            }
+            if i < part.len() && turns[part[i]].id == id { tried.push(attempt(st)) }
+        }?
+        if i < part.len() { add_up(part[i], mut tried, by_account, mut out) }
+        return move out
+    }
+    let st = db.prepare("SELECT $COLUMNS FROM attempts WHERE request_id=?1")?
+    let went = try {
+        for i in part {
+            st.bind(1, text(turns[i].id))?
+            while st.step(mut db)? is .Row { tried.push(attempt(st)) }
+            st.reset(mut db)?
+            add_up(i, mut tried, by_account, mut out)
+        }
+    }
+    finish(move st, mut db)
+    went?
+    out
+}
+
+/// Whether the requests are most of those in their part of the table, judged by the first few.
+priv fn dense(mut db: bsqlite.Database, turns: [Turn], part: [u64]) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if part.len() <= SAMPLE { return false }
+    let most = SAMPLE * APART
+    let rows = db.query_params("SELECT number FROM attempts WHERE request_id>=?1 AND request_id<=?2 LIMIT ?3", [text(turns[part[0]].id), text(turns[part[SAMPLE]].id), .Int(most.to_i64() + 1)])?
+    rows.len() <= most
+}
+
+priv fn attempt(st: bsqlite.Statement) -> Tried {
+    Tried { number: whole(st, 1) ?? 0, account: word(st, 2) ?? "", input: whole(st, 3), output: whole(st, 4), cached: whole(st, 5), written: whole(st, 6), usd: fraction(st, 7) }
+}
+
+/// Adds up the attempts of one request and forgets them.
+priv fn add_up(turn: u64, mut tried: Vec<Tried>, by_account: bool, mut out: Vec<Sums>) {
+    if tried.is_empty() { return }
+    let last: u64 = 0
+    for i in 1..tried.len() { if tried[i].number > tried[last].number { last = i } }
+    let server = tried[last].account.clone()
+    // The order of the index SQLite reads them from, which can show in the last digit of a sum of three.
+    if tried.len() > 1 { tried.sort_by { a, b => in_index(a, b) } }
+    let from = out.len()
+    let price = Sum {}
+    for i in 0..tried.len() {
+        let t = tried[i]
+        if out.len() == from || (by_account && out[out.len() - 1].account != t.account) {
+            if out.len() > from { let k = out.len() - 1; out[k].cost = price.total() }
+            price = Sum {}
+            out.push(Sums { turn, account: t.account.clone(), served: !by_account || t.account == server })
+        }
+        let k = out.len() - 1
+        add(mut out[k].input, t.input)
+        add(mut out[k].output, t.output)
+        add(mut out[k].cached, t.cached)
+        add(mut out[k].written, t.written)
+        if t.input.is_some() && t.cached.is_some() { add(mut out[k].hit_input, t.input); add(mut out[k].hit_reads, t.cached) }
+        if t.usd is .Some(v) { price.add(v) } else { out[k].unpriced += 1 }
+    }
+    let k = out.len() - 1
+    out[k].cost = price.total()
+    tried.clear()
+}
+
+priv fn in_index(a: Tried, b: Tried) -> Ordering {
+    let by_name = std.text.cmp(a.account, b.account)
+    if by_name != .Equal { return by_name }
+    for (x, y) in [(a.input, b.input), (a.output, b.output), (a.cached, b.cached), (a.written, b.written)] {
+        if x == y { continue }
+        let .Some(p) = x else { return .Less }
+        let .Some(q) = y else { return .Greater }
+        return if p < q { .Less } else { .Greater }
+    }
+    let .Some(p) = a.usd else { return if b.usd.is_none() { .Equal } else { .Less } }
+    let .Some(q) = b.usd else { return .Greater }
+    if p < q { .Less } else if p > q { .Greater } else { .Equal }
+}
+
+/// SQLite's sum of fractions, which carries what rounding loses. Reference: sqlite3.c `kahanBabuskaStep`.
+@derive(Copy)
+priv struct Sum { some: bool = false, sum: f64 = 0.0, lost: f64 = 0.0 }
+priv fn Sum.add(mut s: Sum, v: f64) {
+    let t = s.sum + v
+    s.lost += if std.f64.abs(s.sum) > std.f64.abs(v) { (s.sum - t) + v } else { (v - t) + s.sum }
+    s.sum = t
+    s.some = true
+}
+priv fn Sum.total(s: Sum) -> Option<f64> { if s.some { .Some(s.sum + s.lost) } else { .None } }
+
+/// Runs a query and hands over one row after the other, so its size does not matter.
+priv fn each(mut db: bsqlite.Database, sql: str, args: [bsqlite.OwnedVal], row: (bsqlite.Statement) -> ()) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let st = db.prepare(sql)?
+    let went = try {
+        for i in 0..args.len() { st.bind((i + 1).to_u32(), args[i])? }
+        while st.step(mut db)? is .Row { row(st) }
+    }
+    finish(move st, mut db)
+    went?
+}
+
+priv fn finish(move st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } {
+    if move st.finish(mut db) is .WrongOwner(other) { bsqlite.internal.release_statement(move other) }
+}
+
+// A column of the row a statement stands on.
+priv fn word(st: bsqlite.Statement, i: u32) -> Option<str> { (st.column(i) ?? return .None).as_str() }
+priv fn whole(st: bsqlite.Statement, i: u32) -> Option<i64> { (st.column(i) ?? return .None).as_i64() }
+priv fn fraction(st: bsqlite.Statement, i: u32) -> Option<f64> {
+    let v = st.column(i) ?? return .None
+    if v.as_i64() is .Some(n) { .Some(n.to_f64()) } else { v.as_f64() }
+}

@@ -1,0 +1,8 @@
+namespace net
+
+pub const BODY_LIMIT: u64 = 33_554_432
+priv const SLICE: u64 = 16_384
+
+priv fn broken(phase: wire.Phase, detail: str) -> wire.Broken {
+    wire.Broken { phase, detail: detail.clone() }
+}

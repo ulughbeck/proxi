@@ -1,0 +1,94 @@
+/// The beta lists of tests/provider_features.rs and src/providers/anthropic/betas.rs, with the same names and assertions.
+namespace providers.anthropic.betas_tests
+
+priv fn list(body: str, agent: str, asked: str, extra: str = "") -> str fails { failure.Error, json.Bad } {
+    let headers = wire.Headers {}
+    if !agent.is_empty() { headers.append("user-agent", agent) }
+    if !asked.is_empty() { headers.append("anthropic-beta", asked) }
+    if !extra.is_empty() { headers.append(extra, "agent-1") }
+    let v = json.parse(body)?
+    let request = provider.Prepare { model: v.at("model").text().to_owned(), headers, body: v, stream: true, operation: .Generate, session_id: "session", client_session: true, native: true }
+    let c = account.Credentials { access_token: std.Redacted.new("subscription"), account_id: .Some("account") }
+    let now = provider.Now { at: stamp.seconds(1_900_000_000), local_date: "2030-03-17", ids: ir.Fresh { seed: "test" } }
+    let p = provide { provider.Recall.Own } { providers.prepare(.AnthropicOAuth, providers.endpoints(.AnthropicOAuth), move request, c, mut now)? }
+    if p.body.has("betas") { return "betas left in the body" }
+    p.request.headers.text("anthropic-beta") ?? ""
+}
+
+const CLI: str = "claude-cli/2.1.280"
+const PLAIN: str = r#"{"model":"claude-sonnet-4-6","max_tokens":1024,"messages":[{"role":"user","content":"question"}]}"#
+
+test "claude_betas_match_what_claude_code_sends_for_each_kind_of_request" {
+    // Claude Code's main loop, pointed at proxi with a client key: the account's OAuth beta and long cache TTL.
+    let rest = "interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,effort-2025-11-24"
+    let main = "claude-code-20250219,$rest"
+    assert list(PLAIN, CLI, main)? == "claude-code-20250219,oauth-2025-04-20,$rest,extended-cache-ttl-2025-04-11"
+    // A subagent without a one-hour breakpoint has no long cache TTL.
+    assert !list(PLAIN, CLI, main, "x-claude-code-agent-id")?.contains("extended-cache-ttl")
+    // The 2.1.280 session-title helper sends a short list of its own, without Claude Code's main beta.
+    let title = "interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,structured-outputs-2025-12-15,server-side-fallback-2026-06-01,fallback-credit-2026-06-01,cache-diagnosis-2026-04-07"
+    let helper = r#"{"model":"claude-haiku-4-5-20251001","max_tokens":512,"system":[{"type":"text","text":"Generate a concise title for naming a coding session."}],"output_config":{"format":{"type":"json_schema","schema":{"type":"object","properties":{"title":{"type":"string"}}}}},"messages":[{"role":"user","content":"<session>fix the build</session>"}]}"#
+    assert list(helper, CLI, title)? == "oauth-2025-04-20,$title"
+    // Another client gets Claude Code's list for its body. Managed betas it asks for take their place in that list; others
+    // belong to newer clients and follow it.
+    assert list(PLAIN, "", "future-beta,interleaved-thinking-2025-05-14,context-1m-2025-08-07")? == "claude-code-20250219,oauth-2025-04-20,context-1m-2025-08-07,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,context-management-2025-06-27,prompt-caching-scope-2026-01-05,tool-provenance-2026-10-26,thinking-token-count-2026-05-13,effort-2025-11-24,extended-cache-ttl-2025-04-11,future-beta"
+    // A quota probe has neither effort nor the long cache TTL.
+    let probe = list(r#"{"model":"claude-sonnet-4-6","max_tokens":1,"messages":[{"role":"user","content":"quota"}]}"#, "", "")?
+    assert !probe.contains("effort") && !probe.contains("extended-cache-ttl")
+}
+
+/// Claude Code 2.1.321's main-thread list for an interactive turn. Reference: CLIProxyAPI b4e7dbd2 and 704d76b3.
+const MAIN: str = "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,inline-tools-2026-09-15,advisor-tool-2026-03-01,tool-provenance-2026-10-26,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,dangerous-tool-use-2026-09-03,thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07,message-threads-2026-08-12"
+
+priv fn main_thread(model: str) -> str {
+    let rest = r#""max_tokens":128000,"messages":[{"role":"user","content":[{"type":"text","text":"say ok"}]},{"role":"system","content":[{"type":"text","text":"tools changed"},{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"mcp__docs__guide","input_schema":{"type":"object"}}}}]}],"system":[{"type":"text","text":"prompt","cache_control":{"type":"ephemeral","ttl":"1h","scope":"global"}}],"tools":[{"name":"Read","input_schema":{"type":"object"}},{"name":"Deferred","input_schema":{"type":"object"},"defer_loading":true},{"type":"advisor_20260301","name":"advisor","model":"claude-opus-5-5","defer_loading":true}],"thinking":{"type":"adaptive","display":"updates"},"safeguards":{"type":"dangerous_tool_use"},"output_config":{"effort":"medium"},"thread":{"type":"create"},"diagnostics":{"previous_message_id":null}}"#
+    "{\"model\":\"$model\",$rest"
+}
+
+test "claude_betas_follow_the_2_1_321_order_for_fable_5_2_and_haiku_5_5" {
+    for model in ["claude-fable-5-2", "claude-fable-5-1", "claude-opus-5-5", "claude-sonnet-5-5"] { assert list(main_thread(model), "", "")? == MAIN }
+    // Haiku 5.5 sends the main beta after the cache scope beta, and sends effort.
+    let haiku = MAIN.replace("claude-code-20250219,oauth-2025-04-20,", "oauth-2025-04-20,").replace("prompt-caching-scope-2026-01-05,", "prompt-caching-scope-2026-01-05,claude-code-20250219,")
+    assert list(main_thread("claude-haiku-5-5"), "", "")? == haiku
+    // A quota probe sends neither the main beta nor the token count beta.
+    let probe = r#"{"model":"claude-haiku-4-5-20251001","max_tokens":1,"messages":[{"role":"user","content":"quota"}]}"#
+    assert list(probe, "", "")? == "oauth-2025-04-20,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,context-management-2025-06-27,prompt-caching-scope-2026-01-05"
+}
+
+const THREAD: str = r#"{"model":"claude-sonnet-4-6","max_tokens":1024,"thread":{"type":"continue","previous_message_id":"msg_1"},"messages":[{"role":"user","content":"more"}],"betas":["context-1m-2025-08-07"]}"#
+
+test "a_claude_code_thread_continuation_keeps_the_betas_its_caller_sent" {
+    // The caller's list goes through, with the betas a signed-in Claude Code adds, and no derived one.
+    assert list(THREAD, CLI, "claude-code-20250219,message-threads-2026-08-12")? == "claude-code-20250219,oauth-2025-04-20,message-threads-2026-08-12,context-1m-2025-08-07,extended-cache-ttl-2025-04-11"
+}
+
+test "a_claude_code_thread_continuation_keeps_the_binding_rule" {
+    let body = r#"{"model":"claude-sonnet-4-6","max_tokens":1024,"thread":{"type":"continue","previous_message_id":"msg_1"},"thinking":{"type":"enabled","budget_tokens":2048,"block_binding":"bound"},"messages":[{"role":"user","content":"more"}]}"#
+    assert list(body, CLI, "claude-code-20250219,message-threads-2026-08-12")?.contains("thinking-binding-controls-2026-08-01")
+}
+
+test "a_claude_code_thread_create_turn_keeps_the_same_betas_as_its_continuations" {
+    let asked = "claude-code-20250219,server-side-fallback-2026-06-01,thinking-display-updates-2026-08-18,message-threads-2026-08-12"
+    let rest = r#""thinking":{"type":"disabled"},"messages":[{"role":"user","content":"hi"}]}"#
+    let created = list("{\"model\":\"claude-haiku-5-5\",\"max_tokens\":1024,\"thread\":{\"type\":\"create\"},$rest", CLI, asked)?
+    // Derivation would drop both of these for a Haiku turn with thinking disabled.
+    assert created.contains("server-side-fallback-2026-06-01") && created.contains("thinking-display-updates-2026-08-18")
+    assert created == list("{\"model\":\"claude-haiku-5-5\",\"max_tokens\":1024,\"thread\":{\"type\":\"continue\",\"previous_message_id\":\"msg_1\"},$rest", CLI, asked)?
+}
+
+test "a_claude_code_thread_create_turn_adds_the_advisor_beta_its_body_needs" {
+    // The advisor tool in the body needs its beta, which the caller's list does not name.
+    let betas = list(main_thread("claude-opus-5-5"), CLI, "claude-code-20250219,message-threads-2026-08-12")?
+    assert betas.contains("advisor-tool-2026-03-01") && betas.contains("extended-cache-ttl-2025-04-11")
+}
+
+test "a_thread_request_from_another_client_gets_the_claude_code_list" {
+    // Cloaked as Claude Code, so the list starts as Claude Code's does, not as the caller's.
+    let betas = list(THREAD, "", "message-threads-2026-08-12")?
+    assert betas.starts_with("claude-code-20250219,oauth-2025-04-20,") && betas.contains("extended-cache-ttl-2025-04-11")
+}
+
+test "probe_with_empty_or_reminder_only_parts_does_not_panic" {
+    assert !providers.anthropic.betas.probe_or_helper(json.parse(r#"{"max_tokens":1,"messages":[{"role":"user","content":[]}]}"#)?)
+    assert !providers.anthropic.betas.probe_or_helper(json.parse(r#"{"max_tokens":1,"messages":[{"role":"user","content":[{"type":"text","text":"<system-reminder>x</system-reminder>"}]}]}"#)?)
+}

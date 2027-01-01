@@ -1,0 +1,133 @@
+/// Serves a WebSocket client over HTTP, for accounts whose upstream has no WebSocket endpoint. It keeps one turn in
+/// flight; full duplex steering requires the native transport. Ported from `fallback` in src/gateway/websocket.rs.
+namespace gateway
+
+pub struct Fall {
+    /// The turn in flight.
+    pub inner: Option<Turn> = .None
+    /// The latest model a turn named, for one that names none.
+    pub model: json.Value = json.Value {}
+    /// The answer is one JSON body instead of a stream.
+    priv whole: bool = false
+    priv body: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv decoder: formats.Decoder = formats.decoder()
+}
+
+/// What an HTTP exchange did, as a `Turn` hears it.
+pub fn up_input(move up: Up) -> Input {
+    match move up {
+        .Head { status, headers } => .Head { status, headers },
+        .Bytes(chunk) => .Bytes(move chunk),
+        .Broken(b) => .Broken(move b),
+        _ => .Eof,
+    }
+}
+
+/// The first turn goes over HTTP, and so do the ones after it.
+pub fn Socket.fall_back(mut s: Socket, now: Now, mut out: Vec<Do>) {
+    let _ = now
+    s.stage = .Fallback
+    s.deadline = .None
+    s.fall.model = s.body.at("model").to_value()
+    out.push(.Work(.Fall("")))
+}
+
+/// Starts a turn over HTTP. The first one was read and recorded already, so its text is "".
+pub fn Socket.next_fallback(mut s: Socket, text: str, mut out: Vec<Do>) -> Heard
+    needs { Hub, auth.Sessions, px.Settings, px.Upstream, px.Journal, px.Ids, std.Log, std.sys.Clock, std.sys.Fs } fails { failure.Error } {
+    let now = clock()
+    let body = json.null()
+    if text.is_empty() { body = std.mem.replace<json.Value>(mut s.body, json.null()) }
+    else {
+        body = event_json(text)?
+        s.session_key = session_identity(s.headers, body)
+        s.record(body, .Generate, s.session_key.clone(), now)
+    }
+    if !still_authorized(px.Settings.current(), s.headers) { fail .Authentication("client API key is no longer valid") }
+    if !body.at("type").is("response.create") { fail invalid("HTTP fallback supports response.create events") }
+    if body.at("model").is_null() { body.set("model", s.fall.model.clone()) } else { s.fall.model = body.at("model").to_value() }
+    let _ = body.swap_remove("type")
+    if body.at("generate").kind() == .False { s.prewarm(move body, now, mut out)?; return .Passed }
+    body.set("stream", json.bool(true))
+    let turn = quiet_turn(std.mem.replace<Trace>(mut s.trace, s.connection.child("", now)), s.ids.next(""))
+    let opened: Result<(), failure.Error> = try turn.open(.Responses, .Generate, s.headers.clone(), move body, s.session_key)
+    s.fall.whole = false
+    s.fall.body = std.bytes.Bytes.new()
+    s.fall.decoder = formats.decoder()
+    if move opened is .Err(e) { s.trace = move turn.trace; fail e }
+    s.fall.inner = .Some(move turn)
+    .Inner(.Began)
+}
+
+/// Answers a request that generates nothing, so the next turn can continue from it.
+priv fn Socket.prewarm(mut s: Socket, move body: json.Value, now: Now, mut out: Vec<Do>) needs { Hub, px.Ids } fails { failure.Error } {
+    let .Some(name) = body.at("model").owned() else { fail invalid("prewarm requires a model") }
+    // Keyed as `Turn.open` looks it up when the next turn continues from it.
+    let (model, _) = routed(name)
+    let owner: str = if s.session_key is .Some(id) { id.clone() } else { "" }
+    continued(mut body, owner, model, now)?
+    let usage = json.object().with("input_tokens", json.uint(0)).with("output_tokens", json.uint(0)).with("total_tokens", json.uint(0))
+    let response = json.object().with_str("id", "resp_${px.Ids.uuid()}").with_str("object", "response").with_str("status", "completed")
+        .with_str("model", model).with("output", json.array([])).with("usage", move usage)
+    save_answer(Capture { owner, model: model.clone(), items: formats.history.input(body)? }, response, now)
+    for kind in ["response.created", "response.completed"] { out.push(.Say(json.typed(kind).with("response", response.clone()).encode())) }
+    s.trace.end(.Completed, now)
+}
+
+/// Steps the turn in flight and gives the client what it answers.
+pub fn Socket.fallback(mut s: Socket, move input: Input, now: Now, mut out: Vec<Do>) needs { Hub, auth.Sessions, px.Settings, px.Journal } {
+    let .Some(turn) = std.mem.replace<Option<Turn>>(mut s.fall.inner, .None) else { return }
+    let t = turn
+    let actions: Vec<Action> = []
+    step(mut t, move input, now, mut actions)
+    let finished = false
+    for action in move actions {
+        match move action {
+            .Work(task) => out.push(.Work(.Inner(move task))),
+            .Open(request) => out.push(.Open(move request)),
+            .More => out.push(.More),
+            .Cancel => out.push(.Drop),
+            .Release => out.push(.Rest),
+            .Head { headers, .. } => s.fall.whole = (headers.get("content-type") ?? "").starts_with("application/json"),
+            .Write(bytes) => if s.fall.whole { s.fall.body.push_bytes(bytes) } else {
+                let events: Vec<ir.Sse> = []
+                s.fall.decoder.push(bytes, mut events)
+                say_events(events, mut out)
+            },
+            .Finish => finished = true,
+        }
+    }
+    s.deadline = t.deadline
+    if !finished { s.fall.inner = .Some(move t); return }
+    if s.fall.whole { say_answer(s.fall.body.view_of(), mut out) } else {
+        let events: Vec<ir.Sse> = []
+        s.fall.decoder.finish(mut events)
+        say_events(events, mut out)
+    }
+    let error = std.mem.replace<Option<failure.Error>>(mut t.failed, .None)
+    t.trace.save()
+    if move error is .Some(e) { s.fail(e, now, mut out) }
+}
+
+priv fn say_events(events: Vec<ir.Sse>, mut out: Vec<Do>) {
+    for e in events { if !e.data.is_empty() && e.data != "[DONE]" { out.push(.Say(e.data.clone())) } }
+}
+
+/// A buffered answer as the events a stream would have had.
+priv fn say_answer(body: [u8], mut out: Vec<Do>) {
+    if body.is_empty() { return }
+    let value = json.parse_bytes(body) ?? return
+    if value.at("type").str().is_some() { out.push(.Say(value.encode())); return }
+    let started = value.clone()
+    started.set("status", json.string("in_progress"))
+    started.set("output", json.array([]))
+    for kind in ["response.created", "response.in_progress"] { out.push(.Say(json.typed(kind).with("response", started.clone()).encode())) }
+    let items = value.at("output").items().to_vec()
+    for i in 0..items.len() {
+        for kind in ["response.output_item.added", "response.output_item.done"] {
+            out.push(.Say(json.typed(kind).with("output_index", json.uint(i)).with("item", items[i].clone()).encode()))
+        }
+    }
+    let last = match value.at("status").text() { "failed" => "response.failed", "incomplete" => "response.incomplete", _ => "response.completed" }
+    out.push(.Say(json.typed(last).with("response", move value).encode()))
+}

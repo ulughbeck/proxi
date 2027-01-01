@@ -1,0 +1,95 @@
+/// The in-source tests of src/providers/google/schema.rs.
+namespace providers.google.schema_tests
+
+/// `~` stands for `$`, which would interpolate.
+priv fn read(text: str) -> json.Value fails { json.Bad } { json.parse(text.replace("~", "$$"))? }
+
+/// The parameters of one declared tool, cleaned.
+priv fn tool(schema: json.Value, model: str) -> json.Value fails { failure.Error } {
+    let declaration = json.object().with_str("name", "t").with("parametersJsonSchema", schema.clone())
+    let body = json.object().with("tools", json.array([json.object().with("functionDeclarations", json.array([declaration]))]))
+    providers.google.schema.private_request(mut body, model)?
+    body.at("tools").items()[0].at("functionDeclarations").items()[0].at("parameters").to_value()
+}
+
+test "claude 56 schemas go into the existing instruction" {
+    let body = read(r#"{"system_instruction":{"parts":[{"text":"keep"}]},"generationConfig":{"responseJsonSchema":{"type":"object"},"responseMimeType":"application/json","temperature":0.2},"toolConfig":{"functionCallingConfig":{"mode":"VALIDATED","allowedFunctionNames":["call"]}}}"#)?
+    for model in ["claude-sonnet-5-6-high", "Opus-5-5-20260101", "sonnet-5-6-max-20260101[1m]", "claude-fable-5.2", "fable-x[a]"] {
+        let sent = body.clone()
+        providers.google.schema.private_request(mut sent, model)?
+        assert sent.at("generationConfig").to_value().encode() == r#"{"temperature":0.2}"#
+        assert sent.at("toolConfig").at("functionCallingConfig").to_value().encode() == r#"{"mode":"AUTO"}"#
+        let parts = sent.at("system_instruction").at("parts").items()
+        assert parts[0].at("text").is("keep") && parts[1].at("text").text().contains("object")
+    }
+    for model in ["gemini-3-flash", "claude-sonnet-5-7", "sonnet-5-6-2026", "opus-5-5-", "fable-", "fable-x[]", "fable-x[a", "claude-opus-5-6-low-high", "xopus-5-6"] {
+        let sent = body.clone()
+        providers.google.schema.private_request(mut sent, model)?
+        assert sent.at("generationConfig").at("responseSchema").is_object()
+    }
+}
+
+test "a null schema does not shadow the real one" {
+    let body = read(r#"{"generationConfig":{"responseSchema":null,"responseJsonSchema":{"type":"object","properties":{"answer":{"type":"string"}}}}}"#)?
+    providers.google.schema.private_request(mut body, "gemini-3-flash")?
+    let config = body.at("generationConfig").to_value()
+    assert config.at("responseSchema").at("properties").at("answer").at("type").is("string") && !config.has("responseJsonSchema")
+}
+
+test "a recursive reference becomes a typed hint" {
+    let schema = read(r##"{"type":"object","~defs":{"Node":{"type":"object","description":"A tree node","properties":{"value":{"type":"string"},"child":{"~ref":"#/~defs/Node"}}}},"properties":{"root":{"~ref":"#/~defs/Node","nullable":true}}}"##)?
+    let root = tool(schema, "gemini-3-flash")?.at("properties").at("root").to_value()
+    assert root.at("description").is("A tree node")
+    let child = root.at("properties").at("child").to_value()
+    assert child.at("type").is("object") && child.at("description").is("A tree node. See: Node") && !child.has("properties") && !child.has("$$ref")
+}
+
+test "a recursive reference to a plain target gets the hint alone" {
+    let schema = read(r##"{"type":"object","~defs":{"Node":{"type":"object","properties":{"child":{"~ref":"#/~defs/Node"}}}},"properties":{"root":{"~ref":"#/~defs/Node"}}}"##)?
+    let child = tool(schema, "gemini-3-flash")?.at("properties").at("root").at("properties").at("child").to_value()
+    assert json.same(child, read(r#"{"type":"object","description":"See: Node"}"#)?)
+}
+
+test "tuple and boolean items become one schema" {
+    let schema = read(r#"{"type":"object","properties":{"pair":{"type":"array","items":[{"type":"string"},{"type":"string"},{"type":"null"}]},"mixed":{"type":"array","items":[{"type":"string"},{"type":"integer"}]},"any":{"type":"array","items":true},"none":{"type":"array","items":false},"rest":{"type":"array","prefixItems":[{"type":"string"}],"items":false},"items":{"type":"string"}}}"#)?
+    let properties = tool(schema, "gemini-3-flash")?.at("properties").to_value()
+    for case in [
+        ("pair", r#"{"type":"string","nullable":true,"description":"Accepts: string | null"}"#), ("mixed", r#"{"anyOf":[{"type":"string"},{"type":"integer"}]}"#)
+        ("any", "{}"), ("none", r#"{"type":"string"}"#)
+    ] { assert json.same(properties.at(case.0).at("items").to_value(), read(case.1)?) }
+    assert properties.at("none").at("description").is("No items allowed") && properties.at("rest").at("description").is("No additional items allowed")
+    // A property named `items` is user data, not a schema keyword.
+    assert properties.at("items").to_value().encode() == r#"{"type":"string"}"#
+    let body = read(r#"{"generationConfig":{"responseJsonSchema":{"type":"array","items":false}}}"#)?
+    providers.google.schema.private_request(mut body, "gemini-3-flash")?
+    assert body.at("generationConfig").at("responseSchema").at("items").to_value().encode() == "{}"
+}
+
+test "type lists required names and parameter spellings are cleaned" {
+    // Reference: CLIProxyAPI 3390e40c and 1e9aa8e8.
+    let schema = r#"{"type":"object","properties":{"tags":{"type":[5,"null"],"items":{"type":1}},"nothing":{"type":["null"]},"either":{"type":["string","array"],"items":{"type":"string"}},"inner":{"type":"object","required":["a","a",7,null]}},"required":["tags","tags",3,"missing"]}"#
+    let body = read(r#"{"tools":[{"functionDeclarations":[{"name":"t","parameters":null,"parametersJsonSchema":SCHEMA},{"name":"kept","parameters":{"type":"object","properties":{"x":{"type":"string"}}},"parametersJsonSchema":{"type":"object","properties":{"y":{"type":"string"}}}},{"name":"none","parametersJsonSchema":null}]}]}"#.replace("SCHEMA", schema))?
+    providers.google.schema.private_request(mut body, "gemini-3-flash")?
+    let declarations = body.at("tools").items()[0].at("functionDeclarations").items()
+    let cleaned = declarations[0].at("parameters")
+    assert cleaned.at("required").to_value().encode() == r#"["tags"]"#
+    let tags = cleaned.at("properties").at("tags")
+    assert tags.at("type").is("array") && tags.at("nullable").is_true() && tags.at("items").at("type").is("string")
+    assert cleaned.at("properties").at("nothing").at("type").is("null") && cleaned.at("properties").at("either").at("type").is("array")
+    assert cleaned.at("properties").at("inner").at("required").to_value().encode() == r#"["a"]"#
+    // The parameters a declaration already has stay, and a null schema adds nothing.
+    assert declarations[1].at("parameters").at("properties").at("x").is_object() && !declarations[1].has("parametersJsonSchema")
+    assert !declarations[2].has("parameters") && !declarations[2].has("parametersJsonSchema")
+}
+
+test "a schema that expands without end is refused" {
+    let deep = json.typed("string")
+    for _ in 0..140 { deep = json.typed("array").with("items", move deep) }
+    let refused = match try tool(deep, "gemini-3-flash") { .Ok(_) => "", .Err(e) => e.message() }
+    assert refused == "Gemini schema is too deep or large"
+}
+
+/// A client names the model. Cutting this name after its first byte used to end the process.
+test "a model name that starts with a wide character and ends in a bracket" {
+    for model in ["é]", "]", "[]", "claude-漢]", "opus-5-5[é]"] { let _ = tool(read(r#"{"type":"object"}"#)?, model)? }
+}

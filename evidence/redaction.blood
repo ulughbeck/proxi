@@ -1,0 +1,157 @@
+/// Credentials in captured content, masked by the key they stand under and by their shape. Rust finds the shapes with one
+/// regular expression. Each of its alternatives is settled by the bytes at hand, so a scan finds the same matches, and there
+/// is no pattern to compile. The corpus `captured` holds both against each other.
+namespace evidence
+
+priv fn key_char(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b == '-' }
+priv fn capital(b: u8) -> bool { std.text.is_ascii_upper(b) || std.text.is_ascii_digit(b) }
+priv fn title_char(b: u8) -> bool { std.text.is_ascii_upper(b) || b == ' ' }
+
+/// Whether `want` stands at `at`.
+priv fn here(b: [u8], at: u64, want: str) -> bool {
+    let w: [u8] = want
+    at + w.len() <= b.len() && std.slice.eq(b[at..at + w.len()], w)
+}
+
+/// Where the run of bytes that `fits` ends.
+priv fn run(b: [u8], from: u64, fits: (u8) -> bool) -> u64 {
+    let at = from
+    while at < b.len() && fits(b[at]) { at += 1 }
+    at
+}
+
+/// The end of a run with at least `least` bytes.
+priv fn long(b: [u8], from: u64, least: u64, fits: (u8) -> bool) -> Option<u64> {
+    let end = run(b, from, fits)
+    if end - from >= least { .Some(end) } else { .None }
+}
+
+/// Whether the character that ends at `at` is a word character, as `\w` has it.
+priv fn word_before(text: str, at: u64) -> bool {
+    if at == 0 { return false }
+    regex.is_word_scalar(std.text.decode_char(text, text.floor_char_boundary(at - 1)).c)
+}
+
+priv fn word_after(text: str, at: u64) -> bool { at < text.len() && regex.is_word_scalar(std.text.decode_char(text, at).c) }
+
+/// What a scan has ruled out, so that text full of beginnings is not read again from each of them.
+@derive(Copy)
+priv struct Ruled { tokens: u64 = 0, keys: bool = false }
+
+/// `(?i:bearer)\s+[A-Za-z0-9._~+/=-]{20,}`
+priv fn bearer(text: str, at: u64) -> Option<u64> {
+    let b: [u8] = text
+    let w: [u8] = "bearer"
+    if at + w.len() >= b.len() { return .None }
+    for i in 0..w.len() { if std.text.ascii_lower(b[at + i]) != w[i] { return .None } }
+    let from = at + w.len()
+    while from < b.len() {
+        let c = std.text.decode_char(text, from)
+        if !std.text.is_whitespace(c.c) { break }
+        from += c.len
+    }
+    if from == at + w.len() { return .None }
+    long(b, from, 20, |c| key_char(c) || c is '.' | '~' | '+' | '/' | '=')
+}
+
+/// `eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+`. One that fails rules out the others with the same first part.
+priv fn web_token(b: [u8], at: u64, mut no: Ruled) -> Option<u64> {
+    if at < no.tokens { return .None }
+    let head = long(b, at + 3, 10, key_char)?
+    no.tokens = head
+    if !here(b, head, ".eyJ") { return .None }
+    let body = long(b, head + 4, 10, key_char)?
+    if !here(b, body, ".") { return .None }
+    long(b, body + 1, 1, key_char)
+}
+
+/// The end of `[A-Z ]*PRIVATE KEY-----`.
+priv fn key_title(b: [u8], from: u64) -> Option<u64> {
+    let w: u64 = "PRIVATE KEY".len()
+    let end = run(b, from, title_char)
+    if end - from >= w && here(b, end - w, "PRIVATE KEY") && here(b, end, "-----") { .Some(end + 5) } else { .None }
+}
+
+/// A private key, from its first line to the nearest last one.
+priv fn private_key(b: [u8], at: u64, mut no: Ruled) -> Option<u64> {
+    if no.keys || !here(b, at, "-----BEGIN ") { return .None }
+    let from = key_title(b, at + 11)?
+    while from < b.len() {
+        if b[from] == '-' && here(b, from, "-----END ") { if key_title(b, from + 9) is .Some(end) { return .Some(end) } }
+        from += 1
+    }
+    no.keys = true
+    .None
+}
+
+/// The end of the credential that starts at `at`.
+priv fn secret(text: str, at: u64, mut no: Ruled) -> Option<u64> {
+    let b: [u8] = text
+    let c = b[at]
+    if c is 'b' | 'B' { return bearer(text, at) }
+    if c == '-' { return private_key(b, at, mut no) }
+    // A false start inside a word must not rule out a later JWT after a dash.
+    if word_before(text, at) { return .None }
+    match c {
+        's' => if here(b, at, "sk-") { long(b, at + 3, 20, key_char) } else { .None },
+        'e' => if here(b, at, "eyJ") { web_token(b, at, mut no) } else { .None },
+        'g' => if here(b, at, "github_pat_") { long(b, at + 11, 40, |x| std.text.is_ascii_alnum(x) || x == '_') }
+            else if at + 4 <= b.len() && b[at + 1] == 'h' && (b[at + 2] is 'p' | 'o' | 'u' | 's' | 'r') && b[at + 3] == '_' { long(b, at + 4, 36, std.text.is_ascii_alnum) }
+            else { .None },
+        'x' => if at + 5 <= b.len() && here(b, at, "xox") && (b[at + 3] is 'a' | 'b' | 'p' | 'r') && b[at + 4] == '-' { long(b, at + 5, 10, |x| std.text.is_ascii_alnum(x) || x == '-') } else { .None },
+        'A' => if here(b, at, "AIza") { if long(b, at + 4, 35, key_char).is_some() { .Some(at + 39) } else { .None } }
+            else if (here(b, at, "AKIA") || here(b, at, "ASIA")) && at + 20 <= b.len() && run(b[at + 4..at + 20], 0, capital) == 16 && !word_after(text, at + 20) { .Some(at + 20) }
+            else { .None },
+        _ => .None,
+    }
+}
+
+/// The text without its credentials, or `None` when it holds none.
+priv fn masked(text: str) -> Option<str> {
+    let b: [u8] = text
+    let out: Option<str> = .None
+    let from: u64 = 0
+    let at: u64 = 0
+    let no = Ruled {}
+    while at < b.len() {
+        // Most bytes start nothing.
+        if !(b[at] is 's' | 'b' | 'B' | 'e' | 'g' | 'x' | 'A' | '-') { at += 1; continue }
+        let .Some(end) = secret(text, at, mut no) else { at += 1; continue }
+        let s = std.mem.replace<Option<str>>(mut out, .None) ?? ""
+        s.push(text[from..at])
+        s.push("[redacted]")
+        out = .Some(move s)
+        from = end
+        at = end
+    }
+    let s = out?
+    s.push(text[from..])
+    .Some(move s)
+}
+
+priv fn redact(mut value: json.Value) {
+    if value.kind == .String {
+        if move masked(value.text) is .Some(text) { value.text = move text }
+        return
+    }
+    let encrypted = value.at("type").is("reasoning.encrypted")
+    for i in 0..value.kids.len() {
+        if i < value.keys.len() {
+            let secret = match std.text.ascii_lower_str(value.keys[i]) {
+                "authorization" | "x-api-key" | "x-goog-api-key" | "api_key" | "access_token" | "refresh_token" |
+                "id_token" | "encrypted_content" | "signature" | "thoughtsignature" | "thought_signature" => true,
+                _ => encrypted && value.keys[i] == "data",
+            }
+            if secret { value.kids[i] = json.string("[redacted]"); continue }
+        }
+        redact(mut value.kids[i])
+    }
+}
+
+pub fn captured(value: json.Value) -> json.Value {
+    let n = value.encode().len()
+    if n > 65536 { return json.object().with("omitted", json.bool(true)).with("bytes", json.uint(n)) }
+    let copy = value.clone()
+    redact(mut copy)
+    copy
+}

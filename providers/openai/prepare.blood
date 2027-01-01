@@ -1,0 +1,214 @@
+/// Responses on the public API and on ChatGPT. Reference: CLIProxyAPI codex_executor_request.go.
+namespace providers.openai
+
+pub fn input(p: provider.Id, source: ir.Format, op: provider.Operation, body: json.Value) -> Option<json.Value> fails { failure.Error } {
+    if p == .OpenAiOAuth && source == .Chat {
+        // Reference: CLIProxyAPI 19e651fa. Sending only the text would lose video.
+        for m in body.at("messages").items() {
+            if m.at("role").is("user") && m.at("content").items().any({ part => part.at("type").is("video_url") }) {
+                fail .Invalid("Codex does not support video_url content")
+            }
+        }
+    }
+    if p != .OpenAiSiwc || source != .Responses { return .None }
+    if op == .Compact { return .Some(formats.compaction.summary(body.clone())?) }
+    let v = body.clone()
+    let _ = v.ensure("input")
+    formats.compaction.expand(mut v)?
+    // Reference: CLIProxyAPI issue #6833. Plan usage refuses Codex subagent tasks.
+    formats.agent_messages(mut v)
+    .Some(move v)
+}
+
+pub fn output(p: provider.Id, op: provider.Operation, move value: json.Value, model: str, created: i64, mut ids: ir.Fresh) -> json.Value fails { failure.Error } {
+    if p != .OpenAiSiwc || op != .Compact { return value }
+    let nonce = std.crypto.sha256(ids.next(""))
+    let id = providers.shared.uuid(mut ids)
+    let item = providers.shared.uuid(mut ids)
+    formats.compaction.finish(value, model, created, nonce[0..12], id, item)?
+}
+
+pub fn count(p: provider.Id, op: provider.Operation, body: json.Value, model: str, entry: json.Value, now: stamp.At) -> Option<json.Value> fails { failure.Error } {
+    if op != .CountTokens { return .None }
+    let vocab = tokens.load(tokens.family(model))
+    let n = if p == .OpenAiOAuth {
+        let v = body.clone()
+        provide { provider.Recall.Own } { let _ = providers.openai.persistent.apply(mut v, model, op, wire.Headers {}, .None, entry, now)? }
+        vocab.count_body(v)
+    } else { vocab.count_body(body) }
+    .Some(json.object().with("input_tokens", json.uint(n)))
+}
+
+/// Reference: CLIProxyAPI ae65e26d, d71e9dcd, e427d6be.
+pub fn codex_client(h: wire.Headers) -> bool {
+    let agent = h.text("user-agent") ?? ""
+    let lower = std.text.ascii_lower_str(agent)
+    if agent.starts_with("Codex Desktop/") || agent.starts_with("codex-tui/") || agent == "codex_cli_rs" || agent.starts_with("codex_cli_rs/")
+        || agent.starts_with("codex_exec/") || lower.contains("codex-acp") || lower.contains("codex_acp") { return true }
+    let originator = std.text.ascii_lower_str(h.text("originator") ?? "")
+    for name in ["codex desktop", "codex-tui", "codex_cli_rs", "codex-acp", "codex_acp"] {
+        if originator == name || originator.starts_with("$name/") { return true }
+    }
+    h.text("x-codex-window-id").is_some() || h.text("x-codex-turn-metadata").is_some()
+}
+
+pub fn restore(collaboration: bool, observer: Option<provider.Remember>, mut v: json.Value, mut memory: provider.Memory) -> bool {
+    if observer is .Some(o) { providers.openai.persistent.remember(mut memory, o, v) }
+    collaboration && providers.openai.collaboration.restore(mut v)
+}
+
+/// Reference: CLIProxyAPI setCodexRequiredInclude and codex_executor_stream.go.
+priv fn reasoning(mut body: json.Value, native: bool) {
+    body.edit("include") { mut include =>
+        if !include.is_array() { include = json.array([]) }
+        if !include.kids.any({ i => i.is("reasoning.encrypted_content") }) {
+            let _ = try include.kids.insert(0, json.string("reasoning.encrypted_content"))
+        }
+    }
+    if !native {
+        let r = json.object().with_str("summary", "auto")
+        if !body.has("reasoning") { r.set("effort", json.string("medium")) }
+        else if body.at("reasoning").at("effort").v is .Some(e) { r.set("effort", e.to_owned()) }
+        body.set("reasoning", move r)
+    }
+    if body.swap_remove("stream_options") is .Some(options) && options.has("reasoning_summary_delivery") {
+        body.set_in("stream_options", "reasoning_summary_delivery", options.at("reasoning_summary_delivery").to_value())
+    }
+}
+
+priv fn generate(mut body: json.Value, r: provider.Prepare) {
+    body.set("store", json.bool(false))
+    body.set("stream", json.bool(true))
+    if !body.has("instructions") { body.set("instructions", json.string("")) }
+    if body.at("max_output_tokens").is_null() {
+        for key in ["max_completion_tokens", "max_tokens"] {
+            if body.at(key).u64() is .Some(n) { body.set("max_output_tokens", json.uint(n)); break }
+        }
+    }
+    clamp_limit(mut body)
+    for key in ["max_completion_tokens", "max_tokens", "temperature", "top_p", "safety_identifier", "prompt_cache_retention", "user", "truncation", "background"] {
+        let _ = body.swap_remove(key)
+    }
+    reasoning(mut body, r.native)
+    if r.operation == .Generate { let _ = body.swap_remove("generate") }
+    input_items(mut body)
+    body.edit("input") { mut items =>
+        if items.is_array() {
+            items.kids.retain { i => !wrapped(i) }
+            for item in mut items.kids { unstored(mut item) }
+        }
+    }
+}
+
+priv fn compact(mut body: json.Value) {
+    let _ = body.swap_remove("stream")
+    let _ = body.swap_remove("previous_response_id")
+}
+
+priv fn codex(mut body: json.Value, r: provider.Prepare, c: account.Credentials, now: stamp.At) -> provider.Restore needs { provider.Recall } fails { failure.Error } {
+    if r.operation == .Search {
+        let _ = body.swap_remove("prompt_cache_key")
+        let _ = body.swap_remove("prompt_cache_retention")
+        return .None
+    }
+    backend_compatible(mut body)
+    audio_and_efforts(mut body, r.entry)
+    let observer: provider.Restore = .None
+    if r.native {
+        let session: Option<str> = if r.client_session { .Some(r.session_id.clone()) } else { .None }
+        let remember = providers.openai.persistent.apply(mut body, r.model, r.operation, r.headers, session, r.entry, now)?
+        let collaboration = codex_client(r.headers) && providers.openai.collaboration.rename(mut body)
+        if collaboration || remember.is_some() { observer = .Codex { collaboration, remember } }
+    }
+    body.edit("input") { mut items => if items.is_array() { formats.responses.sanitize_orphan_outputs(mut items.kids) } }
+    if r.operation == .Compact {
+        compact(mut body)
+        if !body.has("instructions") { body.set("instructions", json.string("")) }
+        drop_markers(mut body)
+    } else { generate(mut body, r) }
+    tools(mut body, r.model, r.headers, r.operation, c)
+    if r.operation == .WebSocket {
+        let _ = body.swap_remove("stream")
+        body.set("type", json.string("response.create"))
+    }
+    observer
+}
+
+priv fn forward(mut out: wire.Headers, h: wire.Headers, name: str) fails { failure.Error } {
+    if h.text(name) is .Some(s) { providers.shared.insert(mut out, name, s)? }
+}
+
+priv fn headers(p: provider.Id, r: provider.Prepare, c: account.Credentials, body: json.Value) -> wire.Headers fails { failure.Error } {
+    let out = bearer(c)?
+    if p == .OpenAiOAuth {
+        out.append("user-agent", user_agent())
+        out.append("originator", "codex-tui")
+    } else if p == .OpenAiSiwc { out.append("user-agent", "proxi/0.0.1") }
+    out.append("content-type", "application/json")
+    out.append("accept", if r.stream || p == .OpenAiSiwc { "text/event-stream" } else { "application/json" })
+    if p != .OpenAiOAuth {
+        if p == .OpenAiApi {
+            forward(mut out, r.headers, "openai-organization")?
+            forward(mut out, r.headers, "openai-project")?
+        }
+        forward(mut out, r.headers, "x-client-request-id")?
+        return out
+    }
+    if c.account_id is .Some(id) { providers.shared.insert(mut out, "chatgpt-account-id", id)? }
+    for name in ["version", "session_id", "session-id", "thread-id", "x-codex-turn-metadata", "x-codex-turn-state", "x-client-request-id",
+                 "x-codex-beta-features", "x-codex-window-id", "x-openai-internal-codex-responses-lite"] { forward(mut out, r.headers, name)? }
+    // Reference: CLIProxyAPI b2e9927f, ensureMultiValueHeader.
+    for name in ["x-codex-exclude", "x-codex-exclude-stream-fields"] {
+        for e in r.headers.entries {
+            if e.name == name && !trim.both(e.value).is_empty() { out.append(name, trim.both(e.value).to_owned()) }
+        }
+    }
+    if !out.has("session_id") && !out.has("session-id") {
+        let session = body.at("prompt_cache_key").owned() ?? r.session_id.clone()
+        providers.shared.insert(mut out, "session_id", session)?
+    }
+    if r.operation != .Search {
+        let hint = "model=${r.model}"
+        if providers.shared.string(body.at("service_tier")) is .Some(tier) { hint.push(";tier=$tier") }
+        providers.shared.insert(mut out, "x-codex-routing-hint", hint)?
+    }
+    if r.operation == .WebSocket {
+        let beta = r.headers.text("openai-beta") ?? ""
+        out.append("openai-beta", if beta.contains("responses_websockets=") { beta } else { "responses_websockets=2026-02-06" })
+    }
+    out
+}
+
+pub fn prepare(p: provider.Id, at: provider.Endpoints, move r: provider.Prepare, c: account.Credentials, now: stamp.At) -> provider.Prepared needs { provider.Recall } fails { failure.Error } {
+    let path = match r.operation {
+        .Generate => "/responses",
+        _ if p == .OpenAiSiwc => fail .Invalid("Sign in with ChatGPT serves only Responses generation"),
+        .Compact => "/responses/compact",
+        _ if p == .OpenAiApi => fail .Invalid("this operation is not supported with an OpenAI API key"),
+        .WebSocket => "/responses", .Search => "/alpha/search",
+        .CountTokens => fail .Invalid("ChatGPT does not expose an exact token-count API"),
+    }
+    if !r.body.is_object() { fail .Invalid("expected an object") }
+    let body = std.mem.replace(mut r.body, json.null())
+    let strip = r.image_generation == .Off || (r.image_generation == .Client && !formats.responses.requests_images(body))
+    body.set("model", json.string(r.model))
+    let restore: provider.Restore = .None
+    if p == .OpenAiSiwc { siwc(mut body, r.entry) }
+    else {
+        let _ = body.ensure("input")
+        formats.compaction.expand_own(mut body)?
+        if p == .OpenAiOAuth { restore = codex(mut body, r, c, now)? }
+        else {
+            audio_and_efforts(mut body, r.entry)
+            if r.operation == .Compact { compact(mut body) } else { body.set("stream", json.bool(r.stream)) }
+            drop_markers(mut body)
+            providers.openai.schema.body(mut body)
+        }
+    }
+    let h = headers(p, r, c, body)?
+    if strip { fit_images(mut body) }
+    let bytes = std.bytes.Bytes.new()
+    body.write(mut bytes)
+    let request = wire.Request { url: "${base(at)}$path", headers: move h, body: bytes.into_vec(), profile: providers.profile(p) }
+    provider.Prepared { request, body, restore }
+}

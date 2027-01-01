@@ -1,0 +1,147 @@
+/// The inline prompts: a list, a line of text, a yes or no, and a masked key. Each is a value that takes keys and draws
+/// itself, so tests need no terminal. Ported from inquire 0.9.4 with the theme of src/cli/interactive.rs.
+namespace prompt
+
+@derive(Copy, Eq)
+pub enum Kind { List, Text, Confirm, Secret }
+
+pub struct Prompt {
+    pub kind: Kind
+    pub title: str
+    pub help: str
+    /// The choices of a list, and whether typing filters them.
+    pub items: Vec<str> = []
+    pub filters: bool = false
+    pub page: u64 = 7
+    /// What an empty line answers.
+    pub default: str = ""
+    pub line: typed.Line = typed.Line {}
+    /// Why the last answer was refused.
+    pub refused: str = ""
+    /// Positions in `items` the filter keeps, and the highlighted one of them.
+    pub shown: Vec<u64> = []
+    pub at: u64 = 0
+}
+
+/// Grey text and a white selection, as in lazyagents.
+const GREY: u32 = 250
+const WHITE: u32 = 15
+const RED: u32 = 9
+const DARK_RED: u32 = 1
+
+pub fn list(title: str, help: str, move items: Vec<str>, filters: bool, page: u64) -> Prompt {
+    let shown: Vec<u64> = [i for i in 0..items.len()]
+    Prompt { kind: .List, title: title.clone(), help: help.clone(), items: move items, filters, page, shown }
+}
+pub fn text(title: str, help: str, default: str) -> Prompt { Prompt { kind: .Text, title: title.clone(), help: help.clone(), default: default.clone() } }
+pub fn confirm(title: str, help: str) -> Prompt { Prompt { kind: .Confirm, title: title.clone(), help: help.clone(), default: "y/N" } }
+pub fn secret(title: str, help: str) -> Prompt { Prompt { kind: .Secret, title: title.clone(), help: help.clone() } }
+
+/// What a key led to.
+@derive(Copy, Eq, Show)
+pub enum Turn { Same, Redraw, Submit, Cancel, Interrupt }
+
+pub fn Prompt.press(mut p: Prompt, k: keys.Key) -> Turn {
+    if k.code == .Enter || k.is('\n', 0) || k.is('j', keys.CONTROL) { return .Submit }
+    if k.code == .Escape || k.is('g', keys.CONTROL) || k.is('d', keys.CONTROL) { return .Cancel }
+    if k.is('c', keys.CONTROL) { return .Interrupt }
+    if p.kind == .List {
+        let count = p.shown.len()
+        let here = p.at
+        let end = count.saturating_sub(1)
+        if k.code == .Up && k.mods == 0 || k.is('p', keys.CONTROL) { return p.move_to(if here == 0 { end } else { here - 1 }) }
+        if k.code == .Down && k.mods == 0 || k.is('n', keys.CONTROL) { return p.move_to(if here + 1 >= count { 0 } else { here + 1 }) }
+        if k.code == .PageUp { let to = here.saturating_sub(p.page); return p.move_to(to) }
+        if k.code == .PageDown { let to = std.num.min<u64>(here + p.page, end); return p.move_to(to) }
+        if k.code == .Home { return p.move_to(0) }
+        if k.code == .End { return p.move_to(end) }
+        if !p.filters { return .Same }
+    }
+    match p.line.press(k) {
+        .Nothing => .Same,
+        .Position => .Redraw,
+        .Text => { if p.kind == .List { p.filter() }; .Redraw }
+    }
+}
+
+priv fn Prompt.move_to(mut p: Prompt, to: u64) -> Turn {
+    if to == p.at { return .Same }
+    p.at = to
+    .Redraw
+}
+
+priv fn Prompt.filter(mut p: Prompt) {
+    let needle = std.text.lower(p.line.text)
+    let next: Vec<u64> = [i for i in 0..p.items.len() if std.text.lower(p.items[i]).contains(needle)]
+    if next == p.shown { return }
+    p.shown = move next
+    p.at = 0
+}
+
+/// The highlighted choice.
+pub fn Prompt.chosen(p: Prompt) -> Option<u64> { p.shown.get_cloned(p.at) }
+
+/// The typed line, or the default when nothing was typed.
+pub fn Prompt.answer(p: Prompt) -> str { if p.line.text.is_empty() { p.default.clone() } else { p.line.text.clone() } }
+
+/// A yes or no as typed. Nothing typed means no.
+pub fn Prompt.agreed(p: Prompt) -> Option<bool> {
+    match std.text.lower(p.line.text) { "" => .Some(false), "y" | "yes" => .Some(true), "n" | "no" => .Some(false), _ => .None }
+}
+
+pub const NOT_YES_OR_NO: str = "Invalid answer, try typing 'y' for yes or 'n' for no"
+
+pub fn Prompt.draw(p: Prompt, mut f: frame.Frame, color: bool) {
+    let paint: u32 = if color { GREY } else { frame.NONE }
+    let bright: u32 = if color { WHITE } else { frame.NONE }
+    let red: u32 = if color { RED } else { frame.NONE }
+    if !p.refused.is_empty() {
+        f.write("#", red)
+        f.write(" ", frame.NONE)
+        f.write(p.refused, red)
+        f.write("\n", frame.NONE)
+    }
+    f.write(p.title, frame.NONE)
+    f.write(" ", frame.NONE)
+    if !p.default.is_empty() { f.write("(${p.default})", frame.NONE); f.write(" ", frame.NONE) }
+    if p.kind != .List || p.filters {
+        let shown: str = if p.kind == .Secret { std.text.repeat("*", p.line.length) } else { p.line.text.clone() }
+        f.mark(if p.kind == .Secret { p.line.cursor } else { std.text.str_width(p.line.before()) })
+        f.write(shown, frame.NONE)
+        if p.line.cursor == p.line.length { f.write(" ", frame.NONE) }
+    }
+    f.write("\n", frame.NONE)
+    if p.kind == .List {
+        let (from, to) = p.window()
+        for i in from..to {
+            let here = i == p.at
+            let mark = if here { ">" } else if i == from && from > 0 { "^" } else if i + 1 == to && to < p.shown.len() { "v" } else { " " }
+            f.write(mark, if mark == " " { paint } else { bright })
+            f.write(" ", frame.NONE)
+            f.write(p.items[p.shown[i]], if here { bright } else { paint })
+            f.write("\n", frame.NONE)
+        }
+    }
+    f.write("[", paint)
+    f.write(p.help, paint)
+    f.write("]", paint)
+    f.write("\n", frame.NONE)
+}
+
+/// The rows of a list that show: the highlighted one stays in the middle, away from the ends. Reference: `paginate`.
+priv fn Prompt.window(p: Prompt) -> (u64, u64) {
+    let count = p.shown.len()
+    let half = p.page / 2
+    if count <= p.page { return (0, count) }
+    if p.at < half { return (0, p.page) }
+    if count - p.at.saturating_add(1) < half { return (count - p.page, count) }
+    (p.at - half, p.at - half + p.page)
+}
+
+/// The line that stays when the prompt ends: empty after an answer, and `<canceled>` after Esc.
+pub fn Prompt.end(p: Prompt, mut f: frame.Frame, color: bool, cancelled: bool) {
+    if cancelled { f.write(p.title, frame.NONE) }
+    f.write(" ", frame.NONE)
+    if cancelled { f.write("<canceled>", if color { DARK_RED } else { frame.NONE }) }
+    f.write("\n", frame.NONE)
+}

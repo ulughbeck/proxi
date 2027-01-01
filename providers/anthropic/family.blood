@@ -1,0 +1,115 @@
+/// Claude model families whose requests differ, and what each model refuses. Ported from
+/// src/providers/anthropic/family.rs. Reference: CLIProxyAPI claude_executor_request.go.
+namespace providers.anthropic.family
+
+/// The model itself, or one of its dated or suffixed forms: `name` followed by nothing or a dash.
+priv fn named(model: str, name: str) -> bool {
+    model.starts_with(name) && (model.len() == name.len() || model.byte(name.len()) == '-')
+}
+
+/// The part after the last slash. A route can name a provider first.
+priv fn base(model: str) -> view str {
+    let slash = std.text.rfind(model, "/") ?? return model[0..]
+    model[slash + 1..]
+}
+
+pub fn opus_5_5(model: str) -> bool { named(model, "claude-opus-5-5") }
+pub fn sonnet_5_5(model: str) -> bool { named(model, "claude-sonnet-5-5") }
+pub fn haiku_5_5(model: str) -> bool { named(model, "claude-haiku-5-5") }
+
+/// Reference: CLIProxyAPI 0a50e349 and bdf1abd3. A route can include a provider prefix and a context suffix.
+pub fn claude_5_6(input: str) -> bool {
+    let model = base(input)
+    for name in ["claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5.6", "claude-sonnet-5.6"] {
+        if !model.starts_with(name) { continue }
+        if model.len() == name.len() { return true }
+        let next = model.byte(name.len())
+        if next == '-' || next == '[' || next == '(' { return true }
+    }
+    false
+}
+
+pub fn sonnet_5(model: str) -> bool { named(model, "claude-sonnet-5") && !sonnet_5_5(model) && !claude_5_6(model) }
+pub fn fable_5_1(model: str) -> bool { model.starts_with("claude-fable-5-1") }
+
+pub fn fable_5_2(model: str) -> bool {
+    if !model.starts_with("claude-fable-5-2") && !model.starts_with("claude-fable-5.2") { return false }
+    model.len() == 16 || model.byte(16) == '-' || model.byte(16) == '['
+}
+
+/// Models with effort per turn, for which Claude Code always sends `per-turn-control`.
+/// Reference: CLIProxyAPI 6db7d4b8 claudeModelHasPerTurnEffort.
+pub fn per_turn_effort(model: str) -> bool {
+    claude_5_6(model) || opus_5_5(model) || fable_5_1(model) || fable_5_2(model) || sonnet_5_5(model) || haiku_5_5(model)
+}
+
+pub fn per_turn_timing(model: str) -> bool {
+    !haiku_5_5(model) && (per_turn_effort(model) || model.starts_with("claude-mythos-5-1") || model.starts_with("claude-mythos-5-2")
+        || model.starts_with("claude-mythos-5.2"))
+}
+
+/// Models Claude Code shows thinking progress for.
+pub fn progress_display(model: str) -> bool {
+    per_turn_effort(model) || model.starts_with("claude-mythos-5-1") || sonnet_5(model)
+}
+
+/// Models that bind signed thinking to the request prefix that produced it.
+pub fn preserved_thinking(model: str) -> bool { per_turn_effort(model) }
+
+/// Models that take a tool declared mid-conversation, for which Claude Code sends `mid-conversation-tool-changes` and
+/// `inline-tools`. Reference: CLIProxyAPI 4f105a70, pinResponsesInlineAdditionalTools.
+pub fn inline_tools(model: str) -> bool { !legacy(model) && !sonnet_5(model) }
+
+/// Models without mid-conversation system messages.
+pub fn legacy(model: str) -> bool {
+    match model {
+        "claude-3-5-haiku-20241022" | "claude-3-5-haiku-latest" | "claude-3-7-sonnet-20250219" | "claude-3-7-sonnet-latest"
+        | "claude-haiku-4-5" | "claude-haiku-4-5-20251001" | "claude-opus-4" | "claude-opus-4-20250514" | "claude-opus-4-1"
+        | "claude-opus-4-1-20250805" | "claude-opus-4-5" | "claude-opus-4-5-20251101" | "claude-opus-4-6" | "claude-opus-4-7"
+        | "claude-sonnet-4" | "claude-sonnet-4-20250514" | "claude-sonnet-4-5" | "claude-sonnet-4-5-20250929" | "claude-sonnet-4-6" => true,
+        _ => false,
+    }
+}
+
+/// Opus 4.7 and later, Sonnet 5 and later, Fable and Mythos reject `temperature` and `top_p` (Sonnet 5.5 any non-default
+/// value), so they are left out.
+pub fn rejects_sampling(model: str) -> bool {
+    let m = std.text.ascii_lower_str(model)
+    for name in ["opus-4-7", "opus-4-8", "opus-5", "sonnet-5", "fable", "mythos"] { if m.contains(name) { return true } }
+    false
+}
+
+/// Models that reject forced tool use (`tool_choice` `any` or `tool`) even with thinking off.
+pub fn rejects_forced_tool_use(model: str) -> bool {
+    let m = std.text.ascii_lower_str(model)
+    if claude_5_6(m) { return true }
+    for name in ["opus-5-5", "sonnet-5-5", "fable-5-1", "mythos-5-1"] { if m.contains(name) { return true } }
+    false
+}
+
+/// A version number in a model name. A snapshot date such as 20250929 is not one.
+priv fn version(token: str) -> Option<u64> {
+    if token.is_empty() || token.len() >= 8 { return .None }
+    for i in 0..token.len() { if !std.text.is_ascii_digit(token.byte(i)) { return .None } }
+    try std.num.parse_u64(token)
+}
+
+/// Models that reject a final assistant turn, which would continue it as a prefill: Fable, and Opus, Sonnet, or Haiku 5
+/// and later, plus Sonnet 4.6. Reference: CLIProxyAPI claudeModelRejectsAssistantPrefill.
+pub fn rejects_prefill(model: str) -> bool {
+    let lower = std.text.ascii_lower_str(base(model).to_owned())
+    let name = if lower.starts_with("claude-") { lower[7..].clone() } else { lower }
+    let tokens = name.replace(".", "-").split("-")
+    if tokens.len() == 0 { return false }
+    match tokens[0] {
+        "fable" => true,
+        "opus" | "sonnet" | "haiku" => {
+            if tokens.len() < 2 { return false }
+            let major = version(tokens[1]) ?? return false
+            if major >= 5 { return true }
+            if major != 4 || tokens[0] != "sonnet" || tokens.len() < 3 { return false }
+            (version(tokens[2]) ?? 0) >= 6
+        },
+        _ => false,
+    }
+}

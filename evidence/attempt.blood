@@ -1,0 +1,54 @@
+namespace evidence
+
+priv fn short(field: json.Ref, n: u64) -> Option<str> {
+    if field.str() is .Some(v) { .Some(bounded(v, n)) } else { .None }
+}
+
+pub fn requested(body: json.Value) -> catalog.Served {
+    catalog.Served { service_tier: short(body.at("service_tier"), 64), speed: short(body.at("speed"), 64), inference_geo: short(body.at("inference_geo"), 64) }
+}
+
+priv fn is_snapshot(reported: str, requested: str) -> bool {
+    if !reported.starts_with(requested) || reported.len().saturating_sub(requested.len()) < 2 || reported.byte(requested.len()) != '-' { return false }
+    for i in requested.len()+1..reported.len() {
+        if reported.byte(i) != '-' && !std.text.is_ascii_digit(reported.byte(i)) { return false }
+    }
+    true
+}
+
+/// Keep the price quoted at dispatch for a dated snapshot unless it has a rate of its own.
+pub fn value(mut a: record.Attempt, format: ir.Upstream, value: json.Value) needs { px.Journal } {
+    if !px.Journal.enabled() { return }
+    let response = if value.at("response").is_object() { value.at("response") }
+        else if value.at("message").is_object() { value.at("message") } else { value.ref() }
+    observe(mut a.tokens, format, value)
+    let id = if response.at("id").str().is_some() { response.at("id") } else { response.at("responseId") }
+    if id.str().is_some() { a.upstream_response_id = short(id, 256) }
+    let model = if response.at("model").str().is_some() { response.at("model") } else { response.at("modelVersion") }
+    if model.owned() is .Some(name) {
+        if a.reported_model != model.owned() {
+            a.reported_model = .Some(bounded(name, 256))
+            if name != a.model {
+                let exact = px.Journal.price(a.provider, name)
+                if exact.is_some() || !is_snapshot(name, a.model) { a.price = exact }
+            }
+        }
+    }
+    let u = usage(value)
+    let tier = if response.at("service_tier").str().is_some() { response.at("service_tier") } else { u.at("service_tier") }
+    if tier.str().is_some() { a.service_tier = short(tier, 64) }
+    if u.at("speed").str().is_some() { a.speed = short(u.at("speed"), 64) }
+    if u.at("inference_geo").str().is_some() { a.inference_geo = short(u.at("inference_geo"), 64) }
+    if px.Journal.capture_content() {
+        if response.v is .Some(r) { a.response = .Some(captured(r)) }
+    }
+}
+
+pub fn close(mut a: record.Attempt, outcome: record.Outcome, elapsed_ms: u64) -> bool {
+    if a.duration_ms.is_some() { return false }
+    a.duration_ms = .Some(elapsed_ms)
+    a.outcome = outcome
+    let served = catalog.Served { service_tier: a.service_tier.clone(), speed: a.speed.clone(), inference_geo: a.inference_geo.clone() }
+    a.estimated_usd = if a.price is .Some(price) { estimate(price, a.tokens, served) } else { .None }
+    true
+}

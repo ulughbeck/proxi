@@ -1,0 +1,75 @@
+/// Native Gemini streams pass through. A translated stream is one complete turn.
+namespace formats.gemini
+
+pub struct Renderer { model: str = "", turn: ir.Aggregate = ir.aggregate() }
+pub fn renderer(model: str) -> Renderer { Renderer { model: model.clone() } }
+
+pub fn Renderer.push(mut r: Renderer, e: ir.Event, mut out: Vec<ir.Frame>) {
+    if e is .Error { status, message } {
+        out.push(ir.Frame { data: formats.error_body(.Gemini, status, message).encode() })
+    } else { r.turn.push(e) }
+}
+
+pub fn Renderer.finish(mut r: Renderer, mut out: Vec<ir.Frame>) {
+    out.push(ir.Frame { data: render_full(r.turn.answer(), r.model).encode() })
+}
+
+pub fn inline_data(mime: str, data: str) -> json.Value {
+    json.object().with("inlineData", json.object().with_str("mimeType", mime).with_str("data", data))
+}
+
+pub fn function_call(id: str, name: str, args: str) -> json.Value {
+    json.object().with("functionCall", json.object().with_str("id", id).with_str("name", name).with("args", ir.parse_args(args)))
+}
+
+pub fn text_part(text: view str) -> json.Value { json.object().with_str("text", text) }
+
+/// Signature-only reasoning belongs on the next answer part.
+pub fn render_full(answer: ir.Answer, model: str) -> json.Value {
+    let parts: Vec<json.Value> = []
+    let pending: Option<str> = .None
+    let queries: Vec<json.Value> = []
+    let chunks: Vec<json.Value> = []
+    for part in answer.parts {
+        let value = match part {
+            .Reasoning { text, sig } => {
+                let thought = text_part(text).with("thought", json.bool(true))
+                if sig is .Some(.Gemini(s)) {
+                    if text.is_empty() { pending = .Some(s.clone()) }
+                    else { thought.set("thoughtSignature", json.string(s)) }
+                }
+                if !text.is_empty() { parts.push(move thought) }
+                continue
+            },
+            .Text(text) => text_part(text),
+            .Refusal(text) => text_part(text),
+            .ToolCall { id, name, args } => function_call(id, name, args),
+            .Image(.Base64 { mime, data }) => inline_data(mime, data),
+            .WebSearch(search) => {
+                queries.push(json.string(search.query))
+                for page in search.results {
+                    chunks.push(json.object().with("web", json.object().with_str("uri", page.url).with_str("title", page.title)))
+                }
+                continue
+            },
+            _ => continue,
+        }
+        if std.mem.replace(mut pending, .None) is .Some(s) { value.set("thoughtSignature", json.string(s)) }
+        parts.push(move value)
+    }
+    if pending is .Some(s) { parts.push(text_part("").with_str("thoughtSignature", s)) }
+    let reason = match answer.finish_reason() {
+        .Length | .ContextExceeded => "MAX_TOKENS", .Filter => "SAFETY", .Stop | .ToolCalls | .Pause => "STOP",
+    }
+    let content = json.object().with_str("role", "model").with("parts", json.array(move parts))
+    let candidate = json.object().with("content", move content).with_str("finishReason", reason).with("index", json.uint(0))
+    if !queries.is_empty() {
+        candidate.set("groundingMetadata", json.object().with("webSearchQueries", json.array(move queries)).with("groundingChunks", json.array(move chunks)))
+    }
+    let u = answer.usage
+    let meta = json.object().with("promptTokenCount", json.uint(u.prompt_total()))
+        .with("candidatesTokenCount", json.uint(u.output.saturating_sub(u.reasoning)))
+        .with("thoughtsTokenCount", json.uint(u.reasoning)).with("cachedContentTokenCount", json.uint(u.cache_read))
+        .with("totalTokenCount", json.uint(u.prompt_total().wrapping_add(u.output)))
+    json.object().with("candidates", json.array([move candidate])).with_str("modelVersion", model).with("usageMetadata", move meta)
+}

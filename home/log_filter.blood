@@ -1,0 +1,96 @@
+/// The syntax of a full `server.log` filter. Reference: tracing-subscriber 0.3.23 filter/env/directive.rs
+/// `Directive::parse`, builder.rs `Builder::parse`, field.rs `Match::parse`.
+namespace home
+
+/// One part of a filter such as `proxi=debug,wreq[span{field=1}]=trace`. Levels count up from `off`, 0, to `trace`, 5.
+pub struct Directive { pub target: Option<str> = .None, pub span: Option<str> = .None, pub fields: Vec<str> = [], pub level: u8 = 5 }
+
+struct NotFilter { why: str }
+
+const LEVELS: [str; 6] = ["off", "error", "warn", "info", "debug", "trace"]
+
+/// The parts of `server.log`, for whoever applies them.
+pub fn log_filter(log: str) -> Vec<Directive> fails { failure.Error } {
+    let text = config.log_directives(log)?
+    let out: Vec<Directive> = []
+    for part in text.split(",") {
+        if part.is_empty() { continue }
+        out.push(directive(part) catch { NotFilter { why } => fail .Configuration("server.log is not a log filter: $why") })
+    }
+    out
+}
+
+priv fn bad_directive() -> NotFilter { NotFilter { why: "invalid filter directive" } }
+
+pub fn log_level(text: str) -> Option<u8> {
+    if (try std.num.parse_u64(text)).ok() is .Some(n) { if n < 6 { return .Some(n.to_u8()) } }
+    if text.is_empty() { return .Some(1) }
+    for i in 0..LEVELS.len() { if std.text.eq_ignore_ascii_case(LEVELS[i], text) { return .Some(i.to_u8()) } }
+    .None
+}
+
+priv fn level(text: str) -> u8 fails { NotFilter } {
+    if text.is_empty() { return 5 }
+    log_level(text) ?? fail NotFilter { why: "error parsing level filter: expected one of \"off\", \"error\", \"warn\", \"info\", \"debug\", \"trace\", or a number 0-5" }
+}
+
+priv fn cut(s: str, from: u64, to: u64) -> str fails { NotFilter } {
+    if from > to || to > s.len() || !s.is_char_boundary(from) || !s.is_char_boundary(to) { fail bad_directive() }
+    s[from..to].clone()
+}
+
+@derive(Copy, Eq)
+priv enum At { Start, LevelOrTarget, Span, Field, Fields, Target, Level }
+
+priv fn directive(source: str) -> Directive fails { NotFilter } {
+    let d = Directive {}
+    let state: At = .Start
+    let start: u64 = 0
+    // Rust finds places in the trimmed text and then cuts the untrimmed one there, so a space after a comma shifts every
+    // cut. A cut inside a character, which panics there, is refused here.
+    let text: str = trim.both(source).to_owned()
+    let at: u64 = 0
+    for ch in text.chars() {
+        let c: u32 = ch
+        match state {
+            .Start => {
+                if c == '[' { state = .Span; start = at + 1 }
+                else if c == '-' || c == ':' || c == '_' || std.text.is_alphanumeric(ch) { state = .LevelOrTarget; start = at }
+                else { fail bad_directive() }
+            },
+            .LevelOrTarget => {
+                if c == '=' { d.target = .Some(cut(source, start, at)?); state = .Level; start = at + 1 }
+                else if c == '[' { d.target = .Some(cut(source, start, at)?); state = .Span; start = at + 1 }
+            },
+            .Target => if c == '=' { state = .Level; start = at + 1 } else { fail bad_directive() },
+            .Span => {
+                if c == ']' { d.span = .Some(cut(source, start, at)?); state = .Target }
+                else if c == '{' { let span = cut(source, start, at)?; d.span = if span.is_empty() { .None } else { .Some(span) }; state = .Field; start = at + 1 }
+            },
+            .Field => if c == '}' { d.fields.push(field(cut(source, start, at)?)?); state = .Fields },
+            .Fields => if c == ']' { state = .Target } else { fail bad_directive() },
+            .Level => (),
+        }
+        at += std.text.from_scalar(c).len()
+    }
+    let rest = cut(source, start, source.len())?
+    match state {
+        .LevelOrTarget => if log_level(rest) is .Some(l) { d.level = l } else { d.target = .Some(rest) },
+        .Level => d.level = level(rest)?,
+        .Target => (),
+        _ => fail bad_directive(),
+    }
+    d
+}
+
+/// `name` or `name=value`. A value that is neither a truth value nor a number is a regular expression.
+priv fn field(text: str) -> str fails { NotFilter } {
+    if text.is_empty() { fail bad_directive() }
+    let parts = text.split("=")
+    if parts.len() > 1 {
+        let v = parts[1]
+        let plain = v == "true" || v == "false" || (try std.num.parse_f64(v)).ok().is_some()
+        if !plain && (try regex.parse_unicode(v)).ok().is_none() { fail NotFilter { why: "invalid field filter: error building NFA" } }
+    }
+    text.clone()
+}

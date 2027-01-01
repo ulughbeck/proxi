@@ -1,0 +1,49 @@
+namespace formats
+
+test "decodes_split_chunks" {
+    let d = decoder()
+    let out: Vec<ir.Sse> = []
+    d.push("event: a\nda", mut out)
+    assert out.is_empty()
+    d.push("ta: {\"x\":1}\n\ndata: two\r\n\r\n", mut out)
+    assert out.len() == 2
+    assert out[0].event is .Some(name) && name == "a"
+    assert out[0].data == r#"{"x":1}"#
+    assert out[1].event.is_none() && out[1].data == "two"
+}
+
+test "any_line_ending_and_a_byte_order_mark_are_accepted" {
+    let d = decoder()
+    let out: Vec<ir.Sse> = []
+    d.push("\u{feff}data: one\r\r", mut out)
+    d.push("data: two\r", mut out)
+    d.push("\ndata: three\r\n\r\n", mut out)
+    assert out.len() == 2 && out[0].data == "one" && out[1].data == "two\nthree"
+}
+
+test "a_long_line_in_many_chunks_is_decoded_whole" {
+    let d = decoder()
+    let out: Vec<ir.Sse> = []
+    d.push("data: ", mut out)
+    for _ in 0..1000 { d.push("abcd", mut out); assert out.is_empty() }
+    d.push("\n\n", mut out)
+    assert out[0].data.len() == 4000
+}
+
+test "flushes_trailing_event" {
+    let d = decoder()
+    let out: Vec<ir.Sse> = []
+    d.push("data: tail", mut out)
+    assert out.is_empty()
+    d.finish(mut out)
+    assert out.len() == 1 && out[0].data == "tail"
+}
+
+test "multiline_sse_data_survives_decode_and_encode" {
+    let data = "{\n\"text\":\"hello\"\n}"
+    let encoded = sse_frame(ir.Frame { event: .Some("event"), data: data.clone() })
+    let d = decoder()
+    let decoded: Vec<ir.Sse> = []
+    d.push(encoded, mut decoded)
+    assert decoded.len() == 1 && decoded[0].data == data
+}

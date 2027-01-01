@@ -1,0 +1,15 @@
+/// A journal for commands that keep no log. Rust starts no `tracing` subscriber for them.
+namespace quiet
+
+pub layer Journal.Off: px.Journal {
+    fn enabled() -> bool { false }
+    fn capture_content() -> bool { false }
+    fn prefix(_key: str, _segments: Vec<(str, u64)>) -> Option<record.Prefix> { .None }
+    fn record(move _r: record.Snapshot) {}
+    fn line(move _l: record.Line) {}
+    fn quota(move _s: usage.Sample) {}
+    fn price(_provider: str, _model: str) -> Option<catalog.Price> { .None }
+    fn set_prices(move _prices: std.BTreeMap<str, catalog.Price>) {}
+    fn lost() -> u64 { 0 }
+    fn flush() fails { failure.Error } {}
+}

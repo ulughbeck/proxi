@@ -1,0 +1,32 @@
+namespace providers.shared_tests
+
+test "reset times are read as seconds, milliseconds or dates" {
+    let at = stamp.seconds(1_900_000_000)
+    for text in ["1900000000", " 1900000000000 ", "1.9e9", "2030-03-17T17:46:40Z", "Sun, 17 Mar 2030 17:46:40 GMT"] {
+        assert providers.shared.reset_time(text) == .Some(at)
+    }
+    for text in ["", "0", "-5", "nan", "inf", "soon", "1e300"] { assert providers.shared.reset_time(text).is_none() }
+}
+
+test "only the exact challenge is a signature block" {
+    assert providers.shared.signature_block(403, " Error code: 1010\n")
+    assert !providers.shared.signature_block(403, "error code: 1010.")
+    assert !providers.shared.signature_block(400, "error code: 1010")
+}
+
+test "UUIDs are read in every form and written with dashes" {
+    let want = "550e8400-e29b-41d4-a716-446655440000"
+    for text in [want.clone(), "550E8400E29B41D4A716446655440000", "{$want}", "urn:uuid:$want"] {
+        assert providers.shared.parse_uuid(text) == .Some(want.clone())
+    }
+    for text in ["", "550e8400-e29b-41d4-a716-44665544000g", "550e8400e-29b-41d4-a716-446655440000", "{550e8400e29b41d4a716446655440000}xxxx"] {
+        assert providers.shared.parse_uuid(text).is_none()
+    }
+}
+
+test "header values HTTP cannot carry are refused" {
+    let h = wire.Headers {}
+    providers.shared.insert(mut h, "x-a", "tab\tand é")?
+    let bad: Option<()> = try providers.shared.insert(mut h, "x-b", "line\nbreak")
+    assert bad.is_none() && h.entries.len() == 1
+}

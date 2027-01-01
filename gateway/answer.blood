@@ -1,0 +1,222 @@
+/// Answers: a buffered upstream response made into the client's, errors in the client's format, and the end of the
+/// record. Ported from src/gateway/{attempt,http}.rs.
+namespace gateway
+
+/// Why a summary may not replace a conversation, if it may not. No other account is asked, because the turn was paid
+/// for. Reference: CLIProxyAPI 760ed40e, 41681e2a and ace29b6a.
+pub fn summary_error(from_: ir.Upstream, body: json.Value) -> Option<failure.Error> {
+    let bad: Option<formats.compaction.Abnormal> = try { formats.compaction.check_summary(from_, body)?; .None } catch { e => .Some(e) }
+    if bad is .Some(e) { .Some(e.error()) } else { .None }
+}
+
+/// Whether a complete response carries output, counting items such as server-side tool calls that the IR does not
+/// model.
+priv fn produced(value: json.Value) -> bool {
+    let response = if value.at("response").is_object() { value.at("response") } else { value.ref() }
+    !response.at("output").items().is_empty() || !response.at("content").items().is_empty()
+}
+
+/// Content the client would see, as opposed to stream bookkeeping.
+priv fn is_output(e: ir.Event) -> bool { !(e is .Usage(_) | .Finish(_) | .Error { .. }) }
+
+/// The account answered.
+pub fn Turn.succeed(mut t: Turn, now: Now) needs { Hub, auth.Sessions, px.Journal } {
+    let .Some(try_) = t.trying() else { return }
+    let binding: Option<str> = if t.call is .Some(c) { c.binding.clone() } else { .None }
+    let notes: Vec<Note> = []
+    succeed(try_, binding, now, mut notes)
+    t.trace.notes(move notes, now)
+}
+
+/// A failed answer with output stops here, as a stream would after its first output: the upstream already did that
+/// work, and a server-side tool it ran would run again on another account.
+pub fn Turn.stop_late(mut t: Turn, refusal: Refusal, now: Now, mut out: Vec<Action>) needs { Hub, auth.Sessions, px.Settings, px.Journal } {
+    let .Some(try_) = t.trying() else { return }
+    let notes: Vec<Note> = []
+    let error = failed_late(try_, t.candidates.len() == 1, refusal, now, mut notes)
+    t.trace.notes(move notes, now)
+    t.settled(.Stop(move error), now, mut out)
+}
+
+/// The upstream finished, but its answer is of no use, which says nothing against the account.
+pub fn Turn.unusable(mut t: Turn, move error: failure.Error, now: Now, mut out: Vec<Action>) needs { Hub, auth.Sessions, px.Settings, px.Journal } {
+    t.trace.error(t.attempt.at, error.message())
+    t.trace.finish(t.attempt.at, .UpstreamError, now)
+    t.settled(.Stop(move error), now, mut out)
+}
+
+/// A successful buffered response is here whole.
+pub fn Turn.collected(mut t: Turn, now: Now, mut out: Vec<Action>) needs { Hub, auth.Sessions, px.Settings, px.Journal } {
+    let bytes = std.mem.replace<std.bytes.Bytes>(mut t.body, std.bytes.Bytes.new())
+    let at = t.attempt.at
+    let .Some(p) = t.plans.get_view(t.planned()) else { return }
+    let .Some(c) = t.call else { return }
+    // A body that does not decode is the upstream's fault, so it is a bad gateway, unlike invalid JSON from the client.
+    let value = json.parse_bytes(bytes.view_of()) catch { json.Bad { .. } => {
+        t.settled(.Stop(bad_gateway("upstream returned invalid JSON: ${home.reader.problem(bytes.view_of())}")), now, mut out)
+        return
+    } }
+    let _ = restored(t.attempt.restore, mut value, now.wall)
+    if !streams(p.operation) {
+        t.trace.value(at, p.target, value)
+        let made: Result<json.Value, failure.Error> = try providers.output(p.provider, p.requested, move value, c.model, c.body, now.wall.seconds(), mut t.ids)
+        match move made {
+            .Ok(done) => {
+                t.trace.terminal(at, .Completed, now)
+                t.succeed(now)
+                t.respond(move done, now, mut out)
+            },
+            .Err(error) => {
+                t.trace.error(at, error.message())
+                t.trace.finish(at, .UpstreamError, now)
+                let .Some(try_) = t.trying() else { return }
+                if !(error is .Upstream { .. }) { t.settled(.Stop(move error), now, mut out); return }
+                let f = failure.from_status(error.status(), .None)
+                let notes: Vec<Note> = []
+                let result = failed(try_, f, move error, now, mut notes)
+                t.trace.notes(move notes, now)
+                t.settled(move result, now, mut out)
+            },
+        }
+        return
+    }
+    formats.mark_failure(p.target, mut value)
+    t.trace.value(at, p.target, value)
+    let said: Vec<record.Note> = []
+    let named = ir.Fresh { seed: t.ids.next("") }
+    let events = formats.full_to_events(p.target, value, p.request, mut named, mut said)
+    write_notes(move said, t.trace.request.id, now.wall)
+    t.trace.events(at, events, now)
+    for e in events {
+        if e is .Error { status, message } {
+            t.trace.error(at, message)
+            t.trace.finish(at, .UpstreamError, now)
+            let inner = if value.at("response").is_object() { value.at("response") } else { value.ref() }
+            let refusal = Refusal { status, message: message.clone(), body: json.object().with("error", inner.at("error").to_value()), headers: event_headers(value) }
+            if produced(value) || events.any({ x => is_output(x) }) { t.stop_late(refusal, now, mut out) } else { t.refuse(refusal, now, mut out) }
+            return
+        }
+    }
+    if p.requested == .Compact {
+        if summary_error(p.target, value) is .Some(error) { t.unusable(error.clone(), now, mut out); return }
+    }
+    if !p.native {
+        let sum = ir.aggregate()
+        for e in events { sum.push(e) }
+        value = formats.render_full(c.source, sum.answer(), c.model, p.request, mut t.ids, now.wall.seconds())
+    }
+    // A translated reply can be a failed response, as when the context window is exceeded, which Codex compacts on.
+    let outcome: record.Outcome = match value.at("status").text() { "incomplete" => .Incomplete, "failed" => .UpstreamError, _ => .Completed }
+    t.finished(move value, outcome, now, mut out)
+}
+
+/// The generated answer is whole and in the client's format.
+pub fn Turn.finished(mut t: Turn, move value: json.Value, outcome: record.Outcome, now: Now, mut out: Vec<Action>)
+    needs { Hub, auth.Sessions, px.Settings, px.Journal } {
+    let .Some(p) = t.plans.get_view(t.planned()) else { return }
+    let .Some(c) = t.call else { return }
+    // The upstream finished the turn, but it holds no usable compaction summary. That says nothing against the
+    // account, and another try would pay for the same work again. Reference: CLIProxyAPI ba140c4d, which does
+    // this for Codex; proxi does it for every provider that compacts through a summary.
+    let done = providers.output(p.provider, p.requested, move value, c.model, c.body, now.wall.seconds(), mut t.ids) catch { e => { t.unusable(e.clone(), now, mut out); return } }
+    t.trace.terminal(t.attempt.at, outcome, now)
+    t.succeed(now)
+    if !p.separate { if c.capture is .Some(capture) { save_answer(capture, done, now) } }
+    t.respond(move done, now, mut out)
+}
+
+pub fn save_answer(c: Capture, response: json.Value, now: Now) needs { Hub } {
+    let made = formats.history.prepare_save(c.items, response)
+    Hub.history { mut h => if move std.mem.replace<Option<formats.history.Save>>(mut made, .None) is .Some(s) { h.insert(move s, c.owner, c.model, now.mono) } }
+}
+
+/// The client's answer. A compaction trigger the provider answered with a separate compaction is streamed as one,
+/// when the client asked for a stream.
+priv fn Turn.respond(mut t: Turn, move value: json.Value, now: Now, mut out: Vec<Action>) needs { Hub } {
+    let separate = if t.plans.get_view(t.planned()) is .Some(p) { p.separate } else { false }
+    if t.call is .Some(c) && c.stream && separate {
+        let headers = wire.Headers {}
+        headers.append("content-type", "text/event-stream")
+        headers.append("cache-control", "no-cache")
+        let body = formats.compaction.stream(move value, c.body.at("model").text().to_owned())
+        t.answer(200, move headers, move body, now, mut out)
+        return
+    }
+    t.answer_json(value, now, mut out)
+}
+
+pub fn Turn.answer_json(mut t: Turn, value: json.Value, now: Now, mut out: Vec<Action>) needs { Hub } {
+    let headers = wire.Headers {}
+    headers.append("content-type", "application/json")
+    t.answer(200, move headers, std.bytes.of_str(value.encode()), now, mut out)
+}
+
+/// The error body a client of `format` reads. Internal failures keep their detail out of it.
+pub fn error_json(format: ir.Format, error: failure.Error) -> json.Value {
+    match error {
+        .Relayed { body, .. } => body.clone(),
+        .Storage(_) | .Json(_) | .Configuration(_) => formats.error_body(format, error.status(), "proxy could not process this request"),
+        _ => formats.error_body(format, error.status(), error.message()),
+    }
+}
+
+pub fn described(error: failure.Error) -> Vec<wire.Header> {
+    match error { .PlanLimit { headers, .. } => headers.clone(), .Relayed { headers, .. } => headers.clone(), _ => [] }
+}
+
+/// An error's headers after `content-type`: the plan limit behind it and how long to wait.
+pub fn error_headers(error: failure.Error) -> wire.Headers {
+    let out = wire.Headers {}
+    out.append("content-type", "application/json")
+    for h in described(error) { if header_name(h.name) is .Some(name) { if header_value(h.value) { out.set(name, h.value) } } }
+    if error.retry_after() is .Some(delay) {
+        out.set("retry-after", "${std.num.max<u64>(whole_seconds(delay), 1)}")
+        // The OpenAI and Anthropic SDKs would otherwise retry a wait of hours or days.
+        if delay.ns > 300_000_000_000 { out.set("x-should-retry", "false") }
+    }
+    out
+}
+
+/// A status HTTP can carry.
+pub fn valid_status(status: u16) -> u16 { if status >= 100 && status <= 999 { status } else { 502 } }
+
+pub fn Turn.answer_error(mut t: Turn, move error: failure.Error, now: Now, mut out: Vec<Action>) needs { Hub } {
+    if t.quiet {
+        t.trace.request.status = .Some(error.status())
+        t.failed = .Some(move error)
+        out.push(.Release)
+        out.push(.Finish)
+        t.close(.Error, now)
+        return
+    }
+    let body = error_json(t.source, error).encode()
+    t.answer(valid_status(error.status()), error_headers(error), std.bytes.of_str(body), now, mut out)
+}
+
+pub fn Turn.answer_text(mut t: Turn, status: u16, text: str, now: Now, mut out: Vec<Action>) needs { Hub } {
+    let headers = wire.Headers {}
+    headers.append("content-type", "text/plain; charset=utf-8")
+    t.answer(status, move headers, std.bytes.of_str(text), now, mut out)
+}
+
+/// The whole answer at once.
+priv fn Turn.answer(mut t: Turn, status: u16, move headers: wire.Headers, move body: Vec<u8>, now: Now, mut out: Vec<Action>) needs { Hub } {
+    t.begin_answer(status, move headers, .Some(body.len()), mut out)
+    out.push(.Write(move body))
+    t.sent(now, mut out)
+}
+
+pub fn Turn.begin_answer(mut t: Turn, status: u16, move headers: wire.Headers, length: Option<u64>, mut out: Vec<Action>) {
+    t.trace.request.status = .Some(status)
+    headers.append("x-proxi-request-id", t.trace.request.id)
+    out.push(.Head { status, headers, length })
+}
+
+/// The client has the whole answer.
+pub fn Turn.sent(mut t: Turn, now: Now, mut out: Vec<Action>) needs { Hub } {
+    out.push(.Release)
+    out.push(.Finish)
+    t.trace.sent(now)
+    let outcome = t.trace.request.outcome
+    t.close(outcome, now)
+}

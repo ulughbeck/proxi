@@ -1,0 +1,150 @@
+/// Refreshes that a helper does. Shell scripts play the helper here.
+namespace auth_tests
+
+/// What a helper answers that has new tokens for `plan`.
+priv fn answered(access: str, refresh: str, line: str = "") -> str needs { std.sys.Clock } {
+    let r = expired(refresh)
+    r.credentials.access_token = std.Redacted.new(access.clone())
+    r.credentials.expires_at = .Some(from_now(HOUR))
+    json.object().with("fresh", json.bool(true)).with("record", r.encode()).with("log", json.array([json.parse(l) ?? json.null() for l in line.lines()])).encode()
+}
+
+/// A helper that greets and reads its task into a file, and then does `rest`.
+priv fn helper(dir: str, rest: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("$dir/helper", "echo ready\nread -r task\necho \"$$task\" >>$dir/tasks\n$rest\n")?
+    ["/bin/sh", "$dir/helper"]
+}
+
+test "without a helper the refresh happens in this process" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, px.Journal.Memory, px.Ids.Counting } {
+        // No such program, one that greets nobody, one of another version, and ones that die or hang before they sent anything.
+        let programs: Vec<Vec<str>> = [["/nowhere/proxi"], ["/usr/bin/true"], ["/bin/sh", "-c", "echo unrecognized; exit 2"], ["/bin/sh", "-c", "echo ready; read -r task; kill -9 $$$$"], ["/bin/sh", "-c", "echo ready; read -r task; exec sleep 20"]]
+        for program in programs {
+            let t = std.r#test.TempDir.with_prefix("apart")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            provide { home.Store("${t.path()}/auth"), TokenEndpoint([.Tokens(tokens("new", json.object()))]), auth.Apart.Process(program.clone(), 2_000_000_000), auth.Sessions.Live(auth.release()) } {
+                px.Accounts.create(expired("refresh"))?
+                let _ = auth.Sessions.reload()?
+                assert auth.Sessions.credentials("plan", .None, .None)?.access_token.eq_str("new")
+                assert Asked.bodies().len() == 1 && text(px.Accounts.read("plan")?.credentials.refresh_token) == "rotated"
+            }
+        }
+        let said = [l.fields.at("message").owned() ?? "" for l in px.JournalLog.lines() if l.level == "WARN"]
+        assert said.len() == 5 && said[1] == "the process for the refresh sent nothing (it did not start); refreshing in this one"
+        assert said[3] == "the process for the refresh sent nothing (it ended too early); refreshing in this one"
+        assert said[4] == "the process for the refresh sent nothing (it hung); refreshing in this one"
+    }
+}
+
+test "a helper's answer and log are taken over, and one helper serves everybody who waits" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, px.Journal.Memory, px.Ids.Counting } {
+        let t = std.r#test.TempDir.with_prefix("apart")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let line = r#"{"at":7,"level":"INFO","target":"proxi::auth","request":"r1","fields":{"account":"plan","message":"token refreshed"}}"#
+        let program = helper(t.path(), "sleep 0.2\necho '${answered("new", "rotated", line)}'")?
+        provide { home.Store("${t.path()}/auth"), TokenEndpoint([]), auth.Apart.Process(program, 5_000_000_000), auth.Sessions.Live(auth.release()) } {
+            px.Accounts.create(expired("refresh"))?
+            let _ = auth.Sessions.reload()?
+            let got = std.tasks.par_map(Vec.from_fn(8) { i => i }) { _ => (try auth.Sessions.credentials("plan", .None, .Some("r1"))).is_ok() }
+            assert got.all({ ok => ok }) && Asked.bodies().is_empty()
+            assert std.sys.Fs.read_text("${t.path()}/tasks")? == "{\"account\":\"plan\",\"request\":\"r1\"}\n"
+            let a = auth.Sessions.loaded()[0]
+            assert a.generation == 1 && a.login == 0
+            let said = px.JournalLog.lines()
+            assert said.len() == 1 && said[0].at == 7 && said[0].request_id == .Some("r1") && said[0].fields.at("message").is("token refreshed")
+            // What the upstream refuses goes to the helper, and not into its arguments.
+            let _ = try auth.Sessions.credentials("plan", .Some("new"), .None)
+            assert std.sys.Fs.read_text("${t.path()}/tasks")?.ends_with("{\"account\":\"plan\",\"rejected\":\"new\"}\n")
+        }
+    }
+}
+
+/// What a helper writes before it sends this refresh token.
+priv fn sends(refresh: str) -> str needs { std.sys.Clock } { json.object().with("sending", expired(refresh).encode()).encode() }
+
+test "a token whose helper died is not sent again, unless what it got was saved" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, px.Journal.Memory, px.Ids.Counting } {
+        // It dies after it sent, it says something else, it hangs after it sent, it dies after the save, also when the refresh token stays.
+        let save = "mv DIR/next DIR/auth/plan.json; kill -9 $$$$"
+        let sent = "echo '${sends("refresh")}'\n"
+        for (rest, next, kept) in [("${sent}exit 1", "rotated", false), ("${sent}echo noise\nexit 1", "rotated", false), ("${sent}exec sleep 20", "rotated", false), ("$sent$save", "rotated", true), ("$sent$save", "refresh", true)] {
+            let t = std.r#test.TempDir.with_prefix("apart")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let program = helper(t.path(), rest.replace("DIR", t.path()))?
+            provide { home.Store("${t.path()}/auth"), TokenEndpoint([]), auth.Apart.Process(program, 700_000_000), auth.Sessions.Live(auth.release()) } {
+                px.Accounts.create(expired("refresh"))?
+                std.sys.write_text("${t.path()}/next", (json.parse(answered("saved", next))?).at("record").to_value().encode())?
+                let _ = auth.Sessions.reload()?
+                let got: Result<account.Credentials, failure.Error> = try auth.Sessions.credentials("plan", .None, .None)
+                if kept { assert got?.access_token.eq_str("saved") && !auth.Sessions.is_spent("plan") && auth.Sessions.loaded()[0].login == 0; continue }
+                if got is .Err(e) { assert e.message() == "the process that refreshed it ended without an answer; this account may need to sign in again" } else { assert false }
+                assert auth.Sessions.is_spent("plan") && (try auth.Sessions.credentials("plan", .None, .None)).is_err()
+                assert std.sys.Fs.read_text("${t.path()}/tasks")?.lines().len() == 1 && Asked.bodies().is_empty()
+            }
+        }
+    }
+}
+
+test "a newer login that a helper found and sent counts as an outside login, and as spent when the helper died" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, px.Journal.Memory, px.Ids.Counting } {
+        // Another process changed the file after the account was loaded.
+        let found = json.parse(answered("new", "rotated"))?.with("opened", expired("outside").encode()).encode()
+        for (rest, dies) in [("echo '${sends("outside")}'\nexit 1", true), ("echo '${sends("outside")}'\necho '$found'", false)] {
+            let t = std.r#test.TempDir.with_prefix("apart")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            provide { home.Store("${t.path()}/auth"), TokenEndpoint([]), auth.Apart.Process(helper(t.path(), rest)?, 5_000_000_000), auth.Sessions.Live(auth.release()) } {
+                px.Accounts.create(expired("refresh"))?
+                let _ = auth.Sessions.reload()?
+                px.Accounts.replace(expired("outside"))?
+                let got: Result<account.Credentials, failure.Error> = try auth.Sessions.credentials("plan", .None, .None)
+                assert got.is_err() == dies && auth.Sessions.is_spent("plan") == dies && auth.Sessions.loaded()[0].login == 1
+            }
+        }
+    }
+}
+
+test "a helper finishes although the task that waits for it is cancelled" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, px.Journal.Memory, px.Ids.Counting } {
+        let t = std.r#test.TempDir.with_prefix("apart")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let program = helper(t.path(), "sleep 0.4\necho '${answered("new", "rotated")}'")?
+        provide { home.Store("${t.path()}/auth"), TokenEndpoint([]), auth.Apart.Process(program, 5_000_000_000), auth.Sessions.Live(auth.release()) } {
+            px.Accounts.create(expired("refresh"))?
+            let _ = auth.Sessions.reload()?
+            scope {
+                let refresh = fork { (try auth.Sessions.credentials("plan", .None, .None)).is_ok() }
+                std.time.sleep(std.time.millis(150))
+                std.tasks.Task.cancel(move refresh)
+            }
+            assert !auth.Sessions.is_spent("plan") && auth.Sessions.credentials("plan", .None, .None)?.access_token.eq_str("new")
+        }
+    }
+}
+
+test "whoever waited for a helper gets its tokens although the account was removed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, px.Journal.Memory, px.Ids.Counting } {
+        let t = std.r#test.TempDir.with_prefix("apart")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let program = helper(t.path(), "sleep 0.2\nrm $$DIR/auth/plan.json\necho '${answered("new", "rotated")}'".replace("$$DIR", t.path()))?
+        provide { home.Store("${t.path()}/auth"), TokenEndpoint([]), auth.Apart.Process(program, 5_000_000_000), auth.Sessions.Live(auth.release()) } {
+            for _ in 0..4 {
+                px.Accounts.create(expired("refresh"))?
+                let _ = auth.Sessions.reload()?
+                let got = std.tasks.par_map(Vec.from_fn(6) { i => i }) { i =>
+                    // One task drops the account as soon as its file is gone; the others need its token.
+                    if i == 0 { while (try auth.Sessions.reload()).is_ok() && !auth.Sessions.loaded().is_empty() {}; true } else { (try auth.Sessions.credentials("plan", .None, .None)).is_ok() }
+                }
+                assert got.all({ ok => ok })
+            }
+        }
+    }
+}
+
+test "errors arrive from a helper as they were" {
+    let wait: Option<std.time.Duration> = .Some(std.time.seconds(7))
+    for e in [failure.Error.Invalid("a"), .Authentication("b"), .Configuration("c"), .Storage("d"), .Json("e"), .Transport(wire.Broken { phase: .Sent, detail: "f\ng" }), .Upstream { status: 429, message: "h", retry_after: wait }] {
+        let back = auth.heard(auth.told(e).ref())
+        assert back.message() == e.message() && back.status() == e.status() && back.retry_after() == e.retry_after()
+        if e is .Transport(a) { if back is .Transport(b) { assert a == b } else { assert false } }
+    }
+}

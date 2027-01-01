@@ -1,0 +1,59 @@
+/// resets.json: the banked resets proxi asked for in the last minutes, by account. Times are the wall clock's in the file and the
+/// process's own clock in `routing.Claim`.
+namespace home
+
+/// `longest` is the most a claim can have left. A clock set back does not make it longer.
+pub fn load_claims(path: str, accounts: [str], now: stamp.At, mono: u64, longest: u64) -> Map<str, routing.Claim> needs { std.sys.Fs, std.sys.Clock, px.Journal } {
+    let out: Map<str, routing.Claim> = Map.new()
+    let read: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+    let bytes: Vec<u8> = match read {
+        .Ok(b) => b.clone(),
+        .Err(e) => {
+            if !(e.kind is .NotFound) { log("WARN", ROUTING, "could not read $path: ${failure.os_error(e.kind)}") }
+            return out
+        },
+    }
+    let saved = json.parse_bytes(bytes) catch { json.Bad { .. } => { log("WARN", ROUTING, "ignoring $path: ${home.reader.problem(bytes)}"); return out } }
+    for i in 0..saved.keys.len() {
+        let id = saved.keys[i]
+        let entry = saved.kids[i].ref()
+        let until = left(entry.at("until").text(), now, longest)
+        if until == 0 || !among(id, accounts) { continue }
+        let retry = left(entry.at("retry").text(), now, longest)
+        let reset = usage.BankedReset { id: entry.at("reset").text().to_owned(), expires_at: (try stamp.rfc3339(entry.at("expires_at").text())).ok(), kind: kind_named(entry.at("kind").text().to_owned()) }
+        let request: str = entry.at("request").text().to_owned()
+        let known = !reset.id.is_empty() && !request.is_empty()
+        out.insert(id.clone(), routing.Claim { reset, request, retry: if retry > 0 && known { mono.saturating_add(retry) } else { 0 }, until: mono.saturating_add(until) })
+    }
+    out
+}
+
+/// On the disk before the call returns, since the spend follows. A failure is only logged: the reset may be about to expire.
+pub fn save_claims(path: str, claims: Map<str, routing.Claim>, now: stamp.At, mono: u64) needs { std.sys.Fs, std.sys.Clock, px.Journal } {
+    let out = json.object()
+    claims.for_each { id, c =>
+        let entry = json.object().with_str("reset", c.reset.id).with_str("kind", kind_name(c.reset.kind))
+            .with("expires_at", if c.reset.expires_at is .Some(at) { json.string(at.text()) } else { json.null() })
+            .with_str("request", c.request).with("until", on_the_wall(c.until, now, mono))
+        if c.retry > mono { entry.set("retry", on_the_wall(c.retry, now, mono)) }
+        out.set(id, move entry)
+    }
+    try { write_file(path, out.pretty(), .File)? } catch { e => log("WARN", ROUTING, "could not save $path: ${failure.os_error(e.kind)}") }
+}
+
+priv fn left(text: view str, now: stamp.At, longest: u64) -> u64 {
+    let at: Option<stamp.At> = try stamp.rfc3339(text)
+    if at is .Some(t) { std.num.min<u64>(std.num.max<i64>(t.since(now).ns, 0).to_u64(), longest) } else { 0 }
+}
+
+priv fn on_the_wall(at: u64, now: stamp.At, mono: u64) -> json.Value {
+    json.string(now.plus(std.time.Duration { ns: at.saturating_sub(mono).to_i64() }).text())
+}
+
+priv fn kind_name(k: usage.ResetKind) -> str {
+    match k { .Any => "any", .Weekly => "weekly", .Session => "session", .Full => "full", .ModelWeekly => "model-weekly" }
+}
+
+priv fn kind_named(name: str) -> usage.ResetKind {
+    match name { "weekly" => .Weekly, "session" => .Session, "full" => .Full, "model-weekly" => .ModelWeekly, _ => .Any }
+}

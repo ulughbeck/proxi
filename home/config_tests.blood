@@ -1,0 +1,200 @@
+namespace home_tests
+
+test "the created file holds the defaults and is not overwritten" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("config")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = "${t.path()}/home/config.toml"
+        assert home.create_default(path)?
+        assert mode(path)? == 384 && std.sys.Fs.read_text(path)? == home.DEFAULT_FILE
+        let c = home.load_config(path)?
+        let d = config.Config {}
+        assert c.server.listen == d.server.listen && c.server.log == d.server.log && c.routing.strategy == d.routing.strategy
+        assert c.routing.avoid_above == d.routing.avoid_above && c.routing.max_attempts == d.routing.max_attempts && c.dashboard.password.is_none()
+        assert c.banked_resets.redeem_if_reset_farther_than == d.banked_resets.redeem_if_reset_farther_than && c.observability.max_requests == d.observability.max_requests
+        std.sys.write_text(path, "[routing]\nstrategy = \"balanced\"\n")?
+        assert !home.create_default(path)?
+        assert home.load_config(path)?.routing.strategy == .Balanced
+        assert home.load_config("$path.none")?.routing.strategy == .UseExpiring
+        // A home that is a file is no home.
+        let made: Result<bool, failure.Error> = try home.create_default("$path/config.toml")
+        match made { .Err(e) => assert e.message() == "credential storage: File exists (os error 17)", .Ok(_) => assert false }
+    }
+}
+
+test "account sections follow the saved accounts and keep the rest of the file" {
+    let text = "# my notes\n[routing]\nstrategy = \"fill-first\"  # chosen on purpose\n\n[accounts.max]\nweight = 4 # 20x\n\n[accounts.gone]\nweight = 2\n"
+    let names: Vec<str> = ["chatgpt", "max"]
+    let s = home.sync_text(text, names)?
+    assert s.added.len() == 1 && s.added[0] == "chatgpt" && s.removed.len() == 1 && s.removed[0] == "gone"
+    let new = s.text ?? ""
+    assert new.starts_with("# my notes\n[routing]\nstrategy = \"fill-first\"  # chosen on purpose\n")
+    assert new.contains("[accounts.max]\nweight = 4 # 20x\n") && new.contains("[accounts.chatgpt]\nweight = 1\ndisabled = false\n") && !new.contains("gone")
+    let c = home.parse_config(new)?
+    assert c.account("max").weight == 4.0 && c.account("chatgpt").weight == 1.0
+    // Nothing to change leaves the file untouched.
+    assert home.sync_text(new, names)?.text.is_none()
+    // The note on account sections stays above the first one as accounts come and go.
+    let first = home.sync_text("[routing]\n", ["a", "b"])?.text ?? ""
+    let second = home.sync_text(first, ["b", "c"])?.text ?? ""
+    assert std.text.count(second, "Each saved account") == 1
+    let at = second.find("Each saved account")?
+    assert at < second.find("[accounts.b]")? && second.find("[accounts.b]")? < second.find("[accounts.c]")?
+}
+
+test "an empty file is the defaults and settings are checked" {
+    let c = home.parse_config("")?
+    assert c.routing.strategy == .UseExpiring && c.banked_resets.when_usage_exhausted && c.banked_resets.when_reset_expiring && c.banked_resets.before_expiry_above == 0.0
+    c = home.parse_config("[routing]\nstrategy = \"fill-first\"\n[banked-resets]\nwhen-usage-exhausted = false\nwhen-reset-expiring = true\nredeem-if-reset-farther-than = \"2d\"\n[accounts.max]\nweight = 4\norder = 1\n")?
+    assert c.routing.strategy == .FillFirst && !c.banked_resets.when_usage_exhausted && c.banked_resets.redeem_if_reset_farther_than == 172_800
+    assert c.account("max").weight == 4.0 && c.account("other").weight == 1.0
+    let typo: Result<config.Config, failure.Error> = try home.parse_config("[routing]\nstratgy = \"balanced\"\n")
+    assert typo is .Err(e) && e.message() == "invalid TOML at line 2, column 1"
+    let unit: Result<config.Config, failure.Error> = try home.parse_config("[banked-resets]\nredeem-if-reset-farther-than = \"24\"\n")
+    assert unit is .Err(e) && e.message() == "invalid TOML at line 2, column 32"
+}
+
+test "a log level applies to proxi and a full filter is kept" {
+    let one = home.log_filter("debug")?
+    assert one.len() == 2 && one[0].target == .Some("proxi") && one[0].level == 4 && one[1].target.is_none() && one[1].level == 2
+    assert home.log_filter(" WARN ")?[0].level == 2 && home.log_filter("proxi=trace,wreq=debug")?[1].target == .Some("wreq")
+    let verbose: Result<Vec<home.Directive>, failure.Error> = try home.log_filter("verbose")
+    assert verbose is .Err(e) && e.message().contains("off, error, warn, info, debug, trace")
+    let loud: Result<Vec<home.Directive>, failure.Error> = try home.log_filter("proxi=loud")
+    assert loud.is_err()
+}
+
+test "an edited file applies within two seconds and a broken one keeps the settings" {
+    provide { std.sys.Host, px.Journal.Memory } {
+        let t = std.r#test.TempDir.with_prefix("reload")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = "${t.path()}/config.toml"
+        std.sys.write_text(path, "[routing]\nmax-attempts = 1\n")?
+        provide { std.sys.Clock.Test } {
+            provide { home.ConfigFile(path.clone()) } {
+                assert px.Settings.current().routing.max_attempts == 1
+                std.sys.write_text(path, "[routing]\nmax-attempts = 22\n[server]\nlog = 'warn'\n")?
+                assert px.Settings.current().routing.max_attempts == 1
+                std.sys.Clock.Test.advance(std.time.seconds(2))
+                assert px.Settings.current().routing.max_attempts == 22
+                std.sys.write_text(path, "[routing]\nmax-attempts = \"secret\"\n")?
+                std.sys.Clock.Test.advance(std.time.seconds(2))
+                assert px.Settings.current().routing.max_attempts == 22
+                std.sys.Clock.Test.advance(std.time.seconds(2))
+                let _ = px.Settings.current()
+                let said = [l.fields.at("message").text().to_owned() for l in px.JournalLog.lines()]
+                assert said.len() == 3
+                assert said[0] == "restart `proxi up` to apply changes to [server]" && said[1] == "settings reloaded from $path"
+                assert said[2] == "keeping the previous settings: $path: invalid TOML at line 2, column 16"
+                assert px.JournalLog.lines()[2].level == "WARN" && px.JournalLog.lines()[2].target == "proxi::gateway::upkeep"
+            }
+        }
+    }
+}
+
+test "a write needs the text it was made from, applies at once and keeps the permissions" {
+    provide { std.sys.Host, px.Journal.Memory } {
+        let t = std.r#test.TempDir.with_prefix("replace")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = "${t.path()}/config.toml"
+        provide { home.ConfigFile(path.clone()) } {
+            assert home.Sections.sync(["a"])?.0.is_empty() && px.Settings.text()? == ""
+            assert px.Settings.replace("", "[routing]\nmax-attempts = 2\n")? && mode(path)? == 384
+            assert px.Settings.current().routing.max_attempts == 2
+            assert !px.Settings.replace("other", "")?
+            let (added, removed) = home.Sections.sync(["work"])?
+            assert added.len() == 1 && removed.is_empty() && px.Settings.current().accounts.contains("work")
+            assert px.JournalLog.lines().len() == 1
+            // The mode of a file the user opened up to their group stays.
+            std.sys.Fs.remove(path)?
+            std.sys.Fs.close(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 416)?)?
+            assert px.Settings.replace("", "[claude]\ncompress-requests = true\n")?
+            assert mode(path)? == 416
+            assert px.Settings.current().claude.compress_requests
+            std.sys.write_text(path, "[keys]\nlaptop = \"private-client-key\" invalid\n")?
+            let broken: Result<(Vec<str>, Vec<str>), failure.Error> = try home.Sections.sync(["work"])
+            assert broken is .Err(e) && e.message() == "$path: invalid TOML at line 2, column 31"
+        }
+    }
+}
+
+test "the home is found and typed paths expand" {
+    provide { std.sys.Env.Test } {
+        assert home.locate() == ".proxi" && home.expand(" ~/x ") == "~/x"
+        std.sys.Env.Test.set("HOME", "/home/me")
+        assert home.locate() == "/home/me/.proxi" && home.expand(" ~/x/y ") == "/home/me/x/y" && home.expand("/a") == "/a"
+        std.sys.Env.Test.set("PROXI_HOME", "")
+        assert home.locate() == "/home/me/.proxi"
+        std.sys.Env.Test.set("PROXI_HOME", "/srv/proxi")
+        assert home.locate() == "/srv/proxi"
+    }
+}
+
+test "the caches read back what they wrote and ignore damage" {
+    provide { std.sys.Host, px.Journal.Memory } {
+        let t = std.r#test.TempDir.with_prefix("caches")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = "${t.path()}/new/models.json"
+        assert home.load_models(path).listed.len() == 0 && px.JournalLog.lines().is_empty()
+        let known = catalog.Catalog {}
+        known.learn([json.parse(r#"{"id":"b","context_length":5}"#)?, json.parse(r#"{"id":"a"}"#)?, json.parse(r#"{"id":"unlisted"}"#)?])
+        let listed: std.BTreeMap<str, catalog.Listed> = std.BTreeMap.new()
+        let variants: Map<str, Vec<str>> = Map.new()
+        variants.insert("z", ["b"])
+        variants.insert("fam", ["a", "b"])
+        listed.insert("work", catalog.Listed { provider: "gemini-oauth", read: stamp.seconds(1798756532), ids: ["b", "a", "none"], variants })
+        home.save_models(path, listed, known)?
+        let text = std.sys.Fs.read_text(path)?
+        assert mode(path)? == 384 && !text.contains("unlisted")
+        assert json.parse(text)?.encode() == r#"{"models":{"a":{"id":"a"},"b":{"id":"b","context_length":5}},"accounts":{"work":{"provider":"gemini-oauth","read":"2026-12-31T22:35:32Z","client_version":null,"ids":["b","a","none"],"variants":{"fam":["a","b"],"z":["b"]}}}}"#
+        let back = home.load_models(path)
+        assert back.known.models.len() == 2 && (back.listed.get_cloned("work") ?? catalog.Listed { provider: "", read: stamp.seconds(0), ids: [] }).variants.len() == 2
+        std.sys.write_text(path, "{\"models\":{},\"accounts\":{\"work\":{\"provider\":\"x\"}}}")?
+        assert home.load_models(path).listed.len() == 0
+        assert px.JournalLog.lines()[0].fields.at("message").text() == ("ignoring the model cache $path: missing field `read` at line 1 column 48")
+
+        let pins = "${t.path()}/compactions.json"
+        let writers: Map<str, routing.Binding> = Map.new()
+        let second: u64 = 1_000_000_000
+        writers.insert("k1", routing.Binding { account: "work", used: 40 * second })
+        writers.insert("k2", routing.Binding { account: "gone", used: 50 * second })
+        home.save_compactions(pins, writers, stamp.seconds(1000), 60 * second)
+        assert std.sys.Fs.read_text(pins)? == r#"{"k1":["work",980],"k2":["gone",990]}"#
+        let kept = home.load_compactions(pins, ["work"], stamp.seconds(1010), 100 * second)
+        assert kept.len() == 1 && (kept.lookup("k1") ?? routing.Binding { account: "", used: 0 }).used == 70 * second
+        assert home.load_compactions(pins, ["work"], stamp.seconds(980 + 30 * 86_400), 100 * second).len() == 0
+        std.sys.write_text(pins, "{\"k1\":")?
+        assert home.load_compactions(pins, ["work"], stamp.seconds(1010), 0).len() == 0
+        assert px.JournalLog.lines()[1].fields.at("message").is("ignoring the compaction file $pins: EOF while parsing a value at line 1 column 6")
+    }
+}
+
+test "a claim on a banked reset comes back with the time it has left" {
+    provide { std.sys.Host, px.Journal.Memory } {
+        let t = std.r#test.TempDir.with_prefix("claims")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = "${t.path()}/resets.json"
+        let second: u64 = 1_000_000_000
+        assert home.load_claims(path, ["a"], stamp.seconds(0), 0, 600 * second).len() == 0 && px.JournalLog.lines().is_empty()
+        let claims: Map<str, routing.Claim> = Map.new()
+        claims.insert("a", routing.Claim { reset: usage.BankedReset { id: "grant", kind: .Weekly, expires_at: .Some(stamp.seconds(5000)) }, request: "r-1", retry: 300 * second, until: 500 * second })
+        claims.insert("b", routing.Claim { reset: usage.BankedReset { id: "other" }, request: "r-2", retry: 0, until: 400 * second })
+        home.save_claims(path, claims, stamp.seconds(1000), 100 * second)
+        assert mode(path)? == 384
+        // A hundred seconds later, in a process whose clock began anew.
+        let back = home.load_claims(path, ["a", "b", "c"], stamp.seconds(1100), 7 * second, 600 * second)
+        let a = (back.lookup("a") ?? claims.lookup("b") ?? return).clone()
+        assert a.reset.id == "grant" && a.reset.kind == .Weekly && a.reset.expires_at == .Some(stamp.seconds(5000)) && a.request == "r-1"
+        assert a.retry == 107 * second && a.until == 307 * second && back.len() == 2
+        assert (back.lookup("b") ?? return).retry == 0
+        // Over, for an account that is gone, and with the clock set back a day.
+        assert home.load_claims(path, ["a"], stamp.seconds(1400), 0, 600 * second).len() == 0
+        assert home.load_claims(path, ["c"], stamp.seconds(1100), 0, 600 * second).len() == 0
+        assert (home.load_claims(path, ["a"], stamp.seconds(-85_400), 0, 600 * second).lookup("a") ?? return).until == 600 * second
+        for damaged in ["{\"a\":", "[1]", "{\"a\":5}", "{\"a\":{\"until\":7}}"] {
+            std.sys.write_text(path, damaged)?
+            assert home.load_claims(path, ["a"], stamp.seconds(1100), 0, 600 * second).len() == 0
+        }
+        assert px.JournalLog.lines().len() == 1
+    }
+}

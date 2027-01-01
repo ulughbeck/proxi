@@ -1,0 +1,184 @@
+/// Account and proxy checks shared by `proxi doctor` and the dashboard. Nothing here generates text on an account. Ported
+/// from src/diagnostics.rs.
+namespace auth
+
+const STEP: std.time.Duration = std.time.Duration { ns: 30_000_000_000 }
+
+/// The machine's network addresses with the names of their interfaces.
+pub shareable service Interfaces { fn list() -> Vec<(str, std.sys.IpAddr)>; }
+
+/// Addresses only, IPv4 only, for hosts without a better source.
+pub layer Interfaces.Unnamed: Interfaces needs { std.sys.Net } {
+    fn list() -> Vec<(str, std.sys.IpAddr)> { [("", .V4(ip)) for ip in (try std.sys.Net.local_addrs()).ok() ?? []] }
+}
+pub layer Interfaces.Fixed(move all: Vec<(str, std.sys.IpAddr)>): Interfaces { fn list() -> Vec<(str, std.sys.IpAddr)> { all.clone() } }
+
+priv fn check(name: str, label: str, move found: Result<Vec<str>, str>) -> admin.Check {
+    match found { .Ok(lines) => admin.Check { name: name.clone(), label: label.clone(), lines: lines.clone() }, .Err(why) => admin.Check { name: name.clone(), label: label.clone(), problem: .Some(why.clone()) } }
+}
+
+/// The names to check, in the order results are shown: the server, then the accounts, or one line saying there are none.
+pub fn check_names() -> Vec<str> needs { px.Accounts } fails { failure.Error } {
+    let names = px.Accounts.names()?
+    let out: Vec<str> = ["proxy server"]
+    if names.is_empty() { out.push("accounts") } else { out.append_move(move names) }
+    out
+}
+
+/// One check by its name from `check_names`.
+pub fn check_one(name: str, at: [provider.Endpoints], listen: config.Listen, key: Option<str>) -> admin.Check
+    needs { Sessions, Interfaces, px.Accounts, px.Upstream, std.sys.Clock, std.tasks.Tasks, std.Log } {
+    match name {
+        "proxy server" => check_proxy(listen, key),
+        "accounts" => if contains("accounts") { check_account(name, at) } else { check("accounts", "", .Err("none saved; run `proxi login` to add one")) },
+        _ => check_account(name, at),
+    }
+}
+
+/// Every check, run at the same time, in proxy-then-account order.
+pub fn check_all(at: [provider.Endpoints], listen: config.Listen, key: Option<str>) -> admin.Report
+    needs { Sessions, Interfaces, px.Accounts, px.Upstream, std.sys.Clock, std.tasks.Tasks, std.Log } fails { failure.Error } {
+    let names = check_names()?
+    admin.Report { checks: std.tasks.par_map(names) { n => check_one(n, at, listen, key) } }
+}
+
+// ---------------------------------------------------------------- the server
+
+priv fn get(url: str, key: Option<str>) -> Option<wire.Response> needs { px.Upstream } {
+    let headers = wire.Headers {}
+    if key is .Some(k) { headers.append("authorization", "Bearer $k") }
+    (try px.Upstream.call(wire.Request { method: .Get, url: url.clone(), headers, timeout: .Some(std.time.seconds(5)) })).ok()
+}
+
+pub fn check_proxy(listen: config.Listen, key: Option<str>) -> admin.Check needs { px.Upstream, Interfaces } {
+    let label: str = if unspecified(listen.ip) { "listening on all networks" } else { "http://${listen.text()}" }
+    check("proxy server", label, ask_proxy(listen, key))
+}
+
+priv fn ask_proxy(listen: config.Listen, key: Option<str>) -> Result<Vec<str>, str> needs { px.Upstream, Interfaces } {
+    let url = "http://${listen.local().text()}"
+    let .Some(health) = get("$url/healthz", .None) else { return .Err("not running; start it with `proxi up`") }
+    if health.status < 200 || health.status > 299 { return .Err("another server answered HTTP ${health.status} on /healthz") }
+    let .Some(list) = get("$url/v1/models", key) else { return .Err("running, but its model list did not answer") }
+    match list.status {
+        200 => {
+            let models = ((try json.parse_bytes(list.body)).ok() ?? json.null()).at("data").items().len()
+            let lines: Vec<str> = ["running, $models models served"]
+            lines.append_move(reach(listen, Interfaces.list()))
+            .Ok(lines)
+        },
+        401 => .Err("running, but it rejects the keys in [keys]; is it using another PROXI_HOME?"),
+        status => .Err("running, but its model list returned HTTP $status"),
+    }
+}
+
+priv fn unspecified(ip: std.sys.IpAddr) -> bool { match ip { .V4(a) => a.addr == 0, .V6(a) => a.hi == 0 && a.lo == 0 } }
+priv fn loopback(ip: std.sys.IpAddr) -> bool { match ip { .V4(a) => a.addr >> 24 == 127, .V6(a) => a.hi == 0 && a.lo == 1 } }
+
+const KINDS: [str; 4] = ["this machine", "LAN", "Tailscale", "other networks"]
+
+/// Where other programs reach the server: this machine, LAN, Tailscale, and other networks.
+pub fn reach(listen: config.Listen, interfaces: [(str, std.sys.IpAddr)]) -> Vec<str> {
+    if loopback(listen.ip) { return ["reachable from this machine only"] }
+    let ips: Vec<std.sys.IpAddr> = []
+    if unspecified(listen.ip) {
+        ips.push(listen.local().ip)
+        for (name, ip) in interfaces {
+            // Container and virtual-machine bridges are reachable only from this machine.
+            let bridge = false
+            for prefix in ["docker", "br-", "veth", "virbr", "vmnet", "bridge", "cni", "podman"] { if name.starts_with(prefix) { bridge = true } }
+            // A server on `[::]` also takes IPv4 connections; one on `0.0.0.0` only those.
+            if !bridge && !loopback(ip) && ((ip is .V4(_)) || (listen.ip is .V6(_))) { ips.push(ip) }
+        }
+    } else { ips.push(listen.ip) }
+    let out: Vec<str> = []
+    for kind in KINDS {
+        let urls = ["http://${config.Listen { ip, port: listen.port }.text()}" for ip in ips if network(ip) == .Some(kind.clone())]
+        if !urls.is_empty() { out.push("$kind: ${std.text.join(urls, ", ")}") }
+    }
+    out
+}
+
+pub fn network(ip: std.sys.IpAddr) -> Option<str> {
+    if loopback(ip) { return .Some("this machine") }
+    match ip {
+        .V4(a) => {
+            let (first, second) = (a.addr >> 24, (a.addr >> 16) & 255)
+            if first == 169 && second == 254 { return .None }
+            // Tailscale gives each device an address in 100.64.0.0/10.
+            if first == 100 && second >= 64 && second < 128 { return .Some("Tailscale") }
+            if first == 10 || (first == 172 && second >= 16 && second < 32) || (first == 192 && second == 168) { return .Some("LAN") }
+        },
+        .V6(a) => {
+            if a.hi >> 54 == 0x3fa { return .None }
+            if a.hi >> 16 == 0xfd7a_115c_a1e0 { return .Some("Tailscale") }
+            if a.hi >> 57 == 0x7e { return .Some("LAN") }
+        },
+    }
+    .Some("other networks")
+}
+
+// ---------------------------------------------------------------- an account
+
+/// Signs in with the account's saved login and asks its upstream for what costs nothing. An account the gateway has loaded
+/// is used as it is there, since only that knows the refresh tokens that must not be sent again.
+pub fn check_account(id: str, at: [provider.Endpoints]) -> admin.Check needs { Sessions, px.Accounts, px.Upstream, std.sys.Clock, std.tasks.Tasks, std.Log } {
+    let known = loaded_account(id)
+    if known.is_none() {
+        // Reading it first gives the reason when the file cannot be loaded.
+        let read: Result<account.Record, failure.Error> = try px.Accounts.read(id)
+        match read {
+            .Err(e) => return check(id, "", .Err("cannot read the account file: ${e.message()}")),
+            .Ok(r) => if provider.find(r.provider).is_none() { return check(id, r.provider, .Err("unknown provider ${r.provider}")) },
+        }
+        // A failure shows below, as the account still being unknown.
+        let _ = try Sessions.reload()
+        known = loaded_account(id)
+    }
+    let .Some(p) = known else { return check(id, "", .Err("cannot read the account file: ${failure.os_error(.NotFound)}")) }
+    check(id, "${p.label()}${if providers.kind(p) == .ApiKey { " [API key]" } else { "" }}", ask_account(id, p, at))
+}
+
+priv fn loaded_account(id: str) -> Option<provider.Id> needs { Sessions } {
+    for a in Sessions.loaded() { if a.id == id { return .Some(a.provider) } }
+    .None
+}
+
+/// Rust also cuts a refresh off after 30 seconds. This lets it finish: its own calls end after 30 seconds each, and cutting
+/// one off after the server rotated the token would lose the login.
+priv fn ask_account(id: str, p: provider.Id, at: [provider.Endpoints]) -> Result<Vec<str>, str> needs { Sessions, px.Upstream, std.sys.Clock, std.tasks.Tasks, std.Log } {
+    let got: Result<account.Credentials, failure.Error> = try Sessions.credentials(id, .None, .None)
+    let c = match got { .Ok(c) => c.clone(), .Err(e) => return .Err("cannot load or refresh credentials: ${describe(e)}") }
+    let place = endpoints(at, p)
+    let lines: Vec<str> = try { with_timeout(STEP) { providers.check(p, place, c, wall())? } } catch {
+        std.tasks.Timeout { .. } => return .Err("no answer within 30 seconds"),
+        e => return .Err(describe(e)),
+    }
+    // Usage is extra detail. An account whose usage cannot be read still works.
+    try {
+        let found: Option<usage.Usage> = with_timeout(STEP) { providers.read_usage(p, place, c, .None, wall())? }
+        if found is .Some(u) { for part in [u.limits(wall()), u.banked()] { if part is .Some(text) { lines.push(text.clone()) } } }
+    } catch {
+        std.tasks.Timeout { .. } => lines.push("usage unreadable: no answer within 30 seconds"),
+        e => lines.push("usage unreadable: ${describe(e)}"),
+    }
+    if providers.kind(p) == .Subscription {
+        if c.expires_at is .Some(end) {
+            let t = std.time.Timestamp { ns: end.since(stamp.seconds(0)).ns }
+            lines.push("token renews after ${std.time.format_civil(std.time.local(t) ?? std.time.utc(t), "%Y-%m-%d %H:%M")}")
+        }
+    }
+    .Ok(lines)
+}
+
+/// An error with what a person looking into it needs: the transport's own reason, or the HTTP status.
+pub fn describe(e: failure.Error) -> str {
+    match e {
+        // `net` puts one link of the cause on each line.
+        .Transport(b) => "connection failed: ${b.detail.replace("\n", ": ")}",
+        .Upstream { status, message, .. } => "$message (HTTP $status)",
+        .Relayed { status, message, .. } => "$message (HTTP $status)",
+        .PlanLimit { message, .. } => "$message (HTTP 429)",
+        _ => e.message(),
+    }
+}

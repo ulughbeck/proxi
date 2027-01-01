@@ -1,0 +1,346 @@
+/// Token counts as tiktoken's `encode_ordinary` gives them for o200k_base and cl100k_base.
+namespace tokens
+
+@derive(Copy, Eq)
+pub enum Family { O200k, Cl100k }
+
+/// The vocabulary as one blob plus an open-addressed table from a token's bytes to its rank.
+pub struct Vocab {
+    blob: Vec<u8>
+    /// Where each rank's bytes start in `blob`; its length byte sits just before.
+    starts: Vec<u32>
+    /// Rank + 1 by hash slot; 0 is empty.
+    slots: Vec<u32>
+    mask: u64
+    /// Rank + 1 for every byte pair, the lookups every merge starts with.
+    pairs: Vec<u32>
+    classes: Vec<u8>
+    family: Family
+}
+
+const NONE: u32 = 4294967295
+
+// Character classes, as bits.
+const SPACE: u8 = 1
+const NEWLINE: u8 = 2
+const NUMBER: u8 = 4
+/// Lu, Lt, Lm, Lo and M: what may lead a word in o200k's pattern.
+const LEAD: u8 = 8
+/// Ll, Lm, Lo and M: what may end one.
+const TAIL: u8 = 16
+/// Any letter, which leaves out marks.
+const LETTER: u8 = 32
+
+/// Code points below this have a class byte in the table; the rest are ranges looked up by category.
+const TABLE: u64 = 262144
+
+@overflow(wrap)
+priv fn hash(b: [u8], from: u64, to: u64) -> u64 {
+    let h: u64 = (to - from) * 0x9E37_79B9_7F4A_7C15
+    let i = from
+    while to - i >= 8 {
+        h = (h ^ std.bytes.load_u64_le(b, i)) * 0xff51_afd7_ed55_8ccd
+        h = h ^ (h >> 32)
+        i += 8
+    }
+    let last: u64 = 0
+    while i < to { last = (last << 8) | b[i].to_u64(); i += 1 }
+    h = (h ^ last) * 0xc4ce_b9fe_1a85_ec53
+    h ^ (h >> 29)
+}
+
+pub fn load(family: Family) -> Vocab {
+    let packed = match family { .O200k => tokens.vocab.O200K, .Cl100k => tokens.vocab.CL100K }
+    let blob = std.enc.base64_decode_vec(packed, .Standard) ?? []
+    from_blob(family, move blob)
+}
+
+pub fn from_blob(family: Family, move blob: Vec<u8>) -> Vocab {
+    let size: u64 = 524288
+    let starts: Vec<u32> = Vec.with_capacity(200000)
+    let slots: Vec<u32> = Vec.filled(size, 0)
+    let pairs: Vec<u32> = Vec.filled(65536, 0)
+    let mask = size - 1
+    let b = blob.view_of()
+    let at: u64 = 0
+    while at < b.len() {
+        let len = b[at].to_u64()
+        let from = at + 1
+        starts.push(from.to_u32())
+        let rank1 = starts.len().to_u32()
+        if len == 2 { pairs[(b[from].to_u64() << 8) | b[from + 1].to_u64()] = rank1 }
+        let slot = hash(b, from, from + len) & mask
+        while slots[slot] != 0 { slot = (slot + 1) & mask }
+        slots[slot] = rank1
+        at = from + len
+    }
+    Vocab { blob, starts, slots, mask, pairs, classes: class_table(), family }
+}
+
+priv fn class_table() -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(1114112, 0)
+    let gc = regex.ucd.decode_gc()
+    for i in 0..gc.len() {
+        let e = gc.get(i)
+        let class: u8 = match (e >> 42) & 31 {
+            0 | 2 => LEAD | LETTER,
+            1 => TAIL | LETTER,
+            3 | 4 => LEAD | TAIL | LETTER,
+            5 | 6 | 7 => LEAD | TAIL,
+            8 | 9 | 10 => NUMBER,
+            _ => 0,
+        }
+        if class != 0 { for c in (e & 2097151)..((e >> 21) & 2097151) { out[c] = class } }
+    }
+    for c in [9u64, 11, 12, 32, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288] {
+        out[c] = SPACE
+    }
+    out[10] = SPACE | NEWLINE
+    out[13] = SPACE | NEWLINE
+    out
+}
+
+/// The rank of `text[from..to]`, or `NONE`.
+@overflow(wrap)
+priv fn rank(v: Vocab, text: [u8], from: u64, to: u64) -> u32 {
+    let len = to - from
+    if len == 2 { return v.pairs[(text[from].to_u64() << 8) | text[from + 1].to_u64()] - 1 }
+    if len > 128 { return NONE }
+    let slot = hash(text, from, to) & v.mask
+    loop {
+        let hit = v.slots[slot]
+        if hit == 0 { return NONE }
+        let start = v.starts[hit.to_u64() - 1].to_u64()
+        if v.blob[start - 1].to_u64() == len && std.slice.eq(v.blob.view_range(start, start + len), text[from..to]) { return hit - 1 }
+        slot = (slot + 1) & v.mask
+    }
+}
+
+/// How many tokens `text` is.
+pub fn Vocab.count(v: Vocab, text: str) -> u64 {
+    let b: [u8] = text
+    let total: u64 = 0
+    let at: u64 = 0
+    let scratch = Scratch {}
+    while at < b.len() {
+        let end = if v.family == .O200k { next_o200k(v.classes, b, at) } else { next_cl100k(v.classes, b, at) }
+        total += if end - at == 1 || rank(v, b, at, end) != NONE { 1 } else { merge(v, b, at, end, mut scratch) }
+        at = end
+    }
+    total
+}
+
+// ---------------------------------------------------------------- byte pair merging
+
+/// A pair in the largest-first heap: the lowest rank, then the leftmost, comes out first.
+priv fn entry(rank: u32, at: u64) -> u64 { ~((rank.to_u64() << 32) | at) }
+
+priv struct Scratch {
+    starts: Vec<u64> = []
+    ranks: Vec<u32> = []
+    next: Vec<u64> = []
+    prev: Vec<u64> = []
+    heap: std.BinaryHeap<u64> = std.BinaryHeap.new()
+}
+
+
+/// The number of tokens left after merging the piece, always joining the lowest-ranked pair, leftmost first.
+priv fn merge(v: Vocab, text: [u8], from: u64, to: u64, mut s: Scratch) -> u64 {
+    if to - from >= 100 { return merge_long(v, text, from, to, mut s) }
+    s.starts.clear()
+    s.ranks.clear()
+    for i in from..to {
+        s.starts.push(i)
+        s.ranks.push(if i + 1 < to { rank(v, text, i, i + 2) } else { NONE })
+    }
+    s.starts.push(to)
+    let n = to - from
+    loop {
+        let best = NONE
+        let at: u64 = 0
+        for i in 0..n { if s.ranks[i] < best { best = s.ranks[i]; at = i } }
+        if best == NONE { return n }
+        // Join parts `at` and `at + 1`, then rank the two pairs that changed.
+        for i in at + 1..n { s.starts[i] = s.starts[i + 1]; if i + 1 < n { s.ranks[i] = s.ranks[i + 1] } }
+        n -= 1
+        s.ranks[at] = if at + 1 < n { rank(v, text, s.starts[at], s.starts[at + 2]) } else { NONE }
+        if at > 0 { s.ranks[at - 1] = rank(v, text, s.starts[at - 1], s.starts[at + 1]) }
+    }
+}
+
+/// `merge` for long pieces such as base64 or a run of one character: a heap instead of a scan per join.
+priv fn merge_long(v: Vocab, text: [u8], from: u64, to: u64, mut s: Scratch) -> u64 {
+    let n = to - from
+    s.next.clear()
+    s.prev.clear()
+    s.ranks.clear()
+    s.heap.clear()
+    for i in 0..n {
+        s.next.push(i + 1)
+        s.prev.push(if i > 0 { i - 1 } else { n })
+        let r = if i + 1 < n { rank(v, text, from + i, from + i + 2) } else { NONE }
+        s.ranks.push(r)
+        if r != NONE { s.heap.push(entry(r, i)) }
+    }
+    s.next.push(n)
+    let left = n
+    while s.heap.pop() is .Some(top) {
+        let key = ~top
+        let i = key & 0xffff_ffff
+        // A join since this entry was pushed changed the pair.
+        if s.ranks[i].to_u64() != (key >> 32) { continue }
+        let j = s.next[i]
+        let k = s.next[j]
+        s.next[i] = k
+        s.ranks[j] = NONE
+        if k < n { s.prev[k] = i }
+        left -= 1
+        rerank(v, text, from, n, i, mut s)
+        if s.prev[i] < n { rerank(v, text, from, n, s.prev[i], mut s) }
+    }
+    left
+}
+
+priv fn rerank(v: Vocab, text: [u8], from: u64, n: u64, i: u64, mut s: Scratch) {
+    let j = s.next[i]
+    let r = if j < n { rank(v, text, from + i, from + s.next[j]) } else { NONE }
+    s.ranks[i] = r
+    if r != NONE { s.heap.push(entry(r, i)) }
+}
+
+// ---------------------------------------------------------------- splitting
+
+/// The scalar at `at` and where the next one starts. The text is valid UTF-8.
+@inline @overflow(wrap)
+priv fn scalar(b: [u8], at: u64) -> (u64, u64) {
+    let c = b[at].to_u64()
+    if c < 0x80 { return (c, at + 1) }
+    if c < 0xE0 { return (((c & 31) << 6) | (b[at + 1].to_u64() & 63), at + 2) }
+    if c < 0xF0 { return (((c & 15) << 12) | ((b[at + 1].to_u64() & 63) << 6) | (b[at + 2].to_u64() & 63), at + 3) }
+    (((c & 7) << 18) | ((b[at + 1].to_u64() & 63) << 12) | ((b[at + 2].to_u64() & 63) << 6) | (b[at + 3].to_u64() & 63), at + 4)
+}
+
+/// Skips scalars whose class has a bit of `want`.
+@inline
+priv fn skip(classes: Vec<u8>, b: [u8], from: u64, want: u8) -> u64 {
+    let at = from
+    while at < b.len() {
+        let (c, next) = scalar(b, at)
+        if (classes[c] & want) == 0 { break }
+        at = next
+    }
+    at
+}
+
+/// Skips scalars that are no space, letter or number.
+priv fn skip_symbols(classes: Vec<u8>, b: [u8], from: u64) -> u64 {
+    let at = from
+    while at < b.len() {
+        let (c, next) = scalar(b, at)
+        if (classes[c] & (SPACE | LETTER | NUMBER)) != 0 { break }
+        at = next
+    }
+    at
+}
+
+priv fn skip_numbers(classes: Vec<u8>, b: [u8], from: u64) -> u64 {
+    let at = from
+    for _ in 0..3 {
+        if at >= b.len() { break }
+        let (c, next) = scalar(b, at)
+        if (classes[c] & NUMBER) == 0 { break }
+        at = next
+    }
+    at
+}
+
+/// Where a contraction such as `'ll` at `at` ends, or `at`. `s` also folds to U+017F.
+priv fn contraction(b: [u8], at: u64) -> u64 {
+    if at + 1 >= b.len() || b[at] != '\'' { return at }
+    let c = b[at + 1] | 32
+    if c == 's' || c == 't' || c == 'm' || c == 'd' { return at + 2 }
+    if at + 2 < b.len() {
+        if b[at + 1] == 0xC5 && b[at + 2] == 0xBF { return at + 3 }
+        let d = b[at + 2] | 32
+        if (c == 'l' && d == 'l') || ((c == 'r' || c == 'v') && d == 'e') { return at + 3 }
+    }
+    at
+}
+
+/// The last three alternatives both patterns share, for a run of white space from `at`: up to its last line break, else
+/// all but the space that leads the next word, else the run.
+priv fn space_run(classes: Vec<u8>, b: [u8], at: u64) -> u64 {
+    let end = at
+    let before = at
+    let line = at
+    while end < b.len() {
+        let (c, next) = scalar(b, end)
+        if (classes[c] & SPACE) == 0 { break }
+        before = end
+        end = next
+        if (classes[c] & NEWLINE) != 0 { line = next }
+    }
+    if line > at { line } else if end == b.len() || before == at { end } else { before }
+}
+
+priv fn next_cl100k(classes: Vec<u8>, b: [u8], at: u64) -> u64 {
+    let short = contraction(b, at)
+    if short > at { return short }
+    let (c, next) = scalar(b, at)
+    let class = classes[c]
+    if (class & LETTER) != 0 { return skip(classes, b, next, LETTER) }
+    if (class & (NEWLINE | NUMBER)) == 0 {
+        let word = skip(classes, b, next, LETTER)
+        if word > next { return word }
+    }
+    if (class & NUMBER) != 0 { return skip_numbers(classes, b, at) }
+    let from = if c == ' ' { next } else { at }
+    let symbols = skip_symbols(classes, b, from)
+    if symbols > from {
+        while symbols < b.len() && (b[symbols] == '\n' || b[symbols] == '\r') { symbols += 1 }
+        return symbols
+    }
+    // Only this pattern takes a run that ends the text whole, line breaks and all.
+    if skip(classes, b, at, SPACE) == b.len() { return b.len() }
+    space_run(classes, b, at)
+}
+
+/// A word from `at`: leading capitals then small letters, where a letter without case counts as either.
+priv fn word(classes: Vec<u8>, b: [u8], at: u64) -> u64 {
+    // The first alternative wants a small letter last; `ended` is where the last caseless letter lets it stop.
+    let lead = at
+    let ended = at
+    while lead < b.len() {
+        let (c, next) = scalar(b, lead)
+        let class = classes[c]
+        if (class & LEAD) == 0 { break }
+        lead = next
+        if (class & TAIL) != 0 { ended = next }
+    }
+    let tail = skip(classes, b, lead, TAIL)
+    if tail > lead { tail } else { ended }
+}
+
+priv fn next_o200k(classes: Vec<u8>, b: [u8], at: u64) -> u64 {
+    let (c, next) = scalar(b, at)
+    let class = classes[c]
+    let prefixed = (class & (NEWLINE | NUMBER | LETTER)) == 0
+    if prefixed {
+        let end = word(classes, b, next)
+        if end > next { return contraction(b, end) }
+    }
+    let end = word(classes, b, at)
+    if end > at { return contraction(b, end) }
+    // Capitals alone.
+    let from = if prefixed { next } else { at }
+    let capitals = skip(classes, b, from, LEAD)
+    if capitals > from { return contraction(b, capitals) }
+    if (class & NUMBER) != 0 { return skip_numbers(classes, b, at) }
+    let start = if c == ' ' { next } else { at }
+    let symbols = skip_symbols(classes, b, start)
+    if symbols > start {
+        while symbols < b.len() && (b[symbols] == '\n' || b[symbols] == '\r' || b[symbols] == '/') { symbols += 1 }
+        return symbols
+    }
+    space_run(classes, b, at)
+}

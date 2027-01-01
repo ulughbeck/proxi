@@ -1,0 +1,137 @@
+namespace net
+
+// Reference: src/transport.rs build, wreq's 300 ms Happy Eyeballs family delay.
+priv linear struct Socket {
+    fd: std.os.Fd, token: u64,
+    watching: bool = false, read: bool = false, write: bool = false,
+}
+
+priv fn connect_error() -> wire.Broken { broken(.Connect, "upstream connection failed") }
+
+pub fn Socket.disarm(mut s: Socket, mut poll: std.sys.Poller) needs { std.sys.Poll } {
+    if s.watching {
+        s.watching = false
+        std.sys.Poll.deregister_fd(mut poll, s.fd.borrow()) ?? return
+    }
+}
+
+@derive(Copy)
+priv struct Watch { read: bool = false, write: bool = false }
+
+pub fn Socket.watch(mut s: Socket, mut poll: std.sys.Poller, interest: Watch)
+    needs { std.sys.Poll } fails { wire.Broken }
+{
+    let Watch { read, write } = interest
+    if !read && !write { s.disarm(mut poll); return }
+    if s.watching && s.read == read && s.write == write { return }
+    let flags = std.sys.Interest.empty()
+    if read { flags = flags.with(.Readable) }
+    if write { flags = flags.with(.Writable) }
+    let tag = std.sys.Token { raw: s.token }
+    if s.watching {
+        std.sys.Poll.modify_fd(mut poll, s.fd.borrow(), tag, flags) ?? fail connect_error()
+    } else {
+        std.sys.Poll.register_fd(mut poll, s.fd.borrow(), tag, flags) ?? fail connect_error()
+    }
+    s.read = read
+    s.write = write
+    s.watching = true
+}
+
+pub fn Socket.close(move s: Socket) needs { std.sys.Net } {
+    let Socket { fd, .. } = move s
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn stop_socket(move socket: Option<Socket>, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    if move socket is .Some(s) { s.disarm(mut poll); s.close() }
+}
+
+priv fn dial(mut addrs: Vec<std.sys.SocketAddr>, mut poll: std.sys.Poller, token: u64) -> Option<Socket>
+    needs { std.sys.Net, std.sys.Poll }
+{
+    while !addrs.is_empty() {
+        let addr = addrs.pop() ?? break
+        let start = std.sys.Net.connect_start(addr) ?? continue
+        let fd = match move start { .Connected { fd } => move fd, .InProgress { fd } => move fd }
+        let s = Socket { fd, token }
+        if (try s.watch(mut poll, Watch { write: true })) is .Err(_) { s.close(); continue }
+        return .Some(move s)
+    }
+    .None
+}
+
+priv linear struct Connection {
+    token: u64, session: Session,
+    socket: Option<Socket> = .None, other: Option<Socket> = .None,
+    primary: Vec<std.sys.SocketAddr> = [], secondary: Vec<std.sys.SocketAddr> = [],
+    race: u64 = std.u64.MAX, connected: bool = false, run: bool = true,
+    deadline: u64, limit: u64, idle: u64 = std.u64.MAX,
+}
+
+// Only an idle H1 socket can be sampled. A readable byte, EOF or error retires it before a new POST.
+pub fn Connection.fresh(c: Connection) -> bool needs { std.sys.Net } {
+    if c.socket is .Some(socket) {
+        let b = std.bytes.Bytes.new()
+        if (try std.sys.Net.recv_upto(socket.fd, mut b, 1)) is .Err(err) { return err.kind is .WouldBlock }
+    }
+    false
+}
+
+pub fn Connection.connect(mut c: Connection, mut poll: std.sys.Poller, event: u64, now: u64)
+    needs { std.sys.Net, std.sys.Poll, Boring } fails { wire.Broken }
+{
+    if now >= c.limit { fail broken(.Connect, "connect timed out") }
+    if event != 0 {
+        let secondary = event != c.token
+        let current = if secondary { std.mem.replace<Option<Socket>>(mut c.other, .None) }
+            else { std.mem.replace<Option<Socket>>(mut c.socket, .None) }
+        if move current is .Some(s) {
+            if (try std.sys.Net.connect_finish(s.fd)) is .Ok(_) && Boring.keepalive(s.fd.borrow().raw_fd(), 30) == 1 {
+                s.disarm(mut poll)
+                s.token = c.token
+                stop_socket(std.mem.replace<Option<Socket>>(mut c.other, .None), mut poll)
+                stop_socket(std.mem.replace<Option<Socket>>(mut c.socket, .None), mut poll)
+                stop_socket(std.mem.replace<Option<Socket>>(mut c.socket, .Some(move s)), mut poll)
+                c.connected = true
+                c.run = true
+                c.deadline = c.limit
+                return
+            }
+            s.disarm(mut poll)
+            s.close()
+        }
+    }
+    if c.socket.is_none() { let next = dial(mut c.primary, mut poll, c.token); stop_socket(std.mem.replace<Option<Socket>>(mut c.socket, move next), mut poll) }
+    if c.socket.is_none() || now >= c.race {
+        if c.other.is_none() { let next = dial(mut c.secondary, mut poll, c.token | 0x80000000); stop_socket(std.mem.replace<Option<Socket>>(mut c.other, move next), mut poll) }
+        c.race = std.u64.MAX
+    }
+    if c.other.is_none() && c.socket.is_none() { fail connect_error() }
+    c.deadline = std.num.min(c.limit, c.race)
+}
+
+pub fn Socket.receive(s: Socket, mut raw: Duplex, sent: bool) needs { std.sys.Net } fails { wire.Broken } {
+    // A read that came back full may have left more.
+    while !raw.eof && raw.rx.len() < 65_536 {
+        match try std.sys.Net.recv_upto(s.fd, mut raw.rx, SLICE) {
+            .Ok(n) => { if n == 0 { raw.eof = true }; if n < SLICE { break } },
+            .Err(e) => { if e.is_interrupted() || (e.kind is .WouldBlock) { break }; fail broken(if sent { .Sent } else { .Connect }, "socket read failed") },
+        }
+    }
+}
+
+pub fn Socket.flush(s: Socket, mut raw: Duplex, sent: bool) -> bool needs { std.sys.Net } fails { wire.Broken } {
+    if raw.tx.is_empty() { return false }
+    match try std.sys.Net.send_from(s.fd, raw.tx, 0) {
+        .Ok(n) => {
+            if n == 0 || n > raw.tx.len() { fail broken(.Sent, "socket closed") }
+            raw.tx.consume(n)
+            true
+        },
+        .Err(e) => {
+            if e.is_interrupted() || (e.kind is .WouldBlock) { return false }
+            fail broken(if sent { .Sent } else { .Connect }, "socket write failed")
+        },
+    }
+}

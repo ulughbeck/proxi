@@ -1,0 +1,87 @@
+/// Which request goes where. The table and the answers to unknown paths and methods are those of Rust's router.
+namespace admin
+
+pub enum Route {
+    File(u64)
+    Bootstrap
+    Session
+    Overview
+    Doctor
+    Providers
+    Accounts
+    Import
+    Account(str)
+    Logins
+    Login(str)
+    Complete(str)
+    Config
+    Quota
+    Refresh
+    History
+    Logs
+    Requests
+    Updates
+    Request(str)
+    HubFiles
+    HubCall
+}
+
+/// Segments stay percent-encoded here, so an encoded slash does not split one.
+priv fn route(path: str, files: Bundle) -> Option<Route> {
+    if files.find(path) is .Some(i) { return .Some(.File(i)) }
+    if path == "/v0/management/auth-files" { return .Some(.HubFiles) }
+    if path == "/v0/management/api-call" { return .Some(.HubCall) }
+    if !path.starts_with("/admin/") { return .None }
+    let rest: str = path[7..].clone()
+    let parts = rest.split("/")
+    // Rust's router lets the ID in the middle be empty, but not one at the end.
+    if parts.len() == 3 && parts[0] == "logins" && parts[2] == "complete" { return .Some(.Complete(parts[1].clone())) }
+    for p in parts { if p.is_empty() { return .None } }
+    if parts.len() == 1 {
+        return match parts[0] {
+            "bootstrap" => .Some(.Bootstrap), "session" => .Some(.Session), "overview" => .Some(.Overview), "doctor" => .Some(.Doctor)
+            "providers" => .Some(.Providers), "accounts" => .Some(.Accounts), "logins" => .Some(.Logins), "config" => .Some(.Config)
+            "quota" => .Some(.Quota), "logs" => .Some(.Logs), "requests" => .Some(.Requests), _ => .None
+        }
+    }
+    if parts.len() == 2 {
+        return match rest {
+            "accounts/import" => .Some(.Import), "quota/refresh" => .Some(.Refresh), "quota/history" => .Some(.History), "requests/updates" => .Some(.Updates)
+            _ => match parts[0] {
+                "accounts" => .Some(.Account(parts[1].clone())), "logins" => .Some(.Login(parts[1].clone())), "requests" => .Some(.Request(parts[1].clone()))
+                _ => .None
+            }
+        }
+    }
+    .None
+}
+
+/// The methods a route takes, as its `allow` header lists them.
+pub fn Route.allow(r: Route) -> str {
+    match r {
+        .Session => "POST,DELETE",
+        .Account(_) => "DELETE,PATCH",
+        .Login(_) => "GET,HEAD,DELETE",
+        .Config => "GET,HEAD,PUT",
+        .Doctor | .Accounts | .Import | .Logins | .Complete(_) | .Refresh | .Updates | .HubCall => "POST",
+        .File(_) | .Bootstrap | .Overview | .Providers | .Quota | .History | .Logs | .Requests | .Request(_) | .HubFiles => "GET,HEAD",
+    }
+}
+
+pub fn Route.takes(r: Route, method: str) -> bool {
+    for name in r.allow().split(",") { if name == method { return true } }
+    false
+}
+
+/// A path segment decoded, as axum's `Path` gives it to a handler.
+priv fn segment(text: str) -> Option<str> { (try std.text.from_utf8(unescape(text))).ok() }
+
+test "paths and methods route as in Rust" {
+    let s = Bundle { files: [assets.Packed { path: "/", mime: "", hash: "", plain: "" }] }
+    for path in ["/admin", "/admin/", "/admin/requests/", "/admin/requests//", "/admin/logins/a/b", "/admin/config/", "/index", "/v0/management", "/admin/logins/a/complete/"] { assert route(path, s).is_none() }
+    assert (route("/admin/requests/updates", s) ?? .Bootstrap).allow() == "POST"
+    assert (route("/admin/accounts/import", s) ?? .Bootstrap).allow() == "POST"
+    assert (route("/admin/accounts/x", s) ?? .Bootstrap).takes("PATCH")
+    assert (route("/admin/logins/x%2Fy/complete", s) ?? .Bootstrap) is .Complete("x%2Fy")
+    assert !(route("/logs", s) ?? .Bootstrap).takes("get")
+}

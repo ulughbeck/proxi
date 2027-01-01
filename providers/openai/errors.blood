@@ -1,0 +1,105 @@
+/// Which failures follow the plan across models, and which follow the request.
+namespace providers.openai
+
+/// Reference: CLIProxyAPI d13d5ee1, 4b6f627d. Duplex errors can name the spent plan in any of these fields.
+priv fn spent(e: json.Ref) -> bool {
+    for key in ["type", "code", "error_type"] {
+        if std.text.eq_ignore_ascii_case(trim.both(e.at(key).text()), "usage_limit_reached") { return true }
+    }
+    let code = trim.both(e.at("code").text())
+    std.text.eq_ignore_ascii_case(code, "subscription_sharing_usage_limit_exceeded") ||
+        std.text.eq_ignore_ascii_case(code, "subscription_sharing_v2_usage_limit_exceeded")
+}
+
+priv fn reset(e: json.Ref, h: wire.Headers, now: stamp.At) -> std.time.Duration {
+    let seconds = (e.at("resets_at").i64() ?? now.seconds()).saturating_sub(now.seconds())
+    if seconds <= 0 { seconds = e.at("resets_in_seconds").i64() ?? 0 }
+    if seconds > 0 { return std.time.Duration { ns: seconds.saturating_mul(1_000_000_000) } }
+    let latest: i64 = -1
+    if from_headers(h, now) is .Some(u) {
+        for w in u.windows {
+            if w.used >= 1.0 { latest = std.num.max<i64>(latest, w.resets_at.since(now).ns) }
+        }
+    }
+    if latest >= 0 { std.time.Duration { ns: latest } } else { std.time.seconds(1800) }
+}
+
+/// Reference: DevKit errors.ts and the errors-and-recovery guide.
+priv fn sharing(status: u16, e: json.Ref, body: json.Value) -> Option<failure.Failure> {
+    let code = e.at("code").owned() ?? body.at("error").owned() ?? return .None
+    match code.replace("subscription_sharing_v2_", "subscription_sharing_") {
+        "subscription_sharing_usage_unavailable" | "subscription_sharing_user_unavailable" => .Some(failure.account(503, .None)),
+        "subscription_sharing_user_not_eligible" | "subscription_sharing_invalid_user" | "subscription_sharing_client_not_enabled" |
+        "chatpass_v2_scope_not_authorized" | "chatpass_v2_invalid_authorization_context" => .Some(failure.account(403, .Some(std.time.seconds(3600)))),
+        "subscription_sharing_unsupported_capability" | "subscription_sharing_route_not_supported" =>
+            .Some(failure.Failure { status, retryable: true, scope: .Model, retry_after: .Some(std.time.seconds(0)) }),
+        _ => .None,
+    }
+}
+
+/// Reference: CLIProxyAPI newCodexStatusErr, b2e33162, 9a35fa12.
+pub fn classify(p: provider.Id, status: u16, h: wire.Headers, body: json.Value, now: stamp.At) -> failure.Failure {
+    let e = if body.at("error").is_object() { body.at("error") } else { body.ref() }
+    if p == .OpenAiSiwc { if sharing(status, e, body) is .Some(f) { return f } }
+    if spent(e) { return failure.account(429, .Some(reset(e, h, now))) }
+    let code = trim.both(e.at("code").text())
+    let kind = trim.both(e.at("type").text())
+    if std.text.eq_ignore_ascii_case(code, "insufficient_quota") || std.text.eq_ignore_ascii_case(code, "credit_balance_exhausted") ||
+        std.text.eq_ignore_ascii_case(kind, "insufficient_quota") { return failure.account(429, .Some(std.time.seconds(3600))) }
+    let message = std.text.ascii_lower_str(providers.shared.error_message(body) ?? "")
+    if std.text.eq_ignore_ascii_case(kind, "model_cooldown") || std.text.eq_ignore_ascii_case(code, "model_cooldown") ||
+        std.text.eq_ignore_ascii_case(e.at("error_type").text(), "model_cooldown") || code == "turn_rate_limit_exceeded" ||
+        code == "model_at_capacity" || code == "model_is_at_capacity" || message.contains("model is at capacity") ||
+        (code.is_empty() && e.at("type").is("rate_limit_error") && message.contains("at capacity")) {
+        return providers.shared.by_status(429, h, now)
+    }
+    if status == 400 || status == 404 {
+        if e.at("code").is("model_not_found") { return failure.unsupported_model(status) }
+        if message.contains("model") {
+            for phrase in ["not supported", "does not exist", "not found", "do not have access"] {
+                if message.contains(phrase) { return failure.unsupported_model(status) }
+            }
+        }
+    }
+    providers.shared.by_status(status, h, now)
+}
+
+priv fn includes_reasoning(body: json.Value) -> bool {
+    body.at("include").items().any { item => item.is("reasoning.encrypted_content") }
+}
+
+pub fn removed_reasoning(before: json.Value, after: json.Value) -> bool {
+    (before.has("reasoning") && !after.has("reasoning")) || (includes_reasoning(before) && !includes_reasoning(after))
+}
+
+/// Encrypted reasoning verifies only on its original account. Reference: CLIProxyAPI issue #6420.
+pub fn repair(p: provider.Id, status: u16, error: json.Value, body: json.Value) -> Option<json.Value> {
+    if status != 400 || !body.is_object() { return .None }
+    let text = std.text.ascii_lower_str(error.encode())
+    if text.contains("invalid_encrypted_content") || (text.contains("encrypted content") && text.contains("could not be verified")) {
+        if body.at("input").items().any({ i => i.at("type").is("reasoning") }) {
+            let out = body.clone()
+            out.edit("input") { mut items => items.kids.retain { item => !item.at("type").is("reasoning") } }
+            return .Some(move out)
+        }
+    }
+    if p == .OpenAiOAuth { return .None }
+    if text.contains("not supported with this model") && (text.contains("reasoning") || text.contains("encrypted")) &&
+        (body.has("reasoning") || includes_reasoning(body)) {
+        let out = body.clone()
+        let _ = out.swap_remove("reasoning")
+        if out.at("include").is_array() {
+            out.edit("include") { mut inc => inc.kids.retain { item => !item.is("reasoning.encrypted_content") } }
+            if out.at("include").items().is_empty() { let _ = out.swap_remove("include") }
+        }
+        return .Some(move out)
+    }
+    let param = error.at("error").at("param")
+    if (param.is("temperature") || param.is("top_p")) && (body.has("temperature") || body.has("top_p")) {
+        let out = body.clone()
+        let _ = out.swap_remove("temperature")
+        let _ = out.swap_remove("top_p")
+        return .Some(move out)
+    }
+    .None
+}

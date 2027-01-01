@@ -1,0 +1,143 @@
+namespace formats.responses
+
+priv fn stream_answer(data: str) -> ir.Answer fails { json.Bad, failure.Error } {
+    let p = idle_parser()
+    let events: Vec<ir.Event> = []
+    let list = json.parse(data)?
+    for frame in mut list.kids {
+        let n = formats.history.json_byte_len(frame)
+        let _ = p.normalize(n, mut frame)?
+        p.feed("", frame, mut events)
+    }
+    let a = ir.aggregate()
+    for e in events { a.push(e) }
+    a.answer()
+}
+
+test "reasoning_sent_only_on_the_finished_item_is_kept" {
+    let a = stream_answer(r#"[{"type":"response.created"},{"type":"response.output_item.done","item":{"type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":"raw"}]}}]"#)?
+    assert a.reasoning_text() == "raw"
+    let full = full_to_events(json.parse(r#"{"output":[{"type":"reasoning","summary":[],"content":[{"text":"raw"}]}]}"#)?)
+    assert full[0] is .Reasoning(t) && t == "raw"
+}
+
+test "codex_stream_aggregates_reasoning_text_and_tools" {
+    let a = stream_answer(r#"[{"type":"response.created"},{"type":"response.reasoning_summary_part.added"},{"type":"response.reasoning_summary_text.delta","delta":"think"},{"type":"response.output_item.done","item":{"type":"reasoning","encrypted_content":"ENC"}},{"type":"response.output_text.delta","output_index":1,"delta":"hi"},{"type":"response.output_item.added","output_index":2,"item":{"type":"function_call","call_id":"c1","name":"f"}},{"type":"response.function_call_arguments.delta","output_index":2,"delta":"{\"a\":1}"},{"type":"response.output_item.done","output_index":2,"item":{"type":"function_call","call_id":"c1","name":"f","arguments":"{\"a\":1}"}},{"type":"response.completed","response":{"usage":{"input_tokens":10,"input_tokens_details":{"cached_tokens":4},"output_tokens":5}}}]"#)?
+    assert a.text() == "hi" && a.reasoning_text() == "think"
+    assert a.parts[0] is .Reasoning { sig: .Some(.Codex(enc)), .. } && enc == "ENC"
+    assert a.parts[2] is .ToolCall { args, .. } && args == r#"{"a":1}"#
+    assert a.usage.input == 6 && a.usage.cache_read == 4 && a.usage.output == 5
+    assert a.finish_reason() == .ToolCalls
+}
+
+test "codex_commentary_is_reasoning_of_its_own_before_the_answer" {
+    let a = stream_answer(r#"[{"type":"response.output_item.added","item":{"type":"message","phase":"commentary"}},{"type":"response.output_text.delta","delta":"I'll check."},{"type":"response.output_item.done","item":{"type":"message","phase":"commentary","content":[{"text":"I'll check."}]}},{"type":"response.reasoning_summary_text.delta","output_index":1,"delta":"think"},{"type":"response.output_item.done","output_index":1,"item":{"type":"reasoning","encrypted_content":"ENC"}},{"type":"response.output_item.done","output_index":2,"item":{"type":"message","phase":"commentary","content":[{"text":"Found it."}]}},{"type":"response.output_item.done","output_index":3,"item":{"type":"message","content":[{"text":"done"}]}}]"#)?
+    assert a.text() == "done"
+    assert a.parts[0] is .Reasoning { text, sig: .Some(.Commentary) } && text == "I'll check."
+    assert a.parts[1] is .Reasoning { text, sig: .Some(.Codex(_)) } && text == "think"
+    assert a.parts[2] is .Reasoning { text, sig: .Some(.Commentary) } && text == "Found it."
+}
+
+test "responses_renderer_emits_a_complete_sequence" {
+    let r = renderer("m", ir.Request {}, ir.Fresh { seed: "stream" }, 1)
+    let out: Vec<ir.Frame> = []
+    r.push(.Text("hel"), mut out)
+    r.push(.Text("lo"), mut out)
+    r.push(.ToolStart { key: 0, id: "c1", name: "f" }, mut out)
+    r.push(.ToolArgs { key: 0, delta: "{}" }, mut out)
+    r.finish(mut out)
+    for i in 0..out.len() {
+        let v = json.parse(out[i].data)?
+        assert v.at("sequence_number").u64() is .Some(n) && n == i
+        if i == 0 { assert v.at("type").is("response.created") }
+        if i + 1 == out.len() {
+            assert v.at("type").is("response.completed")
+            let items = v.at("response").at("output").items()
+            assert items[0].at("content").items()[0].at("text").is("hello") && items[1].at("call_id").is("c1")
+        }
+    }
+}
+
+test "interleaved_tool_arguments_reach_their_own_call" {
+    let r = renderer("m", ir.Request {}, ir.Fresh { seed: "calls" }, 1)
+    let out: Vec<ir.Frame> = []
+    r.push(.ToolStart { key: 0, id: "a", name: "read" }, mut out)
+    r.push(.ToolStart { key: 1, id: "b", name: "write" }, mut out)
+    r.push(.ToolArgs { key: 1, delta: "{\"b\":1}" }, mut out)
+    r.push(.ToolArgs { key: 0, delta: "{\"a\":1}" }, mut out)
+    r.push(.Finish(.Length), mut out)
+    r.finish(mut out)
+    let last = json.parse(out[out.len() - 1].data)?
+    let items = last.at("response").at("output").items()
+    assert items[0].at("arguments").is(r#"{"a":1}"#) && items[0].at("status").is("completed")
+    assert items[1].at("arguments").is(r#"{"b":1}"#) && items[1].at("status").is("incomplete")
+}
+
+test "separate_codex_messages_reach_chat_clients_as_separate_paragraphs" {
+    let a = stream_answer(r#"[{"type":"response.output_text.delta","delta":"a"},{"type":"response.output_text.delta","output_index":2,"delta":"b"}]"#)?
+    assert a.text() == "a\n\nb"
+}
+
+test "generated_images_survive_streamed_and_full_responses_upstreams" {
+    let a = stream_answer(r#"[{"type":"response.output_item.done","item":{"type":"image_generation_call","result":"abc"}}]"#)?
+    let ids = ir.Fresh { seed: "img" }
+    let full = render_full(a, "m", ir.Request {}, mut ids, 1)
+    assert full_to_events(full)[0] is .Image { mime, data } && mime == "image/png" && data == "abc"
+}
+
+test "refusals_from_responses_reach_every_client" {
+    let a = stream_answer(r#"[{"type":"response.refusal.delta","delta":"no"}]"#)?
+    assert a.refusal_text() == "no"
+    for target in [ir.Format.Responses, ir.Format.Chat, ir.Format.Claude, ir.Format.Gemini] {
+        let ids = ir.Fresh { seed: "refusal" }
+        let v = formats.render_full(target, a, "m", ir.Request {}, mut ids, 1)
+        assert v.encode().contains("\"no\"")
+    }
+}
+
+test "an_output_with_no_id_takes_the_id_of_the_call_before_it" {
+    let v = json.parse(r#"[{"type":"function_call","call_id":"call_9","name":"lookup"},{"type":"function_call_output","name":"lookup","output":"found"}]"#)?
+    sanitize_orphan_outputs(mut v.kids)
+    assert v.kids[1].at("call_id").is("call_9")
+}
+
+test "a_translated_request_turns_an_orphan_output_into_user_text" {
+    let v = json.parse(r#"[{"type":"function_call_output","name":"companion_page","output":"page context"}]"#)?
+    sanitize_orphan_outputs(mut v.kids)
+    assert v.kids[0].at("content").items()[0].at("text").is("Tool output from companion_page:\npage context")
+}
+
+test "a_failed_response_keeps_the_index_of_the_next_item" {
+    let r = renderer("m", ir.Request {}, ir.Fresh { seed: "failed" }, 1)
+    let out: Vec<ir.Frame> = []
+    r.push(.Text("one"), mut out)
+    r.push(.Error { status: 502, message: "failed" }, mut out)
+    let next = out.len()
+    r.push(.Text("two"), mut out)
+    let added = json.parse(out[next].data)?
+    assert added.at("type").is("response.output_item.added")
+    assert added.at("output_index").u64() is .Some(1)
+}
+
+test "usage_totals_match_the_release_counter_on_overflow" {
+    let ids = ir.Fresh { seed: "usage" }
+    let a = ir.Answer { usage: ir.Usage { input: std.u64.MAX, output: 5 } }
+    let v = render_full(a, "m", ir.Request {}, mut ids, 0)
+    assert v.at("usage").at("total_tokens").u64() is .Some(4)
+}
+
+test "long_runs_of_outputs_without_ids_follow_call_order" {
+    let n: u64 = 20_000
+    let items: Vec<json.Value> = Vec.with_capacity(n * 2)
+    for i in 0..n { items.push(json.typed("function_call").with_str("call_id", "id$i").with_str("name", "read")) }
+    for _ in 0..n { items.push(json.typed("function_call_output")) }
+    sanitize_orphan_outputs(mut items)
+    for i in 0..n { assert items[n + i].at("call_id").is("id$i") }
+}
+
+test "tool_outputs_reserve_later_ids_and_use_the_latest_name_for_duplicate_calls" {
+    let items = json.parse(r#"[{"type":"function_call","call_id":"a","name":"read"},{"type":"function_call","call_id":"b","name":"read"},{"type":"function_call","call_id":"a","name":"write"},{"type":"custom_tool_call","call_id":"c"},{"type":"function_call_output","name":"read"},{"type":"function_call_output","name":"write"},{"type":"function_call_output"},{"type":"message"},{"type":"function_call_output","tool_call_id":"b"}]"#)?
+    pair_tool_outputs(mut items.kids)
+    assert items.kids[4].at("call_id").is("c") && items.kids[5].at("call_id").is("a")
+    assert items.kids[6].at("call_id").is("a") && items.kids[8].at("call_id").is("b")
+}

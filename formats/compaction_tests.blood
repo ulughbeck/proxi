@@ -1,0 +1,74 @@
+namespace formats.compaction
+
+test "capsules_match_fixed_aes_256_gcm_layout_and_reject_tampering" {
+    let nonce: Vec<u8> = Vec.filled(12, 0)
+    let expected = "cpa-ag-compact-v1:AAAAAAAAAAAAAAAABZritBxr4IzuC75fKKjbBwu3lausOrSQhhEiaKjwagHOq1c"
+    assert encode(r#"{"summary":"hello"}"#, nonce)? == expected
+    assert unseal(expected)? == "hello"
+    let capsule = seal("summary text", "gpt-5.4", 1, nonce)?
+    assert unseal(capsule)? == "summary text"
+    let wire = std.enc.base64_decode_vec(capsule[PREFIX.len()..], .UrlNoPad)?
+    let i = wire.len() - 1
+    wire[i] = wire[i] ^ 1
+    assert (try unseal("$PREFIX${std.enc.base64_str(wire, .UrlNoPad)}")).is_err()
+    assert (try unseal("${expected}=")).is_err()
+}
+
+test "summaries_are_checked_before_finish_reason_translation" {
+    for reason in ["", "MAX_TOKENS", "SAFETY", "FINISH_REASON_UNSPECIFIED"] {
+        let v = json.object().with("candidates", json.array([json.object().with_str("finishReason", reason)]))
+        let .Err(e) = try check_summary(.Gemini, v) else { assert false; return }
+        assert e.error().status() == 502
+    }
+    for raw in [
+        "{}", r#"{"candidates":[]}"#, r#"{"candidates":[{}]}"#, r#"{"candidates":[null]}"#,
+        r#"{"response":{"candidates":[{"finish_reason":"SAFETY"}]}}"#,
+        r#"{"candidates":[{"content":{"parts":[{"text":"partial"}]}},{"finishReason":"STOP"}]}"#,
+    ] {
+        let .Err(e) = try check_summary(.Gemini, json.parse(raw)?) else { assert false; return }
+        assert e.error().status() == 502
+    }
+    check_summary(.Gemini, json.parse(r#"{"candidates":[{"finishReason":"STOP"}]}"#)?)?
+    check_summary(.Gemini, json.parse(r#"{"response":{"candidates":[{"finish_reason":" stop "}]}}"#)?)?
+    assert (try check_summary(.Claude, json.object().with_str("stop_reason", "refusal"))).is_err()
+    check_summary(.Claude, json.object().with_str("stop_reason", "end_turn"))?
+}
+
+test "summary_turn_becomes_a_replayable_capsule" {
+    let v = json.parse(r#"{"status":"completed","output":[{"type":"message","content":[{"text":"a"},{"text":"b"}]}]}"#)?
+    let response = finish(v, "m", 9, Vec.filled<u8>(12, 1), "a", "b")?
+    let body = json.object().with("input", response.at("output").to_value())
+    expand(mut body)?
+    assert body.at("input").items()[0].at("content").items()[0].at("text").is("Context summary from previous turns:\na\nb")
+    let bytes = stream(move response, "m")
+    assert std.text.count(bytes.to_str()?, "event: response.") == 5
+}
+
+test "compaction_capsules_round_trip_and_reject_damage" {
+    let capsule = seal("Keep the current task", "claude-sonnet-4-6", 3, Vec.filled<u8>(12, 7))?
+    assert capsule.starts_with(PREFIX) && unseal(capsule)? == "Keep the current task"
+    let body = json.object().with("input", json.array([
+        json.typed("compaction").with_str("encrypted_content", capsule),
+        json.typed("compaction").with_str("encrypted_content", "foreign"),
+        json.object().with_str("role", "user").with_str("content", "next"),
+    ]))
+    let native = body.clone()
+    expand_own(mut native)?
+    assert native.at("input").items()[1].at("encrypted_content").is("foreign")
+    expand(mut body)?
+    let input = body.at("input").items()
+    assert input.len() == 2 && input[0].at("role").is("developer")
+    assert input[0].at("content").items()[0].at("text").text().contains("Keep the current task")
+    assert input[1].at("content").is("next")
+    let changed = if capsule[30..31] == "A" { "B" } else { "A" }
+    assert (try unseal("${capsule[0..30]}$changed${capsule[31..]}")).is_err()
+}
+
+test "compaction_summary_ignores_the_clients_output_schema" {
+    let body = json.parse(r#"{"model":"claude-sonnet-4-6","input":[{"role":"user","content":"plan the migration"},{"type":"configuration_update","reasoning":{"effort":"high"}},{"type":"compaction_trigger"}],"text":{"format":{"type":"json_schema","name":"answer","schema":{"type":"object"}}}}"#)?
+    let sent = summary(move body)?
+    assert !sent.has("text") && sent.at("input").items().len() == 2
+    for item in sent.at("input").items() {
+        assert !item.at("type").is("configuration_update") && !item.at("type").is("compaction_trigger")
+    }
+}

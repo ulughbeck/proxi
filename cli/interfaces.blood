@@ -1,0 +1,26 @@
+/// The addresses other programs may reach this machine at, for `proxi doctor`. Reference: the if-addrs crate, 0.15.0.
+namespace interfaces
+
+/// interfaces.c.
+pub shareable extern service Native { fn px_interfaces(mut out: [u8]) -> i64 = "px_interfaces"; }
+
+const ROOM: u64 = 65_536
+
+/// Each address with its interface's name, in the system's order. Nothing when the system does not say.
+pub fn list() -> Vec<(str, std.sys.IpAddr)> needs { Native } {
+    let room: Vec<u8> = Vec.filled(ROOM, 0)
+    let used = Native.px_interfaces(mut room)
+    if used <= 0 || used.to_u64() > ROOM { return [] }
+    parse(std.text.from_utf8_lossy(room.view_of()[..used.to_u64()]))
+}
+
+pub fn parse(text: str) -> Vec<(str, std.sys.IpAddr)> {
+    let out: Vec<(str, std.sys.IpAddr)> = []
+    for line in text.lines() {
+        // A name may hold spaces on some systems; the address never does.
+        let cut = line.rfind(" ") ?? continue
+        let ip = (try std.sys.IpAddr.parse(line[cut + 1..])).ok() ?? continue
+        out.push((line[..cut].clone(), ip))
+    }
+    out
+}

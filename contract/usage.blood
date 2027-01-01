@@ -1,0 +1,162 @@
+/// What each subscription has used of its limits. Ported from the types of src/usage.rs and src/quota.rs; ranking
+/// lives in `gateway`, the forecast in `admin`.
+namespace usage
+
+@derive(Copy, Eq, Show)
+pub enum QuotaSource { Claude, Codex }
+
+/// Vendor quota data kept for read-only management endpoints.
+pub struct QuotaReport { pub usage: json.Value, pub credits: Option<json.Value> = .None }
+
+/// One usage limit, such as a five-hour or weekly window.
+@derive(Copy)
+pub struct Window {
+    /// Fraction used, from 0 to 1. Above 1 means paid extra usage.
+    pub used: f64
+    pub length: std.time.Duration
+    /// Some vendor windows exceed the range of a nanosecond duration.
+    pub reported_seconds: Option<u64> = .None
+    pub resets_at: stamp.At
+}
+
+const DAY: i64 = 86_400
+
+pub fn Window.seconds(w: Window) -> i64 { w.length.ns / 1_000_000_000 }
+
+pub fn Window.length_seconds(w: Window) -> u64 { w.reported_seconds ?? std.num.max<i64>(0, w.seconds()).to_u64() }
+
+/// Both vendors call their five-hour window a session.
+pub fn Window.label(w: Window) -> str {
+    let s = w.seconds()
+    if s >= 6 * DAY { "week" } else if s >= DAY { "${s / DAY}d" } else if s == 18_000 { "session" } else { "${(s + 3599) / 3600}h" }
+}
+
+pub fn Window.weekly(w: Window) -> bool { w.seconds() >= 6 * DAY }
+
+/// The whole percentage `doctor` shows, halves to even.
+pub fn Window.remaining_percent(w: Window) -> f64 {
+    std.f64.round_ties_even(std.num.max<f64>((1.0 - w.used) * 100.0, 0.0))
+}
+
+/// Which limits a banked reset refreshes, as the vendor labels the grant.
+@derive(Copy, Eq, Show)
+pub enum ResetKind { Any, Weekly, Session, Full, ModelWeekly }
+
+/// Which of the two limits that all models share are meant.
+@derive(Copy)
+pub struct Shared { pub session: bool, pub week: bool }
+
+/// Whether the reset refreshes every shared limit that is used up.
+pub fn ResetKind.clears(k: ResetKind, full: Shared) -> bool {
+    match k { .Any | .Full => true, .Weekly => !full.session, .Session => !full.week, .ModelWeekly => false }
+}
+
+/// Whether the reset refreshes at least one of the shared limits that are marked.
+pub fn ResetKind.refreshes(k: ResetKind, marked: Shared) -> bool {
+    match k { .Any | .Full => marked.session || marked.week, .Weekly => marked.week, .Session => marked.session, .ModelWeekly => false }
+}
+
+/// Whether the reset refreshes more than one kind of limit, so a narrower one is spent first.
+pub fn ResetKind.broad(k: ResetKind) -> bool { k == .Any || k == .Full }
+
+/// A saved reset that can be spent at any time. Spending cannot be undone.
+pub struct BankedReset {
+    pub id: str
+    /// `None` when the upstream gives no end date.
+    pub expires_at: Option<stamp.At> = .None
+    pub kind: ResetKind = .Any
+    /// Whether the upstream lets it be spent now and it would refresh something.
+    pub usable: bool = true
+}
+
+pub struct Usage {
+    pub windows: Vec<Window> = []
+    /// Raw vendor quota data from polling, separate from routing windows.
+    pub report: Option<QuotaReport> = .None
+    /// The upstream says a limit is reached now.
+    pub limited: bool = false
+    /// In the order they should be spent.
+    pub resets: Vec<BankedReset> = []
+    pub resets_read: Option<stamp.At> = .None
+    /// How many banked resets would refresh a window now. `None` when the upstream does not say.
+    pub redeemable: Option<u64> = .None
+    /// When the upstream last reported the windows, with a response or from its usage endpoint.
+    pub observed: Option<stamp.At> = .None
+    /// When proxi last read the usage endpoint.
+    pub polled: Option<stamp.At> = .None
+    /// How long the upstream asks usage polling to wait after that read.
+    pub retry_after: Option<std.time.Duration> = .None
+}
+
+/// Windows that have not reset yet. One past its reset time is full again.
+pub fn Usage.current(u: Usage, now: stamp.At) -> Vec<Window> { [w for w in u.windows if now.before(w.resets_at)] }
+
+pub fn Usage.fullest(u: Usage, now: stamp.At) -> f64 {
+    let most: f64 = 0.0
+    for w in u.current(now) { if w.used > most { most = w.used } }
+    most
+}
+
+pub fn Usage.exhausted(u: Usage, now: stamp.At) -> bool {
+    u.fullest(now) >= 1.0 || (u.limited && !u.current(now).is_empty())
+}
+
+/// A row of `quota_samples`: one account's windows at one time. Times are milliseconds.
+@derive(Copy, std.Json)
+pub struct SampleWindow { pub used: f64, pub length_seconds: u64, pub resets_at: i64 }
+
+@derive(std.Json)
+pub struct Sample { pub account: str, pub provider: str, pub at: i64, pub windows: Vec<SampleWindow> }
+
+/// `None` when the reading has no time or a window makes no sense.
+pub fn sample(account: view str, provider: view str, u: Usage) -> Option<Sample> {
+    let .Some(at) = u.observed else { return .None }
+    let windows: Vec<SampleWindow> = []
+    for w in u.windows {
+        if !std.f64.is_finite(w.used) || w.used < 0.0 || w.length_seconds() == 0 { return .None }
+        windows.push(SampleWindow { used: w.used, length_seconds: w.length_seconds(), resets_at: w.resets_at.ms() })
+    }
+    .Some(Sample { account: account.to_owned(), provider: provider.to_owned(), at: at.ms(), windows })
+}
+
+/// The local time for a reset today or the local date for one further away.
+pub fn local_reset(at: stamp.At, clock: bool) -> str needs { std.sys.Clock } {
+    let t = std.time.Timestamp { ns: at.since(stamp.seconds(0)).ns }
+    let local = std.time.local(t) ?? std.time.utc(t)
+    if clock { std.time.format_civil(local, "%H:%M") }
+    else { std.time.format_civil(local, "%b %e").replace("  ", " ") }
+}
+
+pub fn Usage.limits(u: Usage, now: stamp.At) -> Option<str> needs { std.sys.Clock } {
+    let windows = u.current(now)
+    windows.sort_by { a, b => a.length_seconds().cmp(b.length_seconds()) }
+    let parts: Vec<str> = []
+    for w in windows {
+        let at = local_reset(w.resets_at, w.resets_at.since(now).ns < 72_000_000_000_000)
+        let left = std.text.fmt_f64_fixed_ties_even(w.remaining_percent(), 0)
+        parts.push("${w.label()}: $left% left (resets $at)")
+    }
+    if parts.is_empty() { .None } else { .Some(std.text.join(parts, " · ")) }
+}
+
+pub fn Usage.banked(u: Usage) -> Option<str> needs { std.sys.Clock } {
+    let n = u.resets.len()
+    if n == 0 { return .None }
+    let text = if n == 1 { "1 banked reset" } else { "$n banked resets" }
+    let soonest: Option<stamp.At> = .None
+    for r in u.resets {
+        if r.expires_at is .Some(at) { if soonest.is_none() || at.before(soonest ?? at) { soonest = .Some(at) } }
+    }
+    if soonest is .Some(at) {
+        let next = if n == 1 { "" } else { "next " }
+        text.push(" (${next}expires ${local_reset(at, false)})")
+    }
+    .Some(text)
+}
+
+pub fn Usage.summary(u: Usage, now: stamp.At) -> str needs { std.sys.Clock } {
+    let parts: Vec<str> = []
+    if u.limits(now) is .Some(text) { parts.push(text.clone()) }
+    if u.banked() is .Some(text) { parts.push(text.clone()) }
+    std.text.join(parts, " · ")
+}

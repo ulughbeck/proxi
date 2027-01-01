@@ -1,0 +1,97 @@
+/// Runs one prompt below the command and erases it once it is finished, so the next takes its place. Ported from `show` in
+/// src/cli/interactive.rs and inquire's `Prompt::prompt`.
+namespace ask
+
+/// Esc goes back one menu. Ctrl-C fails with "cancelled".
+pub enum Step<T> { Done(T), Back }
+
+/// Lets the user pick one of `items` and gives its position.
+pub fn list(title: str, help: str, move items: Vec<str>, filters: bool, page: u64) -> Step<u64>
+    needs { console.Console, std.sys.Env } fails { stop.Stop }
+{
+    let p = prompt.list(title, help, move items, filters, page)
+    if run(mut p, { p => if p.chosen().is_some() { .None } else { .Some("") } })? { .Done(p.chosen() ?? 0) } else { .Back }
+}
+
+/// Asks for a line. `check` says why it is refused.
+pub fn text(title: str, help: str, default: str, check: str -> Option<str>) -> Step<str>
+    needs { console.Console, std.sys.Env } fails { stop.Stop }
+{
+    let p = prompt.text(title, help, default)
+    if run(mut p, { p => check(p.answer()) })? { .Done(p.answer()) } else { .Back }
+}
+
+/// Asks for a line shown as asterisks.
+pub fn secret(title: str, help: str, check: str -> Option<str>) -> Step<str>
+    needs { console.Console, std.sys.Env } fails { stop.Stop }
+{
+    let p = prompt.secret(title, help)
+    if run(mut p, { p => check(p.answer()) })? { .Done(p.answer()) } else { .Back }
+}
+
+pub fn confirm(title: str, help: str) -> Step<bool> needs { console.Console, std.sys.Env } fails { stop.Stop } {
+    let p = prompt.confirm(title, help)
+    if run(mut p, { p => if p.agreed().is_some() { .None } else { .Some(prompt.NOT_YES_OR_NO) } })? { .Done(p.agreed() ?? false) } else { .Back }
+}
+
+/// Whether the prompt ended with an answer. `refusal` gives why the current one is not taken.
+priv fn run(mut p: prompt.Prompt, refusal: prompt.Prompt -> Option<str>) -> bool
+    needs { console.Console, std.sys.Env } fails { stop.Stop }
+{
+    // inquire drops its colors when the variable exists, even empty.
+    let color = std.sys.Env.var("NO_COLOR").is_none()
+    let ended = try {
+        console.Console.raw(true)?
+        send("\u{1b}[?2004h")?
+        let screen = frame.screen()
+        let how = try interact(mut p, mut screen, color, refusal)
+        screen.fit(console.Console.width())
+        let out = std.bytes.Bytes.new()
+        screen.close(mut out)
+        out.push_str("\u{1b}[?2004l")
+        let sent = try console.Console.write(out)
+        console.Console.raw(false)?
+        sent?
+        how?
+    } catch { std.sys.IoError { kind, .. } => fail stop.Stop { text: "IO error: ${failure.os_error(kind)}", causes: [failure.os_error(kind)] } }
+    // Prompts end on one line, which holds nothing once answered.
+    let _ = try send("\u{1b}[1A\r\u{1b}[J")
+    match ended {
+        .Submit => true,
+        .Cancel => false,
+        _ => fail stop.of("cancelled"),
+    }
+}
+
+priv fn send(text: str) needs { console.Console } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    console.Console.write(out)?
+}
+
+priv fn interact(mut p: prompt.Prompt, mut screen: frame.Screen, color: bool, refusal: prompt.Prompt -> Option<str>) -> prompt.Turn
+    needs { console.Console } fails { std.sys.IoError }
+{
+    paint(mut screen, false, { mut f => p.draw(mut f, color) })?
+    loop {
+        let turn = p.press(console.Console.key()?)
+        if turn == .Same { continue }
+        if turn == .Interrupt { return turn }
+        if turn == .Submit {
+            if refusal(p) is .Some(why) { p.refused = why.clone(); turn = .Redraw }
+        }
+        if turn == .Redraw { paint(mut screen, false, { mut f => p.draw(mut f, color) })?; continue }
+        paint(mut screen, true, { mut f => p.end(mut f, color, turn == .Cancel) })?
+        return turn
+    }
+}
+
+priv fn paint(mut screen: frame.Screen, last: bool, draw: (mut frame.Frame) -> ()) needs { console.Console } fails { std.sys.IoError } {
+    let width = console.Console.width()
+    screen.fit(width)
+    let f = frame.new(width)
+    draw(mut f)
+    let out = std.bytes.Bytes.new()
+    screen.draw(move f, last, mut out)
+    console.Console.write(out)?
+}

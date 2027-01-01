@@ -1,0 +1,230 @@
+/// The slow parts of a WebSocket connection, on a worker that owns it meanwhile. Ported from src/gateway/websocket.rs.
+namespace gateway
+
+/// Does the work and says how it went.
+pub fn labour(mut s: Socket, move chore: Chore, proxies: net.Proxies, mut out: Vec<Do>) -> Heard
+    needs { Hub, auth.Sessions, px.Settings, px.Upstream, px.Journal, px.Ids, net.Codecs, http.HostLookup, std.Log, std.sys.Clock, std.sys.Fs } {
+    let result: Result<Heard, failure.Error> = match move chore {
+        .Begin(text) => try s.first_event(text),
+        .Connect { rejected } => .Ok(s.connect(rejected, proxies)),
+        .Pass(text) => try s.client_event(text, mut out),
+        .Move => .Ok(.Movable(s.others())),
+        .Fall(text) => try s.next_fallback(text, mut out),
+        .Inner(task) => {
+            let .Some(turn) = std.mem.replace<Option<Turn>>(mut s.fall.inner, .None) else { return .Passed }
+            let t = turn
+            let input = perform(mut t, move task, proxies)
+            s.fall.inner = .Some(move t)
+            .Ok(.Inner(move input))
+        },
+    }
+    match move result { .Ok(heard) => heard, .Err(e) => .Failed(move e) }
+}
+
+pub fn event_json(text: str) -> json.Value fails { failure.Error } {
+    json.parse(text) catch { json.Bad { .. } => fail .Json(home.reader.problem(text)) }
+}
+
+/// Starts a turn's record.
+pub fn Socket.record(mut s: Socket, body: json.Value, op: provider.Operation, session: Option<str>, now: Now) needs { px.Journal, px.Ids } {
+    s.trace = s.connection.child(px.Ids.uuid(), now)
+    s.trace.asked(asked(s.trace.on, body, op, session))
+}
+
+/// Reads the first event and ranks the accounts that may take it.
+priv fn Socket.first_event(mut s: Socket, text: str) -> Heard
+    needs { Hub, auth.Sessions, px.Settings, px.Upstream, px.Journal, px.Ids, std.Log, std.sys.Clock, std.sys.Fs } fails { failure.Error } {
+    let now = clock()
+    let body = event_json(text)?
+    s.session_key = session_identity(s.headers, body)
+    s.record(body, .WebSocket, s.session_key.clone(), now)
+    s.trace.request.stream = true
+    if !body.at("type").is("response.create") { fail invalid("first event must be response.create") }
+    let .Some(name) = requested_model(body) else { fail invalid("response.create requires a model") }
+    let (route, wanted) = routed(name)
+    s.route = route.clone()
+    s.model = routed_to(route)?
+    if wanted is .Some(level) { think(mut body, level, s.model) }
+    if s.session_key is .Some(id) {
+        s.binding = .Some("$route:$id")
+        s.session = id.clone()
+    } else { s.session = px.Ids.uuid() }
+    let notes: Vec<Note> = []
+    let writer = held_to(s.binding, s.headers, body, now, mut notes)
+    s.trace.notes(move notes, now)
+    let want = routing.Want { model: route, operation: .WebSocket, binding: s.binding.clone(), writer: writer.clone(), images: formats.responses.requests_images(body) }
+    let notes: Vec<Note> = []
+    let found: Result<Vec<account.Loaded>, failure.Error> = try select(want, mut notes)
+    s.trace.notes(move notes, clock())
+    let candidates: Vec<account.Loaded> = match move found { .Ok(list) => list, .Err(e) => fail e }
+    s.writer = writer
+    s.body = move body
+    let alone = candidates.len() == 1
+    s.opening = Opening { purpose: .First, candidates, alone }
+    .Began
+}
+
+/// Replaces the reasoning settings of a Responses event with what its model name asked for.
+priv fn think(mut body: json.Value, wanted: thinking.Thinking, model: str) needs { Hub } {
+    let entry = json.null()
+    Hub.core { mut c => entry = c.known.entry(model) }
+    formats.thinking.apply(.Responses, mut body, wanted, model, entry.ref())
+}
+
+/// Lets the provider prepare an event for its socket.
+priv fn Socket.shape(mut s: Socket, who: account.Loaded, move body: json.Value, c: account.Credentials) -> provider.Prepared
+    needs { Hub, px.Settings, std.sys.Clock } fails { failure.Error } {
+    let facts = known(who, s.model)
+    let ask = provider.Prepare {
+        model: s.model.clone(), headers: s.headers.clone(), body, stream: true, operation: .WebSocket, session_id: s.session.clone()
+        client_session: s.binding.is_some(), native: true, listed: facts.listed.clone(), listed_search: facts.searches.clone(), entry: facts.entry.clone()
+        image_generation: px.Settings.current().account(who.id).image_generation
+    }
+    prepared(who, facts.at, move ask, c, s.ids.next(""))?
+}
+
+/// The same place over a socket.
+priv fn websocket_url(url: str) -> str {
+    if url.starts_with("https://") { "wss://${url[8..]}" } else if url.starts_with("http://") { "ws://${url[7..]}" } else { url.clone() }
+}
+
+/// Builds the handshake for the account being tried, with the first event ready to follow it.
+priv fn Socket.connect(mut s: Socket, rejected: Option<str>, proxies: net.Proxies) -> Heard
+    needs { Hub, auth.Sessions, px.Settings, px.Journal, http.HostLookup, std.sys.Clock } {
+    let who = s.opening.who.clone() ?? return .Failed(invalid(""))
+    let notes: Vec<Note> = []
+    let got: Result<account.Credentials, failure.Error> = try credentials(who, rejected, s.trace.request.id, mut notes)
+    let token: account.Credentials = match move got {
+        .Ok(c) => c,
+        .Err(e) => { s.trace.notes(move notes, clock()); return .Unready { error: move e, next: true } },
+    }
+    let made: Result<provider.Prepared, failure.Error> = try s.shape(who, s.body.clone(), token)
+    let built: provider.Prepared = match move made {
+        .Ok(done) => done,
+        .Err(e) => {
+            let result = unprepared(who, move e, mut notes)
+            s.trace.notes(move notes, clock())
+            return match move result { .Next(error) => .Unready { error: move error, next: true }, .Stop(error) => .Unready { error: move error, next: false } }
+        },
+    }
+    let provider.Prepared { request, body, restore, .. } = move built
+    let now = clock()
+    let record = attempt(s.trace.on, who, s.model, body, s.trace.request.session_id, now)
+    if s.opening.purpose == .Renew { body.set("type", json.string("response.create")) }
+    s.opening.event = body.encode()
+    s.opening.credentials = move token
+    s.opening.restore = move restore
+    request.url = websocket_url(request.url)
+    request.body = []
+    .Ready { request: try net.prepare(move request, proxies, now.mono), record: move record }
+}
+
+/// The accounts a refused turn can move to, best first.
+priv fn Socket.others(mut s: Socket) -> Vec<account.Loaded> needs { Hub, auth.Sessions, px.Settings, px.Journal, std.sys.Clock, std.sys.Fs } {
+    let now = clock()
+    let notes: Vec<Note> = []
+    let writer = held_to(s.binding, wire.Headers {}, s.body, now, mut notes)
+    let want = routing.Want { model: s.route.clone(), operation: .WebSocket, binding: s.binding.clone(), writer, images: false }
+    let accounts = auth.Sessions.loaded()
+    let settings = px.Settings.current()
+    let found: Vec<account.Loaded> = []
+    Hub.core { mut c =>
+        c.state.wall = now.wall
+        found = candidates(mut c.state, settings, accounts, want, now.mono, mut notes) ?? []
+    }
+    s.trace.notes(move notes, now)
+    found.retain { a => !s.run.refused.contains(a.id) }
+    // A turn that asks for an image goes to the accounts whose settings allow it, when any can take it.
+    if formats.responses.requests_images(s.body) && found.any({ a => settings.account(a.id).image_generation != .Off }) {
+        found.retain { a => settings.account(a.id).image_generation != .Off }
+    }
+    found
+}
+
+/// A client turn becomes a prepared upstream event. Other events pass through unchanged.
+priv fn Socket.client_event(mut s: Socket, text: str, mut out: Vec<Do>) -> Heard
+    needs { Hub, px.Settings, px.Journal, px.Ids, std.sys.Clock, std.sys.Fs } fails { failure.Error } {
+    let value = event_json(text)?
+    let kind = value.at("type").to_value()
+    if kind.str().is_none() { fail invalid("WebSocket event requires a type") }
+    if !(kind.is("response.create") || kind.is("response.append")) { out.push(.Up(text.clone())); return .Passed }
+    let settings = px.Settings.current()
+    if !still_authorized(settings, s.headers) { fail .Authentication("client API key is no longer valid") }
+    let .Some(who) = s.run.who.clone() else { return .Passed }
+    let input = value.clone()
+    let named: Option<str> = value.at("model").owned()
+    let level: Option<thinking.Thinking> = .None
+    let next_route = s.route.clone()
+    if named is .Some(name) {
+        // A later turn names its model as the first did, reasoning suffix and alias included.
+        let (route, wanted) = routed(name)
+        let prefix = "${who.provider.name()}/"
+        let model: str = if route.starts_with(prefix) { route[prefix.len()..].clone() } else { route.clone() }
+        let ours = false
+        Hub.core { mut c => ours = serves(c.state, who, model) }
+        if !ours { fail invalid("WebSocket model must use the selected provider") }
+        if wanted is .Some(t) { think(mut value, t, model) }
+        level = wanted
+        next_route = route
+        s.model = model
+    }
+    value.set("model", json.string(s.model))
+    let provider.Prepared { body, restore, .. } = s.shape(who, move value, s.run.credentials)?
+    let creates = kind.is("response.create")
+    body.set("type", move kind)
+    // The client moves on, so the frames it is owed come first.
+    s.let_go(mut out)
+    if creates || !s.run.active {
+        let now = clock()
+        if s.run.turn { s.finish_run(.Superseded, now); s.trace.save() }
+        let notes: Vec<Note> = []
+        if named.is_none() { input.set("model", json.string(s.model)) }
+        else if next_route != s.route {
+            s.route = next_route
+            s.binding = if s.session_key is .Some(id) { .Some("${s.route}:$id") } else { .None }
+            Hub.core { mut c => reserve(mut c.state, s.binding, who.id, now.mono, mut notes) }
+        }
+        s.run.refused = []
+        s.run.renewed = false
+        // The account that takes the turn counts as its first attempt.
+        let tries = Tries {}
+        let session = session_identity(s.headers, input)
+        let save = false
+        body.set("model", json.string(s.model))
+        Hub.core { mut c =>
+            let _ = admits(mut c.state, mut tries, settings, who, s.model, now.mono, mut notes)
+            save = compacted_with(mut c.state, who.id, body, now.mono)
+            busy(mut c.state, who.id)
+        }
+        if save { save_compactions() }
+        s.tries = tries
+        // The record keeps the model the client asked for, and the attempt what was prepared from it.
+        s.record(input, .WebSocket, session, now)
+        s.trace.request.stream = true
+        s.trace.notes(move notes, now)
+        s.run.at = s.trace.begin(attempt(s.trace.on, who, s.model, body, s.trace.request.session_id, now), now)
+        s.trace.headers(s.run.at, 200, wire.Headers {})
+        let sent = s.run.dispatch
+        Hub.core { mut c => sent = dispatch(mut c.state, who.login, now.mono) }
+        s.run.dispatch = sent
+        s.run.restore = move restore
+        s.run.turn = true
+        // A turn that continues an earlier response depends on this connection.
+        let fresh = input.at("previous_response_id").is_null()
+        s.run.continues = creates && !fresh
+        s.run.request = .Some(input.clone())
+        s.run.resend = .None
+        if creates && fresh {
+            // The reconnect prepares this event again, so it keeps the reasoning its model name asked for.
+            if level is .Some(t) { think(mut input, t, s.model) }
+            input.set("model", json.string(s.model))
+            s.run.resend = .Some(move input)
+        }
+        // A new turn starts a fresh read deadline; mid-turn writes on an active turn do not.
+        // Reference: CLIProxyAPI 46c3467a.
+        s.stir(now)
+    } else { s.run.resend = .None }
+    s.run.active = true
+    out.push(.Up(body.encode()))
+    .Passed
+}

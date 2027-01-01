@@ -1,0 +1,87 @@
+/// Damaged HTTP/2 from an upstream, which only TLS carries and so no loopback run can send. What is checked is that nothing
+/// traps and that every exchange ends in an answer or a fault.
+namespace net
+
+priv fn exchange_of(n: u64) -> Request {
+    let headers = wire.Headers {}
+    headers.append("content-type", "application/json")
+    Request {
+        method: "POST", target: "/v1/responses", authority: "example.invalid", headers, body: Vec.filled(100 + n * 40_000, 120), deadline_ns: 1_000
+        profile: .Standard, hops: [Hop { scheme: .Https, host: "example.invalid", port: 443, addrs: [] }]
+    }
+}
+
+priv fn push_frame(mut out: std.bytes.Bytes, kind: u8, flags: u8, stream: u32, payload: [u8], claimed: u64) {
+    out.push_byte((claimed >> 16).to_u8())
+    out.push_byte((claimed >> 8).to_u8())
+    out.push_byte(claimed.to_u8())
+    out.push_byte(kind)
+    out.push_byte(flags)
+    out.push_u32_be(stream)
+    out.push_bytes(payload)
+}
+
+/// A plausible server's frames, each with some chance of a wrong kind, flag, stream, length or byte.
+priv fn answer_frames(mut r: std.rand.Rng) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let none: [u8; 0] = []
+    push_frame(mut out, 4, 0, 0, [0, 3, 0, 0, 0, 100, 0, 4, 0, 1, 0, 0], 12)
+    push_frame(mut out, 4, 1, 0, none, 0)
+    // Most answers begin well, so that the damage meets open streams.
+    for stream in [1u32, 3] { if r.below(6) > 0 { push_frame(mut out, 1, 4, stream, [0x88, 0x40, 0x01, 0x61, 0x01, 0x62], 6) } }
+    for _ in 0..2 + r.below(10) {
+        let stream = if r.below(8) == 0 { [0u32, 2, 5, 99, 0x7fff_ffff, 0xffff_ffff][r.below(6)] } else { [1u32, 3][r.below(2)] }
+        // `:status: 200`, then a literal header, as HPACK writes them.
+        let (kind, flags, body): (u8, u8, Vec<u8>) = match r.below(20) {
+            0 => (1, [4u8, 4, 5, 0, 1][r.below(5)], [0x88, 0x40, 0x01, 0x61, 0x01, 0x62]),
+            1 | 2 | 3 | 4 | 5 | 11 | 12 | 13 | 14 | 15 => (0, [0u8, 0, 1, 8][r.below(4)], Vec.filled(r.below(300), 97)),
+            6 | 16 | 17 | 18 => (8, 0, match r.below(4) { 0 => [0, 0, 0, 1], 1 => [0x7f, 0xff, 0xff, 0xff], 2 => [0, 0, 0, 0], _ => [0xff, 0xff, 0xff, 0xff] }),
+            7 => (3, 0, [0, 0, 0, 8]),
+            8 => (7, 0, [0, 0, 0, 1, 0, 0, 0, 0]),
+            9 => (4, 0, [0, [1u8, 2, 3, 4, 5, 6, 9][r.below(7)], [0u8, 0x7f, 0xff][r.below(3)], 0xff, 0xff, 0xff]),
+            10 => (9, [0u8, 4][r.below(2)], [0x88]),
+            _ => (r.below(256).to_u8(), r.below(256).to_u8(), Vec.filled(r.below(40), r.below(256).to_u8())),
+        }
+        if r.below(10) == 0 && !body.is_empty() { let i = r.below(body.len()); body[i] = r.below(256).to_u8() }
+        let claimed = if r.below(25) == 0 { [0u64, 1, 16_384, 16_385, 0xff_ffff][r.below(5)] } else { body.len() }
+        push_frame(mut out, kind, flags, if kind is 4 | 6 | 7 && r.below(4) > 0 { 0 } else { stream }, body.view_of(), claimed)
+    }
+    out
+}
+
+test "damaged_http2_frames_end_an_exchange_and_never_the_process" {
+    provide { Codecs, std.sys.Random.Live } {
+        let r = std.rand.seeded(41)
+        let begun: u64 = 0
+        let faulted: u64 = 0
+        for _ in 0..20_000 {
+            let p = Protocol {}
+            p.enable_h2()
+            for n in 0..2 { p.submit(Ticket { request: n, attempt: 1 }, exchange_of(n), 0)? }
+            let _ = p.process(0)?
+            let wire_bytes = answer_frames(mut r)
+            let at: u64 = 0
+            let out: Vec<Delivery> = []
+            let broke = false
+            while at < wire_bytes.len() && !broke {
+                let end = std.num.min<u64>(wire_bytes.len(), at + 1 + r.below(400))
+                p.rx.push_bytes(wire_bytes.view_range(at, end))
+                at = end
+                if (try p.process(5)) is .Err(_) { broke = true; break }
+                if (try p.deliver(5, mut out)) is .Err(_) { broke = true; break }
+                for i in 0..p.streams.len() { p.streams[i].credit = r.below(3) > 0 }
+                // What the other side would read.
+                p.tx.clear()
+            }
+            if !broke {
+                p.eof = true
+                if (try p.process(6)) is .Err(_) { broke = true } else { broke = (try p.deliver(6, mut out)) is .Err(_) }
+            }
+            for i in 0..p.streams.len() { p.streams[i].decoder.clear() }
+            if out.any({ d => d.event is .Head(200, _) }) { begun += 1 }
+            if broke || out.any({ d => d.event is .Fault(_) }) { faulted += 1 }
+        }
+        // Both kinds are met: answers that begin, and ones that break.
+        assert begun > 2_000 && faulted > 2_000
+    }
+}

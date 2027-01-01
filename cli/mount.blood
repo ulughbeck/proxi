@@ -1,0 +1,180 @@
+/// The dashboard on the gateway's port. Its requests wait on disks and providers, so they run on workers of their own; the
+/// page's files are answered from memory. A sign-in that waits for its turn holds no worker: its reply goes out later,
+/// through the server's pipe lane.
+namespace mount
+
+/// What the reactor and the workers tell each other about requests on their way.
+pub shareable service Visits {
+    /// Who sent a request. The address is only known while the reactor reads it.
+    fn arrive(request: u64, peer: Option<std.sys.IpAddr>);
+    fn peer(request: u64) -> Option<std.sys.IpAddr>;
+    /// A sign-in that waits, by the request that made it, until the reactor hands over its connection.
+    fn expect(request: u64, claim: admin.Claim);
+    fn claim(request: u64) -> Option<admin.Claim>;
+}
+
+/// Whether clients closed their end: for each socket, a byte that is not 0 when its client did. hangup.c.
+pub shareable extern service Hangups { fn px_left(sockets: [i32], mut left: [u8]) = "px_left"; }
+
+/// Requests that end before their worker runs or its answer is used leave their entry behind, so there is a limit, far above what is in flight.
+const MOST: u64 = 4096
+
+priv struct Book { peers: Map<u64, Option<std.sys.IpAddr>> = Map.new(), claims: Map<u64, admin.Claim> = Map.new() }
+priv fn book() -> Shared<Mutex<Book>> { Shared.new_mutex<Book>(Book {}) }
+
+pub layer Visits.Local: Visits {
+    let book: Shared<Mutex<Book>> = book()
+    fn arrive(request: u64, peer: Option<std.sys.IpAddr>) {
+        Shared.with_mutex(book) { mut b =>
+            if b.peers.len() >= MOST { b.peers = Map.new() }
+            b.peers.insert(request, peer)
+        }
+    }
+    fn peer(request: u64) -> Option<std.sys.IpAddr> { Shared.with_mutex(book) { mut b => b.peers.remove(request) ?? .None } }
+    fn expect(request: u64, claim: admin.Claim) {
+        Shared.with_mutex(book) { mut b =>
+            if b.claims.len() >= MOST { b.claims = Map.new() }
+            b.claims.insert(request, claim)
+        }
+    }
+    fn claim(request: u64) -> Option<admin.Claim> { Shared.with_mutex(book) { mut b => b.claims.remove(request) } }
+}
+
+/// Every path under `/admin/` and the quota hub's two, whatever the method: a wrong one is answered there too. An ID may
+/// hold an encoded slash, which the router only lets through in a named segment.
+const PATHS: [str; 5] = ["/admin/{a}", "/admin/{a}/{b}", "/admin/{a}/{b}/{c}", "/v0/management/auth-files", "/v0/management/api-call"]
+
+/// The gateway's paths that end in a model, whose ID may hold an encoded slash too, as OpenRouter's do. The gateway answers
+/// them like any path without a route.
+const MODELS: [str; 2] = ["/v1/models/{id}", "/v1beta/models/{id}"]
+
+pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    let id: u32 = 0
+    for method in [http.Method.Get, .Head, .Post, .Put, .Delete, .Patch, .Options, .Trace, .Query] {
+        for path in PATHS {
+            id += 1
+            // Bodies are read before anyone has signed in, so the server itself cuts them off, one byte past what is answered.
+            b.add(method, path, id, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker { max_bytes: .Some(admin.body_limit(path) + 1) } })?
+        }
+        for path in MODELS { id += 1; b.add(method, path, id, http.RoutePolicy { encoding: .Encoded })? }
+    }
+}
+
+priv fn call(req: http.Request, peer: Option<std.sys.IpAddr>) -> admin.Call {
+    let sent = gateway.sent(req)
+    let headers = sent.headers.clone()
+    // The dashboard asks whether some headers are there at all, readable or not.
+    for name in sent.names { if !headers.has(name) { headers.append(name, "") } }
+    let path = std.text.from_utf8_lossy(req.path())
+    let body = req.body_bytes()
+    let keep = std.num.min<u64>(body.len(), admin.body_limit(path) + 1)
+    admin.Call { method: http.method_name(req.method()), path, query: std.text.from_utf8_lossy(req.query()), headers, body: body[..keep].to_vec(), peer }
+}
+
+priv fn response(r: admin.Reply) -> http.Response {
+    // `bytes` would name a content type for an empty body too.
+    let out = if r.body.is_empty() { http.Response.empty(r.status) } else { http.Response.bytes(r.status, r.body.clone()) }
+    for h in r.headers.entries { out = out.with_added_header(h.name, h.value) }
+    out
+}
+
+/// Answers from memory: the page's files, and paths nobody has.
+pub fn instant(req: http.Request) -> Option<http.Response> needs { admin.Dashboard } {
+    let path = std.text.from_utf8_lossy(req.path())
+    if !admin.Dashboard.instant(path) { return .None }
+    if admin.Dashboard.handle(call(req, .None)) is .Reply(r) { .Some(response(r)) } else { .None }
+}
+
+pub layer WorkerHandler.Dashboard: http.WorkerHandler needs { admin.Dashboard, Visits } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let peer = Visits.peer(meta.request_id)
+        let asked = call(req, peer)
+        if !admin.Dashboard.owns(asked.path) { return .Reply(http.Response.empty(404)) }
+        match admin.Dashboard.handle(asked) {
+            .Reply(r) => .Reply(response(r)),
+            .Later(claim) => {
+                Visits.expect(meta.request_id, claim)
+                .Pipe { upstream: http.ClientRequest.get("http://later"), flight: http.FlightId.new(meta.request_id) }
+            },
+        }
+    }
+}
+
+priv struct Waiter { ticket: u64, conn: http.ConnId, socket: i32, meta: http.RequestMeta, flight: http.FlightId, head_only: bool, minor: u8 }
+
+priv struct Queue {
+    waiters: Vec<Waiter> = []
+    /// When the waiting connections were last looked at.
+    looked: u64 = 0
+}
+priv fn queue() -> Mutex<Queue> { Mutex.new<Queue>(Queue {}) }
+priv fn clear(move q: Mutex<Queue>) { let _ = Mutex.into_inner(move q) }
+
+/// How often to look for clients that left while others wait behind them. The server does not say when a client closes its end
+/// during a request that a worker took, and a turn nobody waits for would keep the owner out.
+const LOOK: u64 = 50_000_000
+
+/// Answers sign-ins when their turn is over, and leaves every other pipe to the gateway's lane below.
+pub layer PipeLane.Later: http.PipeLane needs { http.PipeLane, admin.Dashboard, gateway.Peers, Hangups, Visits } {
+    let queue: Mutex<Queue> = queue()
+    defer clear(move queue)
+    fn next_deadline_ns(id: u64) -> Option<u64> {
+        let theirs = http.PipeLane.next_deadline_ns(id)
+        let look: u64 = queue.with { mut q => if !q.waiters.is_empty() { q.looked.saturating_add(LOOK) } else { std.u64.MAX } }
+        let mine = admin.Dashboard.next_ready().map { move at => std.num.min<u64>(at, look) }
+        if mine is .Some(a) { if theirs is .Some(b) { .Some(std.num.min<u64>(a, b)) } else { mine } } else { theirs }
+    }
+    fn enqueue(id: u64, conn: http.ConnId, meta: http.RequestMeta, move upstream: http.ClientRequest, flight: http.FlightId, head_only: bool, minor: u8) -> bool {
+        if Visits.claim(flight.raw()) is .Some(claim) {
+            // Its place begins here, not in the worker: a client that left before this has none to give back.
+            let waiter = Waiter { ticket: admin.Dashboard.join(claim), conn, socket: gateway.Peers.socket(conn.raw()), meta, flight, head_only, minor }
+            queue.with { mut q => q.waiters.push(waiter.clone()) }
+            return true
+        }
+        http.PipeLane.enqueue(id, conn, meta, move upstream, flight, head_only, minor)
+    }
+    fn cancel(id: u64, conn: http.ConnId) { leave(queue, conn); http.PipeLane.cancel(id, conn) }
+    fn finish_conn(id: u64, mut poll: std.sys.Poller, conn: http.ConnId, abort: bool, now: u64) {
+        leave(queue, conn)
+        http.PipeLane.finish_conn(id, mut poll, conn, abort, now)
+    }
+    fn step(id: u64, mut poll: std.sys.Poller, ready: [std.sys.PollEvent], now: u64, mut out: Vec<http.PipeAction>) -> bool {
+        for conn in hung_up(queue, now) { leave(queue, conn); out.push(.Abort { conn }) }
+        for r in admin.Dashboard.ready() {
+            let waiter: Option<Waiter> = queue.with { mut q => if q.waiters.find_index({ w => w.ticket == r.0 }) is .Some(i) { q.waiters.try_remove(i) } else { .None } }
+            if waiter is .Some(w) { send(w, r.1, mut out) }
+        }
+        http.PipeLane.step(id, mut poll, ready, now, mut out)
+    }
+    ..
+}
+
+/// The waiting connections whose clients closed them, looked up now and then.
+priv fn hung_up(queue: Mutex<Queue>, now: u64) -> Vec<http.ConnId> needs { Hangups } {
+    queue.with { mut q =>
+        if q.waiters.is_empty() || now.saturating_sub(q.looked) < LOOK { return [] }
+        q.looked = now
+        let sockets: Vec<i32> = [w.socket for w in q.waiters]
+        let left: Vec<u8> = Vec.filled(sockets.len(), 0)
+        Hangups.px_left(sockets, mut left)
+        [q.waiters[i].conn for i in 0..left.len() if left[i] != 0]
+    }
+}
+
+/// The client behind a waiting sign-in hung up.
+priv fn leave(queue: Mutex<Queue>, conn: http.ConnId) needs { admin.Dashboard } {
+    let gone: Vec<u64> = queue.with { mut q =>
+        let gone: Vec<u64> = [w.ticket for w in q.waiters if w.conn == conn]
+        q.waiters.retain { w => w.conn != conn }
+        gone
+    }
+    for ticket in gone { admin.Dashboard.gone(ticket) }
+}
+
+priv fn send(w: Waiter, r: admin.Reply, mut out: Vec<http.PipeAction>) {
+    let headers = http.ClientHeaders.new()
+    for h in r.headers.entries { let _ = try headers.append(h.name, h.value) }
+    let has_body = !r.body.is_empty() && !w.head_only
+    out.push(.OpenedHead { conn: w.conn, meta: w.meta, status: r.status, headers: move headers, head_only: w.head_only, minor: w.minor, has_body })
+    if has_body { out.push(.Chunk { conn: w.conn, meta: w.meta, flight: w.flight, chunk: r.body.clone(), done: true, minor: w.minor }) }
+}

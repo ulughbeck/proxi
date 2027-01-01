@@ -1,0 +1,79 @@
+/// File content shared by client codecs. Provider-owned file IDs cannot cross providers.
+namespace document
+
+pub struct Document { pub name: Option<str>, pub source: Source }
+
+pub enum Source { Base64 { mime: str, data: str }, Url(str) }
+
+pub fn from_openai(value: json.Value) -> Option<Document> {
+    let data = value.at("file_data")
+    let source = if data.str().is_some() { inline_source(data.text()) } else { url_source(value.at("file_url").text()) }
+    if source is .Some(s) { return .Some(Document { name: value.at("filename").owned(), source: s.clone() }) }
+    .None
+}
+
+priv fn url_source(url: view str) -> Option<Source> { if url.is_empty() { .None } else { .Some(.Url(url.to_owned())) } }
+
+/// Reads `data:<mime>;base64,<payload>`, or bare base64 as a PDF.
+priv fn inline_source(data: view str) -> Option<Source> {
+    if data.is_empty() { return .None }
+    if !data.starts_with("data:") { return .Some(.Base64 { mime: "application/pdf", data: data.to_owned() }) }
+    let .Ok(comma) = try data.find(",") else { return .None }
+    let meta: view str = data[5..comma]
+    if !meta.ends_with(";base64") || meta.len() == 7 || comma + 1 == data.len() { return .None }
+    .Some(.Base64 { mime: data[5..comma - 7].clone(), data: data[comma + 1..].clone() })
+}
+
+/// Whether `from_claude` reads it, without copying the file.
+pub fn valid_claude(value: json.Value) -> bool {
+    let source = value.at("source")
+    match source.at("type").text() {
+        "base64" => source.at("media_type").str().is_some() && source.at("data").str().is_some(),
+        "url" => source.at("url").str().is_some(),
+        _ => false,
+    }
+}
+
+/// Whether `from_openai` reads it, without copying the file.
+pub fn valid_openai(value: json.Ref) -> bool {
+    let data = value.at("file_data")
+    if data.str().is_none() { return !value.at("file_url").text().is_empty() }
+    let text = data.text()
+    if !text.starts_with("data:") { return !text.is_empty() }
+    let .Ok(comma) = try std.text.find(text, ",") else { return false }
+    let meta: view str = text[5..comma]
+    meta.ends_with(";base64") && meta.len() > 7 && comma + 1 < text.len()
+}
+
+pub fn from_claude(value: json.Value) -> Option<Document> {
+    if !valid_claude(value) { return .None }
+    let source = value.at("source")
+    let read: Source = if source.at("type").is("base64") {
+        .Base64 { mime: source.at("media_type").text().to_owned(), data: source.at("data").text().to_owned() }
+    } else { .Url(source.at("url").text().to_owned()) }
+    .Some(Document { name: value.at("title").owned(), source: read })
+}
+
+pub fn Document.openai(d: Document) -> json.Value {
+    let out = json.typed("input_file")
+    if d.name is .Some(name) { out.set("filename", json.string(name)) }
+    match d.source {
+        .Base64 { mime, data } => {
+            // OpenAI wants a name with inline file data. Reference: CLIProxyAPI codex_claude_request.go.
+            if d.name.is_none() { out.set("filename", json.string(if mime == "application/pdf" { "document.pdf" } else { "document" })) }
+            out.set("file_data", json.take("data:$mime;base64,$data"))
+        },
+        .Url(url) => out.set("file_url", json.string(url)),
+    }
+    out
+}
+
+pub fn Document.claude(d: Document) -> json.Value {
+    let source = match d.source {
+        .Base64 { mime, data } => json.typed("base64").with_str("media_type", mime).with_str("data", data),
+        .Url(url) => json.typed("url").with_str("url", url),
+    }
+    let out = json.typed("document").with("source", move source)
+    if d.name is .Some(name) { out.set("title", json.string(name)) }
+    out
+}

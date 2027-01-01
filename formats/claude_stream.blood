@@ -1,0 +1,460 @@
+/// Anthropic Messages, the answer direction: upstream events in, client events out. Ported from src/formats/claude.rs.
+namespace formats.claude
+
+pub struct Parser {
+    /// Open tool calls by block index.
+    priv tools: Set<u64> = Set.new()
+    /// Thinking signatures by block index, held until `content_block_stop`. Reference: CLIProxyAPI
+    /// claude_content_stream.go.
+    priv signatures: Vec<Held> = []
+    /// Open web search calls by block index, with the input so far.
+    priv searching: Vec<Held> = []
+    /// Each finished web search call's query, by ID, until its result arrives.
+    priv queries: std.BTreeMap<str, str> = std.BTreeMap.new()
+}
+
+/// For a `formats.Parser` or `formats.Renderer` of another format.
+pub fn idle_parser() -> Parser { Parser {} }
+pub fn idle_renderer() -> Renderer { Renderer {} }
+
+/// Text that grows with a block. `id` is a search call's.
+priv struct Held { key: u64, id: str = "", text: str = "" }
+
+priv fn held(all: Vec<Held>, key: u64) -> Option<u64> { all.find_index { h => h.key == key } }
+
+priv fn hold(mut all: Vec<Held>, key: u64, text: view str) {
+    if held(all, key) is .Some(i) { all[i].text.push(text) } else { all.push(Held { key, text: text.to_owned() }) }
+}
+
+/// The explanation of a policy or cyber refusal, which Anthropic reports in `stop_details`. A refusal is a fault of the
+/// request: another account would refuse it too, and it must not cool this one down. A bare `refusal` stop reason without
+/// details stays a normal finish. Reference: CLIProxyAPI c3938b72 and 03a8743c, ClaudePolicyRefusalMessage.
+priv fn policy_refusal(stop_reason: json.Ref, details: json.Ref) -> Option<str> {
+    if !details.is_object() { return .None }
+    let category = word(details.at("category"))
+    if word(stop_reason) != "refusal" && word(details.at("type")) != "refusal" && category != "cyber" { return .None }
+    let explanation = trim.both(details.at("explanation").text())
+    let out = "claude refusal"
+    if !category.is_empty() { out.push(" ($category)") }
+    if !explanation.is_empty() { out.push(": "); out.push(explanation) }
+    .Some(out)
+}
+
+priv fn word(value: json.Ref) -> str {
+    let text: str = trim.both(value.text()).to_owned()
+    std.text.ascii_lower_str(text)
+}
+
+/// The finish of a message, or the request fault when Anthropic refused it for policy.
+priv fn finish_event(reason: str, container: json.Ref) -> ir.Event {
+    if policy_refusal(container.at("stop_reason"), container.at("stop_details")) is .Some(message) { return .Error { status: 400, message: message.clone() } }
+    .Finish(finish_of(reason))
+}
+
+priv fn finish_of(reason: str) -> ir.Finish {
+    match reason {
+        "max_tokens" => .Length, "model_context_window_exceeded" => .ContextExceeded, "pause_turn" => .Pause, "tool_use" => .ToolCalls,
+        "refusal" | "sensitive" => .Filter, _ => .Stop,
+    }
+}
+
+priv fn usage_of(u: json.Ref) -> ir.Usage {
+    ir.Usage {
+        input: u.at("input_tokens").u64() ?? 0
+        output: u.at("output_tokens").u64() ?? 0
+        cache_read: u.at("cache_read_input_tokens").u64() ?? 0
+        cache_write: u.at("cache_creation_input_tokens").u64() ?? 0
+        // A part of the output tokens, as in OpenAI's accounting. Reference: CLIProxyAPI 43f5386b.
+        reasoning: u.at("output_tokens_details").at("thinking_tokens").u64() ?? 0
+    }
+}
+
+priv fn status_of_error(kind: str) -> u16 {
+    match kind {
+        "invalid_request_error" => 400, "authentication_error" => 401, "permission_error" => 403, "not_found_error" => 404,
+        "rate_limit_error" => 429, "overloaded_error" => 529, _ => 500,
+    }
+}
+
+pub fn end(name: str) -> Option<ir.End> { match name { "message_stop" => .Some(.Completed), "error" => .Some(.Failed), _ => .None } }
+
+pub fn failed(name: str, value: json.Value) -> bool { name == "error" || value.at("type").is("error") }
+
+priv fn empty_text(value: json.Ref) -> bool { value.is_null() || value.is("") }
+
+/// The event's `type`, or its SSE name.
+priv fn kind_of(name: str, value: json.Value) -> str { value.at("type").owned() ?? name }
+
+pub fn holdable(name: str, value: json.Value) -> bool {
+    match kind_of(name, value) {
+        "ping" => true,
+        "message_start" => value.at("message").at("content").items().len() == 0,
+        "content_block_start" => {
+            let block = value.at("content_block")
+            match block.at("type").text() {
+                "text" => empty_text(block.at("text")),
+                "thinking" => empty_text(block.at("thinking")) && empty_text(block.at("signature")),
+                "tool_use" => !has_members(block.at("input")),
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+priv fn has_members(value: json.Ref) -> bool { if value.v is .Some(v) { v.kind == .Object && !v.kids.is_empty() } else { false } }
+
+/// Input a block starts with, as JSON text; most start with `{}` and stream it.
+priv fn given_input(value: json.Ref) -> str { if has_members(value) { value.to_value().encode() } else { "" } }
+
+pub fn Parser.feed(mut p: Parser, name: str, v: json.Value, mut out: Vec<ir.Event>) {
+    let key = v.at("index").u64() ?? 0
+    match kind_of(name, v) {
+        "message_start" => out.push(.Usage(usage_of(v.at("message").at("usage")))),
+        "content_block_start" => p.start(key, v.at("content_block"), mut out),
+        "content_block_delta" => p.delta(key, v.at("delta"), mut out),
+        "content_block_stop" => {
+            if held(p.signatures, key) is .Some(i) {
+                let signature: str = p.signatures[i].text.clone()
+                let _ = p.signatures.try_remove(i)
+                if !signature.is_empty() { out.push(.ReasoningSig(.Claude(signature))) }
+            }
+            if p.tools.remove(key) { out.push(.ToolEnd { key }) }
+            if held(p.searching, key) is .Some(i) {
+                let query = ir.parse_args(p.searching[i].text).at("query").owned() ?? ""
+                p.queries.insert(p.searching[i].id.clone(), query)
+                let _ = p.searching.try_remove(i)
+            }
+        },
+        "message_stop" => {
+            p.signatures.sort_by_key { h => h.key }
+            for h in p.signatures { if !h.text.is_empty() { out.push(.ReasoningSig(.Claude(h.text.clone()))) } }
+            p.signatures.clear()
+        },
+        "message_delta" => {
+            if v.at("delta").at("stop_reason").owned() is .Some(reason) { out.push(finish_event(reason, v.at("delta"))) }
+            if v.at("usage").is_object() { out.push(.Usage(usage_of(v.at("usage")))) }
+        },
+        "error" => out.push(.Error { status: status_of_error(v.at("error").at("type").text()), message: v.at("error").at("message").owned() ?? "upstream error" }),
+        _ => (),
+    }
+}
+
+priv fn Parser.start(mut p: Parser, key: u64, b: json.Ref, mut out: Vec<ir.Event>) {
+    match b.at("type").text() {
+        "text" => if !b.at("text").text().is_empty() { out.push(.Text(b.at("text").text().to_owned())) },
+        "thinking" => {
+            if !b.at("thinking").text().is_empty() { out.push(.Reasoning(b.at("thinking").text().to_owned())) }
+            if !b.at("signature").text().is_empty() { hold(mut p.signatures, key, b.at("signature").text()) }
+        },
+        "redacted_thinking" => out.push(.RedactedReasoning(b.at("data").text().to_owned())),
+        "server_tool_use" => if b.at("name").is("web_search") {
+            let search = Held { key, id: b.at("id").text().to_owned(), text: given_input(b.at("input")) }
+            if held(p.searching, key) is .Some(i) { p.searching[i] = move search } else { p.searching.push(move search) }
+        },
+        "web_search_tool_result" => {
+            let id: str = b.at("tool_use_id").text().to_owned()
+            let query = p.queries.remove(id) ?? ""
+            out.push(.WebSearch(ir.WebSearch { id, query, results: web_pages(b.at("content")) }))
+        },
+        "tool_use" => {
+            let _ = p.tools.insert(key)
+            out.push(.ToolStart { key, id: b.at("id").text().to_owned(), name: b.at("name").text().to_owned() })
+            let input = given_input(b.at("input"))
+            if !input.is_empty() { out.push(.ToolArgs { key, delta: input }) }
+        },
+        _ => (),
+    }
+}
+
+priv fn Parser.delta(mut p: Parser, key: u64, d: json.Ref, mut out: Vec<ir.Event>) {
+    match d.at("type").text() {
+        "text_delta" => out.push(.Text(d.at("text").text().to_owned())),
+        "thinking_delta" => out.push(.Reasoning(d.at("thinking").text().to_owned())),
+        "signature_delta" => if !d.at("signature").text().is_empty() { hold(mut p.signatures, key, d.at("signature").text()) },
+        "input_json_delta" => {
+            let part = d.at("partial_json").text()
+            if held(p.searching, key) is .Some(i) { p.searching[i].text.push(part) }
+            else if !part.is_empty() { out.push(.ToolArgs { key, delta: part.to_owned() }) }
+        },
+        _ => (),
+    }
+}
+
+/// A complete answer as the events a stream of it would give.
+pub fn full_to_events(v: json.Value) -> Vec<ir.Event> {
+    let out: Vec<ir.Event> = []
+    let queries: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let blocks = v.at("content").items()
+    for i in 0..blocks.len() {
+        let b = blocks[i]
+        match b.at("type").text() {
+            "server_tool_use" => if b.at("name").is("web_search") {
+                queries.insert(b.at("id").text().to_owned(), b.at("input").at("query").text().to_owned())
+            },
+            "web_search_tool_result" => {
+                let id: str = b.at("tool_use_id").text().to_owned()
+                let query = queries.get_cloned(id) ?? ""
+                out.push(.WebSearch(ir.WebSearch { id, query, results: web_pages(b.at("content")) }))
+            },
+            "text" => out.push(.Text(b.at("text").text().to_owned())),
+            "thinking" => {
+                out.push(.Reasoning(b.at("thinking").text().to_owned()))
+                if !b.at("signature").text().is_empty() { out.push(.ReasoningSig(.Claude(b.at("signature").text().to_owned()))) }
+            },
+            "redacted_thinking" => out.push(.RedactedReasoning(b.at("data").text().to_owned())),
+            "tool_use" => {
+                out.push(.ToolStart { key: i, id: b.at("id").text().to_owned(), name: b.at("name").text().to_owned() })
+                out.push(.ToolArgs { key: i, delta: b.at("input").to_value().encode() })
+            },
+            _ => (),
+        }
+    }
+    out.push(.Usage(usage_of(v.at("usage"))))
+    out.push(finish_event(v.at("stop_reason").owned() ?? "end_turn", v.ref()))
+    out
+}
+
+// ---------------------------------------------------------------- client events
+
+@derive(Copy, Eq)
+priv enum Block { None, Text, Thinking }
+
+pub struct Renderer {
+    priv id: str = ""
+    priv model: str = ""
+    priv ids: ir.Fresh = ir.Fresh { seed: "" }
+    priv started: bool = false
+    /// The open text or thinking block and its index.
+    priv block: Block = .None
+    priv index: u64 = 0
+    /// Open tool_use blocks as event key and block index. Each stays open until its upstream call ends, so late argument
+    /// deltas still reach the right block.
+    priv tools: Vec<(u64, u64)> = []
+    /// The tool call whose block is streaming, and the output that arrived while it was, held until it ends. A Claude
+    /// stream has one content block open at a time, but an upstream may start a second call, or text, before the first
+    /// call's arguments are done. Reference: CLIProxyAPI fecebcca.
+    priv streaming: Option<u64> = .None
+    priv held: Waiting = Waiting {}
+    priv next: u64 = 0
+    priv usage: ir.Usage = ir.Usage {}
+    priv finish_reason: Option<ir.Finish> = .None
+    priv any_tool: bool = false
+    priv refused: bool = false
+    priv errored: bool = false
+}
+
+pub fn renderer(model: str, move ids: ir.Fresh) -> Renderer {
+    let id = ids.next("msg_")
+    Renderer { id, model: model.clone(), ids }
+}
+
+priv fn emit(kind: str, data: json.Value, mut out: Vec<ir.Frame>) { out.push(ir.Frame { event: .Some(kind.clone()), data: data.encode() }) }
+
+priv fn usage_json(u: ir.Usage, output: u64) -> json.Value {
+    json.object().with("input_tokens", json.uint(u.input)).with("output_tokens", json.uint(output))
+        .with("cache_read_input_tokens", json.uint(u.cache_read)).with("cache_creation_input_tokens", json.uint(u.cache_write))
+}
+
+priv fn Renderer.ensure_started(mut r: Renderer, mut out: Vec<ir.Frame>) {
+    if r.started { return }
+    r.started = true
+    let message = json.object().with_str("id", r.id).with_str("type", "message").with_str("role", "assistant").with_str("model", r.model)
+        .with("content", json.array([])).with("stop_reason", json.null()).with("stop_sequence", json.null()).with("usage", usage_json(r.usage, 0))
+    emit("message_start", json.typed("message_start").with("message", move message), mut out)
+}
+
+priv fn stop_block(index: u64, mut out: Vec<ir.Frame>) {
+    out.push(ir.Frame { event: .Some("content_block_stop"), data: "{\"type\":\"content_block_stop\",\"index\":$index}" })
+}
+
+/// Closes the open text or thinking block.
+priv fn Renderer.close(mut r: Renderer, mut out: Vec<ir.Frame>) {
+    if r.block == .None { return }
+    stop_block(r.index, mut out)
+    r.block = .None
+}
+
+/// Starts a block after closing any open text or thinking block, and returns its index.
+priv fn Renderer.open(mut r: Renderer, block: Block, move content: json.Value, mut out: Vec<ir.Frame>) -> u64 {
+    r.close(mut out)
+    let index = r.next
+    r.next += 1
+    emit("content_block_start", json.typed("content_block_start").with("index", json.uint(index)).with("content_block", move content), mut out)
+    if block != .None { r.block = block; r.index = index }
+    index
+}
+
+priv fn Renderer.open_thinking(mut r: Renderer, mut out: Vec<ir.Frame>) {
+    if r.block == .Thinking { return }
+    let _ = r.open(.Thinking, json.typed("thinking").with_str("thinking", "").with_str("signature", ""), mut out)
+}
+
+/// One delta: its type, and the member that holds `text`. Written as text, since most of a stream is these.
+priv fn delta_frame(index: u64, kind: str, member: str, text: str, mut out: Vec<ir.Frame>) {
+    let data = std.bytes.Bytes.with_capacity(text.len() + 112)
+    data.push_str("{\"type\":\"content_block_delta\",\"index\":")
+    data.push_u64(index)
+    data.push_str(",\"delta\":{\"type\":\"")
+    data.push_str(kind)
+    data.push_str("\",\"")
+    data.push_str(member)
+    data.push_str("\":")
+    json.write_string(mut data, text)
+    data.push_str("}}")
+    out.push(ir.Frame { event: .Some("content_block_delta"), data: std.bytes.Bytes.into_str(move data) ?? "" })
+}
+
+priv fn Renderer.text(mut r: Renderer, text: str, mut out: Vec<ir.Frame>) {
+    if r.block != .Text { let _ = r.open(.Text, json.typed("text").with_str("text", ""), mut out) }
+    delta_frame(r.index, "text_delta", "text", text, mut out)
+}
+
+/// A web search as Claude's own search reports it: the call with its query, then the pages it found. The pages carry no
+/// `encrypted_content`, so a client that sends them back to Claude has them refused; Claude Code only reads them.
+/// Reference: CLIProxyAPI codex_claude_response_web_search.go.
+priv fn search_blocks(search: ir.WebSearch, mut ids: ir.Fresh) -> (json.Value, json.Value) {
+    let id = if search.id.is_empty() { ids.next("srvtoolu_") } else { sanitize_tool_id(search.id, mut ids) }
+    let pages = [json.typed("web_search_result").with_str("title", p.title).with_str("url", p.url).with("page_age", json.null()) for p in search.results]
+    let call = json.typed("server_tool_use").with_str("id", id).with_str("name", "web_search").with("input", json.object().with_str("query", search.query))
+    (call, json.typed("web_search_tool_result").with_str("tool_use_id", id).with("content", json.array(move pages)))
+}
+
+/// A refusal from an OpenAI upstream arrives as content with an ordinary stop; Claude reports it as the stop reason.
+priv fn stop_reason(f: ir.Finish, refused: bool) -> str {
+    match f {
+        .Stop => if refused { "refusal" } else { "end_turn" }, .Length => "max_tokens", .ToolCalls => "tool_use", .Filter => "refusal",
+        .Pause => "pause_turn", .ContextExceeded => "model_context_window_exceeded",
+    }
+}
+
+pub fn Renderer.push(mut r: Renderer, e: ir.Event, mut out: Vec<ir.Frame>) {
+    if r.holds(e) { r.held.push(e) } else if r.write(e, mut out) { r.release(mut out) }
+}
+
+/// Writes what was held behind a tool call that ended. A held call that starts is written up to its end, and when that has not
+/// come yet, it holds the rest again.
+priv fn Renderer.release(mut r: Renderer, mut out: Vec<ir.Frame>) {
+    while r.held.first() is .Some(e) {
+        let _ = r.write(e, mut out)
+        while r.streaming is .Some(key) {
+            let own = r.held.of(key) ?? return
+            let _ = r.write(own, mut out)
+        }
+    }
+}
+
+/// Whether the event waits for the tool call that is streaming.
+priv fn Renderer.holds(r: Renderer, e: ir.Event) -> bool {
+    let .Some(streaming) = r.streaming else { return false }
+    match e {
+        .ToolArgs { key, .. } | .ToolEnd { key } => key != streaming,
+        .Usage(_) | .Finish(_) | .Error { .. } => false,
+        _ => true,
+    }
+}
+
+/// Writes an event, and says whether it ended the call that was streaming.
+priv fn Renderer.write(mut r: Renderer, e: ir.Event, mut out: Vec<ir.Frame>) -> bool {
+    let ends = r.streaming.is_some() && e is .ToolEnd { .. }
+    if r.streaming.is_none() { if e is .ToolStart { key, .. } { r.streaming = .Some(key) } }
+    r.render(e, mut out)
+    if ends { r.streaming = .None }
+    ends
+}
+
+priv fn Renderer.render(mut r: Renderer, e: ir.Event, mut out: Vec<ir.Frame>) {
+    if e is .Usage(u) { r.usage.merge(u); return }
+    r.ensure_started(mut out)
+    match e {
+        .Text(t) => r.text(t, mut out),
+        // Claude has no refusal content, so the explanation is text and the stop reason says it was a refusal.
+        .Refusal(t) => { r.refused = true; r.text(t, mut out) },
+        .Reasoning(t) => {
+            // Anthropic rejects a whitespace-only thinking block, so whitespace only extends an open one.
+            // Reference: CLIProxyAPI 69637a66.
+            if r.block != .Thinking && trim.both(t).is_empty() { return }
+            r.open_thinking(mut out)
+            delta_frame(r.index, "thinking_delta", "thinking", t, mut out)
+        },
+        .ReasoningSig(sig) => {
+            r.open_thinking(mut out)
+            delta_frame(r.index, "signature_delta", "signature", sig_to_signature(sig), mut out)
+            // A signature ends the thinking block.
+            r.close(mut out)
+        },
+        .ReasoningEnd => if r.block == .Thinking { r.close(mut out) },
+        .RedactedReasoning(d) => {
+            let _ = r.open(.Thinking, json.typed("redacted_thinking").with_str("data", d), mut out)
+            r.close(mut out)
+        },
+        .ToolStart { key, id, name } => {
+            r.any_tool = true
+            let start = json.typed("tool_use").with_str("id", sanitize_tool_id(id, mut r.ids)).with_str("name", name).with("input", json.object())
+            let index = r.open(.None, move start, mut out)
+            r.tools.push((key, index))
+        },
+        .ToolArgs { key, delta } => for t in r.tools { if t.0 == key { delta_frame(t.1, "input_json_delta", "partial_json", delta, mut out); break } },
+        .ToolEnd { key } => if r.tools.find_index({ t => t.0 == key }) is .Some(i) {
+            stop_block(r.tools[i].1, mut out)
+            let _ = r.tools.try_remove(i)
+        },
+        .WebSearch(search) => {
+            let (call, result) = search_blocks(search, mut r.ids)
+            let input = call.at("input").to_value().encode()
+            let index = r.open(.None, call.with("input", json.object()), mut out)
+            delta_frame(index, "input_json_delta", "partial_json", input, mut out)
+            stop_block(index, mut out)
+            stop_block(r.open(.None, move result, mut out), mut out)
+        },
+        // Assistant turns can't carry image blocks; inline it as a markdown data URL.
+        .Image { mime, data } => r.text("![image](data:$mime;base64,$data)", mut out),
+        .Finish(f) => r.finish_reason = .Some(f),
+        .Error { status, message } => {
+            r.errored = true
+            emit("error", formats.error_body(.Claude, status, message), mut out)
+        },
+        .Usage(_) => (),
+    }
+}
+
+pub fn Renderer.finish(mut r: Renderer, mut out: Vec<ir.Frame>) {
+    // A call whose end never came holds nothing back once the stream is over.
+    while !r.held.events.is_empty() {
+        r.streaming = .None
+        r.release(mut out)
+    }
+    if r.errored { return }
+    r.ensure_started(mut out)
+    r.close(mut out)
+    for t in std.mem.take(mut r.tools) { stop_block(t.1, mut out) }
+    let reason = stop_reason(ir.settle(r.finish_reason, r.any_tool), r.refused)
+    let delta = json.object().with_str("stop_reason", reason).with("stop_sequence", json.null())
+    emit("message_delta", json.typed("message_delta").with("delta", move delta).with("usage", usage_json(r.usage, r.usage.output)), mut out)
+    emit("message_stop", json.typed("message_stop"), mut out)
+}
+
+pub fn render_full(answer: ir.Answer, model: str, mut ids: ir.Fresh) -> json.Value {
+    let content: Vec<json.Value> = []
+    let refused = false
+    for p in answer.parts {
+        match p {
+            .Text(t) => content.push(json.typed("text").with_str("text", t)),
+            .Refusal(t) => { refused = true; content.push(json.typed("text").with_str("text", t)) },
+            .Reasoning { text, sig } => {
+                if sig.is_none() && trim.both(text).is_empty() { continue }
+                let signature = if sig is .Some(s) { sig_to_signature(s) } else { "" }
+                content.push(json.typed("thinking").with_str("thinking", text).with("signature", json.take(signature)))
+            },
+            .RedactedReasoning(d) => content.push(json.typed("redacted_thinking").with_str("data", d)),
+            .Image(image) => content.push(json.typed("text").with("text", json.take("![image](${image.to_url()})"))),
+            .ToolCall { id, name, args } => content.push(json.typed("tool_use").with("id", json.take(sanitize_tool_id(id, mut ids)))
+                .with_str("name", name).with("input", ir.parse_args(args))),
+            .WebSearch(search) => { let (call, result) = search_blocks(search, mut ids); content.push(move call); content.push(move result) },
+            .Audio { .. } | .Document(_) | .CacheBreakpoint | .ToolResult { .. } | .ToolAddition(_) => (),
+        }
+    }
+    json.object().with("id", json.take(ids.next("msg_"))).with_str("type", "message").with_str("role", "assistant").with_str("model", model)
+        .with("content", json.array(move content)).with_str("stop_reason", stop_reason(answer.finish_reason(), refused))
+        .with("stop_sequence", json.null()).with("usage", usage_json(answer.usage, answer.usage.output))
+}

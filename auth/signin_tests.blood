@@ -1,0 +1,112 @@
+/// Sign in with ChatGPT and OpenRouter's browser sign-in from the link to the saved account. Ported from tests/siwc.rs and
+/// tests/openrouter.rs in full, where providers/openai/login_tests.blood looks at the provider's calls alone.
+namespace signin_tests
+
+/// The link's query, decoded.
+priv fn query(url: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let cut = url.find("?") ?? return out
+    let rest: str = url[cut + 1..].clone()
+    for part in rest.split("&") {
+        let cut = part.find("=") ?? continue
+        let value = ""
+        std.enc.push_percent_decode_form_lossy(mut value, part[cut + 1..])
+        out.insert(part[..cut].clone(), move value)
+    }
+    out
+}
+
+priv fn answer(status: u16, body: str) -> Result<wire.Response, wire.Broken> { .Ok(wire.Response { status, body: std.bytes.of_str(body) }) }
+
+priv fn forms() -> Vec<str> needs { px.UpstreamLog } { [std.text.from_utf8_lossy(r.body) for r in px.UpstreamLog.asked()] }
+
+/// What the token endpoint gives for a code that allows plan usage.
+priv fn granted() -> str {
+    let claims = json.object().with_str("email", "test@example.invalid").with("https://api.openai.com/auth", json.object().with_str("chatgpt_account_id", "account"))
+    "{\"access_token\":\"plan\",\"refresh_token\":\"refresh\",\"expires_in\":3600,\"id_token\":\"${auth_tests.jwt(claims)}\",\"scope\":\"openid profile email offline_access resource.invoke chatgpt.tokens.use.direct\"}"
+}
+
+const BACK: str = "http://127.0.0.1:1455/auth/callback"
+
+test "sign_in_registers_proxi_and_exchanges_the_code_with_the_issued_client" {
+    provide { px.Ids.Counting, std.sys.Clock.Test, std.Log.Null, px.Upstream.Script([answer(200, granted()), answer(200, r#"{"access_token":"plan","scope":"openid profile"}"#)]) } {
+        let at = providers.endpoints(.OpenAiSiwc)
+        let config = providers.sign_in(.OpenAiSiwc, at, .None) ?? fail std.NotFound {}
+        let l = auth.login(config)
+        let q = query(l.url)
+        assert l.url.starts_with("https://auth.openai.com/api/accounts/authorize?")
+        for (name, want) in [("client_id", "dynamic_agent_client"), ("agent_name_hint", "proxi"), ("resource", "https://api.openai.com/v1"), ("redirect_uri", BACK), ("code_challenge_method", "S256")
+            ("scope", "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct")] { assert q.lookup(name) == .Some(want.clone()) }
+        assert !(q.lookup("nonce") ?? "").is_empty()
+        let now = stamp.seconds(1_900_000_000)
+        let good = l.from_redirect("$BACK?code=granted&client_id=app_issued&state=${l.state}")?
+        let c = providers.exchange(.OpenAiSiwc, at, good.code, good.client_id, l.verifier, l.state, now)?
+        assert c.client_id == .Some("app_issued") && c.access_token.eq_str("plan") && c.refresh_token is .Some(t) && t.expose() == "refresh"
+        assert c.account_id == .Some("account") && c.email == .Some("test@example.invalid")
+        for part in ["grant_type=authorization_code", "client_id=app_issued", "code_verifier=${l.verifier}", "redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback", "resource=https%3A%2F%2Fapi.openai.com%2Fv1"] { assert forms()[0].contains(part) }
+        // Registration that did not finish leaves no client to exchange the code with.
+        for client in ["", "&client_id=dynamic_agent_client"] {
+            let a = l.from_redirect("$BACK?code=granted$client&state=${l.state}")?
+            assert (try providers.exchange(.OpenAiSiwc, at, a.code, a.client_id, l.verifier, l.state, now)) is .Err(e) && e.message().contains("registering")
+        }
+        assert forms().len() == 1
+        // A sign-in without plan usage cannot serve requests.
+        assert (try providers.exchange(.OpenAiSiwc, at, "identity-only", .Some("app_issued"), l.verifier, l.state, now)) is .Err(e) && e.message().contains("plan usage")
+    }
+}
+
+test "signing_in_again_reuses_the_issued_client" {
+    provide { std.sys.Host, px.Journal.Memory, px.Ids.Counting, std.Log.Null, px.Upstream.Script([answer(200, granted())]) } {
+        let t = std.r#test.TempDir.with_prefix("issued")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let at = auth.release()
+        provide { home.Store("${t.path()}/auth"), home.ConfigFile("${t.path()}/config.toml") } {
+            let old = account.Credentials { access_token: std.Redacted.new("old"), refresh_token: .Some(std.Redacted.new("refresh")), client_id: .Some("app_issued"), account_id: .Some("account"), email: .Some("test@example.invalid") }
+            px.Accounts.create(account.Record { id: "plan", provider: "openai-siwc", credentials: old })?
+            let l = auth.login((auth.sign_in(.OpenAiSiwc, at, .Some("plan"))?) ?? fail std.NotFound {})
+            assert query(l.url).lookup("client_id") == .Some("app_issued") && !query(l.url).contains("agent_name_hint")
+            let a = l.from_redirect("$BACK?code=granted&state=${l.state}")?
+            let renewed = providers.exchange(.OpenAiSiwc, providers.endpoints(.OpenAiSiwc), a.code, a.client_id, l.verifier, l.state, stamp.seconds(1_900_000_000))?
+            assert forms()[0].contains("client_id=app_issued")
+            let _ = auth.save(.OpenAiSiwc, renewed, .Some("plan"))?
+            let saved = px.Accounts.read("plan")?.credentials
+            assert saved.access_token.eq_str("plan") && saved.client_id == .Some("app_issued")
+            // A new name registers proxi as before.
+            assert auth.sign_in(.OpenAiSiwc, at, .Some("other"))? is .Some(config) && config.client_id == "dynamic_agent_client"
+        }
+    }
+}
+
+test "refreshes_name_the_issued_client_and_keep_it" {
+    let replies: Vec<Result<wire.Response, wire.Broken>> = [answer(200, r#"{"access_token":"renewed","refresh_token":"rotated","expires_in":3600}"#), answer(400, r#"{"error":"invalid_grant"}"#)]
+    provide { px.Ids.Counting, std.sys.Clock.Test, std.Log.Null, px.Upstream.Script(move replies) } {
+        let at = providers.endpoints(.OpenAiSiwc)
+        let now = stamp.seconds(1_900_000_000)
+        let saved = account.Credentials { access_token: std.Redacted.new("old"), refresh_token: .Some(std.Redacted.new("refresh")), client_id: .Some("app_issued") }
+        let c = providers.refresh(.OpenAiSiwc, at, saved, false, now)?
+        assert c.access_token.eq_str("renewed") && c.client_id == .Some("app_issued") && c.refresh_token is .Some(t) && t.expose() == "rotated"
+        for part in ["grant_type=refresh_token", "client_id=app_issued", "refresh_token=refresh", "resource=https%3A%2F%2Fapi.openai.com%2Fv1"] { assert forms()[0].contains(part) }
+        assert !forms()[0].contains("scope=")
+        assert (try providers.refresh(.OpenAiSiwc, at, saved, false, now)) is .Err(e) && e.message().contains("sign in again")
+        // Without its issued client, an account cannot refresh at all.
+        saved.client_id = .None
+        assert (try providers.refresh(.OpenAiSiwc, at, saved, false, now)).is_err() && forms().len() == 2
+    }
+}
+
+test "browser_login_uses_pkce_and_returns_a_non_expiring_paid_key" {
+    provide { px.Ids.Counting, std.sys.Clock.Test, std.Log.Null, px.Upstream.Script([answer(200, r#"{"key":"issued-key"}"#), answer(200, r#"{"data":{"label":"proxi"}}"#)]) } {
+        let at = providers.endpoints(.OpenRouter)
+        let l = auth.login(providers.sign_in(.OpenRouter, at, .None) ?? fail std.NotFound {})
+        let q = query(l.url)
+        assert q.lookup("callback_url") == .Some("http://127.0.0.1:7767/oauth/callback") && q.lookup("code_challenge_method") == .Some("S256") && q.lookup("state") == .Some(l.state.clone())
+        for name in ["client_id", "scope", "response_type"] { assert !q.contains(name) }
+        assert (try l.code_from_redirect("http://127.0.0.1:7767/oauth/callback?code=test&state=wrong")).is_err()
+        let now = stamp.seconds(1_900_000_000)
+        let c = providers.exchange(.OpenRouter, at, "test-code", .None, "test-verifier", "state", now)?
+        assert c.access_token.eq_str("issued-key") && c.expires_at.is_none() && c.refresh_token.is_none() && !providers.needs_credential_update(.OpenRouter, c, now)
+        assert json.same(json.parse(forms()[0])?, json.parse(r#"{"code":"test-code","code_verifier":"test-verifier","code_challenge_method":"S256"}"#)?)
+        assert providers.check(.OpenRouter, at, c, now)? == ["API key accepted"]
+        assert px.UpstreamLog.asked()[1].headers.text("authorization") == .Some("Bearer issued-key")
+    }
+}

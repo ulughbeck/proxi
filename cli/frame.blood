@@ -1,0 +1,133 @@
+/// Draws a prompt in place and rewrites only the rows that changed. Ported from inquire 0.9.4,
+/// src/ui/frame_renderer.rs, down to its bytes.
+namespace frame
+
+/// A color of the 256-color palette. Past it is no color.
+pub const NONE: u32 = 256
+
+priv struct Span { text: str, color: u32 }
+
+/// `key` is what inquire hashes to tell whether a row changed. It counts a character that wrapped to the row before it.
+priv struct Row { spans: Vec<Span>, key: std.bytes.Bytes }
+
+pub struct Frame {
+    priv width: u64
+    priv rows: Vec<Row> = []
+    priv spans: Vec<Span> = []
+    priv open: Span = Span { text: "", color: NONE }
+    priv used: u64 = 0
+    priv key: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv cursor: Option<(u64, u64)> = .None
+}
+
+pub fn new(width: u64) -> Frame { Frame { width: if width == 0 { 80 } else { width } } }
+
+pub fn Frame.write(mut f: Frame, text: str, color: u32) {
+    f.open.color = color
+    let i: u64 = 0
+    while i < text.len() {
+        let escape = text.byte(i) == 0x1b
+        let end = if escape { style.escape_end(text, i) } else { i + std.text.decode_char(text, i).len }
+        f.key.push_str(text[i..end])
+        f.key.push_u32_le(color)
+        if escape {
+            f.open.text.push(text[i..end])
+        } else if text.byte(i) == '\n' {
+            finish_row(mut f)
+        } else {
+            let width = std.text.char_width(std.text.decode_char(text, i).c)
+            if width > f.width.saturating_sub(f.used) { finish_row(mut f) }
+            f.used += width
+            f.open.text.push(text[i..end])
+        }
+        i = end
+    }
+    if !f.open.text.is_empty() { f.spans.push(std.mem.replace(mut f.open, Span { text: "", color: NONE })) }
+}
+
+/// Puts the cursor `offset` cells after what is written so far.
+pub fn Frame.mark(mut f: Frame, offset: u64) {
+    let column = f.used + offset
+    f.cursor = .Some((f.rows.len() + column / f.width, column % f.width))
+}
+
+priv fn finish_row(mut f: Frame) {
+    let color = f.open.color
+    let last = std.mem.replace(mut f.open, Span { text: "", color })
+    if !last.text.is_empty() || color != NONE { f.spans.push(move last) }
+    let key = std.mem.replace(mut f.key, std.bytes.Bytes.new())
+    let spans = std.mem.replace(mut f.spans, [])
+    if spans.is_empty() { return }
+    f.rows.push(Row { spans: move spans, key: move key })
+    if color != NONE { f.key.push_u32_le(color) }
+    f.used = 0
+}
+
+/// The same content for a terminal of another width.
+priv fn resized(f: Frame, width: u64) -> Frame {
+    let out = new(width)
+    for r in f.rows {
+        for s in r.spans { out.write(s.text, s.color) }
+        finish_row(mut out)
+    }
+    finish_row(mut out)
+    out
+}
+
+/// What is on the screen, and where the cursor is in it.
+pub struct Screen { priv shown: Option<Frame> = .None, priv row: u64 = 0, priv column: u64 = 0 }
+
+pub fn screen() -> Screen { Screen {} }
+
+/// Call before building a frame, with the terminal's width. After a resize the terminal has wrapped the old rows anew.
+pub fn Screen.fit(mut s: Screen, width: u64) {
+    let w = if width == 0 { 80 } else { width }
+    if w < s.column { s.row += s.column / w; s.column = s.column % w }
+    let next: Option<Frame> = if s.shown is .Some(f) { if f.width == w { return }; .Some(resized(f, w)) } else { return }
+    s.shown = move next
+}
+
+pub fn Screen.draw(mut s: Screen, move f: Frame, last: bool, mut out: std.bytes.Bytes) {
+    finish_row(mut f)
+    let before: u64 = if s.shown is .Some(old) { old.rows.len() } else { 0 }
+    let height = std.num.max<u64>(before, f.rows.len())
+    out.push_str("\u{1b}[?25l")
+    go(mut s, 0, 0, mut out)
+    for i in 0..height {
+        if f.rows.get_view(i) is .Some(row) {
+            let old: Option<view Row> = if s.shown is .Some(shown) { shown.rows.get_view(i) } else { .None }
+            let same = if old is .Some(o) { std.slice.eq(o.key, row.key) } else { false }
+            if !same {
+                for span in row.spans { paint(span, mut out) }
+                if old.is_some() { out.push_str("\u{1b}[K") }
+            }
+        } else {
+            out.push_str("\u{1b}[2K")
+        }
+        out.push_str("\r")
+        s.column = 0
+        if i + 1 < height { out.push_str("\n"); s.row += 1 }
+    }
+    if last { out.push_str("\n"); s.row += 1 }
+    if f.cursor is .Some(at) { go(mut s, at.0, at.1, mut out) }
+    out.push_str("\u{1b}[?25h")
+    s.shown = .Some(move f)
+}
+
+/// Leaves the cursor below the prompt.
+pub fn Screen.close(mut s: Screen, mut out: std.bytes.Bytes) {
+    let height: u64 = if s.shown is .Some(f) { f.rows.len() } else { 0 }
+    if s.shown.is_some() { go(mut s, height, 0, mut out) }
+    out.push_str("\u{1b}[?25h")
+}
+
+priv fn paint(s: Span, mut out: std.bytes.Bytes) {
+    if s.color == NONE { out.push_str(s.text) } else { out.push_str("\u{1b}[38;5;${s.color}m${s.text}\u{1b}[39m") }
+}
+
+priv fn go(mut s: Screen, row: u64, column: u64, mut out: std.bytes.Bytes) {
+    if s.row > row { out.push_str("\u{1b}[${s.row - row}A") } else if s.row < row { out.push_str("\u{1b}[${row - s.row}B") }
+    if s.column > column { out.push_str("\u{1b}[${s.column - column}D") } else if s.column < column { out.push_str("\u{1b}[${column - s.column}C") }
+    s.row = row
+    s.column = column
+}

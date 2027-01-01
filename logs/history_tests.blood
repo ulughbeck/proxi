@@ -1,0 +1,147 @@
+namespace logs
+
+priv fn reading(at: i64, used: f64) -> usage.Sample {
+    usage.Sample { account: "acct", provider: "claude", at, windows: [usage.SampleWindow { used, length_seconds: 18000, resets_at: at.saturating_add(3600000) }] }
+}
+
+test "persists_valid_samples_and_ignores_duplicate_stale_and_invalid_readings" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("px-quota")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "logs.sqlite")
+        let at = now() - 600000
+        for phase in 0..2 {
+            provide { Live(path, config.Observability {}, true), ReadOnly(path) } { scope {
+                let t = fork { Writer.run() }
+                defer { Writer.stop(); t.join_ok() }
+                Writer.ready()?
+                if phase == 0 {
+                    px.Journal.quota(reading(at, 0.2))
+                    px.Journal.quota(reading(at + 100000, 0.3))
+                    px.Journal.quota(reading(at - 100000, 0.4))
+                    px.Journal.quota(reading(at + 300000, -0.2))
+                    let invalid = reading(at + 300000, 0.4)
+                    invalid.windows[0].length_seconds = 0
+                    px.Journal.quota(move invalid)
+                    px.Journal.quota(reading(at + 300000, 0.5))
+                } else {
+                    px.Journal.quota(reading(at + 400000, 0.6))
+                    px.Journal.quota(reading(at + 600000, 0.7))
+                }
+                px.Journal.flush()?
+                assert px.Journal.lost() == 0
+                let rows = px.Reports.samples(0)?
+                assert rows.len() == phase + 2
+                assert rows[0].windows[0].used == 0.2 && rows[1].windows[0].used == 0.5
+                assert px.Reports.samples(at+1)?.len() == phase+1
+                if phase == 1 { assert rows[2].windows[0].used == 0.7 }
+            } }
+        }
+    }
+}
+
+test "empty_observed_readings_are_saved_and_retention_prunes_old_history" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("px-quotaretention")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "logs.sqlite")
+        provide { Live(path, config.Observability { retention_days: 1 }, true), ReadOnly(path) } { scope {
+            let t = fork { Writer.run() }
+            defer { Writer.stop(); t.join_ok() }
+            Writer.ready()?
+            let at = now()
+            for time in [at - 172800000, at] { px.Journal.quota(usage.Sample { account: "a", provider: "codex", at: time, windows: [] }) }
+            px.Journal.flush()?
+            let rows = px.Reports.samples(0)?
+            assert rows.len() == 1 && rows[0].windows.is_empty()
+            assert px.Reports.earliest_sample()? == .Some(at)
+        } }
+    }
+}
+
+test "storage_limits_finished_history_recovers_interrupted_requests_and_cli_reads_only" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("px-recovery")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "logs.sqlite")
+        let options = config.Observability { max_requests: 1 }
+        for phase in 0..2 {
+            provide { Live(path, options, true), ReadOnly(path) } { scope {
+                let t = fork { Writer.run() }
+                defer { Writer.stop(); t.join_ok() }
+                Writer.ready()?
+                if phase == 0 {
+                    provide { Live(path, options, true) } {
+                        Writer.run()
+                        assert (try Writer.ready()).is_err()
+                    }
+                    let at = now()
+                    px.Journal.record(row("a", at-2, .Completed))
+                    px.Journal.record(row("b", at-1, .Completed))
+                    px.Journal.record(row("c", at, .InProgress))
+                }
+                px.Journal.flush()?
+                assert px.Journal.lost() == 0
+                let rows = requests(path, admin.StatsFilter { since: 0 })?
+                if phase == 0 { assert rows.len() == 2 && rows[0].at("outcome").is("in_progress") }
+                else {
+                    assert rows.len() == 1 && rows[0].at("outcome").is("interrupted")
+                    let stats = px.Reports.stats(admin.StatsFilter { since: 0 }, .Model)?
+                    assert stats.groups[0].at("incomplete").i64() == .Some(1)
+                    assert px.Reports.stats(admin.StatsFilter { since: 0, model: .Some("missing") }, .Model)?.groups.is_empty()
+                }
+            } }
+        }
+        assert !std.sys.Fs.exists(std.path.join(dir.path(), "config.toml"))?
+        assert since("1秒", 0).is_none()
+    }
+}
+
+test "retention_removes_old_in_progress_requests_but_keeps_recent_ones" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("px-retention")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "logs.sqlite")
+        provide { Live(path, config.Observability {}, true) } { scope {
+            let t = fork { Writer.run() }
+            defer { Writer.stop(); t.join_ok() }
+            Writer.ready()?
+            px.Journal.record(row("old", 1, .InProgress))
+            px.Journal.record(row("recent", now(), .InProgress))
+            px.Journal.flush()?
+            assert (try trace(path, "old")).is_err()
+            assert trace(path, "recent")?.at("request").at("outcome").is("in_progress")
+        } }
+    }
+}
+
+test "database_failure_does_not_stop_inference_and_is_reported" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("px-loss")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "logs.sqlite")
+        provide { Live(path, config.Observability {}, false) } { scope {
+            let t = fork { Writer.run() }
+            defer { Writer.stop(); t.join_ok() }
+            Writer.ready()?
+            let bad = row("bad", now(), .Completed)
+            bad.attempts[0].number = std.u64.MAX
+            px.Journal.record(move bad)
+            px.Journal.record(row("good", now(), .Completed))
+            px.Journal.flush()?
+            assert px.Journal.lost() == 1
+            assert trace(path, "good")?.at("request").at("outcome").is("completed")
+        } }
+    }
+}
+
+test "full_writer_queue_counts_lost_updates" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks, Live("", config.Observability {}, false) } {
+            for _ in 0..1025 { px.Journal.record(row("r", 10, .Completed)) }
+            assert px.Journal.lost() == 1
+            Writer.stop()
+            assert (try px.Journal.flush()).is_err()
+        }
+    }
+}

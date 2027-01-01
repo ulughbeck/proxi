@@ -1,0 +1,157 @@
+/// What wraps a format's own renderer: JSON mode's code block, and tool names on their way back to a Responses client.
+/// Ported from src/formats/translate.rs.
+namespace formats
+
+/// Claude, told to answer with only a JSON object, still often wraps it in a ```json code block, which a client in JSON
+/// mode cannot parse. One block around the whole answer is removed; text inside the object never changes. CLIProxyAPI
+/// sends the same instruction and leaves the block in.
+pub fn unfence(text: str) -> Option<str> {
+    let start = trim.start(text)
+    if !start.starts_with("```") { return .None }
+    let .Ok(line) = try std.text.find(start, "\n") else { return .None }
+    let body = trim.end(start[line + 1..])
+    .Some(without_fence(body))
+}
+
+/// `body` without a closing fence and the space before it.
+priv fn without_fence(body: str) -> str {
+    let end = if body.ends_with("```") { body.len() - 3 } else { body.len() }
+    trim.end(body[0..end]).to_owned()
+}
+
+@derive(Copy, Eq)
+priv enum Opening { Unknown, Fenced, Plain }
+
+/// `unfence` for a stream: the opening line is held until it is known to be a fence, and a possible closing fence at the
+/// end until the answer ends.
+pub struct Fence { pub on: bool = false, priv opening: Opening = .Unknown, priv held: str = "" }
+
+/// Takes a piece of the answer and returns what can go to the client now.
+pub fn Fence.push(mut f: Fence, delta: str) -> str {
+    f.held.push(delta)
+    if f.opening == .Unknown {
+        let start = trim.start(f.held)
+        if start.is_empty() || "```".starts_with(start) { return "" }
+        if start.starts_with("```") {
+            let .Ok(line) = try std.text.find(start, "\n") else { return "" }
+            let rest: str = start[line + 1..].clone()
+            f.held = rest
+            f.opening = .Fenced
+        } else {
+            f.opening = .Plain
+        }
+    }
+    // Only a fenced answer holds its end back: white space and up to three backticks, perhaps more white space.
+    if f.opening == .Plain { return std.mem.take(mut f.held) }
+    let body = trim.end(f.held).len()
+    let text = body
+    while text > 0 && f.held.byte(text - 1) == '`' { text -= 1 }
+    let keep = if body - text <= 3 { trim.end(f.held[0..text]).len() } else { body }
+    let rest: str = f.held[keep..].clone()
+    let out: str = f.held[0..keep].clone()
+    f.held = rest
+    out
+}
+
+/// Ends the answer's text, dropping a closing fence.
+pub fn Fence.flush(mut f: Fence) -> str {
+    let held = std.mem.take(mut f.held)
+    if held.is_empty() && f.opening == .Unknown { return "" }
+    if f.opening == .Fenced { return without_fence(trim.end(held)) }
+    f.opening = .Plain
+    held
+}
+
+/// Gives a Responses client's namespaced and searched tools their declared shape in the frames sent to it.
+pub struct ToolNames {
+    pub on: bool = false
+    priv identities: std.BTreeMap<str, ir.ToolIdentity> = std.BTreeMap.new()
+    /// The items of tool search calls, whose argument events a client does not expect.
+    priv searches: std.BTreeSet<str> = std.BTreeSet.new()
+}
+
+pub fn tool_names(request: ir.Request) -> ToolNames {
+    let on = false
+    request.responses_tools.identities.for_each { wire_name, t =>
+        if wire_name != t.name || t.namespace_name.is_some() || t.search { on = true }
+    }
+    if on { ToolNames { on, identities: request.responses_tools.identities.clone() } } else { ToolNames {} }
+}
+
+/// Rewrites the frames from `from` on.
+pub fn ToolNames.rewrite(mut t: ToolNames, from: u64, mut out: Vec<ir.Frame>) {
+    let frames: Vec<ir.Frame> = []
+    while out.len() > from { if out.try_pop() is .Some(f) { frames.push(f.clone()) } }
+    while frames.try_pop() is .Some(frame) {
+        let name: str = if frame.event is .Some(e) { e.clone() } else { "" }
+        let plain = match name {
+            // Text and reasoning frames never carry tool names or tool search items.
+            "response.output_text.delta" | "response.output_text.done" | "response.reasoning_summary_text.delta"
+            | "response.reasoning_summary_text.done" | "response.content_part.added" | "response.content_part.done"
+            | "response.reasoning_summary_part.added" | "response.reasoning_summary_part.done" | "error" => true,
+            "response.function_call_arguments.delta" | "response.function_call_arguments.done" => t.searches.is_empty(),
+            _ => false,
+        }
+        let parsed: Option<json.Value> = if plain { .None } else { try json.parse(frame.data) }
+        if parsed.is_none() { out.push(frame.clone()); continue }
+        let value = parsed ?? json.null()
+        let item = value.at("item")
+        if item.at("id").owned() is .Some(id) {
+            if t.identities.get_cloned(item.at("name").text().to_owned()) is .Some(identity) {
+                if identity.search && item.at("name").str().is_some() { let _ = t.searches.insert(id.clone()) }
+            }
+        }
+        let kind = value.at("type")
+        let arguments = kind.is("response.function_call_arguments.delta") || kind.is("response.function_call_arguments.done")
+        // A missing item_id is not the empty ID an item may have.
+        if arguments { if value.at("item_id").owned() is .Some(id) { if t.searches.contains(id) { continue } } }
+        restore_tools(mut value, t.identities)
+        out.push(ir.Frame { event: frame.event.clone(), data: value.encode() })
+    }
+}
+
+/// Names tools as the client declared them, wherever `value` mentions one.
+pub fn restore_tools(mut value: json.Value, identities: std.BTreeMap<str, ir.ToolIdentity>) {
+    if value.kind == .Object {
+        let kind: str = value.at("type").text().to_owned()
+        // The echoed tool_choice names the tool as the client declared it.
+        if kind == "function" || kind == "custom" {
+            if identity(value, identities) is .Some(t) { if !t.search { declare(mut value, t) } }
+        }
+        if kind == "function_call" || kind == "custom_tool_call" {
+            if identity(value, identities) is .Some(t) {
+                declare(mut value, t)
+                if t.search { searched(mut value) }
+            }
+        }
+    }
+    for i in 0..value.kids.len() { restore_tools(mut value.kids[i], identities) }
+}
+
+priv fn identity(value: json.Value, identities: std.BTreeMap<str, ir.ToolIdentity>) -> Option<ir.ToolIdentity> {
+    let .Some(name) = value.at("name").owned() else { return .None }
+    identities.get_cloned(name)
+}
+
+priv fn declare(mut value: json.Value, t: ir.ToolIdentity) {
+    value.set("name", json.string(t.name))
+    if t.namespace_name is .Some(namespace_name) { value.set("namespace", json.string(namespace_name)) }
+}
+
+/// Turns the function call that stood in for a tool search back into the search.
+priv fn searched(mut value: json.Value) {
+    value.set("type", json.string("tool_search_call"))
+    value.set("execution", json.string("client"))
+    if value.at("call_id").owned() is .Some(id) { value.set("id", json.take("tsc_$id")) }
+    let parsed: Option<json.Value> = if value.at("arguments").owned() is .Some(text) { try json.parse(text) } else { .None }
+    value.set("arguments", parsed ?? json.object())
+    let _ = value.swap_remove("name")
+}
+
+/// A custom tool's raw input from its JSON arguments: the `input` field, or the only string field when the model named it
+/// otherwise, as `patch`. Anything else is passed on as it came.
+pub fn custom_input(args: str) -> str {
+    let value = ir.parse_args(args)
+    if value.at("input").owned() is .Some(input) { return input.clone() }
+    if value.kids.len() == 1 && value.kids[0].kind == .String { value.kids[0].text.clone() } else { args.clone() }
+}

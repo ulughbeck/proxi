@@ -1,0 +1,128 @@
+namespace net
+
+// Reference: wreq connect/proxy, tokio-socks. A rejected proxy is terminal.
+@derive(Copy, Eq)
+priv enum Phase { Start, Connect, Socks4, Greeting, Password, Socks5, Ready }
+
+// Reference: wreq::Error::is_connect excludes ProxyConnect. The gateway must not replay a refused tunnel.
+priv fn refused() -> wire.Broken { broken(.Sent, "proxy negotiation failed") }
+
+priv fn socks_target(dest: Hop, remote: bool, four: bool, mut tx: std.bytes.Bytes) fails { wire.Broken } {
+    let addr: Option<std.sys.IpAddr> = if remote { (try std.sys.IpAddr.parse(dest.host)).ok() }
+        else if !dest.addrs.is_empty() { .Some(dest.addrs[0].ip()) } else { fail refused() }
+    match addr {
+        .Some(.V4(ip)) => {
+            if !four { tx.push_byte(1) }
+            tx.push_bytes(ip.octets())
+        },
+        .Some(.V6(ip)) => {
+            if four { fail refused() }
+            tx.push_byte(4)
+            tx.push_bytes(ip.octets())
+        },
+        .None => {
+            if dest.host.is_empty() || dest.host.len() > 255 { fail refused() }
+            if four { tx.push_bytes(b"\x00\x00\x00\x01") }
+            else {
+                tx.push_byte(3)
+                tx.push_byte(dest.host.len().to_u8())
+                tx.push_str(dest.host)
+            }
+        },
+    }
+}
+
+priv fn socks5(proxy: Hop, dest: Hop, mut tx: std.bytes.Bytes) fails { wire.Broken } {
+    tx.push_bytes(b"\x05\x01\x00")
+    socks_target(dest, proxy.scheme == .Socks5h, false, mut tx)?
+    tx.push_u16_be(dest.port)
+}
+
+priv fn negotiate(proxy: Hop, dest: Hop, phase: Phase, mut io: Duplex) -> Phase fails { wire.Broken } {
+    let b = io.rx.view_of()
+    let n = b.len()
+    let auth_needed = !proxy.user.is_empty() || !proxy.pass.is_empty()
+    // A TLS layer hands up no more than this at once, so waiting for the rest would never end.
+    if io.eof || n >= 65_536 { fail refused() }
+    match phase {
+        .Start => {
+            if proxy.user.len() > 255 || proxy.pass.len() > 255 { fail refused() }
+            match proxy.scheme {
+                .Http | .Https => {
+                    if dest.scheme == .Http { return .Ready }
+                    let host = if dest.host.contains(":") { "[${dest.host}]" } else { dest.host.clone() }
+                    let target = "$host:${dest.port}"
+                    io.tx.push_str("CONNECT $target HTTP/1.1\r\nHost: $target\r\n")
+                    if auth_needed { io.tx.push_str("Proxy-Authorization: ${auth(proxy)}\r\n") }
+                    io.tx.push_str("\r\n")
+                    .Connect
+                },
+                .Socks4 | .Socks4a => {
+                    io.tx.push_bytes(b"\x04\x01")
+                    io.tx.push_u16_be(dest.port)
+                    let remote = proxy.scheme == .Socks4a
+                    socks_target(dest, remote, true, mut io.tx)?
+                    io.tx.push_str(proxy.user)
+                    io.tx.push_byte(0)
+                    if remote && (try std.sys.IpAddr.parse(dest.host)) is .Err(_) {
+                        io.tx.push_str(dest.host)
+                        io.tx.push_byte(0)
+                    }
+                    .Socks4
+                },
+                .Socks5 | .Socks5h => {
+                    if auth_needed { io.tx.push_bytes(b"\x05\x02\x00\x02") }
+                    else { io.tx.push_bytes(b"\x05\x01\x00") }
+                    .Greeting
+                },
+            }
+        },
+        .Connect => {
+            if std.bytes.find(b, 0, n, b"\r\n\r\n") == n { return phase }
+            let head = http.parse_reply_head(b, true) ?? fail refused()
+            if head.status != 200 || head.body_start > n { fail refused() }
+            io.rx.consume(head.body_start)
+            .Ready
+        },
+        .Socks4 => {
+            if n < 8 { return phase }
+            if b[0] != 0 || b[1] != 90 { fail refused() }
+            io.rx.consume(8)
+            .Ready
+        },
+        .Greeting => {
+            if n < 2 { return phase }
+            if b[0] != 5 { fail refused() }
+            let method = b[1]
+            io.rx.consume(2)
+            if method == 2 && auth_needed {
+                if proxy.user.len() > 255 || proxy.pass.len() > 255 { fail refused() }
+                io.tx.push_byte(1)
+                io.tx.push_byte(proxy.user.len().to_u8())
+                io.tx.push_str(proxy.user)
+                io.tx.push_byte(proxy.pass.len().to_u8())
+                io.tx.push_str(proxy.pass)
+                return .Password
+            }
+            if method != 0 { fail refused() }
+            socks5(proxy, dest, mut io.tx)?
+            .Socks5
+        },
+        .Password => {
+            if n < 2 { return phase }
+            if b[0] != 1 || b[1] != 0 { fail refused() }
+            io.rx.consume(2)
+            socks5(proxy, dest, mut io.tx)?
+            .Socks5
+        },
+        .Socks5 => {
+            if n < 5 { return phase }
+            if b[0] != 5 || b[1] != 0 || b[2] != 0 { fail refused() }
+            let total = match b[3] { 1 => 10u64, 4 => 22u64, 3 => 7u64 + b[4].to_u64(), _ => fail refused() }
+            if n < total { return phase }
+            io.rx.consume(total)
+            .Ready
+        },
+        .Ready => .Ready,
+    }
+}

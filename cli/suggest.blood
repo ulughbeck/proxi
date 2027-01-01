@@ -1,0 +1,57 @@
+/// The nearest names to a mistyped one. Ported from clap's suggestions and strsim's Jaro similarity, so a tip names what
+/// Rust's names.
+namespace suggest
+
+/// Jaro similarity of two texts, from 0 to 1. Reference: strsim 0.11.1, `generic_jaro`.
+pub fn jaro(a: str, b: str) -> f64 {
+    let x: Vec<u32> = [scalar(c) for c in a.chars()]
+    let y: Vec<u32> = [scalar(c) for c in b.chars()]
+    if x.is_empty() && y.is_empty() { return 1.0 }
+    if x.is_empty() || y.is_empty() { return 0.0 }
+    let range = (std.num.max<u64>(x.len(), y.len()) / 2).saturating_sub(1)
+    let in_x: Vec<bool> = Vec.filled(x.len(), false)
+    let in_y: Vec<bool> = Vec.filled(y.len(), false)
+    let matches: u64 = 0
+    for i in 0..x.len() {
+        for j in i.saturating_sub(range)..std.num.min<u64>(y.len(), i + range + 1) {
+            if x[i] == y[j] && !in_y[j] {
+                in_x[i] = true
+                in_y[j] = true
+                matches += 1
+                break
+            }
+        }
+    }
+    if matches == 0 { return 0.0 }
+    let moved: u64 = 0
+    let j: u64 = 0
+    for i in 0..x.len() {
+        if !in_x[i] { continue }
+        while j < y.len() && !in_y[j] { j += 1 }
+        if j < y.len() && x[i] != y[j] { moved += 1 }
+        j += 1
+    }
+    let m = matches.to_f64()
+    (m / x.len().to_f64() + m / y.len().to_f64() + (matches - moved / 2).to_f64() / m) / 3.0
+}
+
+priv fn scalar(c: std.text.Char) -> u32 { let u: u32 = c; u }
+
+/// The names close to `typed`, the closest last. Reference: clap_builder 4.6.2, `did_you_mean`.
+pub fn near(typed: str, names: Vec<str>) -> Vec<str> {
+    let out: Vec<(f64, str)> = []
+    for name in names {
+        let score = jaro(typed, name)
+        if score <= 0.7 { continue }
+        let at: u64 = 0
+        for (other, _) in out { if other <= score { at += 1 } }
+        let _ = try out.insert(at, (score, name.clone()))
+    }
+    [name.clone() for (_, name) in out]
+}
+
+/// The closest of them.
+pub fn nearest(typed: str, names: Vec<str>) -> Option<str> {
+    let found = near(typed, names)
+    (try found.pop()).ok()
+}

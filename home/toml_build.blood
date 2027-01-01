@@ -1,0 +1,407 @@
+/// A TOML document that keeps its spacing and comments, built as toml_edit 0.25.17 builds one, so that printing it after an
+/// edit gives the same bytes. Reference: toml_edit parser/{document,key,array,inline_table}.rs.
+///
+/// Nodes live in one list and name each other by index, because tables are found and changed by path while others are read.
+namespace tomledit
+
+/// The node of the whole file.
+pub const ROOT: u64 = 0
+
+/// Space and comments around a thing: a piece of the file, text an edit put there, or nothing, which prints a default.
+enum Raw { Unset, Span { from: u64, to: u64 }, Text(str) }
+
+@derive(Copy, Eq)
+enum Shape {
+    Table
+    /// `[[name]]` sections.
+    Tables
+    Inline
+    Array
+    Text
+    Int
+    Float
+    Bool
+    Date
+}
+
+struct Key {
+    name: str
+    /// How the file writes it. An edit's new key has none.
+    repr: Raw = .Unset
+    /// Around the key as the last of its path, and between the dots of one.
+    before: Raw = .Unset
+    after: Raw = .Unset
+    dot_before: Raw = .Unset
+    dot_after: Raw = .Unset
+}
+
+struct Node {
+    shape: Shape
+    /// A text, or a date as toml_datetime prints it.
+    text: str = ""
+    int: i64 = 0
+    float: f64 = 0.0
+    flag: bool = false
+    /// How the file writes a scalar.
+    repr: Raw = .Unset
+    before: Raw = .Unset
+    after: Raw = .Unset
+    /// `keys[i]` names `kids[i]` in tables; arrays have only `kids`.
+    keys: Vec<Key> = []
+    kids: Vec<u64> = []
+    /// Never written as a section of its own.
+    implicit: bool = false
+    /// Written as `a.b = ..` in its parent.
+    dotted: bool = false
+    /// The section's place in the file. An edit's new section has none and follows the one before it.
+    position: Option<u64> = .None
+    /// Before the closing bracket.
+    trailing: Raw = .Unset
+    comma: bool = false
+    /// Where a wrong value is reported.
+    from: u64 = 0
+}
+
+pub struct Document {
+    priv src: Vec<u8> = []
+    priv nodes: Vec<Node>
+    priv trailing: Raw = .Unset
+}
+
+pub fn empty() -> Document { Document { nodes: [Node { shape: .Table, position: .Some(0) }] } }
+
+priv fn span(from: u64, to: u64) -> Raw { .Span { from, to } }
+/// Nothing there, and no default either.
+priv fn nothing() -> Raw { span(0, 0) }
+
+fn key_from(k: Key) -> u64 { match k.repr { .Span { from, .. } => from, _ => 0 } }
+
+priv fn index_of(n: Node, name: str) -> Option<u64> { n.keys.find_index { k => k.name == name } }
+
+struct Header { path: Vec<Key>, many: bool, from: u64 }
+
+struct Builder {
+    doc: Document
+    events: Vec<Event>
+    at: u64 = 0
+    /// The section being read, its header, and how many there were.
+    current: u64 = ROOT
+    header: Option<Header> = .None
+    position: u64 = 0
+    /// Space and comments since the last statement.
+    pending: Option<(u64, u64)> = .None
+}
+
+pub fn parse(text: str) -> Document fails { Bad } {
+    let src: Vec<u8> = std.bytes.of_str(text)
+    let events = read_events(src)?
+    let b = Builder { doc: Document { src: move src, nodes: [Node { shape: .Table }] }, events: move events }
+    while b.at < b.events.len() {
+        let e = b.events[b.at]
+        b.at += 1
+        match e.tag {
+            .TableOpen | .TablesOpen => {
+                finish_section(mut b)?
+                start_section(mut b, e)?
+            },
+            .Key => statement(mut b, e)?,
+            .Whitespace | .Comment | .Newline => b.pending = .Some((if b.pending is .Some(p) { p.0 } else { e.from }, e.to)),
+            _ => (),
+        }
+    }
+    finish_section(mut b)?
+    b.doc.trailing = take_pending(mut b)
+    std.mem.replace(mut b.doc, empty())
+}
+
+priv fn take_pending(mut b: Builder) -> Raw {
+    let p = b.pending
+    b.pending = .None
+    if p is .Some(s) { span(s.0, s.1) } else { nothing() }
+}
+
+priv fn tag_at(b: Builder, ahead: u64) -> Option<Tag> { if b.events.get_view(b.at + ahead) is .Some(e) { .Some(e.tag) } else { .None } }
+
+priv fn add(mut b: Builder, move n: Node) -> u64 {
+    b.doc.nodes.push(move n)
+    b.doc.nodes.len() - 1
+}
+
+/// The rest of a line after a value or a header: its space and comment.
+priv fn rest_of_line(mut b: Builder) -> Raw {
+    let found: Option<(u64, u64)> = .None
+    while b.at < b.events.len() {
+        let e = b.events[b.at]
+        b.at += 1
+        if e.tag == .Newline { break }
+        if e.tag == .Whitespace || e.tag == .Comment { found = .Some((if found is .Some(f) { f.0 } else { e.from }, e.to)) }
+    }
+    if found is .Some(f) { span(f.0, f.1) } else { nothing() }
+}
+
+/// The parts of a key whose first event is `first`, with the space around their dots.
+priv fn read_path(mut b: Builder, first: Event) -> Vec<Key> fails { Bad } {
+    let path: Vec<Key> = []
+    let before = span(first.from, first.from)
+    let e = first
+    loop {
+        let after = span(e.to, e.to)
+        let name = decode_key(b.doc.src, e)?
+        let more = tag_at(b, 0) == .Some(.KeySep) || (tag_at(b, 0) == .Some(.Whitespace) && tag_at(b, 1) == .Some(.KeySep))
+        if more && tag_at(b, 0) == .Some(.Whitespace) { after = span(b.events[b.at].from, b.events[b.at].to); b.at += 1 }
+        path.push(Key { name, repr: span(e.from, e.to), dot_before: before.clone(), dot_after: after })
+        if !more { break }
+        b.at += 1
+        let next = b.events[b.at]
+        before = span(next.from, next.from)
+        if next.tag == .Whitespace {
+            before = span(next.from, next.to)
+            b.at += 1
+            next = b.events[b.at]
+        }
+        b.at += 1
+        e = next
+    }
+    if path.len() > LIMIT { fail Bad { at: .None } }
+    path
+}
+
+// ---------------------------------------------------------------- sections
+
+priv fn start_section(mut b: Builder, open: Event) fails { Bad } {
+    let before = take_pending(mut b)
+    let inside: Option<Raw> = .None
+    let after: Option<Raw> = .None
+    let path: Vec<Key> = []
+    while b.at < b.events.len() {
+        let e = b.events[b.at]
+        b.at += 1
+        match e.tag {
+            .Key => {
+                if inside.is_none() { inside = .Some(span(e.from, e.from)) }
+                path = read_path(mut b, e)?
+                if after.is_none() { after = .Some(span(e.to, e.to)) }
+            },
+            .Whitespace => if path.is_empty() { inside = .Some(span(e.from, e.to)) } else { after = .Some(span(e.from, e.to)) },
+            .TableClose | .TablesClose => break,
+            _ => (),
+        }
+    }
+    let line = rest_of_line(mut b)
+    let last = path.len() - 1
+    path[last].before = inside ?? nothing()
+    path[last].after = after ?? nothing()
+    let many = open.tag == .TablesOpen
+    let node = Node { shape: .Table }
+    let id: Option<u64> = .None
+    if !many {
+        // An implicit table of the same name becomes this section, and keeps what was written under it.
+        let parent = descend(mut b, ROOT, path, last, false)?
+        if index_of(b.doc.nodes[parent], path[last].name) is .Some(i) {
+            let old = b.doc.nodes[parent].kids[i]
+            if b.doc.nodes[old].shape != .Table || !b.doc.nodes[old].implicit || b.doc.nodes[old].dotted { fail bad(key_from(path[last])) }
+            detach(mut b.doc.nodes[parent], i)
+            id = .Some(old)
+        }
+    }
+    let at = if id is .Some(old) { old } else { add(mut b, move node) }
+    b.position += 1
+    b.current = at
+    let n = std.mem.replace(mut b.doc.nodes[at], Node { shape: .Table })
+    n.before = before
+    n.after = line
+    n.implicit = false
+    n.dotted = false
+    n.position = .Some(b.position)
+    n.from = open.from
+    b.doc.nodes[at] = move n
+    b.header = .Some(Header { path, many, from: open.from })
+}
+
+/// Drops entry `i` and keeps the order of the rest.
+priv fn detach(mut n: Node, i: u64) {
+    let _ = n.keys.try_remove(i)
+    let _ = n.kids.try_remove(i)
+}
+
+/// Puts the section just read into its place.
+priv fn finish_section(mut b: Builder) fails { Bad } {
+    let .Some(h) = std.mem.replace(mut b.header, .None) else { return }
+    let last = h.path.len() - 1
+    let parent = descend(mut b, ROOT, h.path, last, false)?
+    let key: Key = h.path[last].clone()
+    if !h.many { attach(mut b.doc.nodes[parent], move key, b.current); return }
+    if index_of(b.doc.nodes[parent], key.name) is .Some(i) {
+        let list = b.doc.nodes[parent].kids[i]
+        if b.doc.nodes[list].shape != .Tables { fail bad(key_from(key)) }
+        b.doc.nodes[list].kids.push(b.current)
+        return
+    }
+    let list = add(mut b, Node { shape: .Tables, kids: [b.current], from: h.from })
+    attach(mut b.doc.nodes[parent], move key, list)
+}
+
+priv fn attach(mut n: Node, move key: Key, id: u64) {
+    n.keys.push(move key)
+    n.kids.push(id)
+}
+
+/// The table the first `count` parts of `path` lead to from `from`, made on the way when missing. `dotted` is for a key
+/// such as `a.b = 1`, which may add only to tables that dotted keys or deeper sections made.
+priv fn descend(mut b: Builder, from: u64, path: [Key], count: u64, dotted: bool) -> u64 fails { Bad } {
+    let at = from
+    for step in 0..count {
+        let key = path[step]
+        let place = key_from(key)
+        if index_of(b.doc.nodes[at], key.name) is .Some(i) {
+            let kid = b.doc.nodes[at].kids[i]
+            match b.doc.nodes[kid].shape {
+                .Tables => { let tables = b.doc.nodes[kid].kids.len(); at = b.doc.nodes[kid].kids[tables - 1] },
+                .Table => {
+                    if dotted && !b.doc.nodes[kid].implicit { fail bad(place) }
+                    if dotted { b.doc.nodes[kid].dotted = true }
+                    at = kid
+                },
+                _ => fail bad(place),
+            }
+        } else {
+            let made = add(mut b, Node { shape: .Table, implicit: true, dotted, from: place })
+            attach(mut b.doc.nodes[at], key.clone(), made)
+            at = made
+        }
+    }
+    at
+}
+
+priv fn statement(mut b: Builder, first: Event) fails { Bad } {
+    let before = take_pending(mut b)
+    let path = read_path(mut b, first)?
+    let last = path.len() - 1
+    path[last].before = before
+    path[last].after = nothing()
+    if tag_at(b, 0) == .Some(.Whitespace) { path[last].after = span(b.events[b.at].from, b.events[b.at].to); b.at += 1 }
+    // The equals sign.
+    b.at += 1
+    let space = nothing()
+    if tag_at(b, 0) == .Some(.Whitespace) { space = span(b.events[b.at].from, b.events[b.at].to); b.at += 1 }
+    let id = read_value(mut b)?
+    b.doc.nodes[id].before = space
+    let line = rest_of_line(mut b)
+    b.doc.nodes[id].after = line
+    let parent = descend(mut b, b.current, path, last, last > 0)?
+    let place = key_from(path[last])
+    if last > 0 && !b.doc.nodes[parent].implicit { fail bad(place) }
+    if index_of(b.doc.nodes[parent], path[last].name).is_some() { fail bad(place) }
+    attach(mut b.doc.nodes[parent], path[last].clone(), id)
+}
+
+// ---------------------------------------------------------------- values
+
+priv fn read_value(mut b: Builder) -> u64 fails { Bad } {
+    let e = b.events[b.at]
+    b.at += 1
+    match e.tag {
+        .InlineOpen => read_inline_table(mut b, e)?,
+        .ArrayOpen => read_items(mut b, e)?,
+        _ => {
+            let value = decode_scalar(b.doc.src, e)?
+            let node = match value {
+                .Text(s) => Node { shape: .Text, text: s.clone() },
+                .Date(s) => Node { shape: .Date, text: s.clone() },
+                .Int(i) => Node { shape: .Int, int: i },
+                .Float(f) => Node { shape: .Float, float: f },
+                .Bool(f) => Node { shape: .Bool, flag: f },
+            }
+            node.repr = span(e.from, e.to)
+            node.from = e.from
+            add(mut b, move node)
+        },
+    }
+}
+
+priv fn is_space(t: Tag) -> bool { t == .Whitespace || t == .Comment || t == .Newline }
+
+/// The space and comments at the reader as one piece, or the empty place `at` when there are none.
+priv fn gap(mut b: Builder, at: u64) -> Raw {
+    let from = at
+    let to = at
+    let any = false
+    while b.at < b.events.len() && is_space(b.events[b.at].tag) {
+        let e = b.events[b.at]
+        if !any { from = e.from; any = true }
+        to = e.to
+        b.at += 1
+    }
+    span(from, to)
+}
+
+priv fn read_items(mut b: Builder, open: Event) -> u64 fails { Bad } {
+    let list = Node { shape: .Array, from: open.from }
+    // Where the space before the closing bracket starts, when no value stands right before it.
+    let tail: Option<u64> = .Some(open.to)
+    loop {
+        let before = gap(mut b, b.events[b.at].from)
+        let e = b.events[b.at]
+        if e.tag == .ArrayClose {
+            b.at += 1
+            list.comma = tail.is_some() && !list.kids.is_empty()
+            list.trailing = span(tail ?? e.from, e.from)
+            return add(mut b, move list)
+        }
+        let id = read_value(mut b)?
+        tail = .None
+        let after = gap(mut b, b.events[b.at].from)
+        b.doc.nodes[id].before = before
+        b.doc.nodes[id].after = after
+        list.kids.push(id)
+        if b.events[b.at].tag == .ValueSep { tail = .Some(b.events[b.at].to); b.at += 1 }
+    }
+}
+
+priv fn read_inline_table(mut b: Builder, open: Event) -> u64 fails { Bad } {
+    let table = add(mut b, Node { shape: .Inline, from: open.from })
+    let tail: Option<u64> = .Some(open.to)
+    loop {
+        let before = gap(mut b, b.events[b.at].from)
+        let e = b.events[b.at]
+        b.at += 1
+        if e.tag == .InlineClose {
+            b.doc.nodes[table].comma = tail.is_some() && !b.doc.nodes[table].kids.is_empty()
+            b.doc.nodes[table].trailing = span(tail ?? e.from, e.from)
+            return table
+        }
+        let path = read_path(mut b, e)?
+        tail = .None
+        let last = path.len() - 1
+        path[last].before = before
+        path[last].after = gap(mut b, b.events[b.at].from)
+        b.at += 1
+        let space = gap(mut b, b.events[b.at].from)
+        let id = read_value(mut b)?
+        let after = gap(mut b, b.events[b.at].from)
+        b.doc.nodes[id].before = space
+        b.doc.nodes[id].after = after
+        let parent = descend_inline(mut b, table, path, last)?
+        let place = key_from(path[last])
+        if b.doc.nodes[parent].dotted == (last == 0) || index_of(b.doc.nodes[parent], path[last].name).is_some() { fail bad(place) }
+        attach(mut b.doc.nodes[parent], path[last].clone(), id)
+        if b.events[b.at].tag == .ValueSep { tail = .Some(b.events[b.at].to); b.at += 1 }
+    }
+}
+
+priv fn descend_inline(mut b: Builder, table: u64, path: [Key], count: u64) -> u64 fails { Bad } {
+    let at = table
+    for step in 0..count {
+        let key = path[step]
+        if index_of(b.doc.nodes[at], key.name) is .Some(i) {
+            let kid = b.doc.nodes[at].kids[i]
+            if b.doc.nodes[kid].shape != .Inline || !b.doc.nodes[kid].implicit { fail bad(key_from(key)) }
+            at = kid
+        } else {
+            let made = add(mut b, Node { shape: .Inline, implicit: true, dotted: true, from: key_from(key) })
+            attach(mut b.doc.nodes[at], key.clone(), made)
+            at = made
+        }
+    }
+    at
+}

@@ -1,0 +1,59 @@
+/// Who may use `/admin`. Ported from `authorize` in src/management/mod.rs.
+namespace admin
+
+priv const NOT_LOCAL: str = "Open the dashboard on this computer using localhost or 127.0.0.1"
+priv const CROSS_ORIGIN: str = "Cross-origin management requests are not allowed"
+
+/// Headers that only a proxy adds.
+priv const PROXIED: [str; 4] = ["forwarded", "x-forwarded-for", "x-forwarded-host", "tailscale-user-login"]
+
+/// Whether the server also serves other machines.
+priv fn network(listening: Option<config.Listen>) -> bool { if listening is .Some(l) { !loopback(l.ip) } else { false } }
+
+/// A server on loopback serves the dashboard only to this machine, under its own name, and not through a proxy, so a
+/// web page on a name rebound to 127.0.0.1 cannot reach it. A server listening outside loopback serves every machine
+/// that reaches it, directly or through a reverse proxy, and the password session is what keeps it private.
+priv fn check_site(call: Call, network: bool) fails { Refused } {
+    let .Some(named) = authority(call.headers, .Http) else { fail refuse(403, NOT_LOCAL) }
+    if !network {
+        let .Some(peer) = call.peer else { fail refuse(403, NOT_LOCAL) }
+        if !loopback(peer) || !named.host.is_local() { fail refuse(403, NOT_LOCAL) }
+        for name in PROXIED { if call.headers.has(name) { fail refuse(403, NOT_LOCAL) } }
+    }
+    if call.headers.get("sec-fetch-site") is .Some(site) {
+        if site != "same-origin" && site != "none" { fail refuse(403, CROSS_ORIGIN) }
+    }
+    // The scheme is not compared: a reverse proxy serves HTTPS while proxi sees plain HTTP. Parsing `Host` under
+    // `Origin`'s scheme normalizes default ports so `Host: example.com:443` matches `Origin: https://example.com`.
+    if call.headers.get("origin") is .Some(value) {
+        let matches = false
+        if origin(value) is .Some(from) {
+            if authority(call.headers, from.0) is .Some(own) { matches = own.host == from.1.host && own.port == from.1.port }
+        }
+        if !matches { fail refuse(403, CROSS_ORIGIN) }
+    }
+}
+
+/// The session token in the `Cookie` header.
+priv fn session_cookie(headers: wire.Headers) -> Option<str> {
+    let .Some(value) = headers.get("cookie") else { return .None }
+    for pair in value.to_owned().split(";") {
+        let text: str = trim.both(pair).to_owned()
+        if text.starts_with("proxi_session=") && text.len() > 14 { return .Some(text[14..].clone()) }
+    }
+    .None
+}
+
+/// The digest of the configured password. The settings read an empty one as none.
+priv fn password(c: config.Config) -> Option<[u8; 32]> {
+    if c.dashboard.password is .Some(p) { .Some(digest(p.expose())) } else { .None }
+}
+
+/// Whether the request holds a session under the current password, and the token that shows it came from the page.
+priv fn check_session(call: Call, mut sessions: Sessions, token: str, password: Option<[u8; 32]>, bootstrap: bool, now: u64) fails { Refused } {
+    let .Some(current) = password else { fail refuse(401, "Sign in to the dashboard") }
+    if !sessions.holds(session_cookie(call.headers) ?? "", current, now) { fail refuse(401, "Sign in to the dashboard") }
+    if bootstrap { return }
+    let given: str = if call.headers.get("x-proxi-admin") is .Some(v) { v.to_owned() } else { "" }
+    if !same_digest(digest(token), digest(given)) { fail refuse(403, "Reload the page to reconnect to this gateway") }
+}

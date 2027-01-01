@@ -1,0 +1,125 @@
+namespace providers.openai
+
+priv fn sent(p: provider.Id, op: provider.Operation, model: str, text: str, setting: config.ImageGeneration) -> provider.Prepared fails { failure.Error, json.Bad } {
+    let headers = wire.Headers {}
+    for s in [" reasoning ", "", "web_search"] { headers.append("x-codex-exclude", s) }
+    for s in ["obfuscation", "logprobs"] { headers.append("x-codex-exclude-stream-fields", s) }
+    let r = provider.Prepare { model: model.clone(), headers, body: json.parse(text)?, stream: true, operation: op,
+        session_id: "s", client_session: true, native: true, image_generation: setting }
+    let now = provider.Now { at: stamp.seconds(0), local_date: "", ids: ir.Fresh { seed: "seed" } }
+    provide { provider.Recall.Own } { providers.prepare(p, providers.endpoints(p), move r, account.api_key("test")?, mut now)? }
+}
+
+test "a_tool_output_with_no_call_becomes_a_user_message" {
+    let p = sent(.OpenAiOAuth, .Generate, "gpt-5.4", r#"{"input":[{"type":"function_call_output","name":"companion_page","output":"page context"}]}"#, .Auto)?
+    let message = p.body.at("input").items()[0]
+    assert message.at("role").is("user") && message.at("content").items()[0].at("text").is("Tool output from companion_page:\npage context")
+}
+
+test "an_output_with_no_id_takes_the_id_of_the_call_before_it" {
+    let p = sent(.OpenAiOAuth, .Generate, "gpt-5.4", r#"{"input":[{"type":"function_call","call_id":"call_9","name":"lookup","arguments":"{}"},{"type":"function_call_output","name":"lookup","output":"found"}]}"#, .Auto)?
+    assert p.body.at("input").items()[1].at("call_id").is("call_9")
+}
+
+test "the_image_tool_goes_in_on_a_standard_request_and_stays_out_where_the_backend_refuses_it" {
+    let draw = r#"{"input":"draw","reasoning":{"effort":"high"}}"#
+    assert formats.responses.requests_images(sent(.OpenAiOAuth, .Generate, "gpt-5.4", draw, .Auto)?.body)
+    assert !formats.responses.requests_images(sent(.OpenAiOAuth, .Generate, "gpt-6", draw, .Auto)?.body)
+    assert formats.responses.requests_images(sent(.OpenAiOAuth, .Generate, "gpt-6", "{}", .Auto)?.body)
+}
+
+const IMAGE: str = r#"{"input":"draw","tools":[{"type":"image_generation","complexity":"high","output_format":"png"}]}"#
+
+test "complexity_is_removed_from_the_image_tool" {
+    let p = sent(.OpenAiOAuth, .Generate, "gpt-5.4", IMAGE, .Auto)?
+    assert p.body.at("tools").to_value().encode() == r#"[{"type":"image_generation","output_format":"png"}]"#
+}
+
+test "max_output_tokens_reaches_the_backend_with_a_floor_of_16" {
+    for s in [r#"{"max_output_tokens":1}"#, r#"{"max_completion_tokens":5}"#, r#"{"max_tokens":0}"#] {
+        let p = sent(.OpenAiOAuth, .Generate, "gpt-5.4", s, .Auto)?
+        assert p.body.at("max_output_tokens").u64() is .Some(16) && !p.body.has("max_completion_tokens")
+    }
+}
+
+test "an_image_generation_user_error_is_a_bad_request_for_every_account" {
+    let b = json.parse(r#"{"error":{"code":"image_generation_user_error","message":"complexity is not supported"}}"#)?
+    assert !classify(.OpenAiOAuth, 400, wire.Headers {}, b, stamp.seconds(0)).retryable
+}
+
+test "repeated_codex_exclude_headers_reach_the_backend_trimmed_and_nonblank" {
+    let p = sent(.OpenAiOAuth, .Generate, "gpt-5.4", "{}", .Auto)?
+    assert [h.value.clone() for h in p.request.headers.entries if h.name == "x-codex-exclude"] == ["reasoning", "web_search"]
+    let s = sent(.OpenAiSiwc, .Generate, "gpt-5.4", "{}", .Auto)?
+    assert !s.request.headers.has("x-codex-exclude")
+}
+
+test "repeated_codex_exclude_headers_reach_the_backend_over_a_websocket" {
+    let p = sent(.OpenAiOAuth, .WebSocket, "gpt-5.4", "{}", .Auto)?
+    assert p.body.at("type").is("response.create") && !p.body.has("stream")
+    assert [h.value.clone() for h in p.request.headers.entries if h.name == "x-codex-exclude-stream-fields"] == ["obfuscation", "logprobs"]
+}
+
+test "client_image_generation_offers_the_tool_only_when_the_request_declares_it" {
+    assert !formats.responses.requests_images(sent(.OpenAiOAuth, .Generate, "gpt-5.4", "{}", .Client)?.body)
+    assert formats.responses.requests_images(sent(.OpenAiOAuth, .Generate, "gpt-5.4", IMAGE, .Client)?.body)
+}
+
+test "an_account_with_image_generation_off_never_offers_the_tool_and_passes_explicit_requests_on" {
+    assert !formats.responses.requests_images(sent(.OpenAiOAuth, .Generate, "gpt-5.4", IMAGE, .Off)?.body)
+}
+
+test "with_only_image_generation_off_accounts_left_an_explicit_request_is_served_without_the_tool" {
+    let s = r#"{"input":[{"type":"additional_tools","tools":[{"type":"image_generation"}]}],"tool_choice":{"type":"allowed_tools","tools":[{"type":"image_generation"}]}}"#
+    let p = sent(.OpenAiOAuth, .Generate, "gpt-5.4", s, .Off)?
+    assert !p.body.has("tool_choice") && p.body.at("input").items().is_empty()
+}
+
+const AUDIO: str = r#"{"input":[{"role":"user","content":[{"type":"input_audio","input_audio":{"format":"mp3","data":"ABC"}}]}]}"#
+
+test "inline_audio_reaches_the_backend_as_a_data_url_in_place" {
+    assert sent(.OpenAiOAuth, .Generate, "gpt-5.4", AUDIO, .Auto)?.body.encode().contains("data:audio/mpeg;base64,ABC")
+}
+
+test "compaction_sends_inline_audio_as_a_data_url" {
+    assert sent(.OpenAiOAuth, .Compact, "gpt-5.4", AUDIO, .Auto)?.body.encode().contains("data:audio/mpeg;base64,ABC")
+}
+
+test "an_openai_api_key_gets_inline_audio_as_a_data_url" {
+    assert sent(.OpenAiApi, .Generate, "gpt-5.4", AUDIO, .Auto)?.body.encode().contains("data:audio/mpeg;base64,ABC")
+}
+
+test "requests_go_to_the_public_responses_api_with_plan_usage_rules" {
+    let p = sent(.OpenAiSiwc, .Generate, "gpt-5.4", r#"{"input":"hi","store":true,"max_output_tokens":1,"temperature":1}"#, .Auto)?
+    assert p.request.url == "https://api.openai.com/v1/responses" && p.body.at("store").bool() is .Some(false)
+    assert p.body.at("stream").is_true() && !p.body.has("temperature") && p.body.at("max_output_tokens").u64() is .Some(16)
+}
+
+test "codex_subagent_tasks_and_turn_settings_become_input_plan_usage_accepts" {
+    let v = json.parse(r#"{"reasoning":{"effort":"low","summary":"auto"},"input":[{"type":"configuration_update","reasoning":{"effort":"High"}},{"type":"agent_message","author":"parent","recipient":"child","content":[{"type":"encrypted_content","encrypted_content":"review the diff"}]}]}"#)?
+    let .Some(body) = input(.OpenAiSiwc, .Responses, .Generate, v)? else { assert false; return }
+    let p = sent(.OpenAiSiwc, .Generate, "gpt-5.4", body.encode(), .Auto)?
+    assert p.body.at("reasoning").at("effort").is("high") && p.body.at("input").items().len() == 1
+    assert p.body.at("input").items()[0].at("role").is("user") && p.body.encode().contains("review the diff")
+}
+
+test "compaction_on_plan_usage_returns_a_replayable_capsule" {
+    let value = json.parse(r#"{"status":"completed","output":[{"type":"message","content":[{"text":"saved"}]}]}"#)?
+    let ids = ir.Fresh { seed: "seed" }
+    let result = providers.output(.OpenAiSiwc, .Compact, move value, "gpt-5.4", json.null(), 1, mut ids)?
+    assert result.at("id").text().starts_with("cmp_") && result.at("object").is("response.compaction")
+    let body = json.object().with("input", result.at("output").to_value())
+    let .Some(expanded) = input(.OpenAiSiwc, .Responses, .Generate, body)? else { assert false; return }
+    assert expanded.encode().contains("saved")
+}
+
+test "codex_web_search_skips_plan_usage_accounts" {
+    assert !providers.handles(.OpenAiSiwc, .Search) && providers.handles(.OpenAiOAuth, .Search)
+}
+
+test "a_finished_compaction_without_a_summary_is_not_repeated" {
+    let ids = ir.Fresh { seed: "seed" }
+    let value = json.parse(r#"{"id":"resp_up","status":"completed","output":[]}"#)?
+    let .Err(e) = try providers.output(.OpenAiSiwc, .Compact, move value, "gpt-5.4", json.null(), 1, mut ids) else { assert false; return }
+    assert e.status() == 502 && e.message() == "compaction returned no text summary"
+}

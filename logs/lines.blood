@@ -1,0 +1,59 @@
+namespace logs
+
+priv fn level(name: str) -> u64 {
+    match std.text.ascii_lower_str(name) {
+        "off" => 0, "error" => 1, "warn" => 2, "info" => 3, "debug" => 4, "trace" => 5, _ => 6,
+    }
+}
+
+priv fn enabled(filter: str, name: str, target: str) -> bool {
+    let directive = trim.both(filter).to_owned()
+    if !directive.contains("=") && !directive.contains(",") {
+        return level(name) <= (if target.starts_with("proxi") { level(directive) } else { 2 })
+    }
+    let longest: u64 = 0
+    let threshold: u64 = 1
+    for rule in directive.split(",") {
+        let n = rule.find("=") ?? rule.len()
+        let global = n == rule.len() && level(rule) <= 5
+        let size: u64 = if global { 0 } else { n }
+        if size >= longest && target.starts_with(rule[0..size]) {
+            longest = size
+            threshold = if global { level(rule) } else if n == rule.len() { 5 } else { level(rule[n+1..]) }
+        }
+    }
+    level(name) <= threshold
+}
+
+priv fn fields(data: json.Value) -> json.Value {
+    let keys = data.keys.clone()
+    keys.sort()
+    let out = json.object()
+    for k in keys {
+        if k == "authorization" || k == "api_key" || k == "access_token" || k == "refresh_token" { continue }
+        let v = data.at(k)
+        if v.kind() == .String {
+            let s = ""
+            let n: u64 = 0
+            for c in v.text().chars() { if n == 4096 { break }; std.text.push_char(mut s, c); n += 1 }
+            out.set(k, json.take(move s))
+        } else { out.set(k, v.to_value()) }
+    }
+    out
+}
+
+priv fn display(l: record.Line) -> str {
+    let out = stamp.ms(l.at).text()
+    out.push(" ")
+    if l.level.len() < 5 { out.push(" ") }
+    out.push(l.level)
+    out.push(" ")
+    if l.request_id is .Some(id) { out.push("request{request_id=$id}: ") }
+    out.push(l.fields.at("message").text())
+    for k in l.fields.keys {
+        if k == "message" { continue }
+        out.push(" $k=")
+        if l.fields.at(k).str() is .Some(v) { out.push(v) } else { out.push(l.fields.at(k).to_value().encode()) }
+    }
+    out
+}

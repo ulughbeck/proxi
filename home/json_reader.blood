@@ -1,0 +1,404 @@
+/// Reads JSON files as serde_json 1.0.151 does, for the message and place it gives when one is damaged. Those reach the
+/// log and `proxi doctor`. One difference: a string of the wrong type is not repeated, since it can be a token.
+/// Reference: serde_json de.rs and read.rs.
+namespace home.reader
+
+/// What is wrong. An error a field's meaning causes gets its place when its object ends, as in serde.
+pub struct Broken { pub why: str, pub at: Option<u64> = .None }
+
+pub struct Cursor { pub src: Vec<u8>, pub at: u64 = 0 }
+
+/// ` at line L column C`, counted in bytes.
+pub fn Broken.text(b: Broken, src: [u8]) -> str {
+    let end = std.num.min<u64>(b.at ?? 0, src.len())
+    let line: u64 = 1
+    let start: u64 = 0
+    for i in 0..end { if src[i] == '\n' { line += 1; start = i + 1 } }
+    "${b.why} at line $line column ${end - start}"
+}
+
+/// Why `src` is not JSON, for a text `json.parse_bytes` refused.
+pub fn problem(src: [u8]) -> str {
+    let c = Cursor { src: src.to_vec() }
+    try { c.skip(128)?; c.end()?; "expected value at line 1 column 0" } catch { e => e.text(src) }
+}
+
+/// An error at the byte last read, and at the one about to be.
+fn Cursor.error(c: Cursor, why: str) -> Broken { Broken { why: why.clone(), at: .Some(c.at) } }
+fn Cursor.ahead(c: Cursor, why: str) -> Broken { Broken { why: why.clone(), at: .Some(std.num.min<u64>(c.src.len(), c.at + 1)) } }
+
+/// The byte ahead, 0 at the end, which JSON never holds between values.
+fn Cursor.peek(c: Cursor) -> u8 { if c.at < c.src.len() { c.src[c.at] } else { 0 } }
+fn Cursor.done(c: Cursor) -> bool { c.at >= c.src.len() }
+
+fn Cursor.space(mut c: Cursor) { while c.at < c.src.len() && (c.src[c.at] == ' ' || c.src[c.at] == '\n' || c.src[c.at] == '\t' || c.src[c.at] == '\r') { c.at += 1 } }
+
+pub fn Cursor.end(mut c: Cursor) fails { Broken } {
+    c.space()
+    if !c.done() { fail c.ahead("trailing characters") }
+}
+
+fn Cursor.value_ahead(mut c: Cursor) -> u8 fails { Broken } {
+    c.space()
+    if c.done() { fail c.ahead("EOF while parsing a value") }
+    c.peek()
+}
+
+fn Cursor.word(mut c: Cursor, rest: str) fails { Broken } {
+    c.at += 1
+    for i in 0..rest.len() {
+        if c.done() { fail c.error("EOF while parsing a value") }
+        c.at += 1
+        if c.src[c.at - 1] != rest.byte(i) { fail c.error("expected ident") }
+    }
+}
+
+// ---------------------------------------------------------------- strings
+
+/// A string whose opening quote is ahead.
+pub fn Cursor.string(mut c: Cursor) -> str fails { Broken } {
+    let out = std.bytes.Bytes.new()
+    c.at += 1
+    loop {
+        if c.done() { fail c.error("EOF while parsing a string") }
+        let b = c.src[c.at]
+        c.at += 1
+        if b == '"' { break }
+        if b == '\\' { c.escape(mut out)? }
+        else if b < 32 { fail c.error("control character (\\u0000-\\u001F) found while parsing a string") }
+        else { out.push_byte(b) }
+    }
+    std.bytes.Bytes.into_str(move out) catch { std.Malformed { .. } => fail c.error("invalid unicode code point") }
+}
+
+fn Cursor.escape(mut c: Cursor, mut out: std.bytes.Bytes) fails { Broken } {
+    if c.done() { fail c.error("EOF while parsing a string") }
+    let b = c.src[c.at]
+    c.at += 1
+    let plain: u8 = match b { '"' => 34, '\\' => 92, '/' => 47, 'b' => 8, 'f' => 12, 'n' => 10, 'r' => 13, 't' => 9, 'u' => 0, _ => fail c.error("invalid escape") }
+    if plain != 0 { out.push_byte(plain); return }
+    let n = c.hex()?
+    if n >= 0xDC00 && n <= 0xDFFF { fail c.error("lone leading surrogate in hex escape") }
+    if n >= 0xD800 && n <= 0xDBFF {
+        let marks: [u32; 2] = ['\\', 'u']
+        for want in marks {
+            if c.done() { fail c.error("EOF while parsing a string") }
+            let found: u32 = c.src[c.at].to_u32()
+            c.at += 1
+            if found != want { fail c.error("unexpected end of hex escape") }
+        }
+        let low = c.hex()?
+        if low < 0xDC00 || low > 0xDFFF { fail c.error("lone leading surrogate in hex escape") }
+        n = ((n - 0xD800) << 10) + (low - 0xDC00) + 0x1_0000
+    }
+    let _ = out.push_scalar(n)
+}
+
+fn Cursor.hex(mut c: Cursor) -> u32 fails { Broken } {
+    if c.at + 4 > c.src.len() { c.at = c.src.len(); fail c.error("EOF while parsing a string") }
+    let n: u32 = 0
+    let ok = true
+    for i in c.at..c.at + 4 { if std.enc.hex_nibble(c.src[i]) is .Some(d) { n = (n << 4) | d.to_u32() } else { ok = false } }
+    c.at += 4
+    if !ok { fail c.error("invalid escape") }
+    n
+}
+
+// ---------------------------------------------------------------- numbers
+
+/// A number as its text, and whether it is an integer that fits.
+struct Number { text: str, whole: bool }
+
+fn Cursor.digits(mut c: Cursor) -> u64 {
+    let from = c.at
+    while !c.done() && std.text.is_ascii_digit(c.peek()) { c.at += 1 }
+    c.at - from
+}
+
+fn Cursor.number(mut c: Cursor) -> Number fails { Broken } {
+    let from = c.at
+    if c.peek() == '-' { c.at += 1 }
+    if c.done() { fail c.error("EOF while parsing a value") }
+    let first = c.peek()
+    c.at += 1
+    if !std.text.is_ascii_digit(first) { fail c.error("invalid number") }
+    if first == '0' { if std.text.is_ascii_digit(c.peek()) { fail c.ahead("invalid number") } } else { let _ = c.digits() }
+    let whole = true
+    if c.peek() == '.' {
+        whole = false
+        c.at += 1
+        if c.digits() == 0 { fail c.ahead(if c.done() { "EOF while parsing a value" } else { "invalid number" }) }
+    }
+    if c.peek() == 'e' || c.peek() == 'E' {
+        whole = false
+        c.at += 1
+        let some = false
+        for i in from..c.at - 1 { if c.src[i] >= '1' && c.src[i] <= '9' { some = true } }
+        let up = c.peek() != '-'
+        if c.peek() == '+' || c.peek() == '-' { c.at += 1 }
+        if c.done() { fail c.error("EOF while parsing a value") }
+        let start = c.at
+        let exponent: u64 = 0
+        while !c.done() && std.text.is_ascii_digit(c.peek()) {
+            exponent = exponent * 10 + (c.peek() - '0').to_u64()
+            c.at += 1
+            // serde_json stops at the digit that leaves 32 bits, unless the number is zero anyway.
+            if exponent > 2_147_483_647 { if up && some { fail c.error("number out of range") }; exponent = 2_147_483_647 / 10 }
+        }
+        if c.at == start { c.at += 1; fail c.error("invalid number") }
+    }
+    let text = std.text.from_utf8_lossy(c.src[from..c.at])
+    let printed = (json.parse(text) catch { json.Bad { .. } => fail c.error("number out of range") }).text
+    Number { text: printed, whole: whole && !printed.contains(".") && !printed.contains("e") }
+}
+
+// ---------------------------------------------------------------- objects and lists
+
+/// A struct or map being read. serde takes a struct as an object or as a list of its fields in order.
+pub struct Fields { what: str, names: Vec<str>, list: bool, first: bool = true, next: u64 = 0, seen: Vec<str> = [] }
+
+/// Enters a struct with these field names, for example `struct Link`.
+pub fn Cursor.open(mut c: Cursor, what: str, move names: Vec<str>) -> Fields fails { Broken } {
+    let b = c.value_ahead()?
+    if b != '{' && b != '[' { fail c.wrong(what) }
+    c.at += 1
+    Fields { what: what.clone(), names, list: b == '[' }
+}
+
+/// Enters a map with free keys.
+pub fn Cursor.open_map(mut c: Cursor) -> Fields fails { Broken } {
+    if c.value_ahead()? != '{' { fail c.wrong("a map") }
+    c.at += 1
+    Fields { what: "a map", names: [], list: false }
+}
+
+/// The next field's name, with its value ahead once `value` was called; none at the end.
+pub fn Cursor.field(mut c: Cursor, mut f: Fields) -> Option<str> fails { Broken } {
+    if f.list {
+        if f.next >= f.names.len() || !c.item(mut f.first)? { return .None }
+        f.next += 1
+        return .Some(f.names[f.next - 1].clone())
+    }
+    c.key(mut f.first)?
+}
+
+/// Moves to the value of the known field `name`, which must not come twice.
+pub fn Cursor.value(mut c: Cursor, mut f: Fields, name: str) fails { Broken } {
+    if f.list { return }
+    if f.seen.contains(name) { fail Broken { why: "duplicate field `$name`" } }
+    f.seen.push(name.clone())
+    c.colon()?
+}
+
+/// The error for a required field that never came.
+pub fn Fields.lack(f: Fields, name: str) -> Broken {
+    if !f.list { return Broken { why: "missing field `$name`" } }
+    let at = f.names.find_index({ n => n == name }) ?? 0
+    Broken { why: "invalid length $at, expected ${f.what} with ${f.names.len()} element${if f.names.len() == 1 { "" } else { "s" }}" }
+}
+
+/// Leaves what `open` entered. serde looks for its end even after an error, which moves the place.
+pub fn Cursor.finish<T>(mut c: Cursor, f: Fields, move read: Result<T, Broken>) -> T fails { Broken } {
+    let closed: Result<(), Broken> = if f.list { try c.close_list() } else { try c.close() }
+    match move read {
+        .Err(b) => fail Broken { why: b.why, at: .Some(b.at ?? c.at) },
+        .Ok(v) => { closed?; v },
+    }
+}
+
+/// Reads the next key of an object, or none before its end. `first` starts true.
+fn Cursor.key(mut c: Cursor, mut first: bool) -> Option<str> fails { Broken } {
+    c.space()
+    if c.done() { fail c.ahead("EOF while parsing an object") }
+    if c.peek() == '}' { return .None }
+    if !first {
+        if c.peek() != ',' { fail c.ahead("expected `,` or `}`") }
+        c.at += 1
+        c.space()
+        if c.done() { fail c.ahead("EOF while parsing a value") }
+        if c.peek() == '}' { fail c.ahead("trailing comma") }
+    }
+    first = false
+    if c.peek() != '"' { fail c.ahead("key must be a string") }
+    .Some(c.string()?)
+}
+
+pub fn Cursor.colon(mut c: Cursor) fails { Broken } {
+    c.space()
+    if c.done() { fail c.ahead("EOF while parsing an object") }
+    if c.peek() != ':' { fail c.ahead("expected `:`") }
+    c.at += 1
+}
+
+fn Cursor.close(mut c: Cursor) fails { Broken } {
+    c.space()
+    if c.done() { fail c.ahead("EOF while parsing an object") }
+    if c.peek() == ',' { fail c.ahead("trailing comma") }
+    if c.peek() != '}' { fail c.ahead("trailing characters") }
+    c.at += 1
+}
+
+fn Cursor.close_list(mut c: Cursor) fails { Broken } {
+    c.space()
+    if c.done() { fail c.ahead("EOF while parsing a list") }
+    let b = c.peek()
+    if b == ',' { c.at += 1; c.space(); fail c.ahead(if c.peek() == ']' { "trailing comma" } else { "trailing characters" }) }
+    if b != ']' { fail c.ahead("trailing characters") }
+    c.at += 1
+}
+
+/// A value of the wrong type is ahead. This reads past it, which is where serde places the error.
+fn Cursor.wrong(mut c: Cursor, want: str) -> Broken {
+    let found: Result<str, Broken> = try c.describe()
+    match found { .Err(b) => b.clone(), .Ok(is) => c.error("invalid type: $is, expected $want") }
+}
+
+fn Cursor.describe(mut c: Cursor) -> str fails { Broken } {
+    let b = c.peek()
+    match b {
+        'n' => { c.word("ull")?; "null" },
+        't' => { c.word("rue")?; "boolean `true`" },
+        'f' => { c.word("alse")?; "boolean `false`" },
+        '"' => { let _ = c.string()?; "string" },
+        '[' => "sequence",
+        '{' => "map",
+        _ => {
+            if b != '-' && !std.text.is_ascii_digit(b) { fail c.ahead("expected value") }
+            let n = c.number()?
+            if n.whole { "integer `${n.text}`" } else { "floating point `${n.text}`" }
+        },
+    }
+}
+
+/// Whether another value of a list is ahead, and not its end. `first` starts true.
+pub fn Cursor.item(mut c: Cursor, mut first: bool) -> bool fails { Broken } {
+    c.space()
+    if c.done() { fail c.ahead("EOF while parsing a list") }
+    if c.peek() == ']' { return false }
+    if !first {
+        if c.peek() != ',' { fail c.ahead("expected `,` or `]`") }
+        c.at += 1
+        c.space()
+        if c.done() { fail c.ahead("EOF while parsing a value") }
+        if c.peek() == ']' { fail c.ahead("trailing comma") }
+    }
+    first = false
+    true
+}
+
+/// Reads past any value, as if to keep it.
+pub fn Cursor.skip(mut c: Cursor, depth: u64) fails { Broken } {
+    let b = c.value_ahead()?
+    if b == '{' {
+        if depth == 1 { fail c.ahead("recursion limit exceeded") }
+        c.at += 1
+        let first = true
+        while c.key(mut first)? is .Some(_) { c.colon()?; c.skip(depth - 1)? }
+        c.at += 1
+    } else if b == '[' {
+        if depth == 1 { fail c.ahead("recursion limit exceeded") }
+        c.at += 1
+        let first = true
+        while c.item(mut first)? { c.skip(depth - 1)? }
+        c.at += 1
+    } else { let _ = c.describe()? }
+}
+
+/// Reads past the value of an unknown field. serde checks less in one, and places some errors otherwise.
+pub fn Cursor.ignore(mut c: Cursor) fails { Broken } {
+    let open: Vec<u8> = []
+    loop {
+        let b = c.value_ahead()?
+        // Whether a value has just ended, so that a comma may follow.
+        let ended = true
+        match b {
+            'n' => c.word("ull")?, 't' => c.word("rue")?, 'f' => c.word("alse")?,
+            '"' => c.ignore_string()?,
+            '[' | '{' => { c.at += 1; open.push(b); ended = false },
+            _ => { if b != '-' && !std.text.is_ascii_digit(b) { fail c.ahead("expected value") }; c.ignore_number()? },
+        }
+        loop {
+            if open.is_empty() { return }
+            let list = open[open.len() - 1] == '['
+            c.space()
+            if c.done() { fail c.ahead(if list { "EOF while parsing a list" } else { "EOF while parsing an object" }) }
+            let next = c.peek()
+            if ended && next == ',' { c.at += 1; break }
+            if next == (if list { ']' } else { '}' }) { c.at += 1; open.truncate(open.len() - 1); ended = true; continue }
+            if ended { fail c.ahead(if list { "expected `,` or `]`" } else { "expected `,` or `}`" }) }
+            break
+        }
+        if open[open.len() - 1] == '{' {
+            c.space()
+            if c.done() { fail c.ahead("EOF while parsing an object") }
+            if c.peek() != '"' { fail c.ahead("key must be a string") }
+            c.ignore_string()?
+            c.colon()?
+        }
+    }
+}
+
+fn Cursor.ignore_string(mut c: Cursor) fails { Broken } {
+    c.at += 1
+    loop {
+        if c.done() { fail c.error("EOF while parsing a string") }
+        let b = c.peek()
+        if b < 32 { fail c.error("control character (\\u0000-\\u001F) found while parsing a string") }
+        c.at += 1
+        if b == '"' { return }
+        if b != '\\' { continue }
+        if c.done() { fail c.error("EOF while parsing a string") }
+        c.at += 1
+        match c.src[c.at - 1] {
+            '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' => (),
+            'u' => { let _ = c.hex()? },
+            _ => fail c.error("invalid escape"),
+        }
+    }
+}
+
+/// The byte ahead, read; 0 at the end, which stays there.
+fn Cursor.take(mut c: Cursor) -> u8 {
+    let b = c.peek()
+    if !c.done() { c.at += 1 }
+    b
+}
+
+fn Cursor.ignore_number(mut c: Cursor) fails { Broken } {
+    if c.peek() == '-' { c.at += 1 }
+    let first = c.take()
+    if !std.text.is_ascii_digit(first) { fail c.error("invalid number") }
+    if first == '0' { if std.text.is_ascii_digit(c.peek()) { fail c.ahead("invalid number") } } else { let _ = c.digits() }
+    if c.peek() == '.' { c.at += 1; if c.digits() == 0 { fail c.ahead("invalid number") } }
+    if c.peek() == 'e' || c.peek() == 'E' {
+        c.at += 1
+        if c.peek() == '+' || c.peek() == '-' { c.at += 1 }
+        if !std.text.is_ascii_digit(c.take()) { fail c.error("invalid number") }
+        let _ = c.digits()
+    }
+}
+
+// ---------------------------------------------------------------- fields
+
+pub fn Cursor.text(mut c: Cursor, want: str) -> str fails { Broken } {
+    if c.value_ahead()? != '"' { fail c.wrong(want) }
+    c.string()?
+}
+
+/// Whether a `null` stood here. serde leaves the space before another value unread, which no error shows.
+pub fn Cursor.null(mut c: Cursor) -> bool fails { Broken } {
+    c.space()
+    if c.peek() != 'n' { return false }
+    c.word("ull")?
+    true
+}
+
+pub fn Cursor.byte(mut c: Cursor) -> u8 fails { Broken } {
+    let b = c.value_ahead()?
+    if b != '-' && !std.text.is_ascii_digit(b) { fail c.wrong("u8") }
+    let n = c.number()?
+    if !n.whole { fail c.error("invalid type: floating point `${n.text}`, expected u8") }
+    let v = (try std.num.parse_u64(n.text)).ok() ?? 256
+    if v > 255 { fail c.error("invalid value: integer `${n.text}`, expected u8") }
+    v.to_u8()
+}

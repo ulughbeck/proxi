@@ -1,0 +1,14 @@
+/// The dashboard reads the same accounts and quota as routing. Its reload follows the same path as upkeep.
+namespace gateway
+
+pub layer Control(at: Option<config.Listen>, since: u64): px.Control
+    needs { Hub, auth.Sessions, home.Sections, px.Accounts, px.Journal, px.Upstream, std.Log, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+{
+    fn accounts() -> Vec<account.Loaded> { auth.Sessions.loaded() }
+    fn usage(id: str) -> Option<usage.Usage> { reading(id) }
+    fn read_usage() { gateway.read_usage(std.time.seconds(0)) }
+    fn quota_report(id: str) -> usage.QuotaReport fails { failure.Error } { gateway.quota_report(id)? }
+    fn reload() fails { failure.Error } { gateway.reload()? }
+    fn listening() -> Option<config.Listen> { at }
+    fn uptime() -> std.time.Duration { std.time.nanos(std.sys.Clock.now().saturating_sub(since)) }
+}

@@ -1,0 +1,205 @@
+/// Recover call IDs in Responses input before sending it to a strict backend.
+namespace formats.responses
+
+pub fn image_tool(tool: json.Value) -> bool {
+    tool.at("type").is("image_generation") || tool.at("name").is("image_gen.imagegen") ||
+        (tool.at("type").is("namespace") && tool.at("name").is("image_gen"))
+}
+
+pub fn requests_images(body: json.Value) -> bool {
+    for tool in body.at("tools").items() { if image_tool(tool) { return true } }
+    for item in body.at("input").items() {
+        if item.at("type").is("additional_tools") {
+            for tool in item.at("tools").items() { if image_tool(tool) { return true } }
+        }
+    }
+    body.at("tool_choice").at("type").is("image_generation")
+}
+
+/// Reference: CLIProxyAPI ExtractResponsesCallID.
+pub fn item_call_id(item: json.Value) -> str {
+    for key in ["call_id", "tool_call_id", "callId", "id"] {
+        let field = item.at(key)
+        let id = if field.kind() == .Number { field.to_value().text } else { trim.both(field.text()).to_owned() }
+        if !id.is_empty() && !(key == "id" && id.starts_with("fco_")) { return id }
+    }
+    ""
+}
+
+priv fn output(item: json.Value) -> bool {
+    item.at("type").is("function_call_output") || item.at("type").is("custom_tool_call_output")
+}
+
+priv fn delegation(item: json.Value) -> bool {
+    let name = trim.both(item.at("name").text())
+    item.at("type").is("function_call_output") && trim.both(item.at("namespace").text()) == "codex_app" &&
+        (name == "create_thread" || name == "send_message_to_thread")
+}
+
+/// Calls sharing an ID also share the most recent name. An explicit output reserves that ID
+/// until it has answered a call, even if the output belongs to a later run.
+priv struct Calls {
+    positions: Vec<u64> = []
+    head: u64 = 0
+    name: str = ""
+    reserved: u64 = 0
+}
+
+/// Only the first waiting call for each unreserved ID can win a match. Keep its position in
+/// both orders, so neither a long run of outputs nor many short runs rescan the pending calls.
+priv struct Pending {
+    calls: std.BTreeMap<str, Calls> = std.BTreeMap.new()
+    by_name: std.BTreeMap<str, std.BTreeSet<u64>> = std.BTreeMap.new()
+    available: std.BTreeSet<u64> = std.BTreeSet.new()
+}
+
+priv fn Pending.take(mut p: Pending, id: str) -> Calls {
+    let calls = p.calls.remove(id) ?? Calls {}
+    if calls.reserved == 0 && calls.head < calls.positions.len() {
+        let at = calls.positions[calls.head]
+        let _ = p.available.remove(at)
+        if p.by_name.remove(calls.name) is .Some(group) {
+            let _ = group.remove(at)
+            if !group.is_empty() { p.by_name.insert(calls.name.clone(), move group) }
+        }
+    }
+    calls
+}
+
+priv fn Pending.put(mut p: Pending, id: str, move calls: Calls) {
+    if calls.reserved == 0 {
+        if calls.head == calls.positions.len() { return }
+        let at = calls.positions[calls.head]
+        let _ = p.available.insert(at)
+        let group = p.by_name.remove(calls.name) ?? std.BTreeSet.new()
+        let _ = group.insert(at)
+        p.by_name.insert(calls.name.clone(), move group)
+    }
+    p.calls.insert(id.clone(), move calls)
+}
+
+priv fn Pending.named(p: Pending, name: str) -> Option<u64> {
+    if p.by_name.get_view(name) is .Some(group) { group.first_cloned() } else { .None }
+}
+
+priv fn Pending.answer(mut p: Pending, id: str, mut item: json.Value) {
+    let calls = p.take(id)
+    if calls.head < calls.positions.len() {
+        calls.head += 1
+        calls.reserved = calls.reserved.saturating_sub(1)
+        if !item.at("call_id").is(id) { item.set("call_id", json.string(id)) }
+    }
+    p.put(id, move calls)
+}
+
+/// Match each run by exact ID, then name, then position. Within each pass, the earliest
+/// compatible call takes the earliest compatible output.
+/// Reference: CLIProxyAPI NormalizeResponsesToolCallOutputs.
+pub fn pair_tool_outputs(mut items: Vec<json.Value>) {
+    if !items.any({ item => output(item) }) { return }
+    let pending = Pending {}
+    let ids: Vec<str> = Vec.with_capacity(items.len())
+    for item in items {
+        let id = item_call_id(item)
+        if output(item) && !id.is_empty() {
+            let calls = pending.take(id)
+            calls.reserved = calls.reserved.saturating_add(1)
+            pending.put(id, move calls)
+        }
+        ids.push(move id)
+    }
+    let i: u64 = 0
+    while i < items.len() {
+        if !output(items[i]) {
+            let kind = items[i].at("type")
+            if !ids[i].is_empty() && (kind.is("function_call") || kind.is("custom_tool_call")) {
+                let calls = pending.take(ids[i])
+                calls.name = items[i].at("name").owned() ?? ""
+                calls.positions.push(i)
+                pending.put(ids[i], move calls)
+            }
+            i += 1
+            continue
+        }
+        let loose: Vec<u64> = []
+        while i < items.len() && output(items[i]) {
+            if !ids[i].is_empty() { pending.answer(ids[i], mut items[i]) }
+            else if !delegation(items[i]) { loose.push(i) }
+            i += 1
+        }
+        let unmatched: Vec<u64> = []
+        for j in loose {
+            let name = trim.both(items[j].at("name").text())
+            if !name.is_empty() && pending.named(name) is .Some(pos) { pending.answer(ids[pos], mut items[j]) }
+            else { unmatched.push(j) }
+        }
+        for j in unmatched {
+            // After the name pass, only a nameless call can take a named output.
+            let any = trim.both(items[j].at("name").text()).is_empty()
+            let first = if any { pending.available.first_cloned() } else { pending.named("") }
+            if first is .Some(pos) { pending.answer(ids[pos], mut items[j]) }
+        }
+    }
+}
+
+priv fn orphan(item: json.Value) -> json.Value {
+    let name = trim.both(item.at("name").text())
+    let label = if name.is_empty() { "tool" } else { name.to_owned() }
+    let text = ""
+    let extra: Vec<json.Value> = []
+    let result = item.at("output")
+    match result.kind() {
+        .Null => (),
+        .String => text = trim.both(result.text()).to_owned(),
+        .Array => {
+            let lines: Vec<str> = []
+            for part in result.items() {
+                let line = part.str()
+                if part.is_object() {
+                    for key in ["text", "input_text", "output_text"] {
+                        line = part.at(key).str()
+                        if line.is_some() { break }
+                    }
+                    if line.is_none() { extra.push(part.clone()) }
+                }
+                if line is .Some(s) && !trim.both(s).is_empty() { lines.push(trim.both(s).to_owned()) }
+            }
+            text = if lines.is_empty() && extra.is_empty() { result.to_value().encode() } else { std.text.join(lines, "\n") }
+        },
+        _ => text = result.to_value().encode(),
+    }
+    if text.is_empty() { text = "(empty)" }
+    let content: Vec<json.Value> = [json.typed("input_text").with_str("text", "Tool output from $label:\n$text")]
+    content.append_move(move extra)
+    json.typed("message").with_str("role", "user").with("content", json.array(move content))
+}
+
+/// Codex Desktop's delegation outputs and answers directly after unnamed calls stay as they are.
+/// Reference: CLIProxyAPI 05e668cf, SanitizeOrphanResponsesToolOutputsInputDoc.
+pub fn sanitize_orphan_outputs(mut items: Vec<json.Value>) {
+    let original = [trim.both(item.at("call_id").text()).to_owned() for item in items]
+    pair_tool_outputs(mut items)
+    let pending = ""
+    for i in 0..items.len() {
+        let kind = trim.both(items[i].at("type").text())
+        let previous = std.mem.take(mut pending)
+        if kind == "function_call" || kind == "custom_tool_call" {
+            if item_call_id(items[i]).is_empty() { pending = "${kind}_output" }
+            continue
+        }
+        if !output(items[i]) || delegation(items[i]) { continue }
+        let id = ""
+        for key in ["call_id", "tool_call_id", "callId"] {
+            id = trim.both(items[i].at(key).text()).to_owned()
+            if !id.is_empty() { break }
+        }
+        if !id.is_empty() {
+            if original[i] != id { items[i].set("call_id", json.take(move id)) }
+            continue
+        }
+        if previous != kind || !trim.both(items[i].at("name").text()).is_empty() || !trim.both(items[i].at("id").text()).is_empty() {
+            let message = orphan(items[i])
+            items[i] = move message
+        }
+    }
+}

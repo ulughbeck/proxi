@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# The compiler Blood calls for a Linux target: zig's clang for Blood's own output, and `zig cc`, which brings the headers
+# and an old glibc, for C sources and the link. ZIG_ARCH is x86_64 or aarch64. Blood wants it under the name clang.
+set -euo pipefail
+args=()
+mode=link
+for arg in "$@"; do
+    case "$arg" in
+        # zig's linker knows none of these, and the target is named below.
+        -Wl,-z,nopack-relative-relocs | -Wl,--push-state | -Wl,--pop-state | -Wl,--as-needed | -- | --target=* | -target | --no-default-config) continue ;;
+        x86_64-unknown-linux-gnu | aarch64-unknown-linux-gnu) continue ;;
+        -c | -E | -S | -v | --version) [ "$mode" = source ] || mode=compile ;;
+        *.c) mode=source ;;
+    esac
+    args+=("$arg")
+done
+case "$mode" in
+    compile) exec zig clang --target="${ZIG_ARCH:?}-unknown-linux-gnu" "${args[@]}" ;;
+    source) exec zig cc -target "${ZIG_ARCH:?}-linux-gnu.2.31" "${args[@]}" ;;
+    link) exec zig cc -target "${ZIG_ARCH:?}-linux-gnu.2.31" "${args[@]}" -lc++ ;;
+esac

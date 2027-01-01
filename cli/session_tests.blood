@@ -1,0 +1,278 @@
+/// Whole turns over WebSockets, and what proxi does with logins, keys, banked resets and its log. The names are those of the
+/// Rust tests in tests/, which ran the gateway the same way.
+namespace session_tests
+
+const ASK: str = r#"{"model":"gpt-5.4","input":"question"}"#
+const LIMITED: str = r#"{"type":"error","status":429,"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","resets_in_seconds":7200}}"#
+
+priv fn pair() -> Vec<stage_tests.Login> { [stage_tests.codex("a"), stage_tests.codex("b")] }
+priv fn turn(input: str) -> str { "{\"type\":\"response.create\",\"model\":\"gpt-5.4\",\"input\":\"$input\"}" }
+/// A WebSocket of this account with these turns.
+priv fn socket(token: str, turns: Vec<Vec<str>>) -> stage_tests.Reply { stage_tests.Reply { path: "/responses", token: token.clone(), turns: turns.clone() } }
+/// What each event that went to the account said.
+priv fn said(p: stage_tests.Played, token: str) -> Vec<str> {
+    [a.json().at("input").items()[0].at("content").items()[0].at("text").text().to_owned() for a in p.at("event") if a.token == token]
+}
+
+// ---------------------------------------------------------------- WebSockets
+
+test "a_first_turn_refused_before_any_output_moves_to_another_account_on_the_same_socket" {
+    provide { stage_tests.Machine } {
+        let p = stage_tests.play(pair(), stage_tests.FILL_FIRST, [socket("a", [[LIMITED]]), socket("b", [stage_tests.codex_events("one"), stage_tests.codex_events("two")])]) { port =>
+            [stage_tests.talk(port, [turn("first"), turn("second")])]
+        }?
+        assert p.answers[0].status == 101 && said(p, "a") == ["first"] && said(p, "b") == ["first", "second"]
+        // The client never hears of the refusal.
+        assert p.answers[0].types() == ["response.created", "response.output_text.delta", "response.completed", "response.created", "response.output_text.delta", "response.completed"]
+        for a in p.at("event") { assert a.json().at("store").kind() == .False }
+    }
+}
+
+test "a_later_turn_refused_before_any_output_moves_to_another_account_on_the_same_socket" {
+    provide { stage_tests.Machine } {
+        let p = stage_tests.play(pair(), stage_tests.FILL_FIRST, [socket("a", [stage_tests.codex_events("one"), [LIMITED]]), socket("b", [stage_tests.codex_events("two"), stage_tests.codex_events("three")])]) { port =>
+            [stage_tests.talk(port, [turn("first"), turn("second"), turn("third")])]
+        }?
+        assert said(p, "a") == ["first", "second"] && said(p, "b") == ["second", "third"]
+        assert p.answers[0].events.len() == 9 && !p.answers[0].events.any({ e => e.contains("usage_limit_reached") })
+    }
+}
+
+test "a_later_turn_with_output_already_sent_is_never_moved" {
+    provide { stage_tests.Machine } {
+        let begun = stage_tests.codex_events("part")
+        let p = stage_tests.play(pair(), stage_tests.FILL_FIRST, [socket("a", [stage_tests.codex_events("one"), [begun[0].clone(), begun[1].clone(), LIMITED]]), socket("b", [stage_tests.codex_events("two")])]) { port =>
+            [stage_tests.talk(port, [turn("first"), turn("second")])]
+        }?
+        assert said(p, "a") == ["first", "second"] && said(p, "b").is_empty()
+        let last: str = p.answers[0].events[p.answers[0].events.len() - 1].clone()
+        assert last.contains("usage limit") || last.contains("reconnect")
+    }
+}
+
+test "websocket_falls_back_to_http_and_uses_local_response_history" {
+    provide { stage_tests.Machine } {
+        let p = stage_tests.play([stage_tests.codex("a")], "", [stage_tests.refuses("/responses", "a", 404, "{}"), stage_tests.codex_says("a", "one"), stage_tests.codex_says("a", "two")]) { port =>
+            [stage_tests.talk(port, [turn("first"), r#"{"type":"response.create","previous_response_id":"resp-1","input":"next"}"#])]
+        }?
+        assert p.answers[0].types().len() == 6 && p.answers[0].events[4].contains("two")
+        let sent = p.at("POST /responses")
+        assert sent.len() == 2 && sent[1].json().at("input").items().len() == 3
+        assert sent[1].json().at("input").items()[1].at("role").is("assistant") && !sent[1].json().has("previous_response_id")
+    }
+}
+
+test "http_continuations_replay_full_context_for_buffered_and_streamed_turns" {
+    provide { stage_tests.Machine } {
+        let p = stage_tests.play([stage_tests.codex("a")], "", [stage_tests.codex_says("a", "one"), stage_tests.codex_says("a", "two")]) { port =>
+            [stage_tests.post(port, "/v1/responses", ASK), stage_tests.post(port, "/v1/responses", r#"{"model":"gpt-5.4","input":"next","previous_response_id":"resp-1"}"#)
+                stage_tests.post(port, "/v1/responses", r#"{"model":"gpt-5.4","input":"next","previous_response_id":"unknown"}"#)]
+        }?
+        assert p.statuses() == [200, 200, 400] && p.answers[2].error() == "previous response is unavailable; resend the full conversation input"
+        assert p.at("/responses")[1].json().at("input").items().len() == 3
+    }
+}
+
+test "a_client_key_removed_from_the_settings_ends_an_open_websocket" {
+    provide { stage_tests.Machine } {
+        let dir = std.r#test.TempDir.with_prefix("proxi-stage")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        stage_tests.save(dir.path(), [stage_tests.codex("a")])?
+        let p = stage_tests.play_in(dir.path(), [stage_tests.codex("a")], "[keys]\nprimary = \"${stage_tests.KEY}\"\n", [socket("a", [stage_tests.codex_events("one"), stage_tests.codex_events("two")])]) { port =>
+            [stage_tests.talk_while(port, [turn("first"), turn("second")]) { i =>
+                if i == 1 {
+                    std.sys.write_text("${dir.path()}/config.toml", "[keys]\nother = \"another-key\"\n") ?? ()
+                    let _ = stage_tests.until({ => stage_tests.ask(port, "GET", "/v1/models").status == 401 })
+                }
+            }]
+        }?
+        assert said(p, "a") == ["first"] && p.answers[0].events.len() == 4
+        assert p.answers[0].events[3].contains("client API key is no longer valid")
+    }
+}
+
+// ---------------------------------------------------------------- who may ask
+
+test "client_keys_come_from_the_settings_file_and_apply_without_a_restart" {
+    provide { stage_tests.Machine } {
+        let dir = std.r#test.TempDir.with_prefix("proxi-stage")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        stage_tests.save(dir.path(), [stage_tests.codex("a")])?
+        let none: Vec<(str, str)> = [("authorization", "")]
+        let far: Vec<(str, str)> = [("authorization", ""), ("x-forwarded-for", "192.168.1.20")]
+        let proxies = "[observability]\ntrusted-proxies = [\"127.0.0.1/32\"]\n"
+        let p = stage_tests.play_in(dir.path(), [stage_tests.codex("a")], proxies, []) { port =>
+            let here = stage_tests.ask(port, "GET", "/v1/models", "", none)
+            // Without keys, only this machine is served.
+            let there = stage_tests.ask(port, "GET", "/v1/models", "", far)
+            std.sys.write_text("${dir.path()}/config.toml", "$proxies[keys]\nlaptop = \"${stage_tests.KEY}\"\n") ?? ()
+            let _ = stage_tests.until({ => stage_tests.ask(port, "GET", "/v1/models", "", none).status == 401 })
+            [here, there, stage_tests.ask(port, "GET", "/v1/models", "", none), stage_tests.ask(port, "GET", "/v1/models", "", [("authorization", ""), ("x-forwarded-for", "192.168.1.20"), ("x-api-key", stage_tests.KEY)])]
+        }?
+        assert p.statuses() == [200, 401, 401, 200]
+    }
+}
+
+test "web_pages_cannot_use_a_gateway_without_client_keys" {
+    provide { stage_tests.Machine } {
+        let p = stage_tests.play([stage_tests.codex("a")], "", [stage_tests.codex_says("a", "hello")]) { port =>
+            let out: Vec<stage_tests.Answer> = [stage_tests.ask(port, "POST", "/v1/responses", ASK, [("host", "localhost:7769")])]
+            for h in [("origin", "https://example.com"), ("origin", "null"), ("host", "rebound.example.com:7769"), ("sec-fetch-mode", "no-cors")] { out.push(stage_tests.ask(port, "POST", "/v1/responses", ASK, [h.clone()])) }
+            out
+        }?
+        assert p.statuses() == [200, 401, 401, 401, 401] && p.at("/responses").len() == 1
+        for a in p.answers.view_of()[1..] { assert a.error() == "requests from a web browser need a client API key" }
+    }
+}
+
+// ---------------------------------------------------------------- logins
+
+test "unauthorized_tokens_refresh_once_and_persist_rotation" {
+    provide { stage_tests.Machine } {
+        let dir = std.r#test.TempDir.with_prefix("proxi-stage")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let logins: Vec<stage_tests.Login> = [stage_tests.codex("old")]
+        stage_tests.save(dir.path(), logins)?
+        let first = stage_tests.play_in(dir.path(), logins, "", [stage_tests.refuses("/responses", "old", 401, r#"{"error":{"message":"expired"}}"#)
+            stage_tests.Reply { path: "/token", body: r#"{"access_token":"new","refresh_token":"rotated","expires_in":8640000}"# }, stage_tests.codex_says("new", "hello")]) { port => [stage_tests.post(port, "/v1/responses", ASK)] }?
+        assert first.statuses() == [200] && first.went_to("/responses") == ["old", "new"]
+        assert first.at("/token").len() == 1 && first.at("/token")[0].body.contains("refresh_token=refresh-old")
+        provide { home.Store("${dir.path()}/auth") } {
+            let saved = px.Accounts.read("old")?.credentials
+            assert saved.access_token.eq_str("new") && (saved.refresh_token ?? std.Redacted.new("")).eq_str("rotated")
+        }
+        let second = stage_tests.play_in(dir.path(), logins, "", [stage_tests.codex_says("new", "hello")]) { port => [stage_tests.post(port, "/v1/responses", ASK)] }?
+        assert second.statuses() == [200] && second.at("/token").is_empty()
+    }
+}
+
+test "requests_keep_using_a_working_token_whose_refresh_token_is_dead" {
+    provide { stage_tests.Machine } {
+        let logins: Vec<stage_tests.Login> = [stage_tests.Login { expires: .Some(60), ..stage_tests.codex("a") }]
+        let p = stage_tests.play(logins, "", [stage_tests.refuses("/token", "", 400, r#"{"error":"refresh_token_reused"}"#), stage_tests.codex_says("a", "one"), stage_tests.codex_says("a", "two")]) { port =>
+            [stage_tests.post(port, "/v1/responses", ASK), stage_tests.post(port, "/v1/responses", ASK)]
+        }?
+        // A refresh token works once, so one that was refused is never sent again.
+        assert p.statuses() == [200, 200] && p.at("/token").len() == 1
+    }
+}
+
+test "an_expired_token_with_a_dead_refresh_token_returns_401_not_a_429_cooldown" {
+    provide { stage_tests.Machine } {
+        let logins: Vec<stage_tests.Login> = [stage_tests.Login { expires: .Some(-300), ..stage_tests.codex("a") }]
+        let p = stage_tests.play(logins, "", [stage_tests.refuses("/token", "", 400, r#"{"error":"refresh_token_reused"}"#)]) { port =>
+            [stage_tests.post(port, "/v1/responses", ASK), stage_tests.post(port, "/v1/responses", ASK)]
+        }?
+        assert p.statuses() == [401, 401] && p.at("/token").len() == 1 && p.at("/responses").is_empty()
+        assert p.answers[1].error() == "all accounts for gpt-5.4 need to sign in again; run `proxi login`"
+    }
+}
+
+// ---------------------------------------------------------------- banked resets, which a mistake spends for good
+
+const USAGE: str = r#"{"plan_type":"pro","rate_limit":{"allowed":OPEN,"limit_reached":FULL,"primary_window":{"used_percent":USED,"limit_window_seconds":604800,"reset_after_seconds":432000}},"rate_limit_reset_credits":{"available_count":LEFT,"applicable_available_count":LEFT}}"#
+const SPEND: str = "/wham/rate-limit-reset-credits/consume"
+
+priv fn used_up(left: u64) -> stage_tests.Reply {
+    stage_tests.Reply { path: "/wham/usage", body: USAGE.replace("OPEN", "false").replace("FULL", "true").replace("USED", "100").replace("LEFT", "$left") }
+}
+priv fn refreshed(left: u64) -> stage_tests.Reply {
+    stage_tests.Reply { path: "/wham/usage", body: USAGE.replace("OPEN", "true").replace("FULL", "false").replace("USED", "0").replace("LEFT", "$left") }
+}
+/// These resets, which expire in ten days.
+priv fn banked(ids: Vec<str>) -> stage_tests.Reply needs { std.sys.Clock } {
+    let credits = ""
+    for id in ids { credits.push("${if credits.is_empty() { "" } else { "," }}{\"id\":\"$id\",\"status\":\"available\",\"expires_at\":\"${stage_tests.ahead(864_000)}\"}") }
+    stage_tests.Reply { path: "/wham/rate-limit-reset-credits", body: "{\"credits\":[$credits]}", always: true }
+}
+
+test "a_reset_is_spent_once_for_requests_that_come_together" {
+    provide { stage_tests.Machine } {
+        let replies: Vec<stage_tests.Reply> = [stage_tests.Reply { path: SPEND, body: r#"{"code":"reset","windows_reset":1}"#, always: true }, used_up(2), used_up(2), stage_tests.Reply { always: true, ..refreshed(1) }, stage_tests.Reply { always: false, awaited: true, ..banked(["credit-0", "credit-1"]) }, banked(["credit-0", "credit-1"])
+            stage_tests.Reply { always: true, ..stage_tests.codex_says("a", "hello") }]
+        let p = stage_tests.play([stage_tests.codex("a")], "", replies) { port =>
+            // The server has the answer of its first reading, and still has to read it.
+            std.sys.Clock.sleep(std.time.millis(300))
+            std.tasks.par_map([0u64, 1, 2, 3]) { _i => stage_tests.post(port, "/v1/responses", ASK) }
+        }?
+        assert p.statuses() == [200, 200, 200, 200] && p.at(SPEND).len() == 1
+        assert p.at(SPEND)[0].json().at("credit_id").is("credit-0") && !p.at(SPEND)[0].json().at("redeem_request_id").text().is_empty()
+    }
+}
+
+/// What Claude says of an account that used this much of its week.
+priv fn week(used: str) -> str needs { std.sys.Clock } {
+    "{\"five_hour\":{\"utilization\":40.0,\"resets_at\":\"${stage_tests.ahead(10_800)}\"},\"seven_day\":{\"utilization\":$used,\"resets_at\":\"${stage_tests.ahead(432_000)}\"}}"
+}
+
+test "a_claude_reset_grant_is_claimed_for_a_used_up_account" {
+    provide { stage_tests.Machine } {
+        let grant = stage_tests.Reply { path: "/api/oauth/usage?cedar_ember=1", body: r#"{"cedar_ember":{"eligible":true,"at_limit":true,"next_grant_id":"grant-1","grants":[{"id":"grant-1","resets_total":2,"resets_left":2,"usable_now":true,"use_requires_limit":true}]}}"# }
+        let full = stage_tests.Reply { path: "/api/oauth/usage", body: week("100") }
+        let question = r#"{"model":"claude-sonnet-4-6","max_tokens":16,"messages":[{"role":"user","content":"question"}]}"#
+        let replies: Vec<stage_tests.Reply> = [stage_tests.Reply { awaited: true, ..grant.clone() }, stage_tests.Reply { always: true, ..grant }, full.clone(), full, stage_tests.Reply { path: "/api/oauth/usage", body: week("0"), always: true }
+            stage_tests.Reply { path: "/api/organizations/11111111-2222-3333-4444-555555555555/reset_rate_limits", body: r#"{"result":"reset"}"#, always: true }, stage_tests.Reply { always: true, ..stage_tests.claude_says("a", "hello") }]
+        let p = stage_tests.play([stage_tests.claude("a")], "", replies) { port =>
+            std.sys.Clock.sleep(std.time.millis(300))
+            std.tasks.par_map([0u64, 1, 2]) { _i => stage_tests.post(port, "/v1/messages", question) }
+        }?
+        assert p.statuses() == [200, 200, 200] && p.at("/reset_rate_limits").len() == 1
+        assert p.at("/reset_rate_limits")[0].json().at("grant_id").is("grant-1")
+    }
+}
+
+test "a_lost_answer_is_not_asked_again_at_once" {
+    provide { stage_tests.Machine } {
+        let dir = std.r#test.TempDir.with_prefix("proxi-stage")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let logins: Vec<stage_tests.Login> = [stage_tests.codex("a")]
+        stage_tests.save(dir.path(), logins)?
+        let usage = stage_tests.Reply { always: true, ..used_up(2) }
+        let lost = stage_tests.Reply { path: SPEND, lost: true }
+        let first = stage_tests.play_in(dir.path(), logins, "", [lost, usage.clone(), stage_tests.Reply { always: false, awaited: true, ..banked(["credit-0", "credit-1"]) }, banked(["credit-0", "credit-1"])]) { port =>
+            // The server has the answer of its first reading, and still has to read it.
+            std.sys.Clock.sleep(std.time.millis(300))
+            [stage_tests.post(port, "/v1/responses", ASK), stage_tests.post(port, "/v1/responses", ASK)]
+        }?
+        assert first.statuses() == [429, 429] && first.at(SPEND).len() == 1
+        // Nobody knows whether it was spent, and the provider lists it no more. After a restart proxi asks again for that one,
+        // under the same ID, and leaves the other alone.
+        let second = stage_tests.play_in(dir.path(), logins, "", [stage_tests.Reply { path: SPEND, body: r#"{"code":"reset","windows_reset":1}"#, always: true }, usage, stage_tests.Reply { always: false, awaited: true, ..banked(["credit-1"]) }, banked(["credit-1"])]) { port =>
+            // The server has the answer of its first reading, and still has to read it.
+            std.sys.Clock.sleep(std.time.millis(300))
+            [stage_tests.post(port, "/v1/responses", ASK), stage_tests.post(port, "/v1/responses", ASK)]
+        }?
+        assert second.at(SPEND).len() == 1 && second.at(SPEND)[0].body == first.at(SPEND)[0].body
+    }
+}
+
+// ---------------------------------------------------------------- the log
+
+test "traces_link_ip_client_failover_usage_prices_and_server_logs" {
+    provide { stage_tests.Machine } {
+        let settings = "${stage_tests.FILL_FIRST}[keys]\nlaptop = \"${stage_tests.KEY}\"\n[dashboard]\npassword = \"pw\"\n"
+        let question = r#"{"model":"gpt-5.4","input":"private prompt","stream":true}"#
+        let p = stage_tests.play(pair(), settings, [stage_tests.refuses("/responses", "a", 429, r#"{"error":{"message":"limited"}}"#), stage_tests.codex_says("b", "hello")]) { port =>
+            let asked = stage_tests.ask(port, "POST", "/v1/responses", question, [("user-agent", "codex/test")])
+            let entered = stage_tests.ask(port, "POST", "/admin/session", r#"{"password":"pw"}"#, [("host", "127.0.0.1:$port")])
+            let cookie = (entered.headers.text("set-cookie") ?? "").split(";").get_cloned(0) ?? ""
+            let own: Vec<(str, str)> = [("host", "127.0.0.1:$port"), ("cookie", cookie.clone())]
+            let token: str = stage_tests.ask(port, "GET", "/admin/bootstrap", "", own).json().at("token").text().to_owned()
+            own.push(("x-proxi-admin", token))
+            let id = asked.headers.text("x-proxi-request-id") ?? ""
+            // The log is written beside the answer.
+            let _ = stage_tests.until({ => stage_tests.ask(port, "GET", "/admin/requests/$id", "", own).json().at("request").at("outcome").is("completed") })
+            [asked, stage_tests.ask(port, "GET", "/admin/requests/$id", "", own)]
+        }?
+        assert p.statuses() == [200, 200]
+        let request = p.answers[1].json().at("request").to_value()
+        assert request.at("outcome").is("completed")
+        assert request.at("client").is("laptop") && request.at("client_ip").is("127.0.0.1") && request.at("user_agent").is("codex/test")
+        assert request.at("input_tokens").u64() == .Some(10) && request.at("output_tokens").u64() == .Some(1)
+        let attempts = request.at("attempts").to_value()
+        assert [a.at("account").text().to_owned() for a in attempts.items()] == ["a", "b"]
+        assert attempts.items()[0].at("outcome").is("rejected") && attempts.items()[0].at("error").is("limited") && attempts.items()[1].at("outcome").is("completed")
+        assert p.answers[1].json().at("logs").items()[0].at("fields").at("account").is("a")
+        assert !p.answers[1].body.contains("private prompt") && !p.answers[1].body.contains(stage_tests.KEY)
+    }
+}

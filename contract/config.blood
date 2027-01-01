@@ -1,0 +1,292 @@
+/// `config.toml` as values, with every key and its default. `home` reads and edits the file. Ported from src/config.rs.
+/// In the file every name is kebab-case and unknown keys are refused.
+namespace config
+
+pub struct Config {
+    pub dashboard: Dashboard = Dashboard {}
+    pub server: Server = Server {}
+    pub routing: Routing = Routing {}
+    pub banked_resets: BankedResets = BankedResets {}
+    pub claude: Claude = Claude {}
+    /// The keys clients may send, by client name, sorted by name.
+    pub keys: std.BTreeMap<str, std.Redacted<str>> = std.BTreeMap.new()
+    pub observability: Observability = Observability {}
+    /// Settings for one saved account, by account name.
+    pub accounts: Map<str, Account> = Map.new()
+}
+
+/// The sign-in password. An empty one is read as none, and then the dashboard stays locked.
+pub struct Dashboard { pub password: Option<std.Redacted<str>> = .None }
+
+/// Where `up` listens and what it logs. Both apply when `up` starts.
+pub struct Server {
+    pub listen: Listen = Listen {}
+    /// `off`, `error`, `warn`, `info`, `debug`, `trace`, or a full filter when it holds `=` or `,`.
+    pub log: str = "info"
+}
+
+@derive(Copy)
+pub struct Claude {
+    /// Gzip request bodies of 4 KiB or more, as Claude Code does.
+    pub compress_requests: bool = false
+}
+
+@derive(Copy)
+pub struct Routing {
+    pub strategy: Strategy = .UseExpiring
+    /// A new session avoids an account with any window filled past this fraction, while another has room.
+    pub avoid_above: f64 = 0.9
+    pub weekly_pacing: bool = true
+    pub extra_usage: ExtraUsage = .Never
+    pub api_keys: ApiKeys = .Fallback
+    /// How many accounts one request tries in each tier.
+    pub max_attempts: u64 = 3
+}
+
+@derive(Copy)
+pub struct BankedResets {
+    pub when_usage_exhausted: bool = true
+    /// Written as `90s`, `30m`, `24h`, or `2d`. In seconds here.
+    pub redeem_if_reset_farther_than: u64 = 86_400
+    pub when_reset_expiring: bool = true
+    pub before_expiry_above: f64 = 0.0
+}
+
+pub struct Observability {
+    pub capture_content: bool = false
+    pub retention_days: u32 = 30
+    pub max_requests: u32 = 100_000
+    /// Only these peers may supply X-Forwarded-For.
+    pub trusted_proxies: Vec<Cidr> = []
+}
+
+@derive(Copy)
+pub struct Account {
+    /// Relative capacity, such as 4 for a Max 20x plan next to a Max 5x plan.
+    pub weight: f64 = 1.0
+    /// Position for `fill-first`. Lower comes first; accounts without one follow, by name.
+    pub order: Option<i64> = .None
+    pub disabled: bool = false
+    pub image_generation: ImageGeneration = .Auto
+}
+
+@derive(Copy, Eq, Show)
+pub enum Strategy { RoundRobin, Balanced, UseExpiring, FillFirst }
+@derive(Copy, Eq, Show)
+pub enum ExtraUsage { Never, Fallback }
+@derive(Copy, Eq, Show)
+pub enum ApiKeys { Fallback, Off }
+/// Reference: CLIProxyAPI a44702ef.
+@derive(Copy, Eq, Show)
+pub enum ImageGeneration { Auto, Client, Off }
+
+pub fn Strategy.name(s: Strategy) -> str {
+    match s { .RoundRobin => "round-robin", .Balanced => "balanced", .UseExpiring => "use-expiring", .FillFirst => "fill-first" }
+}
+pub fn strategy(name: str) -> Option<Strategy> {
+    match name { "round-robin" => .Some(.RoundRobin), "balanced" => .Some(.Balanced), "use-expiring" => .Some(.UseExpiring), "fill-first" => .Some(.FillFirst), _ => .None }
+}
+pub fn ExtraUsage.name(e: ExtraUsage) -> str { match e { .Never => "never", .Fallback => "fallback" } }
+pub fn extra_usage(name: str) -> Option<ExtraUsage> { match name { "never" => .Some(.Never), "fallback" => .Some(.Fallback), _ => .None } }
+pub fn ApiKeys.name(a: ApiKeys) -> str { match a { .Fallback => "fallback", .Off => "off" } }
+pub fn api_keys(name: str) -> Option<ApiKeys> { match name { "fallback" => .Some(.Fallback), "off" => .Some(.Off), _ => .None } }
+pub fn ImageGeneration.name(i: ImageGeneration) -> str { match i { .Auto => "auto", .Client => "client", .Off => "off" } }
+pub fn image_generation(name: str) -> Option<ImageGeneration> {
+    match name { "auto" => .Some(.Auto), "client" => .Some(.Client), "off" => .Some(.Off), _ => .None }
+}
+
+pub fn Config.account(c: Config, name: str) -> Account { c.accounts.lookup(name) ?? Account {} }
+
+/// The rules a parsed file must meet. The messages are Rust's.
+pub fn Config.validate(c: Config) fails { failure.Error } {
+    let _ = log_directives(c.server.log)?
+    if c.observability.retention_days == 0 || c.observability.max_requests == 0 {
+        fail .Configuration("observability retention-days and max-requests must be positive")
+    }
+    if !(c.routing.avoid_above >= 0.0 && c.routing.avoid_above <= 1.0) {
+        fail .Configuration("routing.avoid-above must be between 0 and 1")
+    }
+    if c.routing.max_attempts == 0 { fail .Configuration("routing.max-attempts must be at least 1") }
+    if !(c.banked_resets.before_expiry_above >= 0.0 && c.banked_resets.before_expiry_above <= 1.0) {
+        fail .Configuration("banked-resets.before-expiry-above must be between 0 and 1")
+    }
+    let seen: Set<str> = Set.new()
+    let bad = false
+    c.keys.for_each { name, key =>
+        let control = false
+        for ch in name.chars() { let u: u32 = ch; if u < 32 || (u >= 127 && u < 160) { control = true } }
+        let value: str = key.expose().to_owned()
+        if name.is_empty() || name.len() > 128 || control || name == "anonymous" || value.is_empty() || !seen.insert(value) { bad = true }
+    }
+    if bad { fail .Configuration("keys needs nonempty names other than \"anonymous\" and distinct, nonempty keys") }
+    let weights = true
+    c.accounts.for_each { _, a => if !(a.weight > 0.0 && std.f64.is_finite(a.weight)) { weights = false } }
+    if !weights { fail .Configuration("accounts.<name>.weight must be a positive number") }
+}
+
+const LEVELS: [str; 6] = ["off", "error", "warn", "info", "debug", "trace"]
+
+/// The filter for `server.log`. A plain level applies to proxi; libraries log only warnings and errors.
+/// `home` still has to check a full filter's syntax as `tracing` does.
+pub fn log_directives(log: str) -> str fails { failure.Error } {
+    let text: str = trim.both(log).to_owned()
+    if text.contains("=") || text.contains(",") { return text }
+    for level in LEVELS { if std.text.eq_ignore_ascii_case(level, text) { return "proxi=$text,warn" } }
+    fail .Configuration("server.log must be one of off, error, warn, info, debug, trace")
+}
+
+/// Seconds in `90s`, `30m`, `24h`, or `2d`. The message names no source line.
+pub fn duration(input: str) -> u64 fails { failure.Error } {
+    let text: str = trim.both(input).to_owned()
+    let n: u64 = 0
+    while n < text.len() && std.text.is_ascii_digit(text.byte(n)) { n += 1 }
+    let number = std.num.parse_u64(text[0..n]) catch {
+        std.Malformed { .. } => fail .Configuration("invalid duration \"$text\""),
+        std.Overflow { .. } => fail .Configuration("invalid duration \"$text\""),
+    }
+    let unit: u64 = match text[n..] {
+        "s" => 1, "m" => 60, "h" => 3600, "d" => 86_400,
+        _ => fail .Configuration("duration \"$text\" needs a unit: s, m, h, or d"),
+    }
+    number.saturating_mul(unit)
+}
+
+/// An address and port, as `std::net::SocketAddr` reads and prints one.
+@derive(Copy, Eq)
+pub struct Listen {
+    pub ip: std.sys.IpAddr = LOCAL
+    pub port: u16 = 7769
+    /// The interface of an IPv6 link-local address, as in `[fe80::1%4]:7769`.
+    pub scope: u32 = 0
+}
+
+const LOCAL: std.sys.IpAddr = .V4(std.sys.Ipv4Addr { addr: 0x7f00_0001 })
+
+pub fn listen(text: str) -> Option<Listen> {
+    let colon = text.rfind(":") ?? return .None
+    let host: str = text[0..colon].clone()
+    let digits: str = text[colon + 1..].clone()
+    let port = (try std.num.parse_u64(digits)).ok() ?? 65536
+    if port > 65535 || digits.starts_with("+") { return .None }
+    let six = host.starts_with("[") && host.ends_with("]") && host.len() > 2
+    let inner: str = if six { host[1..host.len() - 1].clone() } else { host }
+    let scope: u64 = 0
+    if six {
+        if (try inner.find("%")) is .Ok(at) {
+            let number: str = inner[at + 1..].clone()
+            scope = (try std.num.parse_u64(number)).ok() ?? return .None
+            if scope > 0xffff_ffff || number.starts_with("+") { return .None }
+            inner = inner[..at].clone()
+        }
+    }
+    let .Ok(ip) = try std.sys.IpAddr.parse(inner) else { return .None }
+    if six != (ip is .V6(_)) { return .None }
+    .Some(Listen { ip, port: port.to_u16(), scope: scope.to_u32() })
+}
+
+pub fn Listen.text(l: Listen) -> str {
+    if l.ip is .V4(_) { return "${l.ip.text()}:${l.port}" }
+    if l.scope == 0 { "[${l.ip.text()}]:${l.port}" } else { "[${l.ip.text()}%${l.scope}]:${l.port}" }
+}
+
+pub fn Listen.socket(l: Listen) -> std.sys.SocketAddr {
+    match l.ip { .V4(ip) => .V4 { ip, port: l.port }, .V6(ip) => .V6 { ip, port: l.port, scope_id: l.scope } }
+}
+
+/// Where this machine reaches a server: a server on every interface also answers on loopback. Reference: `local` in
+/// src/diagnostics.rs.
+pub fn Listen.local(l: Listen) -> Listen {
+    match l.ip {
+        .V4(ip) => if ip.addr == 0 { Listen { ip: LOCAL, port: l.port } } else { l },
+        .V6(ip) => if ip.hi == 0 && ip.lo == 0 { Listen { ip: .V6(std.sys.Ipv6Addr { hi: 0, lo: 1 }), port: l.port, scope: l.scope } } else { l },
+    }
+}
+
+/// A network such as `10.0.0.0/8`.
+@derive(Copy, Eq)
+pub struct Cidr { pub ip: std.sys.IpAddr, pub bits: u64 }
+
+/// Reads one as Rust's ipnet does, which takes zeros in front of a number and `::` between eight whole groups.
+pub fn cidr(text: str) -> Option<Cidr> {
+    let slash = text.find("/") ?? return .None
+    let four = v4_at(text, 0, slash)
+    let most: u64 = if four.is_some() { 32 } else { 128 }
+    let digits = text.len() - slash - 1
+    if digits == 0 || digits > (if most == 32 { 2 } else { 3 }) { return .None }
+    for i in slash + 1..text.len() { if !std.text.is_ascii_digit(text.byte(i)) { return .None } }
+    let bits = std.num.parse_u64(text[slash + 1..]) ?? 999
+    if bits > most { return .None }
+    if four is .Some(addr) { return .Some(Cidr { ip: .V4(std.sys.Ipv4Addr { addr }), bits }) }
+    let ip = v6(text, slash) ?? return .None
+    .Some(Cidr { ip, bits })
+}
+
+/// Four octets of one to three digits filling `at..end`.
+priv fn v4_at(text: str, at: u64, end: u64) -> Option<u32> {
+    let i = at
+    let out: u32 = 0
+    for octet in 0..4 {
+        if octet > 0 { if i >= end || text.byte(i) != '.' { return .None }; i += 1 }
+        let start = i
+        let n: u32 = 0
+        while i < end && i < start + 4 && std.text.is_ascii_digit(text.byte(i)) { n = n * 10 + (text.byte(i) - '0').to_u32(); i += 1 }
+        if i == start || i > start + 3 || n > 255 { return .None }
+        out = (out << 8) | n
+    }
+    if i == end { .Some(out) } else { .None }
+}
+
+/// Up to `limit` groups from `at`, the last two of which may be an IPv4 address ending at `end`. Moves `at` past them.
+priv fn groups(text: str, mut at: u64, end: u64, limit: u64, mut four: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    while out.len() < limit {
+        let i = at
+        if !out.is_empty() { if i >= end || text.byte(i) != ':' { break }; i += 1 }
+        if out.len() + 1 < limit {
+            if v4_at(text, i, end) is .Some(addr) {
+                out.push((addr >> 16).to_u64())
+                out.push((addr & 0xffff).to_u64())
+                at = end
+                four = true
+                break
+            }
+        }
+        let start = i
+        let n: u64 = 0
+        while i < end && i < start + 5 && std.enc.hex_nibble(text.byte(i)) is .Some(d) { n = (n << 4) | d.to_u64(); i += 1 }
+        if i == start || i > start + 4 { break }
+        out.push(n)
+        at = i
+    }
+    out
+}
+
+priv fn v6(text: str, end: u64) -> Option<std.sys.IpAddr> {
+    let at: u64 = 0
+    let four = false
+    let all = groups(text, mut at, end, 8, mut four)
+    if all.len() < 8 {
+        if four || !std.text.matches_at(text, at, "::") { return .None }
+        at += 2
+        let tail = groups(text, mut at, end, 8 - all.len(), mut four)
+        while all.len() + tail.len() < 8 { all.push(0) }
+        all.append_copy(tail)
+    }
+    if at != end { return .None }
+    .Some(.V6(std.sys.Ipv6Addr { hi: half(all, 0), lo: half(all, 4) }))
+}
+
+priv fn half(g: [u64], from: u64) -> u64 { (g[from] << 48) | (g[from + 1] << 32) | (g[from + 2] << 16) | g[from + 3] }
+
+pub fn Cidr.text(c: Cidr) -> str { "${c.ip.text()}/${c.bits}" }
+
+priv fn words(ip: std.sys.IpAddr) -> (u64, u64) { match ip { .V4(a) => (a.addr.to_u64() << 32, 0), .V6(a) => (a.hi, a.lo) } }
+
+priv fn same_bits(a: u64, b: u64, bits: u64) -> bool { bits == 0 || ((a ^ b) >> (64 - std.num.min<u64>(bits, 64))) == 0 }
+
+pub fn Cidr.contains(c: Cidr, ip: std.sys.IpAddr) -> bool {
+    if (c.ip is .V4(_)) != (ip is .V4(_)) { return false }
+    let (a, a2) = words(c.ip)
+    let (b, b2) = words(ip)
+    same_bits(a, b, c.bits) && (c.bits <= 64 || same_bits(a2, b2, c.bits - 64))
+}

@@ -1,0 +1,264 @@
+/// Claude Code's request signature: five hex digits in the billing system block, an xxHash64 of the final body bytes.
+/// Claude Code pointed at a proxy omits it, because the proxy is not a first-party host, so every subscription request is
+/// signed here. Ported from src/providers/anthropic/cch.rs. Reference: CLIProxyAPI claude_signing.go.
+namespace providers.anthropic.cch
+
+const SEED: u64 = 0x4D65_9218_E32A_3268
+pub const BILLING: str = "x-anthropic-billing-header:"
+/// Holds the signature's place until the body is serialized. It is not hex, so it cannot be a real signature.
+pub const MARKER: str = "cch=proxi;"
+
+/// Puts the signature marker in the billing block, adding the block when the request has a system prompt but no billing
+/// block. A request without a system prompt is sent unsigned, as Claude Code's own helpers are.
+pub fn mark(mut body: json.Value, version: str, entrypoint: str) {
+    let first = body.at("system").items()
+    let text = ""
+    if first.len() > 0 { text = first[0].at("text").text().to_owned() }
+    if !text.starts_with(BILLING) {
+        if body.at("system").is_null() { return }
+        text = providers.anthropic.cloak.billing_header(providers.anthropic.cloak.first_user_text(body), version, entrypoint)
+        let slot = body.ensure("system")
+        let old = std.mem.take(mut body.kids[slot])
+        let blocks: Vec<json.Value> = [json.typed("text").with_str("text", text)]
+        match old.kind {
+            .String => blocks.push(json.typed("text").with("text", move old)),
+            .Array => blocks.append_move(std.mem.take(mut old.kids)),
+            _ => (),
+        }
+        body.kids[slot] = json.array(move blocks)
+    }
+    // A client signature covers a different body, so it is replaced.
+    let marked = if signature(text) is .Some(at) { "${text[0..at]}$MARKER${text[at + MARKER.len()..]}" } else {
+        let entry = text.find("cc_entrypoint=") ?? return
+        let at = (text.find_from(";", entry) ?? return) + 1
+        "${text[0..at]} $MARKER${text[at..]}"
+    }
+    let slot = body.ensure("system")
+    body.kids[slot].kids[0].set("text", json.take(move marked))
+}
+
+/// The start of an existing `cch=<5 lowercase hex>;` in a billing block.
+pub fn signature(text: str) -> Option<u64> {
+    let from: u64 = 0
+    loop {
+        let start = text.find_from("cch=", from) ?? return .None
+        from = start + 4
+        if start + 10 > text.len() || text.byte(start + 9) != ';' { continue }
+        let hex = true
+        for i in start + 4..start + 9 {
+            let b = text.byte(i)
+            if !(std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f')) { hex = false }
+        }
+        if hex { return .Some(start) }
+    }
+}
+
+/// Replaces the marker with the signature over the body as it will be sent. Only the billing block is searched, since a
+/// conversation about proxi can hold the marker's text too. Reference: CLIProxyAPI signAnthropicMessagesBody, which reads
+/// and writes `system.0.text`.
+pub fn sign(move body: Vec<u8>) -> Vec<u8> fails { failure.Error } {
+    let at = marker(body) ?? return body
+    let digits = at + 4
+    for i in 0..5 { body[digits + i] = '0' }
+    let hash = hash_normalized(body) ?? fail .Invalid("cannot sign the Claude request body")
+    let hex = std.text.fmt_hex_u64(hash & 0xF_FFFF, 5)
+    for i in 0..5 { body[digits + i] = hex.byte(i) }
+    body
+}
+
+/// Where the marker is inside the top-level `system[0].text` string of the serialized body.
+priv fn marker(body: [u8]) -> Option<u64> {
+    let s = Scanner {}
+    if !s.member(body, "system") || !s.consume(body, '[') || !s.member(body, "text") { return .None }
+    let from = s.pos
+    if !s.string(body) { return .None }
+    let want: [u8] = MARKER
+    let i = from
+    while i + want.len() <= s.pos {
+        if std.slice.eq(body[i..i + want.len()], want) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Claude Code's xxHash64 over the normalized hash view, without copying the request body.
+priv fn hash_normalized(body: [u8]) -> Option<u64> {
+    let edits = normalized_edits(body) ?? return .None
+    let hasher = std.hash.Xxh64.new(SEED)
+    let last: u64 = 0
+    for e in edits {
+        if e.from < last || e.to > body.len() { return .None }
+        hasher.update(body[last..e.from])
+        last = e.to
+    }
+    hasher.update(body[last..])
+    .Some(hasher.finish())
+}
+
+/// Claude Code's hash view: every `model` string is emptied and the dispatch-only `max_tokens`, `fallbacks`, and
+/// `fallback_credit_token` members are removed, without reserializing the JSON.
+pub fn normalize(body: [u8]) -> Option<Vec<u8>> {
+    let edits = normalized_edits(body) ?? return .None
+    let out = std.bytes.Bytes.with_capacity(body.len())
+    let last: u64 = 0
+    for e in edits {
+        if e.from < last || e.to > body.len() { return .None }
+        out.push_bytes(body[last..e.from])
+        last = e.to
+    }
+    out.push_bytes(body[last..])
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+@derive(Copy)
+priv struct Edit { from: u64, to: u64 }
+
+priv fn normalized_edits(body: [u8]) -> Option<Vec<Edit>> {
+    let s = Scanner {}
+    if !s.value(body, true) { return .None }
+    s.whitespace(body)
+    if s.pos != body.len() { return .None }
+    s.edits.sort_by { a, b => if a.from != b.from { a.from.cmp(b.from) } else { a.to.cmp(b.to) } }
+    .Some(std.mem.take(mut s.edits))
+}
+
+@derive(Copy)
+priv struct Member { start: u64, end: u64, comma_before: Option<u64>, comma_after: Option<u64>, excluded: bool }
+
+/// Walks serialized JSON. Each step says whether the text was as expected.
+priv struct Scanner { pos: u64 = 0, edits: Vec<Edit> = [], stops: json.Stops = json.Stops {} }
+
+priv fn Scanner.at(s: Scanner, body: [u8]) -> u8 { if s.pos < body.len() { body[s.pos] } else { 0 } }
+
+priv fn Scanner.whitespace(mut s: Scanner, body: [u8]) {
+    while s.pos < body.len() && (body[s.pos] == ' ' || body[s.pos] == '\t' || body[s.pos] == '\r' || body[s.pos] == '\n') { s.pos += 1 }
+}
+
+priv fn Scanner.consume(mut s: Scanner, body: [u8], b: u8) -> bool {
+    let found = s.pos < body.len() && body[s.pos] == b
+    if found { s.pos += 1 }
+    found
+}
+
+priv fn Scanner.edit(mut s: Scanner, from: u64, to: u64) { if from < to { s.edits.push(Edit { from, to }) } }
+
+priv fn Scanner.string(mut s: Scanner, body: [u8]) -> bool {
+    if !s.consume(body, '"') { return false }
+    let from = s.pos
+    while from < body.len() {
+        // The next quote, backslash or control character.
+        let at = s.stops.next(body, from)
+        if at < body.len() && body[at] == '"' { s.pos = at + 1; return true }
+        from = at + (if at < body.len() && body[at] == '\\' { 2 } else { 1 })
+    }
+    s.pos = from
+    false
+}
+
+priv fn Scanner.value(mut s: Scanner, body: [u8], collect: bool) -> bool {
+    s.whitespace(body)
+    if s.pos >= body.len() { return false }
+    match body[s.pos] {
+        '{' => s.object(body, collect),
+        '[' => s.array(body, collect),
+        '"' => s.string(body),
+        _ => {
+            let start = s.pos
+            while s.pos < body.len() {
+                match body[s.pos] { ',' | '}' | ']' | ' ' | '\t' | '\r' | '\n' => break, _ => s.pos += 1 }
+            }
+            s.pos > start
+        },
+    }
+}
+
+/// Enters the object at the cursor and stops at the value of its member `key`.
+priv fn Scanner.member(mut s: Scanner, body: [u8], key: str) -> bool {
+    s.whitespace(body)
+    if !s.consume(body, '{') { return false }
+    loop {
+        s.whitespace(body)
+        let from = s.pos + 1
+        if !s.string(body) { return false }
+        let to = s.pos - 1
+        s.whitespace(body)
+        if !s.consume(body, ':') { return false }
+        s.whitespace(body)
+        if std.slice.eq(body[from..to], key) { return true }
+        if !s.value(body, false) { return false }
+        s.whitespace(body)
+        if !s.consume(body, ',') { return false }
+    }
+}
+
+priv fn dispatch_only(key: [u8]) -> bool {
+    std.slice.eq(key, "max_tokens") || std.slice.eq(key, "fallbacks") || std.slice.eq(key, "fallback_credit_token")
+}
+
+priv fn Scanner.object(mut s: Scanner, body: [u8], collect: bool) -> bool {
+    s.pos += 1
+    s.whitespace(body)
+    if s.consume(body, '}') { return true }
+    let members: Vec<Member> = []
+    let any = false
+    let comma_before: Option<u64> = .None
+    loop {
+        s.whitespace(body)
+        let start = s.pos
+        if !s.string(body) { return false }
+        let key_end = s.pos - 1
+        s.whitespace(body)
+        if !s.consume(body, ':') { return false }
+        s.whitespace(body)
+        let excluded = collect && dispatch_only(body[start + 1..key_end])
+        if collect && s.at(body) == '"' && std.slice.eq(body[start + 1..key_end], "model") {
+            let from = s.pos + 1
+            if !s.string(body) { return false }
+            let to = s.pos - 1
+            s.edit(from, to)
+        } else if !s.value(body, collect && !excluded) { return false }
+        let end = s.pos
+        s.whitespace(body)
+        let comma_after: Option<u64> = if s.consume(body, ',') { .Some(s.pos - 1) } else { .None }
+        if collect {
+            if excluded { any = true }
+            members.push(Member { start, end, comma_before, comma_after, excluded })
+        }
+        if comma_after.is_some() { comma_before = comma_after; continue }
+        if !s.consume(body, '}') { return false }
+        break
+    }
+    if any { s.remove_excluded(members) }
+    true
+}
+
+/// Removes runs of excluded members with their separating commas, matching Claude Code 2.1.220, which keeps the preceding
+/// comma when an object ends with several excluded members.
+priv fn Scanner.remove_excluded(mut s: Scanner, members: Vec<Member>) {
+    let start: u64 = 0
+    while start < members.len() {
+        if !members[start].excluded { start += 1; continue }
+        let end = start
+        while end + 1 < members.len() && members[end + 1].excluded { end += 1 }
+        let from = members[start].start
+        let to = members[end].end
+        if end + 1 < members.len() {
+            if members[end].comma_after is .Some(comma) { to = comma + 1 }
+        } else if start > 0 && end == start {
+            from = members[start].comma_before ?? from
+        }
+        s.edit(from, to)
+        start = end + 1
+    }
+}
+
+priv fn Scanner.array(mut s: Scanner, body: [u8], collect: bool) -> bool {
+    s.pos += 1
+    s.whitespace(body)
+    if s.consume(body, ']') { return true }
+    loop {
+        if !s.value(body, collect) { return false }
+        s.whitespace(body)
+        if !s.consume(body, ',') { return s.consume(body, ']') }
+    }
+}

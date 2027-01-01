@@ -1,0 +1,213 @@
+namespace net
+
+// Reference: wreq-proto 0.2.6. tests/diff.py captures these initial frames before the first request.
+pub fn Protocol.enable_h2(mut p: Protocol) {
+    let cfg = http.H2Config { mode: .Streaming, initial_stream_window: 2_097_152, connection_window: 5_242_880,
+        max_header_list: 16_384, max_body: 4_294_967_296, max_send_body: 67_108_864,
+        // A connection is not given up over a provider's pings and resets. wreq does not count them either.
+        max_idle_frames: 1_000_000, max_resets: 1_000_000 }
+    let discard = std.bytes.Bytes.new()
+    p.h2 = .Some(http.H2Conn.open(.Client, cfg, mut discard))
+    p.tx.push_str("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+    p.tx.push_bytes(b"\x00\x00\x12\x04\x00\x00\x00\x00\x00")
+    for pair in [(4u16, 2_097_152u32), (5u16, 16_384u32), (6u16, 16_384u32)] {
+        let (id, value) = pair
+        p.tx.push_u16_be(id)
+        p.tx.push_u32_be(value)
+    }
+    p.tx.push_bytes(b"\x00\x00\x04\x08\x00\x00\x00\x00\x00")
+    p.tx.push_u32_be(5_177_345)
+}
+
+pub fn Stream.h2_head(mut s: Stream, fields: Vec<http.H2Field>, end: bool) fails { wire.Broken } {
+    let headers = wire.Headers {}
+    let status: u16 = 0
+    for f in fields {
+        let name = std.bytes.to_str(f.name.view_of()) ?? fail invalid()
+        let value = std.bytes.to_str(f.value.view_of()) ?? continue
+        if name == ":status" { status = std.num.parse_u16(value) ?? fail invalid() }
+        else { headers.append(name, value) }
+    }
+    if status < 200 { fail invalid() }
+    s.begin(status, move headers, end)?
+    s.end = end
+}
+
+pub fn Protocol.accept(mut p: Protocol, move event: http.H2StreamEvent, now: u64) fails { wire.Broken } {
+    let n = match event {
+        .Informational { .. } => return,
+        .Headers { stream, .. } | .Data { stream, .. } | .Trailers { stream, .. } | .Reset { stream, .. } => stream,
+        .GoAway { last, .. } => {
+            p.reusable = false
+            for i in 0..p.streams.len() {
+                if p.streams[i].number > last && !p.streams[i].end { p.streams[i].fault = .Some(broken(.Sent, "HTTP/2 GOAWAY")) }
+            }
+            return
+        },
+    }
+    for i in 0..p.streams.len() {
+        if p.streams[i].number != n { continue }
+        p.streams[i].idle = idle(now)
+        match move event {
+            .Headers { headers, end_stream, .. } => p.streams[i].h2_head(headers, end_stream)?,
+            .Data { bytes, end_stream, .. } => {
+                if p.streams[i].held > 2_097_152 || bytes.len() > 2_097_152 - p.streams[i].held { fail invalid() }
+                p.streams[i].body.push_bytes(bytes.view_of())
+                p.streams[i].held += bytes.len()
+                p.streams[i].end = end_stream
+            },
+            .Trailers { .. } => p.streams[i].end = true,
+            // An upstream that answered without reading the whole request asks for no more of it this way (RFC 9113, 8.1).
+            // Reference: wreq-proto's body/incoming.rs, which ends the body at NO_ERROR.
+            .Reset { code, .. } => {
+                p.streams[i].upload = []
+                p.streams[i].offset = 0
+                if code == 0 && p.streams[i].head { p.streams[i].end = true }
+                else if !p.streams[i].end { p.streams[i].fault = .Some(broken(.Sent, "HTTP/2 stream reset")) }
+            },
+            _ => {},
+        }
+        return
+    }
+}
+
+/// Opens streams for the requests that wait, the oldest first, as many as the upstream allows at once. The others keep
+/// waiting. Reference: the h2 crate, which wreq-proto uses, queues them in the same way.
+pub fn Protocol.open_waiting(mut p: Protocol, mut h: http.H2Conn) {
+    loop {
+        let next: Option<u64> = .None
+        for i in 0..p.streams.len() {
+            if p.streams[i].waiting.is_none() { continue }
+            if next is .Some(n) { if p.streams[n].id.request <= p.streams[i].id.request { continue } }
+            next = .Some(i)
+        }
+        let .Some(i) = next else { return }
+        let .Some(fields) = p.streams[i].waiting.clone() else { return }
+        match try h.open_stream(move fields, p.streams[i].upload.is_empty(), mut p.tx) {
+            .Ok(number) => p.streams[i].number = number,
+            .Err(e) => {
+                if e.code is .RefusedStream && !h.draining() { return }
+                p.streams[i].fault = .Some(broken(.Connect, "HTTP/2 stream refused"))
+            },
+        }
+        p.streams[i].waiting = .None
+    }
+}
+
+/// Ends the requests that wait, since their connection takes no more of them. Nothing of them was sent.
+pub fn Protocol.refuse_waiting(mut p: Protocol) {
+    for i in 0..p.streams.len() {
+        if p.streams[i].waiting.is_none() { continue }
+        p.streams[i].waiting = .None
+        p.streams[i].fault = .Some(broken(.Connect, "upstream connection failed"))
+    }
+}
+
+/// Gives up the exchanges that are not whole. What arrived is told before the fault.
+pub fn Protocol.break_off(mut p: Protocol, cause: wire.Broken) {
+    p.reusable = false
+    p.h2 = .None
+    p.refuse_waiting()
+    for i in 0..p.streams.len() {
+        p.streams[i].upload = []
+        p.streams[i].offset = 0
+        if p.streams[i].end || p.streams[i].fault.is_some() { continue }
+        p.streams[i].fault = .Some(if cause.sent() { cause.clone() } else { broken(.Sent, "upstream connection interrupted") })
+    }
+}
+
+/// Reads what came and writes what there is room for. Returns whether more of a request body could go at once.
+pub fn Protocol.process(mut p: Protocol, now: u64) -> bool fails { wire.Broken } {
+    let .Some(h) = std.mem.replace<Option<http.H2Conn>>(mut p.h2, .None) else {
+        if p.streams.len() != 1 { fail invalid() }
+        if !p.rx.is_empty() || p.eof {
+            p.streams[0].idle = idle(now)
+            p.h1_read()?
+        }
+        while p.tx.len() < 65_536 && !p.streams[0].upload.is_empty() { p.streams[0].send_slice(mut p.tx) }
+        return !p.streams[0].upload.is_empty()
+    }
+    let at: u64 = 0
+    while at < p.rx.len() {
+        let before = at
+        let event = h.receive_stream(p.rx.view_of(), mut at, mut p.tx) ?? fail invalid()
+        if at < before || at > p.rx.len() { fail invalid() }
+        if event is .Some(e) { p.accept(move e, now)? }
+        if at == before { break }
+    }
+    p.rx.consume(at)
+    if p.eof { p.reusable = false; p.refuse_waiting() }
+    for i in 0..p.streams.len() { if p.eof && !p.streams[i].end && p.streams[i].fault.is_none() { p.streams[i].fault = .Some(invalid()) } }
+    p.open_waiting(mut h)
+    // The streams take turns, so a long body does not hold up the others.
+    let more = true
+    while more && p.tx.len() < 65_536 {
+        more = false
+        for i in 0..p.streams.len() { if p.tx.len() < 65_536 { if p.streams[i].send_h2(mut h, mut p.tx)? { more = true } } }
+    }
+    p.h2 = .Some(move h)
+    p.tx.len() >= 65_536
+}
+
+pub fn Stream.send_slice(mut s: Stream, mut out: std.bytes.Bytes) {
+    let n = std.num.min(SLICE, s.upload.len() - s.offset)
+    out.push_bytes(s.upload.view_of()[s.offset..s.offset + n])
+    s.offset += n
+    if s.offset == s.upload.len() { s.upload = []; s.offset = 0 }
+}
+
+/// Sends the next frame of a body. Returns whether there may be another.
+pub fn Stream.send_h2(mut s: Stream, mut h: http.H2Conn, mut out: std.bytes.Bytes) -> bool fails { wire.Broken } {
+    if s.offset >= s.upload.len() || s.fault.is_some() || s.waiting.is_some() { return false }
+    let available = h.send_credit(s.number)
+    if available <= 0 { return false }
+    let n = std.num.min(SLICE, std.num.min(available.to_u64(), s.upload.len() - s.offset))
+    let end = s.offset + n == s.upload.len()
+    h.send_data(s.number, s.upload.view_of()[s.offset..s.offset + n], end, mut out) ?? fail invalid()
+    s.offset += n
+    if end { s.upload = []; s.offset = 0 }
+    !end
+}
+
+pub fn Protocol.deliver(mut p: Protocol, now: u64, mut out: Vec<Delivery>) -> bool needs { Codecs } fails { wire.Broken } {
+    let h = std.mem.replace<Option<http.H2Conn>>(mut p.h2, .None)
+    let work = false
+    let freed = false
+    let i: u64 = 0
+    while i < p.streams.len() {
+        let s = std.mem.replace<Stream>(mut p.streams[i], Stream { id: p.streams[i].id, idle: 0, deadline: 0 })
+        let expired = now >= s.deadline || (s.credit && now >= s.idle && !s.end)
+        let next: Option<Event> = if expired { .Some(.Fault(broken(.Timeout, "upstream timeout"))) }
+            else { s.pull() catch { err => Option.Some(Event.Fault(err)) } }
+        let terminal = next is .Some(.End) | .Some(.Fault(_))
+        let failed = next is .Some(.Fault(_))
+        if move next is .Some(event) {
+            s.credit = false
+            out.push(Delivery { id: s.id, event: move event })
+        }
+        if s.number != 0 && (terminal || (s.credit && s.body.is_empty() && s.held > 0 && !s.decoder.more)) {
+            // A connection that broke off has none any more.
+            if std.mem.replace<Option<http.H2Conn>>(mut h, .None) is .Some(conn) {
+                if failed || (terminal && !s.upload.is_empty()) { conn.cancel(s.number, mut p.tx) }
+                else if !terminal {
+                    conn.release_stream_capacity_lazy(s.number, s.held, mut p.tx) ?? { s.decoder.clear(); fail invalid() }
+                }
+                h = .Some(move conn)
+            }
+            s.held = 0
+        }
+        if terminal {
+            s.decoder.clear()
+            freed = true
+            if h.is_none() && (failed || !s.upload.is_empty() || !p.tx.is_empty()) { p.reusable = false }
+            let _ = p.streams.swap_remove(i) ?? fail invalid()
+        } else {
+            if s.credit && (!s.body.is_empty() || s.decoder.more || s.end || s.fault.is_some()) { work = true }
+            p.streams[i] = move s
+            i += 1
+        }
+    }
+    if freed && p.streams.any({ s => s.waiting.is_some() }) { work = true }
+    p.h2 = move h
+    work
+}

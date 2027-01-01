@@ -1,0 +1,274 @@
+/// Anthropic reads the names of a third-party client's tools, such as `bash` or `shell`, as a sign the request is not Claude
+/// Code's, and bills it as extra usage. A request proxi sends as Claude Code therefore names every client tool as an MCP
+/// tool would be named, `mcp__<server>__<word>_<name>`, and answers name the tools as the client declared them. Ported from
+/// src/providers/anthropic/alias.rs. Reference: CLIProxyAPI claude_mcp_alias.go and remapOAuthToolNames (e8d1b79c).
+namespace providers.anthropic.alias
+
+const SERVER_TOOLS: [str; 10] = [
+    "advisor_", "agent_toolset_", "bash_", "code_execution_", "computer_", "memory_", "text_editor_", "tool_search_tool_",
+    "web_fetch_", "web_search_",
+]
+
+/// Anthropic's own tools, which keep their names.
+priv fn server_tool(tool: json.Ref) -> bool {
+    let kind = std.text.ascii_lower_str(trim.both(tool.at("type").text()).to_owned())
+    for prefix in SERVER_TOOLS { if kind.starts_with(prefix) { return true } }
+    false
+}
+
+/// A name already shaped as Claude Code's MCP tools are: `mcp__<server>__<tool>`.
+pub fn mcp_name(name: str) -> bool {
+    if name.len() > 64 || !name.starts_with("mcp__") { return false }
+    for i in 0..name.len() { let b = name.byte(i); if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' { return false } }
+    let at = name.find_from("__", 5) ?? return false
+    at > 5 && at + 2 < name.len()
+}
+
+priv fn hmac(secret: str, purpose: str, original: str) -> [u8; 32] {
+    let zero: [u8; 1] = [0]
+    let h = std.crypto.HmacSha256.new(secret)
+    h.update("proxi-claude-mcp-alias-v1")
+    h.update(zero)
+    h.update(purpose)
+    h.update(zero)
+    h.update(original)
+    h.finish()
+}
+
+priv fn word(digest: [u8], offset: u64, step: u64) -> str {
+    let base = digest[offset].to_u64() * 256 + digest[offset + 1].to_u64()
+    providers.anthropic.words.WORDS[(base + step) % 2048]
+}
+
+/// The tool's own name, cut to fit, with characters a tool name cannot hold collapsed to `_`.
+priv fn semantic(original: str, most: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let separator = false
+    for i in 0..original.len() {
+        let b = original.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' { separator = out.len() > 0; continue }
+        if separator && out.len() + 1 < most { out.push_byte('_') }
+        separator = false
+        if out.len() >= most { break }
+        out.push_byte(b)
+    }
+    let text = out.to_str() ?? ""
+    let from: u64 = 0
+    let to = text.len()
+    while from < to && (text.byte(from) == '_' || text.byte(from) == '-') { from += 1 }
+    while to > from && (text.byte(to - 1) == '_' || text.byte(to - 1) == '-') { to -= 1 }
+    if from == to { "tool" } else { text[from..to].clone() }
+}
+
+/// An alias not yet taken. The server's two words come from the secret alone, so one caller's tools share a server; the
+/// tool's word comes from its name too, and the next word is tried on a collision.
+priv fn allocate(secret: str, server: str, original: str, taken: std.BTreeMap<str, ()>) -> Option<str> {
+    let tool = hmac(secret, "tool", original)
+    for step in 0..2048 {
+        let prefix = "mcp__${server}__${word(tool, 0, step)}_"
+        let alias = "$prefix${semantic(original, std.num.max<u64>(64u64.saturating_sub(prefix.len()), 1))}"
+        if !taken.contains(alias) { return .Some(alias) }
+    }
+    .None
+}
+
+priv fn name_of(tool: json.Ref) -> Option<str> {
+    let name = tool.at("name").owned() ?? return .None
+    if name.is_empty() { .None } else { .Some(name) }
+}
+
+/// What to call the client's tools: the alias of each name, and the MCP names that pass through. The client chooses the
+/// keys, so the maps are trees rather than unseeded hash maps.
+priv struct Plan { forward: std.BTreeMap<str, str>, names: std.BTreeMap<str, str>, passthrough: Vec<str> }
+
+/// A tool as the planning needs it, so the body is read once.
+priv struct Declared { name: str, server: bool }
+
+priv fn plan(body: json.Value, secret: str, mut notes: Vec<record.Note>) -> Plan {
+    let out = Plan { forward: std.BTreeMap.new(), names: std.BTreeMap.new(), passthrough: [] }
+    let taken: std.BTreeMap<str, ()> = std.BTreeMap.new()
+    let protected: std.BTreeMap<str, ()> = std.BTreeMap.new()
+    let declared: Vec<Declared> = []
+    for tool in body.at("tools").items() {
+        let name = name_of(tool.ref()) ?? continue
+        let server = server_tool(tool.ref())
+        // Names that pass through unchanged are never given to another tool.
+        taken.insert(name.clone(), ())
+        if server { protected.insert(name.clone(), ()) }
+        declared.push(Declared { name, server })
+    }
+    // Tools declared mid-conversation (inline-tools-2026-09-15) get aliases after the tool list's, so adding one never moves
+    // an alias the cached prefix already holds. Reference: CLIProxyAPI 4f105a70, collectClaudeOAuthToolForwardMap.
+    for message in body.at("messages").items() {
+        for part in message.at("content").items() {
+            if !providers.anthropic.policy.added_tool(part) { continue }
+            let tool = part.at("tool").at("definition")
+            if !tool.is_object() { continue }
+            let name = name_of(tool) ?? continue
+            let server = server_tool(tool)
+            if server || mcp_name(name) { taken.insert(name.clone(), ()) }
+            declared.push(Declared { name, server })
+        }
+    }
+    if declared.is_empty() { return out }
+    let digest = hmac(secret, "server", "")
+    let server = "${word(digest, 0, 0)}_${word(digest, 2, 0)}"
+    for tool in declared {
+        if tool.server || protected.contains(tool.name) || out.forward.contains(tool.name) { continue }
+        if mcp_name(tool.name) { out.passthrough.push(tool.name.clone()); continue }
+        taken.insert(tool.name.clone(), ())
+        let .Some(alias) = allocate(secret, server, tool.name, taken) else {
+            notes.push(record.note("WARN", "proxi::providers::anthropic::alias", "no free alias left for tool ${tool.name}; it keeps its name", json.object()))
+            continue
+        }
+        taken.insert(alias.clone(), ())
+        out.names.insert(alias.clone(), tool.name.clone())
+        out.forward.insert(tool.name.clone(), alias)
+    }
+    out
+}
+
+/// Renames the client's tools in the tool list, `tool_choice`, and the conversation, and returns each alias with the name it
+/// stands for. MCP names the client already uses pass through. `secret` is the caller's, so a caller keeps its names across
+/// accounts.
+pub fn alias_tools(mut body: json.Value, secret: str, mut notes: Vec<record.Note>) -> std.BTreeMap<str, str> {
+    let p = plan(body, secret, mut notes)
+    if p.names.is_empty() { return p.names }
+    body.edit_if("tools") { tools =>
+        if !tools.is_array() { return }
+        for tool in mut tools.kids {
+            if server_tool(tool.ref()) { continue }
+            // A typed client tool, such as `custom`, is declared as Claude Code declares its tools: without a type.
+            let _ = tool.shift_remove("type")
+            rename(mut tool, "name", p)
+        }
+    }
+    if body.at("tool_choice").at("type").is("tool") { body.edit("tool_choice") { choice => rename(mut choice, "name", p) } }
+    body.edit_if("messages") { messages =>
+        if !messages.is_array() { return }
+        for message in mut messages.kids {
+            message.edit_if("content") { content => if content.is_array() { for part in mut content.kids { rename_part(mut part, p) } } }
+        }
+    }
+    let names = std.mem.take(mut p.names)
+    for name in p.passthrough { names.insert(name.clone(), name.clone()) }
+    names
+}
+
+/// Puts the alias in member `key`, which Rust adds as null when it is missing.
+priv fn rename(mut v: json.Value, key: str, p: Plan) {
+    let i = v.ensure(key)
+    if v.kids[i].kind != .String { return }
+    if p.forward.get_view(v.kids[i].text) is .Some(alias) { v.kids[i].text = alias.to_owned() }
+}
+
+priv fn rename_part(mut part: json.Value, p: Plan) {
+    match part.at("type").text() {
+        "tool_use" => rename(mut part, "name", p),
+        "tool_reference" => rename(mut part, "tool_name", p),
+        "tool_result" => part.edit_if("content") { nested => rename_references(mut nested, p) },
+        "tool_search_tool_result" => part.edit_if("content") { c => c.edit_if("tool_references") { list => rename_references(mut list, p) } },
+        "tool_addition" | "tool_removal" => {
+            let addition = part.at("type").is("tool_addition")
+            let kind = part.at("tool").at("type")
+            if kind.is("tool_reference") { part.edit("tool") { tool => rename(mut tool, "name", p) } }
+            else if kind.is("tool_definition") && addition && !server_tool(part.at("tool").at("definition")) {
+                part.edit("tool") { tool => tool.edit("definition") { d => rename(mut d, "name", p) } }
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn rename_references(mut list: json.Value, p: Plan) {
+    if !list.is_array() { return }
+    for item in mut list.kids { if item.at("type").is("tool_reference") { rename(mut item, "tool_name", p) } }
+}
+
+// ---------------------------------------------------------------- answers
+
+/// The tool's own name in an alias, after its server and word.
+priv fn semantic_part(name: str) -> Option<str> {
+    if !mcp_name(name) { return .None }
+    let tool = (name.find_from("__", 5) ?? return .None) + 2
+    let end = name.find_from("_", tool) ?? return .None
+    if end == tool || end + 1 == name.len() { .None } else { .Some(name[end + 1..].clone()) }
+}
+
+priv struct Entry { alias: str, original: str, semantic: str }
+
+/// The one name among `entries` that `matches`, unless several or none do.
+priv fn unique(entries: Vec<Entry>, matches: Entry -> bool) -> Option<str> {
+    let hit: Option<str> = .None
+    for e in entries {
+        if !matches(e) { continue }
+        if hit.is_some() { return .None }
+        hit = .Some(e.original.clone())
+    }
+    hit
+}
+
+/// The client's name for a tool the model named, or `None` when the name is the client's already. A model that copies an
+/// alias imperfectly, repeating its server or changing its word, still names one tool unambiguously.
+pub fn restore(aliases: std.BTreeMap<str, str>, name: str) -> Option<str> {
+    if aliases.get_view(name) is .Some(original) { return if original == name { .None } else { .Some(original.to_owned()) } }
+    if !name.starts_with("mcp__") { return .None }
+    let split = name.find_from("__", 5) ?? return .None
+    let prefix: str = name[0..split + 2].clone()
+    let server: str = name[5..split + 2].clone()
+    let entries: Vec<Entry> = []
+    aliases.for_each { alias, original =>
+        if alias != original && alias.starts_with(prefix) && (alias.find_from("__", 5) ?? 0) == split {
+            if semantic_part(alias) is .Some(s) { entries.push(Entry { alias: alias.clone(), original: original.clone(), semantic: s.clone() }) }
+        }
+    }
+    let normalized: str = name.clone()
+    while normalized[prefix.len()..].starts_with(server) {
+        normalized = "$prefix${normalized[prefix.len() + server.len()..]}"
+        if aliases.get_cloned(normalized) is .Some(original) { return .Some(original.clone()) }
+    }
+    let whole = unique(entries) { e => name.ends_with(e.alias) }
+    if whole.is_some() { return whole }
+    if semantic_part(normalized) is .Some(s) {
+        let same = unique(entries) { e => e.semantic == s }
+        if same.is_some() { return same }
+    }
+    unique(entries) { e => normalized.ends_with(e.semantic) && normalized.len() > e.semantic.len() && normalized.byte(normalized.len() - e.semantic.len() - 1) == '_' }
+}
+
+/// Restores the client's tool names in a Claude response or stream event: tool calls and tool references.
+pub fn restore_value(mut value: json.Value, aliases: std.BTreeMap<str, str>) -> bool {
+    let changed = false
+    value.edit_if("content_block") { block => if restore_block(mut block, aliases) { changed = true } }
+    value.edit_if("content") { content =>
+        if content.is_array() { for part in mut content.kids { if restore_block(mut part, aliases) { changed = true } } }
+    }
+    changed
+}
+
+priv fn restore_block(mut block: json.Value, aliases: std.BTreeMap<str, str>) -> bool {
+    match block.at("type").text() {
+        "tool_use" => fix(mut block, "name", aliases),
+        "tool_reference" => fix(mut block, "tool_name", aliases),
+        "tool_search_tool_result" => {
+            let changed = false
+            block.edit_if("content") { c =>
+                c.edit_if("tool_references") { list =>
+                    if list.is_array() {
+                        for item in mut list.kids { if item.at("type").is("tool_reference") && fix(mut item, "tool_name", aliases) { changed = true } }
+                    }
+                }
+            }
+            changed
+        },
+        _ => false,
+    }
+}
+
+priv fn fix(mut v: json.Value, key: str, aliases: std.BTreeMap<str, str>) -> bool {
+    let i = v.ensure(key)
+    if v.kids[i].kind != .String { return false }
+    let original = restore(aliases, v.kids[i].text) ?? return false
+    v.kids[i].text = original
+    true
+}

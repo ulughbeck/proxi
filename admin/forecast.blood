@@ -1,0 +1,313 @@
+/// Measured subscription capacity, and estimates from recent quota readings. Pure: the readings and the time come in as
+/// arguments. Ported from src/quota.rs. Times are milliseconds.
+namespace admin
+
+priv const HOUR: i64 = 3_600_000
+pub const HISTORY: i64 = 604_800_000
+/// The longest span a burn rate averages over.
+pub const LONGEST_BURN: i64 = 86_400_000
+priv const MAX_AGE: i64 = 1_200_000
+/// Some vendors report the time left rather than the reset time, so readings of one window differ by this much
+/// at most.
+priv const RESET_DRIFT: i64 = 600_000
+priv const SLOT: i64 = 900_000
+/// What counts as empty after float arithmetic.
+priv const NOTHING: f64 = 0.000_001
+
+@derive(Copy, Eq)
+pub enum Period { Week, Session }
+
+/// A subscription in a pool.
+pub struct Pooled {
+    pub id: str
+    /// What a person knows the account by, such as its email.
+    pub name: str
+    pub provider: str
+    pub label: str
+    pub weight: f64
+    pub current: Option<usage.Sample>
+}
+
+@derive(Copy)
+priv struct Reading { at: i64, used: f64, length: u64, resets_at: i64 }
+
+/// The longest window of the period that was open when the sample was taken.
+priv fn Period.reading(p: Period, s: usage.Sample) -> Option<Reading> {
+    let best: Option<Reading> = .None
+    for w in s.windows {
+        let fits = match p { .Week => w.length_seconds >= 518_400, .Session => w.length_seconds == 18_000 }
+        if !fits || !std.f64.is_finite(w.used) || w.used < 0.0 || w.resets_at <= s.at { continue }
+        let longest = if best is .Some(b) { b.length } else { 0 }
+        if w.length_seconds >= longest { best = .Some(Reading { at: s.at, used: w.used, length: w.length_seconds, resets_at: w.resets_at }) }
+    }
+    best
+}
+
+/// Rust starts a sum of floats at -0.0, so that adding nothing changes nothing.
+priv fn total(xs: [f64]) -> f64 {
+    let sum: f64 = -0.0
+    for x in xs { sum += x }
+    sum
+}
+
+/// The sum, unless a part is unknown.
+priv fn known_total(xs: [Option<f64>]) -> Option<f64> {
+    let known: Vec<f64> = []
+    for x in xs { if x is .Some(n) { known.push(n) } else { return .None } }
+    .Some(total(known))
+}
+
+priv fn left(used: f64, weight: f64) -> f64 { std.f64.clamp(1.0 - used, 0.0, 1.0) * 100.0 * weight }
+
+/// The samples of one account, as positions in the whole list. Usual pools hold a handful of accounts.
+priv struct Shelf { account: str, provider: str, at: Vec<u64> }
+
+priv fn shelves(samples: [usage.Sample]) -> Vec<Shelf> {
+    let out: Vec<Shelf> = []
+    let last: u64 = 0
+    for i in 0..samples.len() {
+        // Samples of one account often follow each other.
+        if last < out.len() && out[last].account == samples[i].account && out[last].provider == samples[i].provider { out[last].at.push(i); continue }
+        let found = out.len()
+        for j in 0..out.len() { if out[j].account == samples[i].account && out[j].provider == samples[i].provider { found = j; break } }
+        if found == out.len() { out.push(Shelf { account: samples[i].account.clone(), provider: samples[i].provider.clone(), at: [] }) }
+        out[found].at.push(i)
+        last = found
+    }
+    out
+}
+
+priv fn shelf(shelves: [Shelf], a: Pooled) -> Vec<u64> {
+    for s in shelves { if s.account == a.id && s.provider == a.provider { return s.at.clone() } }
+    []
+}
+
+/// Recorded readings start at `from`. The forecast always covers the next week.
+pub fn history(accounts: [Pooled], samples: [usage.Sample], period: Period, hours: u32, from: i64, now: i64) -> History {
+    let shelves = shelves(samples)
+    let pools: std.BTreeMap<str, Vec<u64>> = std.BTreeMap.new()
+    for i in 0..accounts.len() {
+        let members = pools.remove(accounts[i].provider) ?? []
+        members.push(i)
+        pools.insert(accounts[i].provider.clone(), members)
+    }
+    let groups: Vec<HistoryGroup> = []
+    pools.for_each { _, members => groups.push(group(accounts, members, samples, shelves, period, hours, from, now)) }
+    History { available: true, earliest: .None, generated_at: now, from, hours, groups, ended: ended(samples, period, from, now) }
+}
+
+priv fn group(accounts: [Pooled], members: [u64], samples: [usage.Sample], shelves: [Shelf], period: Period, hours: u32, from: i64, now: i64) -> HistoryGroup {
+    let current: Vec<Option<Reading>> = []
+    let remaining: Vec<Option<f64>> = []
+    let rates: Vec<Option<f64>> = []
+    let weights: Vec<f64> = []
+    let capacity: Vec<f64> = []
+    let rows: Vec<Member> = []
+    let missing: u64 = 0
+    let next_reset: Option<i64> = .None
+    for m in members {
+        let a = accounts[m]
+        let window: Option<Reading> = if a.current is .Some(s) { period.reading(s) } else { .None }
+        if window is .Some(w) { if w.at > now || now.saturating_sub(w.at) > MAX_AGE || w.resets_at <= now { window = .None } }
+        current.push(window)
+        weights.push(a.weight)
+        capacity.push(100.0 * a.weight)
+        if window is .Some(w) {
+            remaining.push(.Some(left(w.used, a.weight)))
+            rates.push(burn(a, samples, shelf(shelves, a), period, hours, now))
+            next_reset = .Some(if next_reset is .Some(n) { std.num.min<i64>(n, w.resets_at) } else { w.resets_at })
+            rows.push(Member { id: a.id.clone(), name: a.name.clone(), remaining: .Some(left(w.used, 1.0)), resets_at: .Some(w.resets_at) })
+        } else {
+            missing += 1
+            remaining.push(.None)
+            rates.push(.None)
+            rows.push(Member { id: a.id.clone(), name: a.name.clone(), remaining: .None, resets_at: .None })
+        }
+    }
+    let burn_per_hour = known_total(rates)
+    let projected: Vec<Point> = if burn_per_hour.is_some() { project(weights, current, rates, now, now.saturating_add(HISTORY)) } else { [] }
+    let empty_at: Option<i64> = .None
+    for p in projected { if p.remaining is .Some(l) && l <= NOTHING { empty_at = .Some(p.at); break } }
+    HistoryGroup {
+        provider: accounts[members[0]].provider.clone()
+        label: accounts[members[0]].label.clone()
+        accounts: rows
+        missing_accounts: missing
+        capacity: total(capacity)
+        remaining: known_total(remaining)
+        burn_per_hour, next_reset, empty_at
+        recorded: recorded(accounts, members, samples, shelves, period, from, now)
+        projected
+    }
+}
+
+/// Windows that reset in `(from, now]`, each with the last usage read before its reset.
+priv fn ended(samples: [usage.Sample], period: Period, from: i64, now: i64) -> Vec<EndedWindow> {
+    let readings: Vec<(u64, Reading)> = []
+    for i in 0..samples.len() { if period.reading(samples[i]) is .Some(r) { readings.push((i, r)) } }
+    readings.sort_by { a, b =>
+        let account = std.text.cmp(samples[a.0].account, samples[b.0].account)
+        if account != .Equal { return account }
+        let provider = std.text.cmp(samples[a.0].provider, samples[b.0].provider)
+        if provider != .Equal { return provider }
+        if a.1.resets_at != b.1.resets_at { return a.1.resets_at.cmp(b.1.resets_at) }
+        a.1.at.cmp(b.1.at)
+    }
+    // Group readings of the same window before filtering by `(from, now]` so a newer reading that moves the reset
+    // time across `now` or `from` decides whether the window ended, and chained small drifts stay in one group.
+    let out: Vec<EndedWindow> = []
+    let owner: u64 = 0
+    let last: Option<Reading> = .None
+    let latest_reset: i64 = 0
+    for (i, r) in readings {
+        if last is .Some(l) {
+            if samples[i].account == samples[owner].account && samples[i].provider == samples[owner].provider && r.resets_at.saturating_sub(latest_reset) <= RESET_DRIFT {
+                latest_reset = std.num.max<i64>(latest_reset, r.resets_at)
+                // The window keeps the length it was first seen with.
+                if r.at >= l.at { last = .Some(Reading { length: l.length, ..r }) }
+                continue
+            }
+            close(mut out, samples[owner].account, l, from, now)
+        }
+        owner = i
+        last = .Some(r)
+        latest_reset = r.resets_at
+    }
+    if last is .Some(l) { close(mut out, samples[owner].account, l, from, now) }
+    out
+}
+
+priv fn close(mut out: Vec<EndedWindow>, account: str, r: Reading, from: i64, now: i64) {
+    if r.resets_at > from && r.resets_at <= now {
+        out.push(EndedWindow { account: account.clone(), length_seconds: r.length, resets_at: r.resets_at, used: r.used })
+    }
+}
+
+/// The average use per hour. Windows that reset meanwhile count too: measuring only the current window would turn the
+/// first busy minutes after a reset into the rate of the whole week.
+priv fn burn(a: Pooled, samples: [usage.Sample], mine: [u64], period: Period, hours: u32, now: i64) -> Option<f64> {
+    let .Some(current) = a.current else { return .None }
+    let since = now.saturating_sub(hours.to_i64() * HOUR)
+    let sorted: Vec<Reading> = []
+    for i in mine {
+        if samples[i].at < since || samples[i].at > current.at { continue }
+        if period.reading(samples[i]) is .Some(r) { sorted.push(r) }
+    }
+    if current.at >= since { if period.reading(current) is .Some(r) { sorted.push(r) } }
+    sorted.sort_by { a, b => a.at.cmp(b.at) }
+    let readings: Vec<Reading> = []
+    for r in sorted { if readings.is_empty() || readings[readings.len() - 1].at != r.at { readings.push(r) } }
+    if readings.is_empty() { return .None }
+    let start = readings[0].at
+    let used: f64 = 0.0
+    for i in 1..readings.len() {
+        let before = readings[i - 1]
+        let after = readings[i]
+        let moved = after.resets_at.saturating_sub(before.resets_at)
+        if (moved > RESET_DRIFT || moved < -RESET_DRIFT) && (before.resets_at <= after.at || after.used < before.used) {
+            // A new window: everything it has used came after its start.
+            used += after.used
+        } else if after.used + NOTHING < before.used {
+            // A refund within one window hides what was used before it, so the measurement starts again here.
+            start = after.at
+            used = 0.0
+        } else {
+            used += std.num.max<f64>(after.used - before.used, 0.0)
+        }
+    }
+    let elapsed = current.at.saturating_sub(start)
+    if elapsed < 60_000 { return .None }
+    .Some(used * 100.0 * a.weight / (elapsed.to_f64() / HOUR.to_f64()))
+}
+
+/// One point for a quarter hour, unless the pool became known or unknown in it.
+priv fn push_point(mut points: Vec<Point>, p: Point) {
+    let n = points.len()
+    if n > 0 && points[n - 1].at / SLOT == p.at / SLOT && points[n - 1].remaining.is_some() == p.remaining.is_some() { points[n - 1] = p }
+    else { points.push(p) }
+}
+
+priv fn recorded(accounts: [Pooled], members: [u64], samples: [usage.Sample], shelves: [Shelf], period: Period, from: i64, now: i64) -> Vec<Point> {
+    let since = from.saturating_sub(MAX_AGE)
+    // When it was read, whose it is, and its window.
+    let readings: Vec<(i64, u64, Option<Reading>)> = []
+    for m in 0..members.len() {
+        let a = accounts[members[m]]
+        for i in shelf(shelves, a) { if samples[i].at >= since && samples[i].at <= now { readings.push((samples[i].at, m, period.reading(samples[i]))) } }
+        if a.current is .Some(s) { if s.at >= since && s.at <= now { readings.push((s.at, m, period.reading(s))) } }
+    }
+    readings.sort_by { a, b => a.0.cmp(b.0) }
+    let latest: Vec<Option<Reading>> = Vec.filled(members.len(), .None)
+    let points: Vec<Point> = []
+    let previous: Option<i64> = .None
+    for (at, m, reading) in readings {
+        latest[m] = reading
+        if at < from { continue }
+        if previous is .Some(last) { if at.saturating_sub(last) > MAX_AGE { push_point(mut points, Point { at: last.saturating_add(MAX_AGE), remaining: .None }) } }
+        let parts: Vec<Option<f64>> = []
+        for i in 0..members.len() {
+            let part: Option<f64> = .None
+            if latest[i] is .Some(r) { if at.saturating_sub(r.at) <= MAX_AGE && r.resets_at > at { part = .Some(left(r.used, accounts[members[i]].weight)) } }
+            parts.push(part)
+        }
+        push_point(mut points, Point { at, remaining: known_total(parts) })
+        previous = .Some(at)
+    }
+    let n = points.len()
+    if n > 0 { if now.saturating_sub(points[n - 1].at) > MAX_AGE { points.push(Point { at: points[n - 1].at.saturating_add(MAX_AGE), remaining: .None }) } }
+    points
+}
+
+priv fn project(weights: [f64], windows: [Option<Reading>], rates: [Option<f64>], now: i64, to: i64) -> Vec<Point> {
+    let rate: Vec<f64> = []
+    let capacity: Vec<f64> = []
+    let levels: Vec<f64> = []
+    let resets: Vec<(i64, u64)> = []
+    for i in 0..windows.len() {
+        let .Some(w) = windows[i] else { return [] }
+        let .Some(r) = rates[i] else { return [] }
+        rate.push(r)
+        capacity.push(100.0 * weights[i])
+        levels.push(left(w.used, weights[i]))
+        if w.resets_at <= to { resets.push((w.resets_at, i)) }
+    }
+    resets.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    let total_rate = total(rate)
+    let reset: u64 = 0
+    let at = now
+    let points: Vec<Point> = [Point { at, remaining: .Some(total(levels)) }]
+    let allocation: Vec<f64> = Vec.filled(levels.len(), 0.0)
+    while at < to {
+        let active_rate: f64 = -0.0
+        let active_capacity: f64 = -0.0
+        for i in 0..levels.len() { if levels[i] > NOTHING { active_rate += rate[i]; active_capacity += capacity[i] } }
+        // Keep the measured total burn when an account empties. This estimates the pool, rather than assuming
+        // that requests stop instead of moving to another account. It does not simulate the routing strategy.
+        for i in 0..levels.len() {
+            allocation[i] = if levels[i] <= NOTHING { 0.0 }
+                else if active_rate > 0.0 { rate[i] / active_rate * total_rate }
+                else if active_capacity > 0.0 { capacity[i] / active_capacity * total_rate }
+                else { 0.0 }
+        }
+        let next_reset = if reset < resets.len() { resets[reset].0 } else { to }
+        let next = std.num.min<i64>(std.num.min<i64>(now + ((at - now) / HOUR + 1) * HOUR, next_reset), to)
+        for i in 0..levels.len() {
+            if allocation[i] > 0.0 {
+                let hours = std.num.max<f64>(std.f64.ceil(levels[i] / allocation[i] * HOUR.to_f64()), 1.0)
+                next = std.num.min<i64>(next, at.saturating_add(hours.to_i64()))
+            }
+        }
+        let elapsed = (next - at).to_f64() / HOUR.to_f64()
+        for i in 0..levels.len() { levels[i] = std.num.max<f64>(levels[i] - allocation[i] * elapsed, 0.0) }
+        at = next
+        if reset < resets.len() && resets[reset].0 == at {
+            points.push(Point { at: at - 1, remaining: .Some(total(levels)) })
+            while reset < resets.len() && resets[reset].0 == at {
+                levels[resets[reset].1] = capacity[resets[reset].1]
+                reset += 1
+            }
+        }
+        points.push(Point { at, remaining: .Some(total(levels)) })
+    }
+    points
+}

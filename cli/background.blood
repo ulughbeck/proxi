@@ -1,0 +1,39 @@
+/// Work beside the server. Stopping it gives active jobs ten seconds to finish, including credential writes after a
+/// rotation. Ported from `Background` in src/runtime.rs.
+namespace background
+
+const RUNTIME: str = "proxi::runtime"
+
+/// `proxi down` waits fifteen seconds. A stalled upstream must leave time for process cleanup.
+pub const PATIENCE: u64 = 10_000_000_000
+
+/// Keeps model prices current for the log's cost estimates.
+pub fn prices(stop: std.sync.WaitFlag) needs { logs.Writer, px.Journal, px.Upstream, std.sys.Clock } {
+    gateway.every(3600, true, stop) { =>
+        logs.refresh_prices() catch { e => up.note("WARN", RUNTIME, "could not refresh model prices: ${refusal(e)}") }
+    }
+}
+
+/// The reason in one line. Rust's `Display` of a failed request names the address and the failing step.
+priv fn refusal(e: failure.Error) -> str {
+    if e is .Transport(b) { b.detail.split("\n").get_cloned(0) ?? e.message() } else { e.message() }
+}
+
+/// Every job, until `stop`.
+pub fn run(stop: std.sync.WaitFlag)
+    needs { auth.Sessions, gateway.Hub, home.Sections, logs.Writer, px.Accounts, px.Ids, px.Journal, px.Settings, px.Upstream, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    scope {
+        let keeping = fork { gateway.start_upkeep(stop) }
+        prices(stop)
+        keeping.join_ok()
+    }
+}
+
+/// Ends the process when jobs are still busy ten seconds after they were told to stop: the tasks of a scope cannot be left
+/// behind, and a job stuck on an upstream would hold the server open. `last` is what an orderly end would have done.
+pub fn watchdog(done: std.sync.WaitFlag, patience: u64, last: () -> ()) needs { px.Journal, std.sys.Clock, std.sys.Process } {
+    if done.wait_timeout(patience) { return }
+    up.note("WARN", RUNTIME, "background jobs did not finish within ten seconds; stopping them")
+    last()
+    std.sys.Process.exit(0)
+}

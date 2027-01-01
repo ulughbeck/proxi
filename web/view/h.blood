@@ -1,0 +1,180 @@
+namespace web.view
+
+// Small builders over html.Buffer, named after the helpers of the reference page (el, text,
+// section, table, cell, metric). Every string goes through the buffer, which escapes it.
+
+/// An attribute pair that owns its value, for values the caller only borrows.
+pub fn at(name: str, value: str) -> (str, str) { ("$name", "$value") }
+
+/// The value, or a dash when there is none.
+pub fn dash(value: str) -> str { if value.is_empty() { "—" } else { "$value" } }
+
+/// An owned copy of the text, or of the fallback when there is none.
+pub fn or_text(value: Option<str>, fallback: str) -> str {
+    if value is .Some(v) { "$v" } else { "$fallback" }
+}
+
+/// An owned copy of text that may be missing.
+pub fn opt(value: Option<str>) -> Option<str> {
+    if value is .Some(v) { .Some("$v") } else { .None }
+}
+
+pub fn dash_opt(value: Option<str>) -> str {
+    if value is .Some(v) && !v.is_empty() { "$v" } else { "—" }
+}
+
+/// `<tag class="cls">` left open. An empty class writes no attribute.
+pub fn open(mut b: html.Buffer, tag: str, cls: str) {
+    if cls.is_empty() { b.open(tag, []) } else { b.open(tag, [at("class", cls)]) }
+}
+
+/// `<tag class="cls">text</tag>`. An empty class writes no attribute.
+pub fn leaf(mut b: html.Buffer, tag: str, cls: str, text: str) {
+    if cls.is_empty() { b.element(tag, [], text) } else { b.element(tag, [at("class", cls)], text) }
+}
+
+/// A leaf that shows a dash for an empty value, as `text()` does in the reference page.
+pub fn leaf_dash(mut b: html.Buffer, tag: str, cls: str, text: str) { leaf(mut b, tag, cls, dash(text)) }
+
+/// A leaf with a title.
+pub fn leaf_titled(mut b: html.Buffer, tag: str, cls: str, text: str, title: str) {
+    b.element_with(tag, { mut t =>
+        if !cls.is_empty() { t.attr("class", cls) }
+        if !title.is_empty() { t.attr("title", title) }
+    }, { mut b => b.text(text) })
+}
+
+/// A status word with a tone marker: ok, warn, or bad.
+pub fn status_text(mut b: html.Buffer, label: str, tone: str) { leaf(mut b, "span", "status $tone", label) }
+
+/// A titled block of the page. `meta` sits beside the title.
+pub fn section_open(mut b: html.Buffer, title: str, meta: str) {
+    b.open("section", [("class", "section")])
+    b.open("div", [("class", "section-head")])
+    b.element("h2", [], title)
+    if !meta.is_empty() { leaf(mut b, "span", "section-meta", meta) }
+}
+
+pub fn section_body(mut b: html.Buffer) { b.close("div") }
+
+pub fn section_close(mut b: html.Buffer) { b.close("section") }
+
+pub fn metric_open(mut b: html.Buffer, label: str, title: str) {
+    if title.is_empty() { b.open("div", [("class", "metric")]) } else { b.open("div", [("class", "metric"), at("title", title)]) }
+    b.element("dt", [], dash(label))
+    b.open("dd", [])
+}
+
+pub fn metric_close(mut b: html.Buffer, note: str) {
+    if !note.is_empty() { leaf(mut b, "span", "metric-note", note) }
+    b.close("dd")
+    b.close("div")
+}
+
+pub fn metric(mut b: html.Buffer, label: str, value: str, title: str, note: str) {
+    metric_open(mut b, label, title)
+    b.text(value)
+    metric_close(mut b, note)
+}
+
+/// A table column: its label, an optional class (`num`, `center`) and an optional title.
+pub struct Col {
+    pub label: str
+    pub kind: str = ""
+    pub title: str = ""
+}
+
+pub fn col(label: str) -> Col { Col { label: "$label" } }
+
+pub fn col_num(label: str) -> Col { Col { label: "$label", kind: "num" } }
+
+/// Opens a data table up to its body. Close it with [[table_close]].
+pub fn table_open(mut b: html.Buffer, cols: [Col]) {
+    b.open("div", [("class", "table-wrap")])
+    b.open("table", [("class", "data-table")])
+    b.open("thead", [])
+    b.open("tr", [])
+    for c in cols {
+        b.element_with("th", { mut t =>
+            t.attr("scope", "col")
+            if !c.kind.is_empty() { t.attr("class", c.kind) }
+            if !c.title.is_empty() { t.attr("title", c.title) }
+        }, { mut b => b.text(c.label) })
+    }
+    b.close("tr")
+    b.close("thead")
+    b.open("tbody", [])
+}
+
+/// Closes a table. With no rows it shows `empty` across every column.
+pub fn table_close(mut b: html.Buffer, rows: u64, cols: u64, empty: str) {
+    if rows == 0 {
+        b.open("tr", [])
+        b.element("td", [("class", "empty-row"), ("colspan", "$cols")], empty)
+        b.close("tr")
+    }
+    b.close("tbody")
+    b.close("table")
+    b.close("div")
+}
+
+/// A cell with a main value and an optional muted note after it.
+pub fn cell(mut b: html.Buffer, cls: str, primary: str, secondary: str) {
+    open(mut b, "td", cls)
+    leaf(mut b, "span", "primary", dash(primary))
+    if !secondary.is_empty() { leaf(mut b, "span", "sub", secondary) }
+    b.close("td")
+}
+
+pub fn td(mut b: html.Buffer, cls: str, text: str) { leaf(mut b, "td", cls, dash(text)) }
+
+/// A group of buttons where one is chosen. Each option is its value and its label. `only` marks a
+/// group that belongs to the timeline view, and `hidden` hides it.
+pub fn segmented(mut b: html.Buffer, name: str, verb: str, chosen: str, options: [(str, str)], only: bool, hidden: bool) {
+    b.element_with("div", { mut t =>
+        t.attr("class", "segmented")
+        t.attr("role", "group")
+        t.attr("aria-label", name)
+        t.flag("data-timeline-only", only)
+        t.flag("hidden", hidden)
+    }, { mut b =>
+        for o in options {
+            let on = o.0 == chosen
+            b.element_with("button", { mut t =>
+                t.attr("type", "button")
+                if on { t.attr("class", "selected") }
+                t.attr("aria-pressed", if on { "true" } else { "false" })
+                t.attr("data-act", "$verb:${o.0}")
+            }, { mut b => b.text(o.1) })
+        }
+    })
+}
+
+/// A date range with previous, today, and next buttons. Charts disable a direction that has nothing to show.
+pub fn range_nav(mut b: html.Buffer, verb: str, label: str, older: bool, newer: bool, today: bool) {
+    b.open("div", [("class", "range-nav"), ("role", "group"), ("aria-label", "Date range")])
+    leaf(mut b, "span", "range-label", label)
+    nav_button(mut b, verb, "previous", "←", !older, "Previous period", false)
+    nav_button(mut b, verb, "today", "Today", false, "", today)
+    nav_button(mut b, verb, "next", "→", !newer, "Next period", false)
+    b.close("div")
+}
+
+priv fn nav_button(mut b: html.Buffer, verb: str, nav: str, label: str, disabled: bool, aria: str, hidden: bool) {
+    b.element_with("button", { mut t =>
+        t.attr("type", "button")
+        t.attr("class", "button secondary")
+        t.attr("data-act", "$verb:$nav")
+        if !aria.is_empty() { t.attr("aria-label", aria) }
+        t.flag("disabled", disabled)
+        t.flag("hidden", hidden)
+    }, { mut b => b.text(label) })
+}
+
+/// An SVG icon drawn from one path.
+pub fn icon(mut b: html.Buffer, view_box: str, path: str) {
+    b.element_with("svg", { mut t =>
+        t.attr("viewBox", view_box)
+        t.attr("aria-hidden", "true")
+    }, { mut b => b.void_element("path", [at("d", path)]) })
+}

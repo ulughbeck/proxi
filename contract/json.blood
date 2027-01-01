@@ -1,0 +1,633 @@
+/// A JSON document that can be edited in place and prints exactly as serde_json's `preserve_order`
+/// `Value` does: members keep their order, a repeated key keeps its first place and last value,
+/// integers in `i64`/`u64` keep their digits, and every other number prints as its shortest `f64`.
+///
+/// It is a struct, not an enum, because Blood patterns can't change an enum's payload in place.
+/// `text` holds a string, or a number's canonical digits (at most 24 bytes, so nearly always inline).
+namespace json
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Null, False, True, Number, String, Array, Object }
+
+pub struct Value {
+    pub kind: Kind = .Null
+    pub text: str = ""
+    /// An object's keys; `keys[i]` names `kids[i]`.
+    pub keys: Vec<str> = []
+    /// An array's elements or an object's member values.
+    pub kids: Vec<Value> = []
+}
+
+/// Null, so `std.mem.take(mut v)` leaves null behind as serde_json's `Value::take` does.
+impl std.Default for Value { fn default() -> Value { Value {} } }
+
+/// Why a text is not JSON, and where.
+@derive(Copy, Eq, Show)
+pub struct Bad { pub at: u64 }
+
+// ---------------------------------------------------------------- constructors
+
+pub fn null() -> Value { Value {} }
+pub fn bool(b: bool) -> Value { Value { kind: if b { .True } else { .False } } }
+/// `view str`, so a string borrowed from another document can go in: returning `s.clone()` of a plain `str` parameter
+/// would count as borrowing it.
+pub fn string(s: view str) -> Value { Value { kind: .String, text: s.to_owned() } }
+pub fn take(move s: str) -> Value { Value { kind: .String, text: move s } }
+pub fn array(move items: Vec<Value>) -> Value { Value { kind: .Array, kids: move items } }
+pub fn object() -> Value { Value { kind: .Object } }
+
+pub fn uint(n: u64) -> Value {
+    let text = ""
+    text.push_u64(n)
+    Value { kind: .Number, text }
+}
+
+pub fn int(n: i64) -> Value {
+    let text = ""
+    text.push_i64(n)
+    Value { kind: .Number, text }
+}
+
+/// A float; NaN and the infinities are `null`, as serde_json makes them.
+pub fn float(n: f64) -> Value {
+    if !std.f64.is_finite(n) { return null() }
+    Value { kind: .Number, text: std.json.encode(n) }
+}
+
+/// An object with one string member, for the many `{"type": ...}` blocks.
+pub fn typed(kind: str) -> Value { object().with("type", string(kind)) }
+
+/// Adds or replaces a member and returns the object, to write a literal as a chain.
+pub fn Value.with(move v: Value, key: view str, move x: Value) -> Value {
+    v.set(key, move x)
+    v
+}
+
+pub fn Value.with_str(move v: Value, key: view str, s: view str) -> Value { v.with(key, string(s)) }
+
+// ---------------------------------------------------------------- reading
+
+/// A place that may be missing, so lookups chain as serde_json's indexing does: `v.at("a").at("b")`.
+/// `none` is an empty slice of the document: a function can't return a view of a constant.
+@derive(Copy)
+pub struct Ref { pub v: Option<view Value>, priv none: [Value] }
+
+pub fn Value.ref(v: Value) -> Ref { Ref { v: .Some(v), none: v.kids[0..0] } }
+
+pub fn Value.index(v: Value, key: str) -> Option<u64> {
+    if v.kind != .Object { return .None }
+    for i in 0..v.keys.len() { if v.keys[i] == key { return .Some(i) } }
+    .None
+}
+
+pub fn Value.find(v: Value, key: str) -> Option<view Value> {
+    if v.index(key) is .Some(i) { return .Some(v.kids[i]) }
+    .None
+}
+
+pub fn Value.has(v: Value, key: str) -> bool { v.index(key).is_some() }
+pub fn Value.at(v: Value, key: str) -> Ref { Ref { v: v.find(key), none: v.kids[0..0] } }
+pub fn Value.items(v: Value) -> [Value] { v.kids[0..if v.kind == .Array { v.kids.len() } else { 0 }] }
+pub fn Value.is_object(v: Value) -> bool { v.kind == .Object }
+pub fn Value.is_array(v: Value) -> bool { v.kind == .Array }
+pub fn Value.is_null(v: Value) -> bool { v.kind == .Null }
+pub fn Value.str(v: Value) -> Option<view str> { if v.kind == .String { .Some(v.text) } else { .None } }
+pub fn Value.is(v: Value, s: str) -> bool { v.kind == .String && v.text == s }
+
+pub fn Ref.at(r: Ref, key: str) -> Ref { if r.v is .Some(v) { v.at(key) } else { r } }
+pub fn Ref.items(r: Ref) -> [Value] { if r.v is .Some(v) { v.items() } else { r.none } }
+pub fn Ref.kind(r: Ref) -> Kind { if r.v is .Some(v) { v.kind } else { .Null } }
+pub fn Ref.is_null(r: Ref) -> bool { r.kind() == .Null }
+pub fn Ref.is_object(r: Ref) -> bool { r.kind() == .Object }
+pub fn Ref.is_array(r: Ref) -> bool { r.kind() == .Array }
+pub fn Ref.is_true(r: Ref) -> bool { r.kind() == .True }
+pub fn Ref.is(r: Ref, s: str) -> bool { if r.v is .Some(v) { v.is(s) } else { false } }
+pub fn Ref.str(r: Ref) -> Option<view str> { if r.v is .Some(v) { v.str() } else { .None } }
+/// The string here, or "" when there is none.
+pub fn Ref.text(r: Ref) -> view str { if r.v is .Some(v) { if v.kind == .String { return v.text } }; "" }
+/// An owned copy of the string here.
+pub fn Ref.owned(r: Ref) -> Option<str> {
+    if r.v is .Some(v) { if v.kind == .String { return .Some(v.text.clone()) } }
+    .None
+}
+pub fn Ref.to_value(r: Ref) -> Value { if r.v is .Some(v) { v.to_owned() } else { null() } }
+
+pub fn Ref.bool(r: Ref) -> Option<bool> {
+    match r.kind() { .True => .Some(true), .False => .Some(false), _ => .None }
+}
+
+pub fn Ref.u64(r: Ref) -> Option<u64> {
+    if r.v is .Some(v) { if v.kind == .Number { return try std.num.parse_u64(v.text) } }
+    .None
+}
+
+pub fn Ref.i64(r: Ref) -> Option<i64> {
+    if r.v is .Some(v) { if v.kind == .Number { return try std.num.parse_i64(v.text) } }
+    .None
+}
+
+pub fn Ref.f64(r: Ref) -> Option<f64> {
+    if r.v is .Some(v) { if v.kind == .Number { return try std.num.parse_f64(v.text) } }
+    .None
+}
+
+// ---------------------------------------------------------------- editing
+
+/// The index of member `key`, added as null when missing. Anything but an object becomes one.
+pub fn Value.ensure(mut v: Value, key: view str) -> u64 {
+    if v.kind != .Object { v = object() }
+    if v.index(key) is .Some(i) { return i }
+    v.keys.push(key.to_owned())
+    v.kids.push(Value {})
+    v.kids.len() - 1
+}
+
+pub fn Value.set(mut v: Value, key: view str, move x: Value) {
+    let i = v.ensure(key)
+    v.kids[i] = move x
+}
+
+/// Sets `inner` in member `key`, as `v["key"]["inner"] = x` does in Rust.
+pub fn Value.set_in(mut v: Value, key: view str, inner: view str, move x: Value) {
+    let i = v.ensure(key)
+    v.kids[i].set(inner, move x)
+}
+
+pub fn Value.push(mut v: Value, move x: Value) {
+    if v.kind != .Array { v = array([]) }
+    v.kids.push(move x)
+}
+
+/// Edits member `key`, adding it as null first, as `v["key"]["x"] = ..` does in Rust.
+pub fn Value.edit(mut v: Value, key: view str, f: (mut Value) -> () fails E) fails E {
+    let i = v.ensure(key)
+    f(mut v.kids[i])?
+}
+
+/// Edits member `key` only when it is there.
+pub fn Value.edit_if(mut v: Value, key: str, f: (mut Value) -> () fails E) fails E {
+    if v.index(key) is .Some(i) { f(mut v.kids[i])? }
+}
+
+/// Removes a member as serde_json's `Map::remove` does: the last member takes its place.
+pub fn Value.swap_remove(mut v: Value, key: str) -> Option<Value> {
+    let .Some(i) = v.index(key) else { return .None }
+    v.keys.swap(i, v.keys.len() - 1)
+    v.keys.truncate(v.keys.len() - 1)
+    let x: Option<Value> = try v.kids.swap_remove(i)
+    x
+}
+
+/// Removes a member and keeps the order of the rest.
+pub fn Value.shift_remove(mut v: Value, key: str) -> Option<Value> {
+    let .Some(i) = v.index(key) else { return .None }
+    let _ = v.keys.try_remove(i)
+    let x: Option<Value> = try v.kids.remove(i)
+    x
+}
+
+/// Equality as serde_json's: member order does not count, and `1` is not `1.0`.
+pub fn same(a: Value, b: Value) -> bool {
+    if a.kind != b.kind || a.kids.len() != b.kids.len() || a.text != b.text { return false }
+    if a.kind == .Object {
+        for i in 0..a.keys.len() {
+            // The order is usually the same, and a client can send objects with very many members.
+            let j = if b.keys[i] == a.keys[i] { i } else { b.index(a.keys[i]) ?? return false }
+            if !same(a.kids[i], b.kids[j]) { return false }
+        }
+        return true
+    }
+    for i in 0..a.kids.len() { if !same(a.kids[i], b.kids[i]) { return false } }
+    true
+}
+
+// ---------------------------------------------------------------- printing
+
+/// Writes a quoted string with serde_json's escapes: two characters for the named controls, `\\u00xx` for the others.
+pub fn write_string(mut out: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    out.push_byte('"')
+    let from: u64 = 0
+    let stops = Stops {}
+    loop {
+        let at = stops.next(b, from)
+        out.push_bytes(b[from..at])
+        if at >= b.len() { break }
+        let c = b[at]
+        if c == '\n' { out.push_str("\\n") } else if c == '"' { out.push_str("\\\"") } else { std.json.push_escape_byte(mut out, c) }
+        from = at + 1
+    }
+    out.push_byte('"')
+}
+
+pub fn Value.write(v: Value, mut out: std.bytes.Bytes) {
+    match v.kind {
+        .Null => out.push_str("null"),
+        .False => out.push_str("false"),
+        .True => out.push_str("true"),
+        .Number => out.push_str(v.text),
+        .String => write_string(mut out, v.text),
+        .Array => {
+            out.push_byte('[')
+            for i in 0..v.kids.len() {
+                if i > 0 { out.push_byte(',') }
+                v.kids[i].write(mut out)
+            }
+            out.push_byte(']')
+        },
+        .Object => {
+            out.push_byte('{')
+            for i in 0..v.kids.len() {
+                if i > 0 { out.push_byte(',') }
+                write_string(mut out, v.keys[i])
+                out.push_byte(':')
+                v.kids[i].write(mut out)
+            }
+            out.push_byte('}')
+        },
+    }
+}
+
+/// About how long the text will be, so a large body is written without growing its buffer.
+pub fn Value.size_hint(v: Value) -> u64 {
+    let n: u64 = 8 + v.text.len()
+    for i in 0..v.kids.len() {
+        n += v.kids[i].size_hint()
+        if i < v.keys.len() { n += v.keys[i].len() + 4 }
+    }
+    n
+}
+
+pub fn Value.encode(v: Value) -> str {
+    let out = std.bytes.Bytes.with_capacity(v.size_hint())
+    v.write(mut out)
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// The text of serde_json's pretty printer, which writes the account files and models.json.
+pub fn Value.pretty(v: Value) -> str {
+    let out = std.bytes.Bytes.with_capacity(v.size_hint() * 2)
+    v.write_pretty(mut out, 0)
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn Value.write_pretty(v: Value, mut out: std.bytes.Bytes, depth: u64) {
+    if v.kids.is_empty() { v.write(mut out); return }
+    out.push_byte(if v.kind == .Array { '[' } else { '{' })
+    for i in 0..v.kids.len() {
+        out.push_str(if i > 0 { ",\n" } else { "\n" })
+        for _ in 0..depth + 1 { out.push_str("  ") }
+        if v.kind == .Object { write_string(mut out, v.keys[i]); out.push_str(": ") }
+        v.kids[i].write_pretty(mut out, depth + 1)
+    }
+    out.push_byte('\n')
+    for _ in 0..depth { out.push_str("  ") }
+    out.push_byte(if v.kind == .Array { ']' } else { '}' })
+}
+
+// ---------------------------------------------------------------- parsing
+
+/// serde_json refuses a document nested this deep.
+const DEPTH: u64 = 128
+/// Up to this many members, repeated keys are found by scanning; longer objects are checked once, at their end.
+const SCAN_KEYS: u64 = 24
+
+pub fn parse(text: str) -> Value fails { Bad } { parse_bytes(text)? }
+
+pub fn parse_bytes(src: [u8]) -> Value fails { Bad } {
+    let at: u64 = 0
+    let stops = Stops {}
+    let v = read(src, mut at, DEPTH, mut stops)?
+    at = std.json.skip_ws(src, at)
+    if at != src.len() { fail Bad { at } }
+    v
+}
+
+priv fn read(src: [u8], mut at: u64, depth: u64, mut stops: Stops) -> Value fails { Bad } {
+    at = std.json.skip_ws(src, at)
+    if at >= src.len() { fail Bad { at } }
+    let c = src[at]
+    if c == '"' { return Value { kind: .String, text: read_string(src, mut at, mut stops)? } }
+    if c == '{' { return read_object(src, mut at, depth, mut stops)? }
+    if c == '[' { return read_array(src, mut at, depth, mut stops)? }
+    if c == '-' || (c >= '0' && c <= '9') { return Value { kind: .Number, text: read_number(src, mut at)? } }
+    if word(src, at, "true") { at += 4; return Value { kind: .True } }
+    if word(src, at, "false") { at += 5; return Value { kind: .False } }
+    if word(src, at, "null") { at += 4; return Value {} }
+    fail Bad { at }
+}
+
+priv fn word(src: [u8], at: u64, want: str) -> bool {
+    let end = at + want.len()
+    let bytes: [u8] = want
+    end <= src.len() && std.slice.eq(src[at..end], bytes)
+}
+
+priv fn read_string(src: [u8], mut at: u64, mut stops: Stops) -> str fails { Bad } {
+    let start = at + 1
+    let stop = stops.next(src, start)
+    // No escape before the closing quote: copy the run.
+    if stop < src.len() && src[stop] == '"' {
+        at = stop + 1
+        return std.text.from_utf8_slice(src[start..stop]) catch { std.Malformed { at: e } => fail Bad { at: start + e } }
+    }
+    unescape(src, start, stop, mut at, mut stops)?
+}
+
+/// Reads a string with escapes from its first one at `stop`. std's reader would replace a lone surrogate; serde_json
+/// refuses it.
+priv fn unescape(src: [u8], start: u64, first: u64, mut at: u64, mut stops: Stops) -> str fails { Bad } {
+    let out = std.bytes.Bytes.with_capacity(2 * (first - start) + 64)
+    let from = start
+    let stop = first
+    loop {
+        if stop >= src.len() || src[stop] < 32 { fail Bad { at: stop } }
+        out.push_bytes(src[from..stop])
+        if src[stop] == '"' { break }
+        let simple: u8 = if stop + 1 < src.len() {
+            match src[stop + 1] { 'n' => 10, '"' => 34, '\\' => 92, 't' => 9, 'r' => 13, '/' => 47, 'b' => 8, 'f' => 12, _ => 0 }
+        } else { 0 }
+        if simple != 0 {
+            out.push_byte(simple)
+            from = stop + 2
+        } else {
+            let .Some(e) = std.json.decode_escape_at(src, stop, .Reject) else { fail Bad { at: stop } }
+            let _ = out.push_scalar(e.cp)
+            from = e.next
+        }
+        stop = stops.next(src, from)
+    }
+    at = stop + 1
+    std.bytes.Bytes.into_str(move out) catch { std.Malformed { .. } => fail Bad { at: start } }
+}
+
+priv fn read_array(src: [u8], mut at: u64, depth: u64, mut stops: Stops) -> Value fails { Bad } {
+    if depth == 1 { fail Bad { at } }
+    let v = Value { kind: .Array }
+    at = std.json.skip_ws(src, at + 1)
+    if at < src.len() && src[at] == ']' { at += 1; return v }
+    loop {
+        v.kids.push(read(src, mut at, depth - 1, mut stops)?)
+        at = std.json.skip_ws(src, at)
+        if at >= src.len() { fail Bad { at } }
+        let c = src[at]
+        if c == ']' { at += 1; return v }
+        if c != ',' { fail Bad { at } }
+        at += 1
+    }
+}
+
+priv fn read_object(src: [u8], mut at: u64, depth: u64, mut stops: Stops) -> Value fails { Bad } {
+    if depth == 1 { fail Bad { at } }
+    let v = Value { kind: .Object }
+    at = std.json.skip_ws(src, at + 1)
+    if at < src.len() && src[at] == '}' { at += 1; return v }
+    loop {
+        at = std.json.skip_ws(src, at)
+        if at >= src.len() || src[at] != '"' { fail Bad { at } }
+        let key = read_string(src, mut at, mut stops)?
+        at = std.json.skip_ws(src, at)
+        if at >= src.len() || src[at] != ':' { fail Bad { at } }
+        at += 1
+        let x = read(src, mut at, depth - 1, mut stops)?
+        let old: Option<u64> = if v.keys.len() < SCAN_KEYS { v.index(key) } else { .None }
+        if old is .Some(i) { v.kids[i] = move x } else { v.keys.push(move key); v.kids.push(move x) }
+        at = std.json.skip_ws(src, at)
+        if at >= src.len() { fail Bad { at } }
+        let c = src[at]
+        if c == '}' {
+            at += 1
+            if v.keys.len() > SCAN_KEYS { merge_repeats(mut v) }
+            return v
+        }
+        if c != ',' { fail Bad { at } }
+        at += 1
+    }
+}
+
+/// Gives each repeated key of a long object its last value, in its first place. It sorts, so a hostile body can't make it
+/// slow the way colliding keys slow a hash map.
+priv fn merge_repeats(mut v: Value) {
+    let order: Vec<u64> = Vec.from_fn(v.keys.len()) { i => i }
+    let keys = v.keys.view_of()
+    // Stable, so equal keys stay in document order.
+    order.sort_by { a, b => std.text.cmp(keys[a], keys[b]) }
+    let drop: Vec<bool> = []
+    let first: u64 = 0
+    for i in 1..order.len() {
+        if v.keys[order[i]] != v.keys[order[first]] { first = i; continue }
+        if drop.is_empty() { drop = Vec.filled(v.keys.len(), false) }
+        v.kids.swap(order[first], order[i])
+        drop[order[i]] = true
+    }
+    if drop.is_empty() { return }
+    let kept: u64 = 0
+    for i in 0..drop.len() {
+        if drop[i] { continue }
+        v.keys.swap(kept, i)
+        v.kids.swap(kept, i)
+        kept += 1
+    }
+    v.keys.truncate(kept)
+    v.kids.truncate(kept)
+}
+
+/// Whether `text` is one JSON value, by the rules serde_json skips one with: any depth, numbers of any size, and lone
+/// surrogates pass, which `parse` refuses. Reference: serde_json 1.0.151 `Deserializer::ignore_value`.
+pub fn valid(text: str) -> bool {
+    let src: [u8] = text
+    let at: u64 = 0
+    // The open brackets, innermost last.
+    let open: Vec<u8> = []
+    loop {
+        at = std.json.skip_ws(src, at)
+        if at >= src.len() { return false }
+        let c = src[at]
+        if c == '[' || c == '{' {
+            open.push(c)
+            at = std.json.skip_ws(src, at + 1)
+            let empty = at < src.len() && src[at] == (if c == '[' { ']' } else { '}' })
+            if !empty {
+                if c == '{' && !skip_key(src, mut at) { return false }
+                continue
+            }
+            at += 1
+            open.truncate(open.len() - 1)
+        } else if c == '"' { if !skip_string(src, mut at) { return false } }
+        else if c == '-' || (c >= '0' && c <= '9') { if !skip_number(src, mut at) { return false } }
+        else if word(src, at, "true") || word(src, at, "null") { at += 4 }
+        else if word(src, at, "false") { at += 5 }
+        else { return false }
+        // A value ended: close brackets until another value is due.
+        loop {
+            at = std.json.skip_ws(src, at)
+            let n = open.len()
+            if n == 0 { return at == src.len() }
+            if at >= src.len() { return false }
+            let list = open[n - 1] == '['
+            if src[at] == ',' {
+                at = std.json.skip_ws(src, at + 1)
+                if !list && !skip_key(src, mut at) { return false }
+                break
+            }
+            if src[at] != (if list { ']' } else { '}' }) { return false }
+            at += 1
+            open.truncate(n - 1)
+        }
+    }
+}
+
+priv fn skip_key(src: [u8], mut at: u64) -> bool {
+    if at >= src.len() || src[at] != '"' || !skip_string(src, mut at) { return false }
+    at = std.json.skip_ws(src, at)
+    if at >= src.len() || src[at] != ':' { return false }
+    at += 1
+    true
+}
+
+priv fn skip_string(src: [u8], mut at: u64) -> bool {
+    at += 1
+    loop {
+        at = std.json.find_escape(src, at)
+        if at >= src.len() || src[at] < 32 { return false }
+        at += 1
+        if src[at - 1] == '"' { return true }
+        if at >= src.len() { return false }
+        if src[at] == 'u' { if std.json.decode_hex4(src, at + 1).is_none() { return false }; at += 5 }
+        else if std.json.is_simple_escape(src[at]) { at += 1 }
+        else { return false }
+    }
+}
+
+priv fn skip_number(src: [u8], mut at: u64) -> bool {
+    if src[at] == '-' { at += 1 }
+    if !digit(src, at) { return false }
+    if src[at] == '0' { at += 1; if digit(src, at) { return false } } else { while digit(src, at) { at += 1 } }
+    if at < src.len() && src[at] == '.' {
+        at += 1
+        if !digit(src, at) { return false }
+        while digit(src, at) { at += 1 }
+    }
+    if at < src.len() && (src[at] == 'e' || src[at] == 'E') {
+        at += 1
+        if at < src.len() && (src[at] == '+' || src[at] == '-') { at += 1 }
+        if !digit(src, at) { return false }
+        while digit(src, at) { at += 1 }
+    }
+    true
+}
+
+priv fn digit(src: [u8], at: u64) -> bool { at < src.len() && src[at] >= '0' && src[at] <= '9' }
+
+/// Reads a number and returns what serde_json prints for it. Reference: serde_json 1.0.151
+/// `Deserializer::parse_integer` and `f64_from_parts` without `float_roundtrip`.
+priv fn read_number(src: [u8], mut at: u64) -> str fails { Bad } {
+    let start = at
+    let negative = src[at] == '-'
+    if negative { at += 1 }
+    if !digit(src, at) || (src[at] == '0' && digit(src, at + 1)) { fail Bad { at } }
+    let significand: u64 = 0
+    let exponent: i64 = 0
+    let full = false
+    while digit(src, at) {
+        let d = (src[at] - '0').to_u64()
+        if full || significand > (std.u64.MAX - d) / 10 { full = true; exponent += 1 }
+        else { significand = significand * 10 + d }
+        at += 1
+    }
+    let dot = at < src.len() && src[at] == '.'
+    let exp = at < src.len() && (src[at] == 'e' || src[at] == 'E')
+    if !full && !dot && !exp {
+        // An integer that fits keeps its digits; `-0` and anything below `i64::MIN` is a float.
+        if !negative || (significand > 0 && significand <= 9223372036854775808) {
+            return std.text.from_utf8_slice(src[start..at]) ?? ""
+        }
+    }
+    if dot {
+        at += 1
+        if !digit(src, at) { fail Bad { at } }
+        // Once the significand is full, serde_json ignores the remaining fraction digits.
+        let dropping = false
+        while digit(src, at) {
+            let d = (src[at] - '0').to_u64()
+            if dropping || significand > (std.u64.MAX - d) / 10 { dropping = true }
+            else { significand = significand * 10 + d; exponent -= 1 }
+            at += 1
+        }
+    }
+    if at < src.len() && (src[at] == 'e' || src[at] == 'E') {
+        at += 1
+        let down = at < src.len() && src[at] == '-'
+        if at < src.len() && (src[at] == '-' || src[at] == '+') { at += 1 }
+        if !digit(src, at) { fail Bad { at } }
+        let e: i64 = 0
+        while digit(src, at) {
+            if e < 100_000_000_000 { e = e * 10 + (src[at] - '0').to_i64() }
+            at += 1
+        }
+        if e > 2147483647 {
+            if significand > 0 && !down { fail Bad { at } }
+            return if negative { "-0.0" } else { "0.0" }
+        }
+        exponent = if down { exponent - e } else { exponent + e }
+    }
+    let f = significand.to_f64()
+    loop {
+        if exponent >= -308 && exponent <= 308 {
+            if exponent >= 0 { f = f * POW10[exponent.to_u64()] } else { f = f / POW10[(0 - exponent).to_u64()] }
+            break
+        }
+        if f == 0.0 { break }
+        if exponent > 0 { fail Bad { at } }
+        f = f / 1e308
+        exponent += 308
+    }
+    if !std.f64.is_finite(f) { fail Bad { at } }
+    std.json.encode(if negative { -f } else { f })
+}
+
+const POW10: [f64; 309] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9,
+    1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19,
+    1e20, 1e21, 1e22, 1e23, 1e24, 1e25, 1e26, 1e27, 1e28, 1e29,
+    1e30, 1e31, 1e32, 1e33, 1e34, 1e35, 1e36, 1e37, 1e38, 1e39,
+    1e40, 1e41, 1e42, 1e43, 1e44, 1e45, 1e46, 1e47, 1e48, 1e49,
+    1e50, 1e51, 1e52, 1e53, 1e54, 1e55, 1e56, 1e57, 1e58, 1e59,
+    1e60, 1e61, 1e62, 1e63, 1e64, 1e65, 1e66, 1e67, 1e68, 1e69,
+    1e70, 1e71, 1e72, 1e73, 1e74, 1e75, 1e76, 1e77, 1e78, 1e79,
+    1e80, 1e81, 1e82, 1e83, 1e84, 1e85, 1e86, 1e87, 1e88, 1e89,
+    1e90, 1e91, 1e92, 1e93, 1e94, 1e95, 1e96, 1e97, 1e98, 1e99,
+    1e100, 1e101, 1e102, 1e103, 1e104, 1e105, 1e106, 1e107, 1e108, 1e109,
+    1e110, 1e111, 1e112, 1e113, 1e114, 1e115, 1e116, 1e117, 1e118, 1e119,
+    1e120, 1e121, 1e122, 1e123, 1e124, 1e125, 1e126, 1e127, 1e128, 1e129,
+    1e130, 1e131, 1e132, 1e133, 1e134, 1e135, 1e136, 1e137, 1e138, 1e139,
+    1e140, 1e141, 1e142, 1e143, 1e144, 1e145, 1e146, 1e147, 1e148, 1e149,
+    1e150, 1e151, 1e152, 1e153, 1e154, 1e155, 1e156, 1e157, 1e158, 1e159,
+    1e160, 1e161, 1e162, 1e163, 1e164, 1e165, 1e166, 1e167, 1e168, 1e169,
+    1e170, 1e171, 1e172, 1e173, 1e174, 1e175, 1e176, 1e177, 1e178, 1e179,
+    1e180, 1e181, 1e182, 1e183, 1e184, 1e185, 1e186, 1e187, 1e188, 1e189,
+    1e190, 1e191, 1e192, 1e193, 1e194, 1e195, 1e196, 1e197, 1e198, 1e199,
+    1e200, 1e201, 1e202, 1e203, 1e204, 1e205, 1e206, 1e207, 1e208, 1e209,
+    1e210, 1e211, 1e212, 1e213, 1e214, 1e215, 1e216, 1e217, 1e218, 1e219,
+    1e220, 1e221, 1e222, 1e223, 1e224, 1e225, 1e226, 1e227, 1e228, 1e229,
+    1e230, 1e231, 1e232, 1e233, 1e234, 1e235, 1e236, 1e237, 1e238, 1e239,
+    1e240, 1e241, 1e242, 1e243, 1e244, 1e245, 1e246, 1e247, 1e248, 1e249,
+    1e250, 1e251, 1e252, 1e253, 1e254, 1e255, 1e256, 1e257, 1e258, 1e259,
+    1e260, 1e261, 1e262, 1e263, 1e264, 1e265, 1e266, 1e267, 1e268, 1e269,
+    1e270, 1e271, 1e272, 1e273, 1e274, 1e275, 1e276, 1e277, 1e278, 1e279,
+    1e280, 1e281, 1e282, 1e283, 1e284, 1e285, 1e286, 1e287, 1e288, 1e289,
+    1e290, 1e291, 1e292, 1e293, 1e294, 1e295, 1e296, 1e297, 1e298, 1e299,
+    1e300, 1e301, 1e302, 1e303, 1e304, 1e305, 1e306, 1e307, 1e308,
+]
+
+// ---------------------------------------------------------------- std.Json, for records and DTOs that carry a document
+
+impl std.Json for Value {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.json.put_raw_or_null(mut out, mut at, x.encode()) }
+    fn from_json(bytes: [u8], mut at: u64) -> Value fails { std.json.Bad } { std.Json.from_json_at<Value>(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Value fails { std.json.Bad } {
+        let raw = std.json.raw_value_at(bytes, mut at, depth)?
+        parse(raw) catch { Bad { at: e } => fail std.json.Bad { at: e, field: .None, expected: "a JSON value", found: .Other } }
+    }
+    fn absent() -> Value fails { std.json.Bad } { null() }
+}

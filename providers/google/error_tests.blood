@@ -1,0 +1,225 @@
+/// How Google's refusals are read: the error tests of tests/gemini.rs and tests/gemini_oauth.rs, and docs/ports.md item 3.
+namespace providers.google.error_tests
+
+const NOW: stamp.At = stamp.At { secs: 1_800_000_000 }
+
+priv fn read(p: provider.Id, status: u16, headers: wire.Headers, body: str) -> failure.Failure fails { json.Bad } { providers.classify(p, status, headers, json.parse(body)?, NOW) }
+
+priv fn info(reason: str) -> str { r#"{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"REASON"}"#.replace("REASON", reason) }
+
+priv fn after(seconds: str) -> wire.Headers {
+    let h = wire.Headers {}
+    h.append("retry-after", seconds)
+    h
+}
+
+priv fn ms(n: i64) -> Option<std.time.Duration> { .Some(std.time.millis(n)) }
+
+test "api key classifies request model and quota errors" {
+    assert !read(.GeminiApi, 400, wire.Headers {}, r#"{"error":{"status":"INVALID_ARGUMENT"}}"#)?.retryable
+    let model = read(.GeminiApi, 404, wire.Headers {}, r#"{"error":{"status":"NOT_FOUND"}}"#)?
+    assert model.retryable && model.retry_after == .Some(std.time.seconds(3600))
+    assert read(.GeminiApi, 429, wire.Headers {}, r#"{"error":{"status":"RESOURCE_EXHAUSTED"}}"#)?.retryable
+    let both = r#"{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"2.5s"},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","metadata":{"quotaResetDelay":"4s"}}]}}"#
+    assert read(.GeminiApi, 429, wire.Headers {}, both)?.retry_after == ms(2500)
+    assert read(.GeminiApi, 429, wire.Headers {}, r#"{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","metadata":{"quotaResetDelay":"4s"}}]}}"#)?.retry_after == ms(4000)
+}
+
+test "rate limit waits come from the body details message or header" {
+    let detailed = r#"{"error":{"status":"RESOURCE_EXHAUSTED","message":"Please retry in 5s","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"1m30s"}]}}"#
+    let worded = r#"[{"error":{"status":"RESOURCE_EXHAUSTED","message":"Quota exceeded. Please retry in 41.5s."}}]"#
+    for p in [provider.Id.GeminiApi, .GeminiOAuth] {
+        assert read(p, 429, after("30"), detailed)?.retry_after == ms(90_000)
+        assert read(p, 429, wire.Headers {}, worded)?.retry_after == ms(41_500)
+    }
+    // The public API trusts the header over the message, and Antigravity the message over the header.
+    assert read(.GeminiApi, 429, after("30"), worded)?.retry_after == ms(30_000)
+    assert read(.GeminiOAuth, 429, after("30"), worded)?.retry_after == ms(41_500)
+}
+
+test "quota waits read resets in and localized messages and capacity cools the model" {
+    // Reference: CLIProxyAPI 60be7d9e and a9eeb938.
+    let localized = r#"{"error":{"code":429,"message":"exhausted","details":[{"@type":"type.googleapis.com/google.rpc.LocalizedMessage","locale":"en-US","message":"You can retry in 45s."}]}}"#
+    // Antigravity's own hints come before the header.
+    assert read(.GeminiOAuth, 429, after("30"), r#"{"error":{"code":429,"message":"Quota exhausted. Resets in 2h30m."}}"#)?.retry_after == ms(9_000_000)
+    assert read(.GeminiOAuth, 429, after("30"), localized)?.retry_after == ms(45_000)
+    // The public API keeps the header first.
+    assert read(.GeminiApi, 429, after("30"), localized)?.retry_after == ms(30_000) && read(.GeminiApi, 429, wire.Headers {}, localized)?.retry_after == ms(45_000)
+    assert read(.GeminiOAuth, 429, wire.Headers {}, r#"{"code":429,"message":"no capacity","details":[{"reason":"MODEL_CAPACITY_EXHAUSTED"}]}"#)?.scope == .Model
+}
+
+test "newer error shapes are read" {
+    assert read(.GeminiApi, 403, wire.Headers {}, r#"{"error":{"code":403,"details":[INFO]}}"#.replace("INFO", info("TOS_VIOLATION_CONTACT_SUPPORT")))?.scope == .Credentials
+    // The error can sit after other elements of a streamed array, and its delay can be snake_case.
+    let quota = r#"[{"candidates":[]},{"error":{"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retry_delay":"41s"}]}}]"#
+    let f = read(.GeminiOAuth, 429, wire.Headers {}, quota)?
+    assert f.scope == .Model && f.retry_after == ms(41_000)
+    for case in [(1i64, "low"), (100, "xhigh"), (6, "max")] {
+        let level = providers.google.variants.numbered(case.0)
+        assert level is .Some(l) && l.name() == case.1
+    }
+    assert providers.google.variants.numbered(0).is_none()
+}
+
+test "antigravity 503 honors retry hints and tos violation suspends on any status" {
+    let f = read(.GeminiOAuth, 503, wire.Headers {}, r#"{"error":{"code":503,"status":"UNAVAILABLE","message":"capacity","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"23s"}]}}"#)?
+    assert f.scope == .Model && f.retry_after == ms(23_000)
+    let banned = read(.GeminiOAuth, 400, wire.Headers {}, r#"{"error":{"code":400,"status":"FAILED_PRECONDITION","message":"violation","details":[INFO]}}"#.replace("INFO", info("TOS_VIOLATION")))?
+    assert banned.scope == .Credentials && banned.retryable
+    assert banned.note is .Some(n) && n.level == "WARN" && n.fields.encode() == r#"{"appeal_url":"none","message":"Google refuses this account","reason":"TOS_VIOLATION"}"#
+}
+
+test "antigravity account refusals suspend and client or policy refusals end the request" {
+    for reason in ["ACCOUNT_SUSPENDED", "VALIDATION_REQUIRED", "ineligible_account", "SECURITY_POLICY_VIOLATED"] {
+        let f = read(.GeminiOAuth, 403, wire.Headers {}, r#"{"error":{"code":403,"details":[INFO]}}"#.replace("INFO", info(reason)))?
+        assert f.scope == .Credentials && f.retryable
+    }
+    // Reasons also come wrapped in a response, in an array, or as an enforcement ID on another reason. An account refusal
+    // outranks a request refusal in the same body.
+    for body in [
+        r#"{"response":{"error":{"details":[INFO]}}}"#.replace("INFO", info("USER_DISABLED")), r#"[{"error":{"details":[INFO]}}]"#.replace("INFO", info("PROJECT_DISABLED"))
+        r#"{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"OTHER","metadata":{"service_suspended_enforcement_id":"e-1"}}]}}"#
+        r#"{"error":{"details":[ONE,INFO]}}"#.replace("ONE", info("AI_POLICY_REQUIRED")).replace("INFO", info("TOS_VIOLATION"))
+    ] { assert read(.GeminiOAuth, 403, wire.Headers {}, body)?.scope == .Credentials }
+    // An unsupported client or a required AI policy is refused on every account, so nothing cools down.
+    for reason in ["UNSUPPORTED_CLIENT", "AI_POLICY_REQUIRED"] {
+        let f = read(.GeminiOAuth, 403, wire.Headers {}, r#"{"error":{"details":[INFO]}}"#.replace("INFO", info(reason)))?
+        assert f.scope == .Model && !f.retryable
+    }
+    // An untyped detail decides nothing.
+    assert read(.GeminiOAuth, 403, wire.Headers {}, r#"{"error":{"details":[{"reason":"ACCOUNT_SUSPENDED"}]}}"#)?.scope == .Account
+}
+
+test "a terms violation reaches the client with a redacted appeal link" {
+    let body = json.parse(r#"{"error":{"message":"Appeal at https://x.test/a?plt=tok&hl=en","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION","metadata":{"appeal_url":"https://x.test/a?plt=tok&hl=en"}}]}}"#)?
+    let .Some(d) = providers.denied(.GeminiOAuth, 403, body) else { assert false; return }
+    assert d.status == 403 && d.code == "tos_violation" && d.reason == "TOS_VIOLATION" && d.message == "Appeal at https://x.test/a?plt=[REDACTED]&hl=en"
+    assert d.appeal_url == .Some("https://x.test/a?plt=[REDACTED]&hl=en")
+}
+
+test "count tokens rejects invalid 200 payloads and in band errors" {
+    for bad in ["{}", "[]", r#"{"totalTokens":"17"}"#, r#"{"totalTokens":-1}"#, r#"{"totalTokens":1.5}"#] {
+        let ids = ir.Fresh { seed: "s" }
+        let status = match try providers.output(.GeminiOAuth, .CountTokens, json.parse(bad)?, "m", json.null(), 0, mut ids) { .Ok(_) => 200, .Err(e) => e.status() }
+        assert status == 502
+    }
+    let ids = ir.Fresh { seed: "s" }
+    let error = json.parse(r#"{"error":{"code":503,"message":"overloaded"}}"#)?
+    let refused = match try providers.output(.GeminiOAuth, .CountTokens, error, "m", json.null(), 0, mut ids) { .Ok(_) => "", .Err(e) => "${e.status()} ${e.message()}" }
+    assert refused == "503 overloaded"
+    for p in [provider.Id.GeminiApi, .GeminiOAuth] {
+        assert providers.output(p, .CountTokens, json.parse(r#"{"totalTokens":17}"#)?, "m", json.null(), 0, mut ids)?.encode() == r#"{"input_tokens":17}"#
+    }
+    assert providers.output(.GeminiOAuth, .Generate, json.parse(r#"{"response":{"candidates":[]}}"#)?, "m", json.null(), 0, mut ids)?.encode() == r#"{"candidates":[]}"#
+}
+
+test "a refused thought signature is retried with placeholders" {
+    let body = json.parse(r#"{"contents":[{"role":"user","parts":[{"text":"Hi"}]},{"role":"model","parts":[{"text":"thinking","thought":true,"thoughtSignature":"sig-a"},{"functionCall":{"id":"c1","name":"one","args":{}},"thoughtSignature":"sig-b"},{"functionCall":{"id":"c2","name":"two","args":{}}}]},{"role":"model","parts":[{"text":"Done","thoughtSignature":"sig-c"},{"text":"","thoughtSignature":"sig-d"}]},{"role":"model","parts":[{"text":"","thoughtSignature":"sig-e"}]},{"role":"user","parts":[{"text":"Again"}]}]}"#)?
+    let error = json.parse(r#"{"error":{"code":400,"message":"Invalid thoughtSignature in model content"}}"#)?
+    let .Some(repaired) = providers.repair(.GeminiOAuth, 400, error, body) else { assert false; return }
+    let want = r#"[{"role":"user","parts":[{"text":"Hi"}]},{"role":"model","parts":[{"functionCall":{"id":"c1","name":"one","args":{}},"thoughtSignature":"skip_thought_signature_validator"},{"functionCall":{"id":"c2","name":"two","args":{}}}]},{"role":"model","parts":[{"text":"Done"}]},{"role":"user","parts":[{"text":"Again"}]}]"#
+    assert json.same(repaired.at("contents").to_value(), json.parse(want)?)
+    // Other refusals, and a body with nothing to remove, are not repaired.
+    assert providers.repair(.GeminiOAuth, 400, json.parse(r#"{"error":{"message":"bad schema"}}"#)?, body).is_none()
+    assert providers.repair(.GeminiOAuth, 400, error, repaired).is_none()
+    let mismatch = json.string("contents[1].parts[0]: Tool type of function_call part does not match with tool call context.")
+    assert providers.repair(.GeminiOAuth, 400, mismatch, body).is_some() && providers.repair(.GeminiApi, 400, json.string("Corrupted thought signature."), body).is_some()
+}
+
+test "a repair adds no system instruction the request did not have" {
+    // docs/ports.md item 5. Reference: CLIProxyAPI scrubAntigravitySystemInstructionFieldDoc.
+    let refused = json.string("Invalid thought_signature")
+    let call = r#"{"contents":[{"role":"model","parts":[{"functionCall":{"name":"one"},"thoughtSignature":"SIG"}]}]}"#
+    for p in [provider.Id.GeminiApi, .GeminiOAuth] {
+        let .Some(repaired) = providers.repair(p, 400, refused, json.parse(call.replace("SIG", "foreign"))?) else { assert false; return }
+        assert repaired.encode() == call.replace("SIG", "skip_thought_signature_validator")
+    }
+}
+
+test "a refused request with nothing to remove is not sent again" {
+    let refused = json.string("Invalid thought_signature")
+    for body in [
+        r#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#, r#"{"contents":[],"systemInstruction":null}"#, r#"{"contents":[],"systemInstruction":{"role":"user"}}"#, r#"{"contents":[],"system_instruction":"text"}"#
+        r#"{"contents":[{"role":"model","parts":[{"functionCall":{"name":"one"},"thoughtSignature":"skip_thought_signature_validator"}]}]}"#
+    ] { for p in [provider.Id.GeminiApi, .GeminiOAuth] { assert providers.repair(p, 400, refused, json.parse(body)?).is_none() } }
+}
+
+test "a refused signature is scrubbed from nested carriers too" {
+    // Reference: CLIProxyAPI 99eb4a3b, scrubAntigravityPartDoc.
+    let body = json.parse(r#"{"systemInstruction":{"parts":[{"text":"rules","extraContent":{"google":{"thought_signature":"sig-s"}}}]},"contents":[{"role":"model","parts":[{"functionCall":{"id":"c1","name":"one","args":{},"thoughtSignature":"sig-a"}}]},{"role":"user","parts":[{"functionResponse":{"id":"c1","name":"one","response":{"output":"1"},"thought_signature":"sig-b","parts":[{"inlineData":{"mimeType":"image/png","data":"AA=="},"thoughtSignature":"sig-c","functionResponse":{"name":"inner","parts":[{"text":"deep","thoughtSignature":"sig-d"}]}}]}}]}]}"#)?
+    let .Some(repaired) = providers.repair(.GeminiOAuth, 400, json.string("Invalid thought_signature"), body) else { assert false; return }
+    assert !repaired.encode().contains("sig-")
+    // The call keeps the placeholder Gemini accepts, and the tool result keeps its media.
+    let contents = repaired.at("contents").items()
+    assert contents[0].at("parts").items()[0].at("thoughtSignature").is("skip_thought_signature_validator")
+    assert contents[1].at("parts").items()[0].at("functionResponse").at("parts").items()[0].at("inlineData").at("data").is("AA==")
+}
+
+// ---------------------------------------------------------------- the generic 404. Reference: CLIProxyAPI 49b2593c.
+
+const GENERIC: str = r#"{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}"#
+
+test "only a bare not found is transient" {
+    for body in [
+        GENERIC, r#"[{"error":{"code":404,"message":" requested entity was not found ","status":"NOT_FOUND","details":[]}}]"#, r#"{"response":{"error":{"code":5,"message":"Requested entity was not found."}}}"#
+        r#"{"error":{"code":"404","message":"Requested entity was not found.","errors":[{"reason":"notFound","message":"Requested entity was not found."}]}}"#
+        r#"[{"candidates":[]},{"error":{"message":"Requested entity was not found."}}]"#
+    ] { assert transient.read(.GeminiOAuth, 404, wire.Headers {}, json.parse(body)?, NOW) == .Some(transient.Missing {}) }
+    for body in [
+        "null", "{}", r#"{"error":"Requested entity was not found."}"#, r#"{"error":{"code":404,"message":"models/gemini-x is not found","status":"NOT_FOUND"}}"#, r#"{"error":{"code":404,"status":"NOT_FOUND"}}"#
+        r#"{"error":{"code":404,"message":"Requested entity was not found.","type":"model_not_found"}}"#, r#"{"error":{"code":403,"message":"Requested entity was not found."}}"#
+        r#"{"error":{"code":404,"message":"Requested entity was not found.","status":"INTERNAL"}}"#, r#"{"error":{"code":404,"message":"Requested entity was not found.","details":[{"reason":"MODEL_GONE"}]}}"#
+        r#"{"error":{"code":404,"message":"Requested entity was not found.","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo"}]}}"#
+        r#"{"error":{"code":404,"message":"Requested entity was not found.","errors":[{"reason":"modelNotFound"}]}}"#
+        r#"[{"error":{"code":404,"message":"Requested entity was not found."}},{"error":{"code":500,"message":"boom"}}]"#, r#"{"message":"Requested entity was not found.","code":404,"details":[]}"#
+    ] {
+        assert transient.read(.GeminiOAuth, 404, wire.Headers {}, json.parse(body)?, NOW).is_none()
+        // Every other 404 stays an unsupported model.
+        assert read(.GeminiOAuth, 404, wire.Headers {}, body)?.retry_after == .Some(std.time.seconds(3600))
+    }
+    assert transient.read(.GeminiApi, 404, wire.Headers {}, json.parse(GENERIC)?, NOW).is_none() && transient.read(.GeminiOAuth, 400, wire.Headers {}, json.parse(GENERIC)?, NOW).is_none()
+    let f = read(.GeminiOAuth, 404, wire.Headers {}, GENERIC)?
+    assert f.status == 404 && f.retryable && f.scope == .Model && f.retry_after.is_none()
+}
+
+test "an error inside a stream needs its code or status" {
+    assert transient.in_band(.GeminiOAuth, json.parse(r#"{"error":{"code":5,"message":"Requested entity was not found."}}"#)?, NOW).is_some()
+    assert transient.in_band(.GeminiOAuth, json.parse(r#"{"response":{"error":{"status":"NOT_FOUND","message":"Requested entity was not found."}}}"#)?, NOW).is_some()
+    assert transient.in_band(.GeminiOAuth, json.parse(r#"{"error":{"message":"Requested entity was not found."}}"#)?, NOW).is_none()
+    assert transient.in_band(.GeminiOAuth, json.parse(r#"{"candidates":[]}"#)?, NOW).is_none()
+    assert transient.in_band(.GeminiApi, json.parse(GENERIC)?, NOW).is_none()
+}
+
+test "the same account is asked again three times unless a wait is stated" {
+    let m = transient.Missing {}
+    assert m.again(0) == ms(100) && m.again(1) == ms(200) && m.again(2) == ms(400) && m.again(3).is_none() && m.again(99).is_none()
+    let told = json.parse(r#"{"error":{"code":404,"message":"Requested entity was not found.","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"2s"},{"@type":"type.googleapis.com/google.rpc.LocalizedMessage","message":"Retry after 1s or after 7s"}]}}"#)?
+    let .Some(stated) = transient.read(.GeminiOAuth, 404, after("3"), told, NOW) else { assert false; return }
+    assert stated.stated == ms(7000) && stated.again(0).is_none()
+    // Zero states nothing, and `retry-after-ms` comes before `retry-after`.
+    assert transient.read(.GeminiOAuth, 404, after("0"), json.parse(GENERIC)?, NOW) == .Some(transient.Missing {})
+    let h = after("9")
+    h.append("retry-after-ms", "1500")
+    assert transient.read(.GeminiOAuth, 404, h, json.parse(GENERIC)?, NOW) == .Some(transient.Missing { stated: ms(1500) })
+    assert providers.classify(.GeminiOAuth, 404, h, json.parse(GENERIC)?, NOW).retry_after == ms(1500)
+}
+
+test "rests climb a ladder and start over after a success or half an idle hour" {
+    let l = transient.ladder()
+    let now = NOW
+    for want in [30i64, 60, 120, 240, 900, 3600, 43_200, 43_200] {
+        assert l.rest("a", "gemini-x", now) == std.time.seconds(want)
+        // Failures of the same burst share the running rest.
+        assert l.rest("a", " GEMINI-X ", now.plus(std.time.seconds(10))) == std.time.seconds(want - 10)
+        now = now.plus(std.time.seconds(want))
+    }
+    // Another model or account has its own ladder.
+    assert l.rest("a", "gemini-y", now) == std.time.seconds(30) && l.rest("b", "gemini-x", now) == std.time.seconds(30)
+    l.clear("a", "gemini-x")
+    assert l.rest("a", "gemini-x", now) == std.time.seconds(30)
+    // 29 idle minutes past the end count, 30 do not.
+    assert l.rest("a", "gemini-x", now.plus(std.time.seconds(30 + 29 * 60))) == std.time.seconds(60)
+    assert l.rest("b", "gemini-x", now.plus(std.time.seconds(30 + 30 * 60))) == std.time.seconds(30)
+    l.forget("a")
+    assert l.rest("a", "gemini-x", now.plus(std.time.seconds(30 + 29 * 60))) == std.time.seconds(30)
+}

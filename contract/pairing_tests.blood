@@ -1,0 +1,25 @@
+/// The tests of src/ir.rs, by name.
+namespace ir
+
+priv fn user(move parts: Vec<Part>) -> Message { Message { role: .User, parts } }
+priv fn result_of(id: str) -> Part { .ToolResult { id: id.clone(), content: [.Text("done")], is_error: false } }
+priv fn call_of(id: str) -> Part { .ToolCall { id: id.clone(), name: "lookup", args: "{}" } }
+
+/// Each part as its kind, call and error state.
+priv fn shape(m: Message) -> str {
+    let out: Vec<str> = []
+    for p in m.parts { match p { .ToolResult { id, is_error, .. } => out.push("$id:$is_error"), .Text(t) => out.push(t.clone()), _ => out.push("other") } }
+    std.text.join(out, "|")
+}
+
+test "missing_results_go_ahead_of_the_next_user_text" {
+    let messages: Vec<Message> = [Message { role: .Assistant, parts: [call_of("a"), call_of("b")] }, user([result_of("a")]), user([.Text("never mind")])]
+    pair_tool_calls(mut messages, false)
+    assert messages.len() == 3 && shape(messages[1]) == "a:false" && shape(messages[2]) == "b:true|never mind"
+}
+
+test "a_message_of_results_leaves_the_other_calls_open" {
+    let messages: Vec<Message> = [Message { role: .Assistant, parts: [call_of("a"), call_of("b")] }, user([result_of("a")]), user([result_of("b")])]
+    pair_tool_calls(mut messages, false)
+    assert messages.len() == 3 && shape(messages[2]) == "b:false"
+}

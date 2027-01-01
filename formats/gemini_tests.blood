@@ -1,0 +1,160 @@
+namespace formats.gemini
+
+priv fn answer(frames: str) -> ir.Answer fails { json.Bad } {
+    let p = Parser {}
+    let a = ir.aggregate()
+    let list = json.parse(frames)?
+    for frame in mut list.kids {
+        let _ = p.normalize(mut frame)
+        let events: Vec<ir.Event> = []
+        p.feed(frame, mut events)
+        for e in events { a.push(e) }
+    }
+    a.answer()
+}
+
+priv fn replay(a: ir.Answer) -> json.Value {
+    contents([ir.Message { role: .Assistant, parts: a.parts.clone() }])
+}
+
+test "wrapped_stream_waits_for_usage_after_finish_and_replays_signature" {
+    let p = Parser {}
+    let frame = json.parse(r#"{"response":{"candidates":[{"content":{"parts":[{"text":"checking","thought":true,"thoughtSignature":"thought-sig"},{"functionCall":{"id":"call-1","name":"lookup","args":{"city":"Paris"}},"thoughtSignature":"call-sig"}]},"finishReason":"STOP"}]}}"#)?
+    let last = json.parse(r#"{"response":{"usageMetadata":{"promptTokenCount":20,"cachedContentTokenCount":5,"candidatesTokenCount":2,"thoughtsTokenCount":3}}}"#)?
+    let events: Vec<ir.Event> = []
+    assert p.normalize(mut frame) && p.end(frame).is_none()
+    p.feed(frame, mut events)
+    assert p.normalize(mut last) && p.end(last) is .Some(.Completed)
+    p.feed(last, mut events)
+    let a = ir.aggregate()
+    for e in events { a.push(e) }
+    assert a.answer().finish_reason() == .ToolCalls
+    assert a.usage == ir.Usage { input: 15, cache_read: 5, output: 5, reasoning: 3 }
+    let v = replay(a.answer())
+    let parts = v.items()[0].at("parts").items()
+    assert parts[0].at("thoughtSignature").is("thought-sig")
+    assert parts[1].at("thoughtSignature").is("call-sig")
+    assert parts[1].at("functionCall").at("args").at("city").is("Paris")
+}
+
+test "partial_function_arguments_form_one_tool_call" {
+    let a = answer(r#"[{"candidates":[{"content":{"parts":[{"functionCall":{"id":"call-1","name":"lookup","partialArgs":[{"jsonPath":"$.city","stringValue":"New "}],"willContinue":true},"thoughtSignature":"sig"}]}}]},{"candidates":[{"content":{"parts":[{"functionCall":{"partialArgs":[{"jsonPath":"$.city","stringValue":"York"},{"jsonPath":"$.options.limit","numberValue":2}],"willContinue":false}}]},"finishReason":"STOP"}]}]"#)?
+    assert a.parts.len() == 2
+    assert a.parts[0] is .Reasoning { sig: .Some(.Gemini(s)), .. } && s == "sig"
+    assert a.parts[1] is .ToolCall { args, .. } && args == r#"{"city":"New York","options":{"limit":2}}"#
+}
+
+test "a_continuation_that_brings_the_call_id_late_stays_in_the_open_call" {
+    let a = answer(r#"[{"candidates":[{"content":{"parts":[{"functionCall":{"name":"lookup","partialArgs":[{"jsonPath":"$.city","stringValue":"New "}],"willContinue":true}}]}}]},{"candidates":[{"content":{"parts":[{"functionCall":{"id":"call-late","partialArgs":[{"jsonPath":"$.city","stringValue":"York"}]}}]},"finishReason":"STOP"}]}]"#)?
+    assert a.parts.len() == 1
+    assert a.parts[0] is .ToolCall { args, .. } && args == r#"{"city":"New York"}"#
+}
+
+test "a_wrapped_antigravity_error_is_not_mistaken_for_a_clean_tool_response" {
+    let p = Parser {}
+    let v = json.parse(r#"{"response":{"error":{"code":503,"message":"capacity exhausted"}}}"#)?
+    assert p.normalize(mut v) && p.end(v) is .Some(.Failed)
+    let events: Vec<ir.Event> = []
+    p.feed(v, mut events)
+    assert events[0] is .Error { status: 503, message } && message == "capacity exhausted"
+    for code in [json.uint(200), json.string("oops"), json.uint(700)] {
+        events.clear()
+        p.feed(json.object().with("error", json.object().with("code", code.clone())), mut events)
+        assert events[0] is .Error { status: 502, .. }
+    }
+}
+
+test "blocked_and_malformed_responses_remain_distinct" {
+    let v = json.parse(r#"{"promptFeedback":{"blockReason":"SAFETY"}}"#)?
+    let events = full_to_events(v)
+    assert events[0] is .Refusal(text) && text.contains("SAFETY")
+    assert events[1] is .Finish(.Filter)
+    for reason in ["OTHER", "TOO_MANY_TOOL_CALLS", "NO_IMAGE"] {
+        let frame = json.object().with("candidates", json.array([json.object().with_str("finishReason", reason)])).with("usageMetadata", json.object())
+        assert Parser {}.end(frame) is .Some(.Completed)
+        assert full_to_events(frame)[0] is .Finish(.Stop)
+    }
+}
+
+test "abnormal_finishes_fail_only_before_any_output" {
+    for reason in ["MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL", "MALFORMED_RESPONSE"] {
+        let p = Parser {}
+        let v = json.object().with("candidates", json.array([json.object().with_str("finishReason", reason)])).with("usageMetadata", json.object())
+        assert p.failed(v) && p.end(v) is .Some(.Failed)
+        assert full_to_events(v)[0] is .Error { status: 422, .. }
+        let thought = json.parse(r#"{"candidates":[{"content":{"parts":[{"thought":true,"text":"hm"}]}}]}"#)?
+        let _ = p.normalize(mut thought)
+        assert p.failed(v)
+        let visible = json.parse(r#"{"candidates":[{"content":{"parts":[{"text":"partial"}]}}]}"#)?
+        let _ = p.normalize(mut visible)
+        assert !p.failed(v) && !(p.end(v) is .Some(.Failed))
+    }
+}
+
+test "empty_shells_are_not_output_but_grounding_is" {
+    for part in [r#"{"text":" "}"#, r#"{"functionCall":{}}"#, r#"{"functionCall":{"args":{}}}"#, r#"{"inlineData":{}}"#, r#"{"fileData":{}}"#, r#"{"executableCode":{}}"#, r#"{"codeExecutionResult":{}}"#] {
+        let v = json.parse("{\"candidates\":[{\"content\":{\"parts\":[$part]},\"finishReason\":\"MALFORMED_FUNCTION_CALL\"}]}")?
+        mark_zero_output(mut v)
+        assert v.at("error").at("status").is("PROXI_ZERO_OUTPUT")
+    }
+    assert frame_has_output(json.parse(r#"{"candidates":[{"groundingMetadata":{"groundingChunks":[{}]}}]}"#)?)
+    for candidate in [r#""content":{"parts":[{"functionCall":{"name":"run"}}]}"#, r#""content":{"parts":[{"inlineData":{"mimeType":"image/png","data":"AA=="}}]}"#, r#""content":{"parts":[{"text":"hi"}]}"#, r#""groundingMetadata":{"groundingChunks":[{"web":{"uri":"https://a.test"}}]}"#] {
+        let p = Parser {}
+        let v = json.parse("{\"candidates\":[{$candidate,\"finishReason\":\"MALFORMED_FUNCTION_CALL\"}],\"usageMetadata\":{\"promptTokenCount\":3,\"candidatesTokenCount\":0}}")?
+        let _ = p.normalize(mut v)
+        assert !(p.end(v) is .Some(.Failed)) && !v.encode().contains("PROXI_ZERO_OUTPUT")
+    }
+}
+
+test "candidates_without_output_are_held_and_output_is_not" {
+    assert bufferable(json.parse(r#"{"candidates":[{"content":{"parts":[{"text":"","thoughtSignature":"sig"}]}}]}"#)?)
+    for part in [r#"{"text":"hi"}"#, r#"{"thought":true,"text":"hm"}"#, r#"{"functionCall":{"name":"read"}}"#, r#"{"inlineData":{"mimeType":"image/png","data":"x"}}"#] {
+        assert !bufferable(json.parse("{\"candidates\":[{\"content\":{\"parts\":[$part]}}]}")?)
+    }
+    assert !bufferable(json.parse(r#"{"candidates":[{"finishReason":"STOP"}]}"#)?)
+}
+
+test "draft_images_in_thoughts_are_not_output" {
+    let a = answer(r#"[{"candidates":[{"content":{"parts":[{"inlineData":{"mimeType":"image/png","data":"draft"},"thought":true},{"inlineData":{"mimeType":"image/png","data":"final"}}]},"finishReason":"STOP"}]}]"#)?
+    assert a.parts.len() == 1 && a.parts[0] is .Image(.Base64 { data, .. }) && data == "final"
+}
+
+test "tool_use_prompt_tokens_count_as_input" {
+    let v = json.parse(r#"{"usageMetadata":{"promptTokenCount":100,"toolUsePromptTokenCount":40,"cachedContentTokenCount":30,"candidatesTokenCount":5,"thoughtsTokenCount":2}}"#)?
+    assert usage(v) is .Some(u) && u.input == 110 && u.cache_read == 30 && u.output == 7
+}
+
+test "parallel_replay_preserves_signed_calls_and_leaves_siblings_and_thoughts_unsigned" {
+    let a = answer(r#"[{"candidates":[{"content":{"parts":[{"text":"checking","thought":true},{"functionCall":{"id":"call_1","name":"first","args":{}},"thoughtSignature":"signature"},{"functionCall":{"id":"call_2","name":"second","args":{}}}]},"finishReason":"STOP"}]}]"#)?
+    let v = replay(a)
+    let parts = v.items()[0].at("parts").items()
+    assert !parts[0].has("thoughtSignature") && parts[1].at("thoughtSignature").is("signature") && !parts[2].has("thoughtSignature")
+}
+
+test "signatures_on_answer_text_and_empty_parts_replay_in_place" {
+    let a = answer(r#"[{"candidates":[{"content":{"parts":[{"text":"Answer","thoughtSignature":"text-sig"}]}}]},{"candidates":[{"content":{"parts":[{"text":" continues"}]}}]},{"candidates":[{"content":{"parts":[{"text":"","thoughtSignature":"tail-sig"}]},"finishReason":"STOP"}]}]"#)?
+    assert a.text() == "Answer continues"
+    let v = replay(a)
+    assert v.items()[0].at("parts").to_value().encode() == r#"[{"text":"Answer continues","thoughtSignature":"text-sig"},{"text":"","thoughtSignature":"tail-sig"}]"#
+}
+
+test "signatures_of_googles_own_tool_calls_do_not_reach_a_function_call" {
+    for sig in ["search-sig", "call-sig"] {
+        let a = answer("[{\"candidates\":[{\"content\":{\"parts\":[{\"toolCall\":{},\"thoughtSignature\":\"search-sig\"},{\"text\":\"Hi\"},{\"text\":\"\",\"thoughtSignature\":\"$sig\"},{\"functionCall\":{\"id\":\"c1\",\"name\":\"lookup\"}}]}}]}]")?
+        let v = replay(a)
+        let expected = if sig == "search-sig" { "skip_thought_signature_validator" } else { "call-sig" }
+        assert v.items()[0].at("parts").items()[1].at("thoughtSignature").is(expected)
+    }
+}
+
+test "a_top_level_rpc_error_is_classified_and_redacted" {
+    let p = Parser {}
+    let v = json.parse(r#"{"error":{"code":"8","message":"quota"}}"#)?
+    assert p.normalize(mut v)
+    assert v.at("error").at("code").u64() is .Some(429)
+}
+
+test "gemini_token_totals_wrap_like_rust_release_builds" {
+    let answer = ir.Answer { usage: ir.Usage { input: std.u64.MAX, output: 5 } }
+    assert render_full(answer, "m").at("usageMetadata").at("totalTokenCount").u64() is .Some(4)
+}

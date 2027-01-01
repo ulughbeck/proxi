@@ -1,0 +1,263 @@
+/// What proxi asks Claude's account endpoints: sign-in, refresh, the profile, model lists, usage and banked resets. Ported
+/// from src/providers/anthropic/mod.rs.
+namespace providers.anthropic
+
+// Claude Code asks for the Console scope when it signs in, but refresh keeps the scope below. Reference: CLIProxyAPI
+// ea0b4712.
+const AUTHORIZE_SCOPE: str = "org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload"
+const SCOPE: str = "user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload"
+
+pub fn oauth(at: provider.Endpoints) -> providers.oauth.Config {
+    providers.oauth.Config {
+        token_url: at.token.clone()
+        client_id: "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+        refresh_scope: .Some(SCOPE)
+        encoding: .Json
+        redirect_uri: "http://localhost:54545/callback"
+        token_state: true
+        authorize_url: "https://claude.ai/oauth/authorize"
+        scopes: AUTHORIZE_SCOPE
+        extra_authorize: [("code", "true")]
+    }
+}
+
+/// A request to Claude's account endpoints, as Claude Code sends it.
+priv fn account_request(at: provider.Endpoints, method: wire.Method, path: str, c: account.Credentials) -> wire.Request fails { failure.Error } {
+    let headers = wire.Headers {}
+    providers.shared.insert(mut headers, "authorization", "Bearer ${c.access_token.expose()}")?
+    headers.append("anthropic-beta", "oauth-2025-04-20")
+    headers.append("user-agent", user_agent())
+    wire.Request { method, url: "${base(at)}$path", headers, profile: .Node, timeout: .Some(std.time.seconds(25)) }
+}
+
+/// The OAuth profile lookup, as Claude Code's Axios client sends it. Reference: CLIProxyAPI applyClaudeOAuthAxiosHeaders,
+/// commit f63a925d.
+priv fn profile_request(at: provider.Endpoints, c: account.Credentials) -> wire.Request fails { failure.Error } {
+    let headers = wire.Headers {}
+    headers.append("accept", "application/json, text/plain, */*")
+    headers.append("content-type", "application/json")
+    providers.shared.insert(mut headers, "authorization", "Bearer ${c.access_token.expose()}")?
+    headers.append("user-agent", "axios/1.15.2")
+    wire.Request { method: .Get, url: "${base(at)}/api/oauth/profile", headers, profile: .Node, timeout: .Some(std.time.seconds(20)) }
+}
+
+priv fn read_profile(at: provider.Endpoints, c: account.Credentials, now: stamp.At) -> json.Value needs { px.Upstream } fails { failure.Error } {
+    let req = profile_request(at, c)?
+    providers.shared.fetch(move req, now)?
+}
+
+priv fn random_device_id() -> str needs { px.Ids } { std.enc.hex_str(px.Ids.bytes(32)) }
+
+/// Fills in the account from the OAuth profile. After a refresh the old refresh token is already spent, so a failed lookup
+/// keeps the new tokens, and the account looks its identity up again later. Reference: CLIProxyAPI ClaudeAuth.RefreshTokens.
+priv fn with_profile(at: provider.Endpoints, move c: account.Credentials, now: stamp.At) -> account.Credentials needs { px.Upstream, px.Ids, std.Log } {
+    if c.account_id.is_none() || c.email.is_none() {
+        try {
+            let profile = read_profile(at, c, now)?
+            if c.account_id.is_none() { c.account_id = providers.shared.string(profile.at("account").at("uuid")) }
+            if c.email.is_none() { c.email = providers.shared.string(profile.at("account").at("email")) }
+        } catch { e => std.Log.warn("could not read the Claude profile: ${e.message()}") }
+    }
+    if c.device_id.is_none() { c.device_id = .Some(random_device_id()) }
+    c
+}
+
+priv fn wall() -> stamp.At needs { std.sys.Clock } { stamp.wall(std.time.Timestamp { ns: std.time.wall_ns() }) }
+
+pub fn refresh(at: provider.Endpoints, c: account.Credentials, force: bool, now: stamp.At) -> account.Credentials needs { px.Upstream, px.Ids, std.sys.Clock, std.Log } fails { failure.Error } {
+    if !force && !c.needs_refresh(now) { return with_profile(at, c.clone(), now) }
+    let answer = providers.oauth.refresh_token(.Node, oauth(at), c, now)?
+    let read = wall()
+    with_profile(at, providers.oauth.parse_tokens(answer, .Some(c.clone()), read)?, read)
+}
+
+pub fn exchange(at: provider.Endpoints, code: str, verifier: str, state: str, now: stamp.At) -> account.Credentials needs { px.Upstream, px.Ids, std.sys.Clock, std.Log } fails { failure.Error } {
+    let answer = providers.oauth.exchange_token(.Node, oauth(at), code, verifier, state, now)?
+    let read = wall()
+    with_profile(at, providers.oauth.parse_tokens(answer, .None, read)?, read)
+}
+
+/// Reads the OAuth profile, as Claude Code does after sign-in, then the model list. The account works without the list, so a
+/// list that cannot be read is left out.
+pub fn check(at: provider.Endpoints, c: account.Credentials, now: stamp.At) -> Vec<str> needs { px.Upstream } fails { failure.Error } {
+    let profile = read_profile(at, c, now)?
+    let plan: Option<str> = .None
+    if profile.at("organization").at("organization_type").owned() is .Some(kind) {
+        let name: str = kind.clone()
+        while name.starts_with("claude_") { name = name[7..].clone() }
+        plan = .Some(name.replace("_", " "))
+    }
+    let lines: Vec<str> = [providers.shared.signed_in(profile.at("account").at("email").owned(), plan) ?? "profile readable"]
+    let models: Option<Vec<json.Value>> = try list_oauth_models(at, c, now)
+    if models is .Some(list) { lines.push("${list.len()} models available") }
+    lines
+}
+
+/// Reads the model list with the subscription token, as Claude Code does.
+pub fn list_oauth_models(at: provider.Endpoints, c: account.Credentials, now: stamp.At) -> Vec<json.Value> needs { px.Upstream } fails { failure.Error } {
+    let page = account_request(at, .Get, "/v1/models?beta=true&", c)?
+    page.headers.append("anthropic-version", "2023-06-01")
+    list_models(page, now)?
+}
+
+pub fn list_api_models(at: provider.Endpoints, c: account.Credentials, now: stamp.At) -> Vec<json.Value> needs { px.Upstream } fails { failure.Error } {
+    let headers = wire.Headers {}
+    providers.shared.insert(mut headers, "x-api-key", c.access_token.expose().to_owned())?
+    headers.append("anthropic-version", "2023-06-01")
+    list_models(wire.Request { method: .Get, url: "${base(at)}/v1/models?", headers, timeout: .Some(std.time.seconds(20)) }, now)?
+}
+
+/// Reads every page of Anthropic's model list. The query goes at the end of the page's URL.
+priv fn list_models(page: wire.Request, now: stamp.At) -> Vec<json.Value> needs { px.Upstream } fails { failure.Error } {
+    let models: Vec<json.Value> = []
+    let after = ""
+    // Pages are bounded so a misbehaving endpoint cannot loop forever.
+    for _ in 0..20 {
+        let query = "limit=1000"
+        if !after.is_empty() {
+            query.push("&after_id=")
+            std.url.encode_form(mut query, after)
+        }
+        let value = providers.shared.model_list(wire.Request { url: "${page.url}$query", ..page.clone() }, now)?
+        for model in value.at("data").items() { if model_entry(model) is .Some(entry) { models.push(entry.clone()) } }
+        let last: str = value.at("last_id").text().to_owned()
+        if last.is_empty() || !value.at("has_more").is_true() || last == after { break }
+        after = last
+    }
+    models
+}
+
+priv fn positive(v: json.Ref) -> Option<u64> {
+    let n = v.u64() ?? return .None
+    if n > 0 { .Some(n) } else { .None }
+}
+
+/// A model entry from Anthropic's model list. Its capabilities describe the reasoning controls.
+pub fn model_entry(model: json.Value) -> Option<json.Value> {
+    let id = model.at("id").str() ?? return .None
+    let created: Option<stamp.At> = try stamp.rfc3339(model.at("created_at").text())
+    let context = positive(model.at("max_input_tokens"))
+    let most = positive(model.at("max_tokens"))
+    .Some(json.object().with_str("id", id).with_str("object", "model")
+        .with("created", json.int(if created is .Some(t) { t.seconds() } else { 0 })).with_str("owned_by", "anthropic")
+        .with("display_name", model.at("display_name").to_value())
+        .with("context_length", if context is .Some(n) { json.uint(n) } else { json.null() })
+        .with("max_completion_tokens", if most is .Some(n) { json.uint(n) } else { json.null() })
+        .with("thinking", thinking_support(model.at("capabilities"), most)))
+}
+
+priv fn supported(v: json.Ref) -> bool { v.at("supported").is_true() }
+
+/// Capabilities in the shape of `thinking.Support`. Null when the list gives no capabilities.
+priv fn thinking_support(capabilities: json.Ref, max_tokens: Option<u64>) -> json.Value {
+    let modes = capabilities.at("thinking")
+    if !modes.is_object() { return json.null() }
+    if !supported(modes) { return json.bool(false) }
+    let effort = capabilities.at("effort")
+    let levels: Vec<json.Value> = []
+    for level in ["low", "medium", "high", "xhigh", "max"] { if supported(effort) && supported(effort.at(level)) { levels.push(json.string(level)) } }
+    let types = modes.at("types")
+    // A model without `disabled` may still turn thinking off with `between_tools`, as Sonnet 5.5 does.
+    let between = !supported(types.at("disabled")) && supported(types.at("between_tools"))
+    let out = json.object().with("zero_allowed", json.bool(supported(types.at("disabled")) || between))
+        .with("dynamic_allowed", json.bool(supported(types.at("adaptive")))).with("levels", json.array(move levels))
+    if between { out.set("disable_type", json.string("between_tools")) }
+    if supported(types.at("enabled")) {
+        out.set("min", json.uint(1024))
+        out.set("max", json.uint(max_tokens ?? 128_000))
+    }
+    out
+}
+
+/// The usage Claude Code shows in `/usage`, and the account's banked resets. The endpoints are undocumented. The grant list
+/// is read every time, since it says whether each grant can be spent now. Reference: CLIProxyAPI Management Center
+/// claudeUsage.ts and claudeResetGrants.ts.
+pub fn read_usage(at: provider.Endpoints, c: account.Credentials, now: stamp.At) -> usage.Usage needs { px.Upstream } fails { failure.Error } {
+    let req = account_request(at, .Get, "/api/oauth/usage", c)?
+    let value = providers.shared.fetch(move req, now)?
+    let out = providers.anthropic.usage.from_endpoint(value, now) ?? usage.Usage {}
+    out.report = .Some(usage.QuotaReport { usage: move value })
+    let listing = account_request(at, .Get, "/api/oauth/usage?cedar_ember=1&skip_spend=1", c)?
+    try {
+        let grants = providers.shared.fetch(move listing, now)?
+        if providers.anthropic.usage.reset_grants(grants.at("cedar_ember"), now) is .Some(found) {
+            out.resets = found.resets.clone()
+            out.redeemable = .Some(found.usable)
+        }
+    } catch { e => out.retry_after = e.retry_after() }
+    out
+}
+
+/// Claims a reset grant for the account's organization. `request` names the spend: a second claim under it is the same one.
+/// Reference: CLIProxyAPI Management Center claimClaudeResetGrant.
+pub fn redeem(at: provider.Endpoints, c: account.Credentials, id: str, request: str, now: stamp.At) -> providers.shared.Spent needs { px.Upstream } fails { failure.Error } {
+    let profile = read_profile(at, c, now)?
+    let organization = providers.shared.parse_uuid(profile.at("organization").at("uuid").text().to_owned())
+        ?? fail providers.shared.upstream(502, "the Claude profile names no organization")
+    let req = account_request(at, .Post, "/api/organizations/$organization/reset_rate_limits", c)?
+    req.headers.append("content-type", "application/json")
+    let claim = json.object().with_str("program", "cedar_ember").with_str("grant_id", id).with_str("request_id", request)
+    req.body = std.bytes.of_str(claim.encode())
+    providers.shared.spend(move req, "result", ["reset", "already_used"], ["not_limited", "cooldown", "ineligible", "unavailable"], "Claude did not reset the limits", now)?
+}
+
+/// A login from Claude Code's own credentials or CLIProxyAPI's file.
+pub fn import_oauth(value: json.Value) -> account.Credentials needs { px.Ids } fails { failure.Error } {
+    // `claude` is CLIProxyAPI's name for these files.
+    if value.at("type").owned() is .Some(kind) {
+        if kind != "claude" && kind != "anthropic-oauth" { fail .Authentication("credential file belongs to another provider") }
+    }
+    let nested = value.at("claudeAiOauth")
+    let tokens = if nested.is_object() { nested } else { value.ref() }
+    let access = providers.oauth.string(tokens, "access_token") ?? providers.oauth.string(tokens, "accessToken") ?? ""
+    let renew = first(providers.oauth.string(tokens, "refresh_token"), providers.oauth.string(tokens, "refreshToken"))
+    let expires_at = first(
+        first(providers.oauth.timestamp(tokens.at("expired")), providers.oauth.timestamp(tokens.at("expires_at"))),
+        first(providers.oauth.timestamp(tokens.at("expiresAt")), providers.oauth.timestamp(providers.oauth.claims(access).at("exp"))),
+    )
+    let devices = value.at("claude_device_ids").items()
+    let device: Option<str> = if devices.len() > 0 { devices[0].ref().owned() } else { .None }
+    let c = account.Credentials {
+        access_token: std.Redacted.new(access)
+        refresh_token: if renew is .Some(t) { .Some(std.Redacted.new(t.clone())) } else { .None }
+        expires_at
+        account_id: first(providers.oauth.string(value.ref(), "account_uuid"), providers.oauth.string(tokens, "accountUuid"))
+        email: providers.oauth.string(value.ref(), "email")
+        device_id: .Some(if valid_device(device) { device ?? "" } else { random_device_id() })
+    }
+    c.validate()?
+    c
+}
+
+/// The first of two that is there.
+priv fn first<T>(move a: Option<T>, move b: Option<T>) -> Option<T> { if a.is_some() { a } else { b } }
+
+priv fn valid_device(id: Option<str>) -> bool {
+    let text = id ?? return false
+    if text.len() != 64 { return false }
+    for i in 0..64 { if !std.text.is_ascii_hexdigit(text.byte(i)) { return false } }
+    true
+}
+
+pub fn import_key(value: json.Value) -> account.Credentials fails { failure.Error } {
+    let c = providers.shared.import_api_key(value, ["ANTHROPIC_API_KEY"])?
+    if c.access_token.expose().starts_with("sk-ant-oat") {
+        fail .Authentication("this is a Claude subscription token; sign in with anthropic-oauth instead")
+    }
+    c
+}
+
+/// A Responses compaction asks for a summary, which `output` seals into a capsule.
+pub fn input(from: ir.Format, op: provider.Operation, body: json.Value) -> Option<json.Value> fails { failure.Error } {
+    if from != .Responses || op != .Compact { return .None }
+    .Some(formats.compaction.summary(body.clone())?)
+}
+
+pub fn output(op: provider.Operation, move value: json.Value, model: str, created: i64, mut ids: ir.Fresh) -> json.Value fails { failure.Error } {
+    if op != .Compact { return value }
+    ids.made += 1
+    let random = std.crypto.sha256("${ids.seed}:nonce:${ids.made}")
+    let id = providers.shared.uuid(mut ids)
+    let item = providers.shared.uuid(mut ids)
+    formats.compaction.finish(value, model, created, random[0..12], id, item)?
+}

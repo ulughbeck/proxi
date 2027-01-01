@@ -1,0 +1,156 @@
+/// Keeps `up` serving after a crash. A trap ends a whole Blood process, where a panic in Rust ended one request, so the
+/// server runs as a child of a process that only waits and starts it again. The child shares the terminal, the process
+/// group and the standard streams, signals reach it, and its exit status becomes the command's, so nothing outside can
+/// tell, apart from a second `proxi` in `ps`. The PID file names the child.
+namespace supervise
+
+/// Set for the child to the supervisor's process ID, so it serves instead of supervising.
+pub const MARK: str = "PROXI_SUPERVISED"
+
+/// A server that crashes sooner than this after its start would only crash again.
+const SETTLED: i64 = 10
+
+/// What a crashed server printed last, kept to say why.
+const LAST_WORDS: u64 = 2000
+
+pub fn wanted() -> bool needs { std.sys.Env } { std.sys.Env.var(MARK).is_none() }
+
+/// Runs `words` until it ends other than by a crash, or crashes too soon. Gives its exit code, and ends this process by the
+/// same signal when one ended the child. `crashed` hears why each time.
+pub fn run(words: Vec<str>, settled: std.time.Duration, crashed: str -> ())
+    -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { stop.Stop }
+{
+    loop {
+        let start = std.sys.Clock.now()
+        let end = once(words)?
+        let reason = crash(end.exit)
+        if !reason.is_empty() {
+            let said = trim.both(end.said).to_owned()
+            crashed("proxi crashed: ${if said.is_empty() { reason } else { said }}")
+            if (std.sys.Clock.now() - start).to_i64() >= settled.ns { continue }
+        }
+        match end.exit {
+            .Code(code) => return code,
+            .Signal(number) => {
+                let _ = try std.sys.Process.kill(std.sys.Process.pid().to_u64(), signal(number))
+                // Only a signal this process ignores leaves it here.
+                return 128 + (number & 0x7f)
+            }
+            .Unknown => return 1,
+        }
+    }
+}
+
+/// Whose child this process is, and the signal that says it no longer is one. family.c.
+pub shareable extern service Family { fn getppid() -> i32 = "getppid"; fn px_follow(parent: i32) -> i32 = "px_follow"; }
+
+/// How long an abandoned server may take over its last requests and the token it may be renewing.
+const GRACE: u64 = 2_000_000_000
+
+/// Ends this server when its supervisor was killed, as the one process of a killed Rust server ends: a server nobody waits
+/// for would keep the port and the log. The system sends the signal to stop at once. What is still busy after that is cut
+/// off, with `last` for what an orderly end would have done. Runs until `done`.
+pub fn follow(supervisor: Option<i64>, done: std.sync.WaitFlag, last: () -> ()) needs { Family, std.sys.Process } {
+    let .Some(pid) = supervisor else { return }
+    let told = Family.px_follow(pid.to_i32()) == 0
+    while !done.wait_timeout(1_000_000_000) {
+        if Family.getppid().to_i64() == pid { continue }
+        if !told { let _ = try std.sys.Process.kill(std.sys.Process.pid().to_u64(), std.sys.Signal.Term.number()) }
+        if done.wait_timeout(GRACE) { return }
+        last()
+        std.sys.Process.exit(1)
+    }
+}
+
+/// Whether the supervisor is gone. Such a server leaves its PID file behind, as a killed one does, so that `down` and the
+/// next `up` see it and wait until it has let go of the port and the log.
+pub fn abandoned(supervisor: Option<i64>) -> bool needs { Family } { supervisor is .Some(pid) && Family.getppid().to_i64() != pid }
+
+/// The process that started this one to serve, if one did.
+pub fn supervisor() -> Option<i64> needs { Family, std.sys.Env } {
+    let pid = (try std.num.parse_i64(std.sys.Env.var(MARK) ?? "")).ok() ?? return .None
+    if Family.getppid().to_i64() == pid { .Some(pid) } else { .None }
+}
+
+/// How long a server has to run for a crash to be worth a new start.
+pub fn patience() -> std.time.Duration { std.time.seconds(SETTLED) }
+
+/// The signal in what the system reports, which also holds whether a core was dumped.
+priv fn signal(number: u8) -> i32 { (number & 0x7f).to_i32() }
+
+/// Why this end is a crash, or "" when it is not. A trap exits with 101. A fault in C code is one of these signals, which
+/// Blood's crash handler reports on Linux x86_64 by exiting with 128 and the signal, a code proxi never uses itself.
+pub fn crash(e: std.sys.Exit) -> str {
+    match e {
+        .Code(101) => "it stopped with exit status 101",
+        .Code(code) => if code > 128 { fault(code.to_i32() - 128) } else { "" },
+        .Signal(n) => fault(signal(n)),
+        _ => "",
+    }
+}
+
+priv fn fault(signal: i32) -> str {
+    match signal { 4 => "illegal instruction", 5 => "trace trap", 6 => "aborted", 8 => "arithmetic error", 7 | 10 | 11 => "memory fault", _ => "" }
+}
+
+priv struct End { exit: std.sys.Exit, said: str }
+
+priv fn once(words: Vec<str>) -> End
+    needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { stop.Stop }
+{
+    // Watched before the child exists, so a signal that comes early still reaches it.
+    let watcher = std.sys.Signals.open([.Int, .Term, .Hup, .Quit, .Usr1, .Usr2]) catch { e => fail stop.io("watching for signals", e) }
+    let env: Vec<str> = [("$k=$v") for (k, v) in std.sys.Env.vars() if k != MARK]
+    env.push("$MARK=${std.sys.Process.pid()}")
+    let pid = std.sync.Atomic.new<u64>(0)
+    let ended = std.sync.Atomic.new<bool>(false)
+    let result: Result<End, std.sys.IoError> = scope {
+        let child = fork {
+            let end = try serve(words, env, pid)
+            ended.store(true, .Release)
+            // Wakes the wait below.
+            let _ = try std.sys.Process.kill(std.sys.Process.pid().to_u64(), std.sys.Signal.Usr1.number())
+            match end { .Ok(e) => e.clone(), .Err(e) => fail e.clone() }
+        }
+        while !ended.load(.Acquire) {
+            let got = (try std.sys.Signals.wait(watcher, .None)).ok() ?? .None
+            if got is .Some(signal) {
+                let to = pid.load(.Acquire)
+                if to != 0 && !ended.load(.Acquire) { let _ = try std.sys.Process.kill(to, signal.number()) }
+            }
+        }
+        child.join()
+    }
+    let _ = try std.sys.Signals.close(move watcher)
+    match result { .Ok(e) => e.clone(), .Err(e) => fail stop.io("starting the server", e) }
+}
+
+priv fn serve(words: Vec<str>, env: Vec<str>, pid: std.sync.Atomic<u64>) -> End
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError }
+{
+    let command = std.sys.Command { args: words[1..].to_vec(), env: .Some(env.clone()), ..std.sys.command(words[0]) }
+    // On a terminal the server prints there itself. Elsewhere its output passes through here, to keep why it crashed.
+    let relay = !std.sys.Stdio.is_tty(2)
+    let options = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: if relay { .Capture } else { .Inherit }, own_group: false, ..std.sys.SpawnOptions.piped() }
+    let child = std.sys.spawn_io(command, options)?
+    pid.store(child.pid().to_u64(), .Release)
+    let said = std.bytes.Bytes.new()
+    while relay {
+        let chunk = std.bytes.Bytes.new()
+        let n = (try child.read_stderr_some(mut chunk)).ok() ?? 0
+        if n == 0 { break }
+        let _ = try std.sys.Stdio.write_err_bytes_no_sigpipe(chunk)
+        said.push_bytes(chunk)
+        if said.len() > LAST_WORDS * 2 { said = std.bytes.Bytes.from_vec(said.view_of()[said.len() - LAST_WORDS..].to_vec()) }
+    }
+    let exit = child.wait()?
+    End { exit, said: last_words(std.text.from_utf8_lossy(said)) }
+}
+
+/// The trap's own line, or nothing when the output ends in something else.
+priv fn last_words(text: str) -> str {
+    let found = ""
+    for line in text.lines() { if line.contains("blood trap:") { found = line.clone() } }
+    found
+}

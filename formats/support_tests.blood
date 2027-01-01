@@ -1,0 +1,76 @@
+/// What the tests of this package share. Tests have the names of their Rust originals in tests/ and src/formats/.
+namespace formats.tests
+
+priv fn v(text: str) -> json.Value { json.parse(text) catch { json.Bad { .. } => json.null() } }
+
+/// The value at a dotted path, such as `messages.1.content.0.text`, or null.
+priv fn at(value: json.Value, path: str) -> json.Value {
+    let here = value.clone()
+    for step in path.split(".") {
+        let n: Option<u64> = try std.num.parse_u64(step)
+        here = if n is .Some(i) { if i < here.items().len() { here.items()[i].clone() } else { json.null() } } else { here.at(step).to_value() }
+    }
+    here
+}
+
+/// Whether the value there equals this JSON.
+priv fn eq(value: json.Value, path: str, text: str) -> bool { json.same(at(value, path), v(text)) }
+
+/// The `field` of each item there, joined with spaces.
+priv fn each(value: json.Value, path: str, field: str) -> str {
+    std.text.join([item.at(field).text().to_owned() for item in at(value, path).items()], " ")
+}
+
+priv fn go(from_format: ir.Format, to: ir.Upstream, body: json.Value, model: str) -> formats.Translated fails { failure.Error } {
+    let ids = ir.Fresh { seed: "test" }
+    let notes: Vec<record.Note> = []
+    formats.translate(from_format, to, body, model, .None, catalog.Catalog {}, mut ids, mut notes)?
+}
+
+priv fn wire(from_format: ir.Format, to: ir.Upstream, body: str, model: str) -> json.Value fails { failure.Error } {
+    go(from_format, to, v(body), model)?.body
+}
+
+priv fn refused(from_format: ir.Format, to: ir.Upstream, body: str) -> bool {
+    let sent: Option<json.Value> = try wire(from_format, to, body, "claude-sonnet-4-6")
+    sent.is_none()
+}
+
+/// An upstream event as SSE brings it, named by its type.
+priv fn item(event: json.Value) -> formats.Item { formats.item(ir.Sse { event: event.at("type").owned(), data: event.encode() }) }
+
+priv fn parsed(upstream: ir.Upstream, events: Vec<str>) -> Vec<ir.Event> {
+    let p = formats.parser(upstream, ir.Request {}, ir.Fresh { seed: "parser" })
+    let out: Vec<ir.Event> = []
+    for event in events { p.feed(item(v(event)), mut out) }
+    out
+}
+
+priv fn rendered(format: ir.Format, request: ir.Request, events: Vec<ir.Event>) -> json.Value {
+    let r = formats.renderer(format, "model", request, ir.Fresh { seed: "renderer" }, 0)
+    let frames: Vec<ir.Frame> = []
+    for e in events { r.push(e, mut frames) }
+    r.finish(mut frames)
+    let values: Vec<json.Value> = []
+    for f in frames { let value = v(f.data); if value.is_object() { values.push(move value) } }
+    json.array(move values)
+}
+
+priv fn answer(events: Vec<ir.Event>) -> ir.Answer {
+    let all = ir.aggregate()
+    for e in events { all.push(e) }
+    all.answer()
+}
+
+priv fn whole(format: ir.Format, request: ir.Request, events: Vec<ir.Event>) -> json.Value {
+    let ids = ir.Fresh { seed: "whole" }
+    formats.render_full(format, answer(events), "m", request, mut ids, 0)
+}
+
+priv fn full_events(upstream: ir.Upstream, body: str) -> Vec<ir.Event> {
+    let ids = ir.Fresh { seed: "parser" }
+    let notes: Vec<record.Note> = []
+    formats.full_to_events(upstream, v(body), ir.Request {}, mut ids, mut notes)
+}
+
+priv fn last(value: json.Value) -> json.Value { value.kids[value.kids.len() - 1].clone() }

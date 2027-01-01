@@ -1,0 +1,100 @@
+namespace net
+
+// Reference: src/gateway/websocket.rs. Neither client offers permessage-deflate.
+pub struct WebSocket {
+    pub server: bool,
+    priv input: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv message: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv kind: u8 = 0, priv received_close: bool = false, priv sent_close: bool = false,
+}
+
+pub fn WebSocket.client() -> WebSocket { WebSocket { server: false } }
+pub fn WebSocket.server_side() -> WebSocket { WebSocket { server: true } }
+
+pub enum Message { Text(str), Binary(Vec<u8>), Ping(Vec<u8>), Pong(Vec<u8>), Close(Vec<u8>) }
+
+priv fn ws_error() -> wire.Broken { broken(.Body, "invalid WebSocket frame") }
+
+priv fn check_close(payload: [u8]) fails { wire.Broken } {
+    if payload.is_empty() { return }
+    if payload.len() < 2 || payload.len() > 125 { fail ws_error() }
+    let code = std.bytes.load_u16_be(payload, 0)
+    if code < 1000 || code >= 5000 || (code >= 1016 && code < 3000) || code is 1004 | 1005 | 1006 | 1015 { fail ws_error() }
+    if (try std.bytes.to_str(payload[2..payload.len()])) is .Err(_) { fail ws_error() }
+}
+
+pub fn WebSocket.feed(mut ws: WebSocket, input: [u8]) fails { wire.Broken } {
+    if ws.received_close || input.len() > BODY_LIMIT + SLICE + 14 - ws.input.len() { fail ws_error() }
+    ws.input.push_bytes(input)
+}
+
+/// Returns control frames even in the middle of a fragmented message. The caller replies to Ping and Close.
+pub fn WebSocket.next(mut ws: WebSocket) -> Option<Message> fails { wire.Broken } {
+    while !ws.received_close {
+        match http.ws_decode_frame(ws.input.view_of(), BODY_LIMIT) {
+            .Incomplete => return .None,
+            .TooLarge { .. } => fail broken(.TooLarge, "WebSocket frame too large"),
+            .Malformed => fail ws_error(),
+            .Frame { frame, consumed } => {
+                if consumed == 0 || consumed > ws.input.len() || frame.masked != ws.server { fail ws_error() }
+                ws.input.consume(consumed)
+                match frame.opcode {
+                    9 => return .Some(.Ping(move frame.payload)),
+                    10 => return .Some(.Pong(move frame.payload)),
+                    8 => {
+                        check_close(frame.payload.view_of())?
+                        ws.received_close = true
+                        return .Some(.Close(move frame.payload))
+                    },
+                    0 => if ws.kind == 0 { fail ws_error() },
+                    1 | 2 => {
+                        if ws.kind != 0 { fail ws_error() }
+                        ws.kind = frame.opcode
+                    },
+                    _ => fail ws_error(),
+                }
+                if frame.payload.len() > BODY_LIMIT - ws.message.len() { fail broken(.TooLarge, "WebSocket message too large") }
+                ws.message.push_bytes(frame.payload.view_of())
+                if frame.fin {
+                    let op = ws.kind
+                    ws.kind = 0
+                    let body = std.mem.replace<std.bytes.Bytes>(mut ws.message, std.bytes.Bytes.new())
+                    if op == 1 { return .Some(.Text(body.into_str() ?? fail ws_error())) }
+                    return .Some(.Binary(body.into_vec()))
+                }
+            },
+        }
+    }
+    .None
+}
+
+pub fn WebSocket.encode(mut ws: WebSocket, opcode: u8, body: [u8]) -> Vec<u8> needs { std.sys.Random } fails { wire.Broken } {
+    if ws.sent_close || (ws.received_close && opcode != 8) || !(opcode is 1 | 2 | 8 | 9 | 10) { fail ws_error() }
+    if body.len() > BODY_LIMIT || (opcode >= 8 && body.len() > 125) { fail ws_error() }
+    if opcode == 8 { check_close(body)? }
+    if opcode == 1 && (try std.bytes.to_str(body)) is .Err(_) { fail ws_error() }
+    let mask: Option<[u8; 4]> = .None
+    if !ws.server {
+        let key = std.sys.Random.bytes(4) ?? fail ws_error()
+        if key.len() != 4 { fail ws_error() }
+        mask = .Some([key[0], key[1], key[2], key[3]])
+    }
+    if opcode == 8 { ws.sent_close = true }
+    http.ws_encode_frame(true, opcode, body, mask).into_vec()
+}
+
+pub fn upgrade(req: http.Request) -> http.Outcome fails { http.InvalidHeader } {
+    let key = req.header("Sec-WebSocket-Key") ?? ""
+    let accept = http.websocket_accept_key(key)
+    if accept.is_empty() || (req.header("Sec-WebSocket-Version") ?? "") != "13" ||
+       !std.text.eq_ignore_ascii_case(req.header("upgrade") ?? "", "websocket") ||
+       !has_token(req.header("connection") ?? "", "upgrade") { return .Reply(http.Response.status(400)) }
+    let head = http.ResponseHead.new(101).with_header("Connection", "Upgrade")?
+        .with_header("Upgrade", "websocket")?.with_header("Sec-WebSocket-Accept", accept)?
+    .Upgrade { head: move head }
+}
+
+priv fn has_token(value: str, name: str) -> bool {
+    for part in value.split(",") { if std.text.eq_ignore_ascii_case(std.text.trim(part), name) { return true } }
+    false
+}

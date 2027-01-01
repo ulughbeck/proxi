@@ -1,0 +1,35 @@
+/// The machine's randomness as IDs. Reference: Rust's `Uuid::new_v4` and `rand`.
+namespace ids
+
+/// Randomness from the system that no ID has used yet. Asking the system for each ID would take longer than making it.
+priv struct Store { left: Vec<u8> = [] }
+
+priv fn store() -> Mutex<Store> { Mutex.new<Store>(Store {}) }
+priv fn empty(move s: Mutex<Store>) { let _ = Mutex.into_inner(move s) }
+
+pub layer Ids.Live: px.Ids needs { std.sys.Random } {
+    let store: Mutex<Store> = store()
+    defer empty(move store)
+    fn uuid() -> str {
+        let b = store.with { mut s =>
+            // `getentropy` gives at most 256 bytes at once.
+            if s.left.len() < 16 { s.left = random(256) }
+            let b = s.left[s.left.len() - 16..].to_vec()
+            s.left.truncate(s.left.len() - 16)
+            b
+        }
+        b[6] = (b[6] & 0x0f) | 0x40
+        b[8] = (b[8] & 0x3f) | 0x80
+        let hex = std.enc.hex_str(b)
+        "${hex[..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..]}"
+    }
+    /// For secrets, which never share a draw with an ID.
+    fn bytes(n: u64) -> Vec<u8> { random(n) }
+}
+
+/// Rust's `rand` stops the program when the system has no randomness, and so does this.
+priv fn random(n: u64) -> Vec<u8> needs { std.sys.Random } {
+    let got = try std.sys.Random.bytes(n)
+    assert got.is_ok()
+    match got { .Ok(b) => b.clone(), .Err(_) => [] }
+}

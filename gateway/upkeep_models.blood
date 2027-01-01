@@ -1,0 +1,91 @@
+/// The model lists the gateway routes on. Ported from src/gateway/upkeep.rs.
+namespace gateway
+
+priv fn models_path() -> str needs { Hub } {
+    let path = ""
+    Hub.core { mut c => if !c.home.is_empty() { path = "${c.home}/models.json" } }
+    path
+}
+
+/// Load before listening. Stale lists still serve requests while the first readings run.
+pub fn load_models() needs { Hub, auth.Sessions, px.Journal, std.sys.Clock, std.sys.Fs } {
+    let path = models_path()
+    if path.is_empty() { return }
+    let cache = home.load_models(path)
+    let accounts = auth.Sessions.loaded()
+    Hub.core { mut c =>
+        c.known = cache.known.clone()
+        for a in accounts {
+            let .Some(list) = cache.listed.get_view(a.id) else { continue }
+            if list.provider == a.provider.name() { c.state.listed.insert(a.id.clone(), list.to_owned()) }
+        }
+    }
+}
+
+priv fn save_models() needs { Hub, px.Journal, std.sys.Clock, std.sys.Fs } {
+    let path = models_path()
+    if path.is_empty() { return }
+    let gate = Hub.gate("models.json")
+    defer Shared.release_mutex(move gate)
+    Shared.with_mutex(gate) { mut _one =>
+        let cache = home.Models {}
+        Hub.core { mut c =>
+            cache.known = c.known.clone()
+            c.state.listed.for_each { id, list => cache.listed.insert(id.clone(), list.clone()) }
+        }
+        home.save_models(path, cache.listed, cache.known) catch { e =>
+            job_line(.Warn, UPKEEP, "", "could not write the model cache $path: ${e.message()}")
+        }
+    }
+}
+
+priv fn stale_list(s: routing.State, a: account.Loaded, now: stamp.At) -> bool {
+    let .Some(list) = s.listed.get_view(a.id) else { return true }
+    now.since(list.read).ns > 3_600_000_000_000 || list.client_version != providers.client_version(a.provider)
+}
+
+priv fn list_for(a: account.Loaded) -> Option<Vec<json.Value>>
+    needs { Hub, auth.Sessions, px.Upstream, std.sys.Clock } fails { failure.Error } {
+    let credentials = auth.Sessions.credentials(a.id, .None, .None)?
+    providers.list_models(a.provider, job_endpoints(a.provider), credentials, wall_now())?
+}
+
+priv fn learn_list(a: account.Loaded, revision: u64, move models: Vec<json.Value>, now: stamp.At) needs { Hub } {
+    let variants = providers.models.take_variants(mut models)
+    let ids: Vec<str> = []
+    for model in models { if model.at("id").owned() is .Some(id) { ids.push(id.clone()) } }
+    ids.sort()
+    ids.dedup()
+    let list = catalog.Listed { provider: a.provider.name(), read: now, client_version: providers.client_version(a.provider), ids, variants }
+    Hub.core { mut c =>
+        // Reference: CLIProxyAPI f75ea073. A name reused during the read must not inherit the old list.
+        if (c.jobs.revision.lookup(a.id) ?? 0) == revision {
+            c.known.learn(models)
+            c.state.listed.insert(a.id.clone(), list.clone())
+        }
+    }
+}
+
+priv fn refresh_models(all: bool) needs { Hub, auth.Sessions, px.Upstream, px.Journal, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let now = wall_now()
+    let accounts = auth.Sessions.loaded()
+    let due: Vec<(account.Loaded, u64)> = []
+    Hub.core { mut c =>
+        for a in accounts {
+            if all || stale_list(c.state, a, now) { due.push((a.clone(), c.jobs.revision.lookup(a.id) ?? 0)) }
+        }
+    }
+    if !all && due.is_empty() { return }
+    // A later account can fill in a model's fields, so merge in account order regardless of completion order.
+    let answers = std.tasks.par_map(due) { pair => let (a, revision) = pair; (a.clone(), revision, try list_for(a)) }
+    for answer in move answers {
+        let (a, revision, result) = move answer
+        if !present(a, revision) { continue }
+        match move result {
+            .Ok(.Some(models)) => learn_list(a, revision, move models, wall_now()),
+            .Ok(.None) => (),
+            .Err(e) => job_line(.Warn, UPKEEP, a.id, "could not read the model list: ${e.message()}"),
+        }
+    }
+    save_models()
+}

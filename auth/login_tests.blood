@@ -1,0 +1,147 @@
+/// Sign-in links, redirects, the callback page and device codes. Ported from tests/{auth,oauth_login,device_login}.rs.
+namespace auth_tests
+
+priv fn mock(port: u16) -> providers.oauth.Config {
+    providers.oauth.Config { authorize_url: "https://auth.example/authorize", token_url: "https://auth.example/token", client_id: "", redirect_uri: "http://127.0.0.1:$port/callback", scopes: "test" }
+}
+
+priv fn state_of(url: str) -> str { let from = (url.find("state=") ?? 0) + 6; url[from..url.find_from("&", from) ?? url.len()].clone() }
+
+test "pkce uses s256 and rejects wrong or missing state" {
+    provide { px.Ids.Counting } {
+        let c = providers.oauth.Config { authorize_url: "https://auth.example/a", token_url: "", client_id: "id 1", redirect_uri: "http://localhost:1455/auth/callback", scopes: "a:b c~*", resource: .Some("https://api/"), extra_authorize: [("x", "é")] }
+        let l = auth.login(c)
+        assert l.verifier.len() == 86 && l.state.len() == 43
+        assert l.url == "https://auth.example/a?client_id=id+1&response_type=code&scope=a%3Ab+c%7E*&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback&code_challenge=${auth.s256(l.verifier)}&code_challenge_method=S256&state=${l.state}&resource=https%3A%2F%2Fapi%2F&x=%C3%A9"
+        assert auth.s256("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        assert (try l.code_from_redirect("http://localhost:1455/auth/callback?code=code")).is_err()
+        assert (try l.code_from_redirect("http://localhost:1455/auth/callback?code=code&state=wrong")).is_err()
+        assert l.code_from_redirect("  http://localhost:1455/auth/callback?code=co%2Fde&state=${l.state}\n")? == "co/de"
+        assert l.code_from_redirect("code#${l.state}")? == "code"
+        for bad in ["code#other", "#${l.state}", "", "nonsense", "é#x"] { assert (try l.code_from_redirect(bad)) is .Err(e) && e.message() == "paste the full redirect URL or code#state" }
+        assert (try l.code_from_redirect("http://x/?error=denied&state=${l.state}")) is .Err(e) && e.message() == "authorization was rejected"
+        // A dynamic registration names the client it was issued; otherwise the configured one is known.
+        let a = l.from_redirect("http://127.0.0.1:1455/auth/callback?code=code&client_id=issued-client&state=${l.state}")?
+        assert a.client_id == .Some("issued-client") && a.code == "code" && l.from_redirect("code#${l.state}")?.client_id == .Some("id 1")
+    }
+}
+
+test "the callback page answers as the Rust one does" {
+    provide { px.Ids.Counting } {
+        let l = auth.login(mock(1455))
+        let get = "GET /callback?"
+        let tail = " HTTP/1.1\r\nhost: x\r\n\r\n"
+        assert auth.reply(l, "/callback", "${get}code=bad&state=wrong$tail").text == "OAuth state mismatch. Return to the terminal."
+        assert auth.reply(l, "/callback", "${get}error=access_denied&state=wrong$tail").outcome.is_none()
+        let denied = auth.reply(l, "/callback", "${get}error=access_denied$tail")
+        assert denied.status == 400 && denied.outcome is .Some(.Err(why)) && why == "authorization was rejected"
+        assert auth.reply(l, "/callback", "${get}state=${l.state}$tail").outcome is .Some(.Err(why)) && why == "authorization code is missing"
+        let ok = auth.reply(l, "/callback", "${get}code=a%20b&state=${l.state}$tail")
+        assert ok.status == 200 && ok.outcome is .Some(.Ok(a)) && a.code == "a b" && a.client_id.is_none()
+        assert auth.reply(l, "/callback", "GET /favicon.ico$tail").status == 404 && auth.reply(l, "/callback", "POST /callback$tail").status == 405
+        assert auth.reply(l, "/callback", "${get}state=1&state=2$tail").text == "Failed to deserialize query string: duplicate field `state`"
+        for junk in ["", "\r\n\r\n", "GET", "GET \r\n\r\n", "\u{0}\u{1} ? ?"] { assert auth.reply(l, "/callback", junk).outcome.is_none() }
+    }
+}
+
+priv fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 1, v6_only: .None })?
+    let port: Result<u16, std.sys.IoError> = try std.sys.Net.local_port(fd)
+    std.sys.Net.close_quiet(move fd)
+    port?
+}
+
+/// What a browser gets back for this query.
+priv fn visit(port: u16, query: str) -> str needs { std.sys.Net } {
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)
+    let .Ok(fd) = move opened else { return "no server" }
+    let got = std.bytes.Bytes.new()
+    let _ = try {
+        std.sys.Net.send(fd, std.bytes.of_str("GET /callback?$query HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"))?
+        while std.sys.Net.recv_upto(fd, mut got, 4096)? > 0 {}
+    }
+    std.sys.Net.close_quiet(move fd)
+    std.text.from_utf8_lossy(got)
+}
+
+test "callback rejects a wrong state, then a valid one is exchanged" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, px.Ids.Counting, px.Upstream.Script([.Ok(wire.Response { status: 200, body: std.bytes.of_str(r#"{"key":"sk-or-test-token"}"#) })]) } {
+        let port = free_port()?
+        let b = auth.start_browser(mock(port))?
+        let state = state_of(b.url())
+        let answers: Vec<str> = []
+        let r: Result<account.Credentials, failure.Error> = scope {
+            let browser = fork {
+                // A connection that says nothing does not hold up the others.
+                let silent: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)
+                let all: Vec<str> = [visit(port, "code=bad&state=wrong"), visit(port, "code=bad"), visit(port, "code=valid-code&client_id=issued&state=$state")]
+                match move silent { .Ok(fd) => std.sys.Net.close_quiet(move fd), .Err(_) => () }
+                all
+            }
+            let r: Result<account.Credentials, failure.Error> = try auth.finish_browser(move b, .OpenRouter, auth.release(), { => false })
+            answers = [a.clone() for a in browser.join_ok()]
+            r
+        }
+        assert answers[0].starts_with("HTTP/1.1 400") && answers[1].starts_with("HTTP/1.1 400") && answers[2].starts_with("HTTP/1.1 200")
+        assert r?.access_token.eq_str("sk-or-test-token")
+        let sent = json.parse_bytes(px.UpstreamLog.asked()[0].body)?
+        assert sent.at("code").is("valid-code") && sent.at("code_challenge_method").is("S256")
+    }
+}
+
+test "a denial without state ends the login without an exchange" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, px.Ids.Counting, px.Upstream.Script([]) } {
+        let port = free_port()?
+        let b = auth.start_browser(mock(port))?
+        let r: Result<account.Credentials, failure.Error> = scope {
+            let browser = fork { visit(port, "error=access_denied") }
+            let r: Result<account.Credentials, failure.Error> = try auth.finish_browser(move b, .OpenRouter, auth.release(), { => false })
+            let _ = browser.join_ok()
+            r
+        }
+        assert r is .Err(e) && e.message() == "authorization was rejected" && px.UpstreamLog.asked().is_empty()
+    }
+}
+
+priv fn start_and_stop(c: providers.oauth.Config) -> Result<(), failure.Error> needs { px.Ids, std.sys.Net } {
+    try { auth.stop_browser(auth.start_browser(c)?) }
+}
+
+test "cancelling and stopping release the callback listener" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, px.Ids.Counting, px.Upstream.Script([]) } {
+        let port = free_port()?
+        auth.stop_browser(auth.start_browser(mock(port))?)
+        let b = auth.start_browser(mock(port))?
+        // The port is taken while a sign-in waits.
+        let taken = start_and_stop(mock(port))
+        assert taken is .Err(e) && e.message().starts_with("cannot listen for the sign-in callback on port $port (Address already in use (os error ") && e.message().ends_with("close the program using it, or choose the paste sign-in method")
+        let r: Result<account.Credentials, failure.Error> = try auth.finish_browser(move b, .OpenRouter, auth.release(), { => true })
+        assert r.is_err()
+        auth.stop_browser(auth.start_browser(mock(port))?)
+        let none = start_and_stop(providers.oauth.Config { redirect_uri: "http://localhost/x", ..mock(1) })
+        assert none is .Err(e) && e.message() == "callback port is missing"
+    }
+}
+
+test "device login polls then exchanges with the device redirect uri" {
+    let verifier = "device-code-verifier"
+    let granted = json.object().with_str("authorization_code", "authorization-code").with_str("code_verifier", verifier).with_str("code_challenge", auth.s256(verifier)).encode()
+    let answers: Vec<Result<wire.Response, wire.Broken>> = []
+    let script: Vec<(u16, str)> = [(200, r#"{"device_auth_id":"device-id","usercode":"ABCD","interval":"1"}"#), (403, ""), (200, granted.clone()), (200, r#"{"access_token":"access","refresh_token":"refresh","expires_in":3600}"#)]
+    for (status, body) in script {
+        answers.push(.Ok(wire.Response { status, body: std.bytes.of_str(body) }))
+    }
+    provide { std.sys.Clock.Test, px.Ids.Counting, px.Upstream.Script(move answers) } {
+        let d = providers.device(.OpenAiOAuth, providers.endpoints(.OpenAiOAuth)) ?? providers.oauth.Device { user_code_url: "", poll_url: "", verification_url: "", redirect_uri: "" }
+        let c = providers.sign_in(.OpenAiOAuth, providers.endpoints(.OpenAiOAuth), .None) ?? mock(1)
+        let challenge = auth.start_device(.OpenAiOAuth, c, d)?
+        assert challenge.user_code == "ABCD" && challenge.verification_url == d.verification_url
+        let got = auth.finish_device(.OpenAiOAuth, c, d, challenge, { => false })?
+        assert got.access_token.eq_str("access") && got.refresh_token.is_some()
+        let asked = px.UpstreamLog.asked()
+        assert asked.len() == 4 && json.parse_bytes(asked[0].body)?.at("client_id").is("app_EMoamEEZ73f0CkXaXp7hrann")
+        assert std.text.from_utf8_lossy(asked[1].body) == r#"{"device_auth_id":"device-id","user_code":"ABCD"}"#
+        let form = std.text.from_utf8_lossy(asked[3].body)
+        assert form.contains("redirect_uri=https%3A%2F%2Fauth.openai.com%2Fdeviceauth%2Fcallback") && form.contains("code_verifier=device-code-verifier")
+    }
+}

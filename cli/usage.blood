@@ -1,0 +1,99 @@
+/// Help pages, usage lines and argument errors, with styles. Ported from clap's help template, `Usage` and `RichFormatter`.
+namespace usage
+
+/// Where parsing ended without a command to run: help, the version, or an error.
+pub struct Page {
+    /// Holds styles. The caller strips them when the stream shows none.
+    pub text: str
+    pub code: u8
+}
+
+const FOOTER: str = "\n\nFor more information, try '\u{1b}[1m--help\u{1b}[0m'.\n"
+
+pub fn error(message: str, tips: str, usage: str) -> Page {
+    let line = if usage.is_empty() { "" } else { "\n\n$usage" }
+    Page { text: "${style.ERROR}error:${style.RESET} $message$tips$line$FOOTER", code: 2 }
+}
+
+pub fn tip(text: str) -> str { "\n  ${style.valid("tip:")} $text" }
+
+/// `--listen <LISTEN>`, as errors name an option.
+pub fn name(f: spec.Flag) -> str { "--${f.long}${suffix(f)}" }
+
+priv fn suffix(f: spec.Flag) -> str {
+    if f.reads == .Nothing { return "" }
+    if f.bare { " [<${f.value}>]" } else { " <${f.value}>" }
+}
+
+priv fn bin(c: spec.Command) -> str { if c.name.is_empty() { "proxi" } else { "proxi ${c.name}" } }
+
+/// The usage line. With `used`, the positions of options already given, it shows those instead of `[OPTIONS]`.
+pub fn line(c: spec.Command, used: Vec<u64>) -> str { render(c, used, false) }
+
+/// The usage line for a value given to an option that takes none. Here clap shows all the options of a command together
+/// once `grouped` says one of them came before.
+pub fn joined(c: spec.Command, used: Vec<u64>, grouped: bool) -> str { render(c, used, grouped) }
+
+priv fn render(c: spec.Command, used: Vec<u64>, grouped: bool) -> str {
+    let out = "${style.head("Usage:")} ${style.literal(bin(c))}"
+    let extra = false
+    for f in c.options { if !f.long.is_empty() && f.long != "help" && f.long != "version" { extra = true } }
+    if used.is_empty() && extra { out.push(" [OPTIONS]") }
+    let seen: Set<u64> = Set.new()
+    for i in used {
+        let .Some(f) = c.options.get_view(i) else { continue }
+        if f.long.is_empty() || (grouped && !f.apart) || !seen.insert(i) { continue }
+        out.push(" ${style.literal("--${f.long}")}${suffix(f)}")
+    }
+    if grouped { out.push(" <${std.text.join([if f.long.is_empty() { f.value.clone() } else { name(f) } for f in c.options if !f.apart], "|")}>") }
+    for i in 0..c.options.len() {
+        let f = c.options[i]
+        if !f.long.is_empty() || (grouped && !f.apart) { continue }
+        out.push(if used.contains(i) { " <${f.value}>" } else { " [${f.value}]" })
+    }
+    if c.name.is_empty() { out.push(" <COMMAND>") }
+    out
+}
+
+/// One line of a help page: the styled left side and its width.
+priv struct Row { left: str, width: u64, right: str }
+
+pub fn help(c: spec.Command) -> str {
+    let out = "${c.about}\n\n${line(c, [])}\n"
+    if c.name.is_empty() {
+        section(mut out, "Commands:", [Row { left: style.literal(s.name), width: s.name.len(), right: s.about.clone() } for s in spec.commands()])
+    }
+    let places: Vec<Row> = []
+    let options: Vec<Row> = []
+    for f in c.options {
+        if f.long.is_empty() {
+            places.push(Row { left: "[${f.value}]", width: f.value.len() + 2, right: f.help.clone() })
+            continue
+        }
+        let short = if f.short.is_empty() { "    " } else { "${style.literal("-${f.short}")}, " }
+        let right: str = f.help.clone()
+        if !f.default.is_empty() { right.push(" [default: ${f.default}]") }
+        if f.reads == .Group { right.push(" [possible values: ${groups(false)}]") }
+        options.push(Row { left: "$short${style.literal("--${f.long}")}${suffix(f)}", width: 6 + f.long.len() + suffix(f).len(), right })
+    }
+    if !places.is_empty() { section(mut out, "Arguments:", places) }
+    section(mut out, "Options:", options)
+    out
+}
+
+priv fn section(mut out: str, title: str, rows: Vec<Row>) {
+    let widest: u64 = 0
+    for r in rows { widest = std.num.max<u64>(widest, r.width) }
+    out.push("\n${style.head(title)}\n")
+    for r in rows { out.push("  ${r.left}${std.text.repeat(" ", widest - r.width)}  ${r.right}\n") }
+}
+
+/// The values of `--group-by`, styled in an error.
+pub fn groups(styled: bool) -> str {
+    let out = ""
+    for g in spec.GROUPS {
+        if !out.is_empty() { out.push(", ") }
+        if styled { out.push(style.valid(g)) } else { out.push(g) }
+    }
+    out
+}

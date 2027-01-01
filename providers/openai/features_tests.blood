@@ -1,0 +1,128 @@
+namespace providers.openai
+
+priv fn sdk(op: provider.Operation, move body: json.Value, headers: wire.Headers = wire.Headers {}) -> provider.Prepared fails { failure.Error } {
+    let r = provider.Prepare { model: "gpt-5.4", headers: headers.clone(), body, stream: true, operation: op,
+        session_id: "session", client_session: true, native: true, image_generation: .Client }
+    let now = provider.Now { at: stamp.seconds(0), local_date: "", ids: ir.Fresh { seed: "seed" } }
+    let c = account.Credentials { access_token: std.Redacted.new("subscription"), account_id: .Some("account") }
+    provide { provider.Recall.Own } { providers.prepare(.OpenAiOAuth, providers.endpoints(.OpenAiOAuth), move r, c, mut now)? }
+}
+
+test "chatgpt_gets_sdk_requests_in_the_shape_its_backend_accepts" {
+    let p = sdk(.Generate, json.parse(r#"{"service_tier":"auto","prompt_cache_options":{"mode":"explicit"},
+        "context_management":[{"type":"compaction"}],
+        "tools":[{"type":"web_search_preview"}],"tool_choice":{"type":"web_search_preview_2025_03_11"},
+        "input":[{"role":"system","content":"be brief"},
+        {"role":"user","content":[{"type":"input_text","text":"q","prompt_cache_breakpoint":{}}]},
+        {"type":"function_call","call_id":"c1","name":"now","arguments":""},
+        {"type":"function_call_output","call_id":"c1","output":[{"type":"input_text","text":"noon","prompt_cache_breakpoint":{}}]}]}"#)?)?
+    for key in ["service_tier", "prompt_cache_options", "context_management"] { assert !p.body.has(key) }
+    assert !p.body.encode().contains("prompt_cache_breakpoint")
+    let items = p.body.at("input").items()
+    assert items[0].at("role").is("developer") && items[2].at("arguments").is("{}")
+    assert p.body.at("tools").items()[0].at("type").is("web_search") && p.body.at("tool_choice").at("type").is("web_search")
+    assert p.body.at("include").to_value().encode() == r#"["reasoning.encrypted_content"]"#
+    assert p.request.headers.text("x-codex-routing-hint") is .Some("model=gpt-5.4")
+    let fast = sdk(.Generate, json.parse(r#"{"service_tier":"fast","input":"q"}"#)?)?
+    assert fast.body.at("service_tier").is("priority")
+}
+
+test "websocket_keeps_continuation_and_prewarm_fields" {
+    let p = sdk(.WebSocket, json.parse(r#"{"input":[],"previous_response_id":"resp_1","generate":false}"#)?)?
+    assert p.body.at("type").is("response.create") && p.body.at("previous_response_id").is("resp_1")
+    assert p.body.at("generate").bool() is .Some(false) && !p.body.has("stream")
+    assert p.request.headers.text("openai-beta") is .Some("responses_websockets=2026-02-06")
+    assert p.request.headers.text("authorization") is .Some("Bearer subscription")
+}
+
+test "alpha_search_removes_cache_options_and_keeps_search_fields" {
+    let p = sdk(.Search, json.parse(r#"{"query":"docs","filters":{"scope":"web"},"prompt_cache_key":"key","prompt_cache_retention":"24h"}"#)?)?
+    assert p.request.url.ends_with("/alpha/search") && p.body.at("filters").at("scope").is("web")
+    assert !p.body.has("prompt_cache_key") && !p.body.has("prompt_cache_retention")
+}
+
+priv fn lite_metadata() -> json.Value { json.object().with_str("ws_request_header_x_openai_internal_codex_responses_lite", "true") }
+
+test "replayed_codex_web_searches_keep_a_declared_search_tool" {
+    let body = json.parse(r#"{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"look it up"}]},
+        {"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"search","query":"x"}}]}"#)?
+    let first = sdk(.Generate, body.clone())?
+    assert first.body.at("tools").items().any({ t => t.at("type").is("web_search") })
+    let lite = sdk(.Generate, body.clone().with("client_metadata", lite_metadata()))?
+    assert !lite.body.at("input").items().any({ t => t.at("type").is("web_search_call") })
+    assert !lite.body.at("tools").items().any({ t => t.at("type").is("web_search") })
+    let more = body.clone()
+    let extra = json.typed("additional_tools").with_str("role", "developer").with("tools", json.array([]))
+    let inputs = more.at("input").to_value()
+    inputs.kids.insert(0, move extra)?
+    more.set("input", move inputs)
+    let p = sdk(.Generate, move more)?
+    assert p.body.at("input").items().any({ t => t.at("type").is("web_search_call") })
+    assert p.body.at("tools").items().any({ t => t.at("type").is("web_search") })
+    let declared = sdk(.Compact, body.with("tools", json.array([json.typed("web_search_preview")])))?
+    let tools = declared.body.at("tools").items()
+    assert tools.len() == 1 && tools[0].at("type").text().starts_with("web_search")
+}
+
+test "codex_responses_lite_keeps_parallel_tool_calls_off_without_tools" {
+    let body = json.parse(r#"{"parallel_tool_calls":true,"input":[
+        {"type":"additional_tools","role":"developer","tools":[{"type":"function","name":"shell","parameters":{}}]},
+        {"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}"#)?
+    let h = wire.Headers {}
+    h.append("x-openai-internal-codex-responses-lite", "true")
+    let p = sdk(.Generate, body.clone(), h)?
+    assert p.body.at("parallel_tool_calls").bool() is .Some(false)
+    let ws = sdk(.WebSocket, body.clone().with("client_metadata", lite_metadata()))?
+    assert ws.body.at("parallel_tool_calls").bool() is .Some(false)
+    let compact = sdk(.Compact, body.clone(), h)?
+    assert compact.body.at("parallel_tool_calls").bool() is .Some(false) && compact.body.at("instructions").is("")
+    body.edit("input") { mut items => items.kids.retain { item => !item.at("type").is("additional_tools") } }
+    assert !sdk(.Compact, body.clone())?.body.has("parallel_tool_calls")
+    assert sdk(.WebSocket, move body)?.body.at("parallel_tool_calls").is_true()
+}
+
+test "codex_compaction_cleans_tool_schemas" {
+    let body = json.parse(r#"{"input":"hi","tools":[{"type":"function","name":"read","parameters":{"type":"object"}}]}"#)?
+    let generate = sdk(.Generate, body.clone())?
+    let compact = sdk(.Compact, move body)?
+    let params = compact.body.at("tools").items()[0].at("parameters")
+    assert params.to_value().encode() == generate.body.at("tools").items()[0].at("parameters").to_value().encode()
+    assert params.at("properties").to_value().encode() == "{}"
+}
+
+test "codex_compaction_drops_reasoning_carried_over_from_another_provider" {
+    let compact = sdk(.Compact, json.parse(r#"{"input":[
+        {"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]},
+        {"type":"reasoning","summary":[],"encrypted_content":"cpx-claude:sig"},
+        {"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"gAAAA-own"}]}"#)?)?
+    let items = compact.body.at("input").items()
+    assert items.len() == 2 && items[1].at("encrypted_content").is("gAAAA-own")
+}
+
+test "codex_backend_requests_carry_a_routing_hint_and_keep_summary_delivery" {
+    let h = wire.Headers {}
+    h.append("x-codex-routing-hint", "model=gpt-5.5")
+    let p = sdk(.Generate, json.parse(r#"{"input":"question","service_tier":"priority",
+        "stream_options":{"include_usage":true,"reasoning_summary_delivery":"sequential_cutoff"}}"#)?, h)?
+    assert p.request.headers.text("x-codex-routing-hint") is .Some("model=gpt-5.4;tier=priority")
+    assert p.body.at("stream_options").to_value().encode() == r#"{"reasoning_summary_delivery":"sequential_cutoff"}"#
+    let ws = sdk(.WebSocket, json.parse(r#"{"input":"question","stream_options":{"include_usage":true}}"#)?)?
+    assert ws.request.headers.text("x-codex-routing-hint") is .Some("model=gpt-5.4") && !ws.body.has("stream_options")
+    assert !sdk(.Search, json.object().with_str("query", "docs"))?.request.headers.has("x-codex-routing-hint")
+}
+
+test "codex_uses_its_model_list_version_and_preserves_the_callers_version_header" {
+    assert providers.client_version(.OpenAiOAuth) is .Some("0.180.0")
+    let agent = "codex-tui/0.180.0 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.180.0)"
+    let h = wire.Headers {}
+    h.append("version", "client-version")
+    for op in [provider.Operation.Generate, .WebSocket, .Compact, .Search] {
+        let native = sdk(op, json.object(), h)?
+        assert native.request.headers.text("user-agent") is .Some(s) && s == agent
+        assert native.request.headers.text("version") is .Some("client-version")
+        // Reference: CLIProxyAPI c56f8f37 passes an empty default to EnsureHeader on HTTP and WebSocket requests.
+        assert !sdk(op, json.object())?.request.headers.has("version")
+    }
+    let wham = backend(.OpenAiOAuth, "mock/wham/usage", account.api_key("test")?)?
+    assert wham.headers.text("user-agent") is .Some(s) && s == agent
+}

@@ -1,0 +1,41 @@
+namespace net
+
+/// Only idle sockets live in the shared pool. Neither DNS nor waiting for a response holds its lock.
+pub fn Engine.lend(mut idle: Engine, mut worker: Engine, req: Request, now: u64, mut poll: std.sys.Poller)
+    needs { Boring, Codecs, std.sys.Net, std.sys.Poll }
+{
+    let found = false
+    for i in 0..idle.slots.len_linear() {
+        let .Some(c) = idle.slots[i] else { continue }
+        if c.idle <= now {
+            if move idle.take(i) is .Some(old) { old.dispose(mut poll) }
+            continue
+        }
+        if found || !c.session.matches(req) { continue }
+        if move idle.take(i) is .Some(conn) {
+            if conn.session.protocol.h2.is_some() && !conn.fresh() { conn.dispose(mut poll); continue }
+            worker.put(0, move conn, mut poll)
+            found = true
+        }
+    }
+}
+
+pub fn Engine.keep(mut idle: Engine, mut worker: Engine, mut poll: std.sys.Poller)
+    needs { Boring, Codecs, std.sys.Net, std.sys.Poll }
+{
+    let .Some(c) = worker.take(0) else { return }
+    if c.idle == std.u64.MAX || !c.session.protocol.reusable || c.run || !c.session.raw.tx.is_empty() {
+        c.dispose(mut poll)
+        return
+    }
+    let .Some(s) = std.mem.replace<Option<Socket>>(mut c.socket, .None) else { c.dispose(mut poll); return }
+    s.disarm(mut poll)
+    stop_socket(std.mem.replace<Option<Socket>>(mut c.socket, .Some(move s)), mut poll)
+    let index = idle.slots.len_linear()
+    let oldest = std.u64.MAX
+    for i in 0..idle.slots.len_linear() {
+        let .Some(old) = idle.slots[i] else { index = i; break }
+        if idle.slots.len_linear() >= idle.cfg.max_idle && old.idle < oldest { index = i; oldest = old.idle }
+    }
+    idle.put(index, move c, mut poll)
+}

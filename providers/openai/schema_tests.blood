@@ -1,0 +1,33 @@
+namespace providers.openai
+
+test "unsupported_schema_parts_are_removed_and_data_is_kept" {
+    let tools = json.parse(r#"[{"type":"function","parameters":{"$schema":"draft","type":"object","properties":{"name":{"pattern":"^\\p{L}+$","default":"\\p{L}"},"count":{"minimum":0,"maximum":18446744073709551615},"big":{"maximum":1e30,"minimum":-1.5},"$id":{"pattern":"^[a-z]+$"},"tags":{"uniqueItems":true},"uniqueItems":{"default":true}},"patternProperties":{"^\\0":{},"^x-":{"pattern":"\\P{Lu}"}}}},{"type":"namespace","tools":[{"type":"function","parameters":{"type":"object"}}]}]"#)?
+    providers.openai.schema.tools(mut tools)
+    let params = tools.kids[0].at("parameters")
+    assert params.at("$$schema").is_null()
+    let props = params.at("properties")
+    assert props.at("name").at("pattern").is_null()
+    assert props.at("name").at("default").is("\\p{L}")
+    assert props.at("count").at("minimum").u64() is .Some(0)
+    assert props.at("count").at("maximum").is_null() && props.at("big").at("maximum").is_null()
+    assert props.at("big").at("minimum").f64() is .Some(n) && n == -1.5
+    assert props.at("$$id").at("pattern").is("^[a-z]+$$")
+    assert props.at("tags").at("uniqueItems").is_null() && props.at("uniqueItems").at("default").is_true()
+    assert params.at("patternProperties").to_value().encode() == r#"{"^x-":{}}"#
+    assert tools.kids[1].at("tools").items()[0].at("parameters").at("properties").is_object()
+}
+
+test "incremental_collaboration_namespaces_are_renamed_and_restored_together" {
+    let body = json.parse(r#"{"tools":[{"type":"namespace","name":"collaboration","tools":[]}],"input":[{"type":"additional_tools","tools":[{"type":"namespace","name":"collaboration","tools":[{"type":"function","name":"send_message"}]}]}]}"#)?
+    let conflict = body.clone()
+    conflict.edit("tools") { mut t => t.push(json.typed("namespace").with_str("name", "collaboration-optimize")) }
+    assert !providers.openai.collaboration.rename(mut conflict)
+    assert providers.openai.collaboration.rename(mut body)
+    assert body.at("tools").items()[0].at("name").is("collaboration-optimize")
+    assert body.at("input").items()[0].at("tools").items()[0].at("name").is("collaboration-optimize")
+    let event = json.parse(r#"{"response":{"output":[{"type":"function_call","name":"collaboration-optimize.send_message"},{"type":"custom_tool_call","name":"collaboration-optimize__foo"}]}}"#)?
+    assert providers.openai.collaboration.restore(mut event)
+    let output = event.at("response").at("output").items()
+    assert output[0].at("name").is("send_message") && output[0].at("namespace").is("collaboration")
+    assert output[1].at("name").is("collaboration__foo")
+}

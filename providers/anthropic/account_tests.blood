@@ -1,0 +1,256 @@
+/// Rate limits, usage, banked resets and account calls: the in-source tests of src/providers/anthropic/{mod,usage}.rs, the
+/// limits of tests/provider_features.rs, and what tests/{usage,models,claude_resets}.rs say of the provider itself.
+namespace providers.anthropic.account_tests
+
+const CLOCK: stamp.At = stamp.At { secs: 1_900_000_000, nanos: 250_000_000 }
+const UNIFIED: str = "anthropic-ratelimit-unified-"
+
+priv fn limited(pairs: [(str, str)], body: str) -> failure.Failure {
+    let headers = wire.Headers {}
+    for pair in pairs { headers.append(if pair.0 == "retry-after" { pair.0.clone() } else { "$UNIFIED${pair.0}" }, pair.1) }
+    providers.classify(.AnthropicOAuth, 429, headers, json.parse(body) ?? json.null(), CLOCK)
+}
+
+priv fn seconds(f: failure.Failure) -> i64 { if f.retry_after is .Some(d) { d.ns / 1_000_000_000 } else { -1 } }
+priv fn after(n: i64) -> str { "${CLOCK.seconds() + n}" }
+
+test "a_per_minute_limit_waits_for_its_retry_after_not_the_plan_reset" {
+    let pairs = [("retry-after", "20"), ("reset", after(4 * 3600))]
+    let minute = limited(pairs, r#"{"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed the output tokens per minute rate limit. Please try again later."}}"#)
+    assert seconds(minute) < 60 && minute.plan_limit.is_empty()
+    // Without a per-minute message, the plan reset still decides.
+    assert seconds(limited(pairs, r#"{"type":"error","error":{"type":"rate_limit_error","message":"rate limited"}}"#)) > 3 * 3600
+}
+
+test "a_fast_mode_refusal_belongs_to_the_request_unless_the_plan_is_spent" {
+    let body = r#"{"type":"error","error":{"type":"rate_limit_error","message":"Usage credits are required for fast mode."}}"#
+    assert !limited([], body).retryable
+    let spent = limited([("5h-status", "rejected")], body)
+    assert spent.retryable && spent.scope == .Account
+}
+
+test "rate_limit_resets_accept_fractional_and_date_formats" {
+    let five = limited([("5h-status", "rejected"), ("5h-reset", "${after(3600)}.500")], "{}")
+    // The reset, plus up to 30 seconds of slack.
+    assert five.scope == .Account && seconds(five) >= 3590 && seconds(five) <= 3631
+    // The 7d_oi window limits some models, not the whole subscription, while the shared windows have room.
+    assert limited([("status", "rejected"), ("7d_oi-status", "rejected"), ("5h-status", "allowed"), ("7d-status", "allowed_warning")], "{}").scope == .Model
+    // An overage rejection's unified reset is the end of the billing period, not a time to wait for.
+    let month = after(20 * 86_400)
+    let overage = limited([("status", "rejected"), ("representative-claim", "overage"), ("reset", month.clone()), ("overage-reset", month.clone())], "{}")
+    assert overage.scope == .Model && overage.retry_after.is_none()
+    // A shared-window reset past the seven-day window is ignored.
+    let far = limited([("7d-status", "rejected"), ("7d-reset", month)], "{}")
+    assert far.scope == .Account && far.retry_after.is_none()
+}
+
+test "a_fable_only_rejection_without_5h_headers_stays_model_scoped" {
+    let week = after(6 * 86_400)
+    let pairs: Vec<(str, str)> = [
+        ("status", "rejected"), ("representative-claim", "seven_day_overage_included"), ("7d-status", "allowed"), ("7d-utilization", "0.62"),
+        ("7d-reset", week.clone()), ("7d_oi-status", "rejected"), ("overage-status", "rejected"), ("overage-disabled-reason", "out_of_credits"), ("reset", week),
+    ]
+    assert limited(pairs, "{}").scope == .Model
+    // A 5h window that is present and exhausted still cools the account.
+    pairs.push(("5h-utilization", "1.0"))
+    assert limited(pairs, "{}").scope == .Account
+}
+
+/// The provider's half of tests/plan_limit_headers.rs; the gateway answers later requests with these headers.
+test "a_spent_five_hour_window_is_answered_locally_with_unified_headers" {
+    let f = limited([
+        ("status", "rejected"), ("5h-status", "rejected"), ("5h-reset", after(10_800)), ("5h-utilization", "1.0"), ("7d-status", "allowed"),
+        ("representative-claim", "five_hour"), ("surprise", "not passed through"),
+    ], r#"{"type":"error","error":{"type":"rate_limit_error","message":"rate limited"}}"#)
+    let headers = wire.Headers { entries: f.plan_limit.clone() }
+    for pair in [("status", "rejected"), ("reset", after(10_800)), ("representative-claim", "five_hour"), ("5h-status", "rejected"), ("5h-utilization", "1"), ("7d-status", "allowed")] {
+        assert headers.text("$UNIFIED${pair.0}") == .Some(pair.1.clone())
+    }
+    assert !headers.has("${UNIFIED}surprise")
+}
+
+test "a_per_minute_limit_is_answered_locally_without_unified_headers" {
+    let f = limited([("retry-after", "30")], r#"{"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed the requests per minute rate limit. Please try again later."}}"#)
+    assert f.plan_limit.is_empty() && seconds(f) >= 30 && seconds(f) <= 60
+}
+
+/// The provider's half of the test in tests/provider_features.rs; the gateway then asks the next key.
+test "an_anthropic_key_without_credit_fails_over_before_any_output_and_rests" {
+    let body = json.parse(r#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."}}"#)?
+    let f = providers.classify(.AnthropicApi, 400, wire.Headers {}, body, CLOCK)
+    assert f.status == 402 && f.retryable && f.scope == .Account && seconds(f) == 1800
+}
+
+test "utilization is written as Rust writes numbers" {
+    let cases: Vec<(f64, str)> = [(1.0, "1"), (0.42, "0.42"), (0.0, "0"), (1.25, "1.25"), (1e-9, "0.000000001"), (1.5e-7, "0.00000015"), (1e25, "10000000000000000000000000"), (1.2345e22, "12345000000000000000000")]
+    for pair in cases {
+        assert providers.anthropic.decimal(pair.0) == pair.1
+    }
+}
+
+test "usage_is_read_as_percentages_from_either_shape" {
+    let first = providers.anthropic.usage.from_endpoint(json.parse(r#"{"five_hour":{"utilization":0.5,"resets_at":"2030-01-01T05:00:00Z"},"seven_day":{"utilization":42.5,"resets_at":"2030-01-07T00:00:00+00:00"},"seven_day_sonnet":{"utilization":99.0,"resets_at":"2030-01-07T00:00:00Z"}}"#)?, CLOCK)
+    let .Some(old) = first else { assert false; return }
+    assert old.windows.len() == 2 && old.windows[0].used == 0.005 && old.windows[1].used == 0.425
+    let second = providers.anthropic.usage.from_endpoint(json.parse(r#"{"five_hour":null,"seven_day":null,"limits":[{"kind":"session","percent":10,"resets_at":"2030-01-01T05:00:00Z"},{"kind":"weekly_all","percent":64,"resets_at":"2030-01-07T00:00:00Z"},{"kind":"weekly_scoped","percent":100,"resets_at":"2030-01-07T00:00:00Z","scope":{"model":{"display_name":"Fable"}}}]}"#)?, CLOCK)
+    let .Some(new) = second else { assert false; return }
+    assert new.windows.len() == 2 && new.windows[0].used == 0.1 && new.windows[0].label() == "session"
+    assert new.windows[1].used == 0.64 && new.windows[1].weekly()
+    assert providers.anthropic.usage.from_endpoint(json.parse(r#"{"extra_usage":{"is_enabled":false}}"#)?, CLOCK).is_none()
+}
+
+priv fn grants(block: str) -> Option<providers.anthropic.usage.Grants> fails { json.Bad } {
+    let v = json.parse(block)?
+    providers.anthropic.usage.reset_grants(v.ref(), stamp.seconds(1_890_000_000))
+}
+
+priv fn ids(g: providers.anthropic.usage.Grants) -> str { std.text.join([r.id.clone() for r in g.resets], " ") }
+
+test "reset_grants_count_only_what_can_be_spent_now" {
+    let list = r#""at_limit":false,"next_grant_id":"b","grants":[{"id":"a","resets_total":2,"resets_left":2,"usable_now":true},{"id":"b","resets_total":2,"resets_left":2,"usable_now":true,"use_requires_limit":false,"ends_at":"2030-01-01T00:00:00Z"},{"id":"c","resets_total":2,"resets_left":2,"usable_now":true,"paused":true},{"id":"d","resets_total":2,"resets_left":2,"usable_now":true,"ends_at":"2000-01-01T00:00:00Z"}]}"#
+    let .Some(open) = grants("{\"eligible\":true,$list")? else { assert false; return }
+    // `a` needs the account at its limit; `c` is paused and `d` has ended.
+    assert ids(open) == "b b a a" && open.usable == 2
+    let .Some(cooling) = grants("{\"eligible\":true,\"cooldown_until\":\"2029-11-22T04:00:00Z\",$list")? else { assert false; return }
+    assert cooling.usable == 0
+    let .Some(refused) = grants(r#"{"eligible":false,"ineligible_reason":"tier"}"#)? else { assert false; return }
+    assert refused.resets.is_empty() && refused.usable == 0
+    // An unreadable block gives no resets rather than a guess.
+    assert grants(r#"{"grants":[]}"#)?.is_none()
+    assert grants(r#"{"eligible":true,"grants":[{"id":"x","resets_left":"1"}]}"#)?.is_none()
+}
+
+test "a_model_weekly_grant_is_unusable_only_when_its_known_usage_is_zero" {
+    let one = r#""resets_total":1,"resets_left":1,"usable_now":true,"use_requires_limit":false"#
+    let block = "{\"eligible\":true,\"at_limit\":true,\"next_grant_id\":\"empty\",\"grants\":[{\"id\":\"empty\",$one,\"gives_back_weekly\":true,\"percent_used\":{\"seven_day_fable\":0,\"other\":0}},{\"id\":\"unknown\",$one,\"gives_back_weekly\":true,\"percent_used\":{\"seven_day_fable\":0,\"other\":\"x\"}},{\"id\":\"none\",$one,\"gives_back_weekly\":true},{\"id\":\"week\",$one,\"type\":\"weekly\"}]}"
+    let .Some(g) = grants(block)? else { assert false; return }
+    // Usage that reads zero everywhere makes the grant unusable. One bad value, or none, means the usage is unknown, so the
+    // grant stays usable. Every one of them stays listed.
+    assert ids(g) == "none unknown week empty" && g.usable == 3
+    assert g.resets[0].kind == .ModelWeekly && g.resets[2].kind == .Weekly && !g.resets[3].usable
+    // A grant that gives back a weekly limit must say so with a real boolean.
+    assert grants("{\"eligible\":true,\"grants\":[{\"id\":\"x\",$one,\"gives_back_weekly\":\"yes\"}]}")?.is_none()
+}
+
+// ---------------------------------------------------------------- calls
+
+priv fn ok(body: str) -> Result<wire.Response, wire.Broken> { .Ok(wire.Response { status: 200, body: std.bytes.of_str(body) }) }
+priv fn at() -> provider.Endpoints { provider.Endpoints { base: "http://upstream/", token: "http://upstream/token" } }
+priv fn login(expires: i64) -> account.Credentials {
+    account.Credentials { access_token: std.Redacted.new("old"), refresh_token: .Some(std.Redacted.new("refresh-1")), expires_at: .Some(CLOCK.plus(std.time.seconds(expires))) }
+}
+
+const PROFILE: str = r#"{"account":{"uuid":"acct","email":"me@example.com"},"organization":{"uuid":"550E8400-E29B-41D4-A716-446655440000","organization_type":"claude_max"}}"#
+
+test "account_checks_read_without_generating" {
+    let models = r#"{"data":[{"id":"claude-a"},{"id":"claude-b"}],"has_more":false}"#
+    provide { px.Upstream.Script([ok(models), ok(PROFILE), ok(models)]) } {
+        assert providers.check(.AnthropicApi, at(), login(0), CLOCK)? == ["2 models available"]
+        assert providers.check(.AnthropicOAuth, at(), login(0), CLOCK)? == ["signed in as me@example.com (max plan)", "2 models available"]
+        for r in px.UpstreamLog.asked() { assert r.method == .Get && !r.url.contains("/messages") }
+    }
+}
+
+test "a_claude_reset_grant_is_claimed_for_a_used_up_account" {
+    provide { px.Upstream.Script([ok(PROFILE), ok(r#"{"result":"reset"}"#), ok(PROFILE), ok(r#"{"result":"denied"}"#), ok("{}")]) } {
+        assert providers.redeem(.AnthropicOAuth, at(), login(3600), "grant-1", "request-1", CLOCK)? is .Confirmed
+        let claim = px.UpstreamLog.asked()[1].clone()
+        assert claim.method == .Post && claim.url == "http://upstream/api/organizations/550e8400-e29b-41d4-a716-446655440000/reset_rate_limits"
+        let body = json.parse_bytes(claim.body)?
+        assert body.at("program").is("cedar_ember") && body.at("grant_id").is("grant-1") && body.at("request_id").is("request-1")
+        // A refusal is reported and never tried again, and without an organization nothing is claimed.
+        for want in ["Claude did not reset the limits: denied", "the Claude profile names no organization"] {
+            let why = match try providers.redeem(.AnthropicOAuth, at(), login(3600), "grant-1", "request-1", CLOCK) { .Ok(s) => if s.why() is .Some(e) { e.message() } else { "spent" }, .Err(e) => e.message() }
+            assert why == want
+        }
+        assert px.UpstreamLog.asked().len() == 5
+    }
+}
+
+priv fn lost(phase: wire.Phase) -> Result<wire.Response, wire.Broken> { .Err(wire.Broken { phase, detail: "gone" }) }
+
+/// How a claim ends whose request got this answer.
+priv fn ending(move r: Result<wire.Response, wire.Broken>) -> str {
+    provide { px.Upstream.Script([ok(PROFILE), move r]) } {
+        match try providers.redeem(.AnthropicOAuth, at(), login(3600), "grant-1", "request-1", CLOCK) {
+            .Ok(.Confirmed) => "confirmed", .Ok(.Refused(_)) => "refused", .Ok(.Unknown(_)) => "unknown", .Err(_) => "unsent",
+        }
+    }
+}
+
+test "only_an_answer_that_settles_a_claim_ends_it" {
+    for word in ["reset", "already_used"] { assert ending(ok("{\"result\":\"$word\"}")) == "confirmed" }
+    for word in ["not_limited", "cooldown", "ineligible", "unavailable"] { assert ending(ok("{\"result\":\"$word\"}")) == "refused" }
+    for body in ["{\"result\":\"new\"}", "{}", "<html>", ""] { assert ending(ok(body)) == "unknown" }
+    for status in [401u16, 403, 429] { assert ending(.Ok(wire.Response { status })) == "refused" }
+    for status in [302u16, 400, 404, 409, 500, 502, 503] { assert ending(.Ok(wire.Response { status })) == "unknown" }
+    for phase in [wire.Phase.Resolve, .Connect, .Tls] { assert ending(lost(phase)) == "unsent" }
+    for phase in [wire.Phase.Sent, .Body, .TooLarge, .Timeout] { assert ending(lost(phase)) == "unknown" }
+}
+
+test "a_refresh_keeps_the_new_tokens_when_the_profile_cannot_be_read" {
+    let tokens = r#"{"access_token":"new","refresh_token":"refresh-2","expires_in":3600}"#
+    provide { px.Upstream.Script([ok(tokens), .Err(wire.Broken { phase: .Connect, detail: "gone" })]), px.Ids.Counting, std.sys.Clock.Test, std.Log.Null } {
+        let c = providers.refresh(.AnthropicOAuth, at(), login(-60), false, CLOCK)?
+        assert c.access_token.expose() == "new" && c.account_id.is_none() && (c.device_id ?? "").len() == 64
+        let asked = px.UpstreamLog.asked()
+        assert asked[0].unpooled && asked[0].profile == .Node && asked[0].url == "http://upstream/token"
+        let body = json.parse_bytes(asked[0].body)?
+        assert body.at("refresh_token").is("refresh-1") && !body.at("scope").text().contains("org:create_api_key")
+    }
+}
+
+test "a_server_error_is_not_retried_with_the_same_token" {
+    provide { px.Upstream.Script([.Ok(wire.Response { status: 500 }), ok("{}")]), px.Ids.Counting, std.sys.Clock.Test, std.Log.Null } {
+        let result = try providers.refresh(.AnthropicOAuth, at(), login(-60), false, CLOCK)
+        let spent = match result { .Ok(_) => false, .Err(e) => providers.oauth.is_unknown_outcome(e) }
+        assert spent && px.UpstreamLog.asked().len() == 1
+    }
+}
+
+test "a_held_account_is_not_told_to_sign_in_again" {
+    let body = std.bytes.of_str(r#"{"error":"invalid_grant","error_description":"account_on_hold"}"#)
+    provide { px.Upstream.Script([.Ok(wire.Response { status: 400, body })]), px.Ids.Counting, std.sys.Clock.Test, std.Log.Null } {
+        let held = match try providers.refresh(.AnthropicOAuth, at(), login(-60), true, CLOCK) { .Ok(_) => false, .Err(e) => providers.oauth.is_on_hold(e) }
+        assert held
+    }
+}
+
+/// Ported from tests/quota_reporting.rs: the dashboard shows what the upstream said, and routing sees only the shared windows.
+test "claude_report_keeps_session_weekly_and_scoped_limits_without_routing_them" {
+    let answer = r#"{"five_hour":{"utilization":20.0,"resets_at":"2030-04-01T05:00:00Z"},"seven_day":{"utilization":40.0,"resets_at":"2030-04-07T00:00:00Z"},"seven_day_opus":{"utilization":91.0,"resets_at":"2030-04-07T00:00:00Z"},"limits":[{"kind":"weekly_scoped","percent":98,"scope":{"model":{"display_name":"Opus"}}}],"extra_usage":{"is_enabled":true,"monthly_limit":100}}"#
+    provide { px.Upstream.Script([ok(answer), ok(answer)]), std.Log.Null } {
+        let u = providers.read_usage(.AnthropicOAuth, at(), login(3600), .None, CLOCK)? ?? usage.Usage {}
+        assert u.report is .Some(r) && json.same(r.usage, json.parse(answer)?) && r.credits.is_none()
+        assert [w.used for w in u.windows] == [0.2, 0.4] && u.fullest(CLOCK) == 0.4
+    }
+}
+
+test "claude_scoped_only_payload_still_has_a_report" {
+    let answer = r#"{"five_hour":null,"seven_day":null,"limits":[{"kind":"weekly_scoped","percent":88,"scope":{"model":{"display_name":"Opus"}}}]}"#
+    provide { px.Upstream.Script([ok(answer), ok(answer)]), std.Log.Null } {
+        let u = providers.read_usage(.AnthropicOAuth, at(), login(3600), .None, CLOCK)? ?? usage.Usage {}
+        assert u.report is .Some(r) && json.same(r.usage, json.parse(answer)?) && u.windows.is_empty()
+    }
+}
+
+test "only_subscription_providers_advertise_quota_reports" {
+    assert providers.quota_source(.AnthropicOAuth) == .Some(.Claude) && providers.quota_source(.OpenAiOAuth) == .Some(.Codex)
+    assert providers.quota_source(.AnthropicApi).is_none() && providers.quota_source(.OpenAiApi).is_none()
+}
+
+/// Ported from tests/usage_polling.rs.
+test "usage_errors_preserve_retry_after_seconds_and_http_dates" {
+    let cases: Vec<(str, Option<i64>)> = [("600", .Some(600_000)), ("0.5", .Some(500)), ("Sun, 17 Mar 2030 18:46:40 GMT", .Some(3_599_750)), ("0", .Some(0)), ("invalid", .None), ("-1", .None)]
+    for (header, ms) in cases {
+        let headers = wire.Headers {}
+        headers.append("retry-after", header)
+        let answer = wire.Response { status: 429, headers, body: std.bytes.of_str(r#"{"error":{"message":"Rate limited. Please try again later."}}"#) }
+        provide { px.Upstream.Script([.Ok(answer)]), std.Log.Null } {
+            let .Err(e) = try providers.read_usage(.AnthropicOAuth, at(), login(3600), .None, CLOCK) else { assert false; return }
+            assert e.status() == 429 && e.message() == "Rate limited. Please try again later."
+            let waited: Option<i64> = if e.retry_after() is .Some(d) { .Some(d.ns / 1_000_000) } else { .None }
+            assert waited == ms
+        }
+    }
+}

@@ -1,0 +1,616 @@
+namespace web.view
+
+// What each event does to the model, and which effects follow. This file holds the plumbing, the
+// session, the tabs and the Dashboard tab; the other tabs are in update_accounts.blood and
+// update_logs.blood.
+
+pub fn Req.name(r: Req) -> str {
+    match r {
+        .Bootstrap => "bootstrap",
+        .SignIn => "sign-in",
+        .SignOut => "sign-out",
+        .Overview => "overview",
+        .QuotaHistory => "quota-history",
+        .ProviderNames => "provider-names",
+        .Providers => "providers",
+        .Quota => "quota",
+        .QuotaRefresh => "quota-refresh",
+        .TimelineHistory { .. } => "timeline-history",
+        .Doctor => "doctor",
+        .Config => "config",
+        .SaveConfig => "save-config",
+        .AccountEnable { .. } => "account-enable",
+        .AccountRemove { .. } => "account-remove",
+        .WizardOpen => "wizard-open",
+        .LoginStart => "login-start",
+        .LoginPoll { .. } => "login-poll",
+        .LoginCancel { .. } => "login-cancel",
+        .LoginRecheck { .. } => "login-recheck",
+        .LoginComplete => "login-complete",
+        .SaveAccount { .. } => "save-account",
+        .Requests { .. } => "requests",
+        .RequestUpdates => "request-updates",
+        .RequestDetail { .. } => "request-detail",
+        .Logs { .. } => "logs",
+    }
+}
+
+/// Sends a request to /admin and remembers what it was for.
+pub fn ask(mut m: Model, mut out: Vec<Effect>, move req: Req, method: str, path: str, body: str) {
+    let token = m.next_token
+    m.next_token = if token >= 4000000000 { 1 } else { token + 1 }
+    m.pending.push(Pending { token, req: move req })
+    out.push(Effect.Fetch { token, method: "$method", path: "/admin$path", body: "$body" })
+}
+
+pub fn waiting(m: Model, name: str) -> bool { m.pending.any { p => p.req.name() == name } }
+
+/// Drops the requests of one kind. Their answers are ignored.
+pub fn drop_requests(mut m: Model, mut out: Vec<Effect>, name: str) {
+    for p in m.pending { if p.req.name() == name { out.push(Effect.Abort(p.token)) } }
+    m.pending.retain { p => p.req.name() != name }
+}
+
+pub fn patch(mut out: Vec<Effect>, r: Region) { out.push(Effect.Patch(r)) }
+
+/// The text of a failed request: the server's own message, or the status.
+pub fn error_text(status: u32, body: str) -> str {
+    if status == 0 { return "Failed to fetch" }
+    let parsed: Option<ErrorBody> = try std.json.decode<ErrorBody>(body)
+    if parsed is .Some(e) && e.error is .Some(text) && !text.is_empty() { return "$text" }
+    "Request failed ($status)"
+}
+
+pub fn show_error(mut m: Model, mut out: Vec<Effect>, message: str) {
+    if !m.booted { return }
+    m.error = "$message"
+    patch(mut out, .Shell)
+}
+
+/// A JSON string.
+pub fn quoted(text: str) -> str { std.json.encode(text) }
+
+/// Adds `key=value` to a query string, as `URLSearchParams` writes it.
+pub fn push_query(mut query: str, key: str, value: str) {
+    if !query.is_empty() { query.push("&") }
+    std.url.encode_form(mut query, key)
+    query.push("=")
+    std.url.encode_form(mut query, value)
+}
+
+/// A path segment, as `encodeURIComponent` writes it.
+pub fn segment(text: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, text)
+    out
+}
+
+/// Draws one region from the model.
+pub fn render(m: Model, r: Region) -> html.Html needs { Locale } {
+    let b = html.Buffer.with_capacity(8192)
+    draw_region(mut b, m, r)
+    b.finish()
+}
+
+/// [[render]] that fails on anything the buffer refused, for tests.
+pub fn render_strict(m: Model, r: Region) -> html.Html needs { Locale } fails { html.Error } {
+    let b = html.Buffer.with_capacity(8192)
+    draw_region(mut b, m, r)
+    b.finish_strict()?
+}
+
+priv fn draw_region(mut b: html.Buffer, m: Model, r: Region) needs { Locale } {
+    match r {
+        .Shell => shell(mut b, m),
+        .Dashboard => dashboard(mut b, m),
+        .Providers => providers(mut b, m),
+        .Wizard => wizard(mut b, m),
+        .Requests => request_rows(mut b, m),
+        .Detail => request_detail(mut b, m),
+        .Logs => log_lines(mut b, m),
+        .Checks => checks(mut b, m),
+        .Settings => settings(mut b, m),
+    }
+}
+
+/// Handles one event. Returns whether the browser's own handling of it should be stopped.
+pub fn update(mut m: Model, move e: Event, mut out: Vec<Effect>) -> bool needs { Locale } {
+    match move e {
+        .Start { path, theme } => {
+            m.path = move path
+            m.theme = if theme == "light" || theme == "dark" { move theme } else { "system" }
+            out.push(Effect.Theme)
+            patch(mut out, .Shell)
+            ask(mut m, mut out, .Bootstrap, "GET", "/bootstrap", "")
+            false
+        },
+        .Fetched { token, status, body } => {
+            fetched(mut m, mut out, token, status, body)
+            false
+        },
+        .Tick(timer) => {
+            tick(mut m, mut out, timer)
+            false
+        },
+        .Dom { kind, verb, subject, value, x, y } => dom(mut m, mut out, kind, verb, subject, value, x, y),
+        .World { what, detail } => {
+            world(mut m, mut out, what, detail)
+            false
+        },
+        .Settled => {
+            let live = m.settle_live
+            m.settle_live = false
+            pump_requests(mut m, mut out, live)
+            pump_logs(mut m, mut out, live)
+            false
+        },
+    }
+}
+
+priv fn fetched(mut m: Model, mut out: Vec<Effect>, token: u32, status: u32, body: str) {
+    let found = m.pending.find_index { p => p.token == token }
+    let .Some(i) = found else { return }
+    let name = m.pending[i].req.name()
+    let pending = m.pending.remove(i) catch { NotFound { .. } => return }
+    let ok = status >= 200 && status < 300
+    if status == 401 && name != "bootstrap" && name != "sign-in" {
+        require_sign_in(mut m, mut out, "Your session ended. Sign in again.", true)
+        return
+    }
+    let Pending { req, .. } = move pending
+    match move req {
+        .Bootstrap => on_bootstrap(mut m, mut out, ok, status, body),
+        .SignIn => on_sign_in(mut m, mut out, ok, status, body),
+        .SignOut => {
+            m.signing_out = false
+            if ok { require_sign_in(mut m, mut out, "", true) } else { show_error(mut m, mut out, error_text(status, body)) }
+            patch(mut out, .Shell)
+        },
+        .Overview => on_overview(mut m, mut out, ok, status, body),
+        .QuotaHistory => on_quota_history(mut m, mut out, ok, body),
+        .ProviderNames => on_provider_names(mut m, mut out, ok, body),
+        .Providers => on_providers(mut m, mut out, ok, status, body),
+        .Quota => on_quota(mut m, mut out, ok, status, body),
+        .QuotaRefresh => on_quota(mut m, mut out, ok, status, body),
+        .TimelineHistory { key, window } => on_timeline_history(mut m, mut out, ok, body, key, window),
+        .Doctor => on_doctor(mut m, mut out, ok, status, body),
+        .Config => on_config(mut m, mut out, ok, status, body),
+        .SaveConfig => on_save_config(mut m, mut out, ok, status, body),
+        .AccountEnable { id } => on_account_enable(mut m, mut out, ok, status, body, id),
+        .AccountRemove { id } => on_account_remove(mut m, mut out, ok, status, body, id),
+        .WizardOpen => on_wizard_open(mut m, mut out, ok, status, body),
+        .LoginStart => on_login_start(mut m, mut out, ok, status, body),
+        .LoginPoll { id } => on_login_poll(mut m, mut out, ok, status, body, id),
+        .LoginCancel { id, after } => on_login_cancel(mut m, mut out, ok, status, body, id, after),
+        .LoginRecheck { id, after } => on_login_recheck(mut m, mut out, ok, body, id, after),
+        .LoginComplete => on_login_complete(mut m, mut out, ok, status, body),
+        .SaveAccount { verb } => on_save_account(mut m, mut out, ok, status, body, verb),
+        .Requests { kind } => on_requests(mut m, mut out, ok, status, body, kind),
+        .RequestUpdates => on_request_updates(mut m, mut out, ok, status, body),
+        .RequestDetail { id } => on_request_detail(mut m, mut out, ok, status, body, id),
+        .Logs { kind } => on_logs(mut m, mut out, ok, status, body, kind),
+    }
+}
+
+priv fn tick(mut m: Model, mut out: Vec<Effect>, timer: u32) {
+    if timer == T_OVERVIEW {
+        if !m.screen.hidden { load_overview(mut m, mut out, true) }
+    } else if timer == T_REQUESTS {
+        request_tick(mut m, mut out)
+    } else if timer == T_DETAIL {
+        load_request_detail(mut m, mut out)
+    } else if timer == T_LOGS {
+        m.logs.burst = 0
+        pump_logs(mut m, mut out, true)
+    } else if timer == T_LOGIN {
+        poll_login(mut m, mut out)
+    } else if timer == T_REQUEST_SEARCH {
+        if trim.both(m.requests.search_box) != m.requests.search {
+            reset_requests(mut m, mut out)
+            pump_requests(mut m, mut out, true)
+        }
+    } else if timer == T_LOG_SEARCH {
+        apply_log_filters(mut m, mut out)
+    }
+}
+
+priv fn world(mut m: Model, mut out: Vec<Effect>, what: str, detail: str) {
+    match what {
+        "popstate" => {
+            m.path = "$detail"
+            navigate(mut m, mut out)
+        },
+        "visible" => {
+            if m.booted && m.tab is .Some(tab) && tab == Tab.Dashboard { load_overview(mut m, mut out, true) }
+        },
+        "resize" => {
+            // A chart is drawn for the width it has, so a new width draws them again.
+            if m.tab is .Some(tab) && tab == Tab.Dashboard && m.history.is_some() {
+                m.pools_built += 1
+                patch(mut out, .Dashboard)
+            }
+        },
+        "storage" => {
+            m.theme = if detail == "light" || detail == "dark" { "$detail" } else { "system" }
+            out.push(Effect.Theme)
+            patch(mut out, .Shell)
+        },
+        "scheme" => {
+            if m.theme == "system" { out.push(Effect.Theme) }
+        },
+        _ => (),
+    }
+}
+
+priv fn dom(mut m: Model, mut out: Vec<Effect>, kind: str, verb: str, subject: str, value: str, x: f64, y: f64) -> bool needs { Locale } {
+    let _ = y
+    match kind {
+        "click" => click(mut m, mut out, verb, subject),
+        "confirmed" => {
+            confirmed(mut m, mut out, verb, subject, value)
+            false
+        },
+        "submit" => {
+            match verb {
+                "signin" => sign_in(mut m, mut out, value),
+                "config" => submit_config(mut m, mut out, value, false),
+                "wizard" => submit_wizard(mut m, mut out, value),
+                _ => (),
+            }
+            true
+        },
+        "input" => {
+            match verb {
+                "requests-search" => {
+                    m.requests.search_box = "$value"
+                    out.push(Effect.After { ms: 300, timer: T_REQUEST_SEARCH })
+                },
+                "logs-search" => {
+                    m.logs.search_box = "$value"
+                    out.push(Effect.After { ms: 300, timer: T_LOG_SEARCH })
+                },
+                "config" => config_touched(mut m, mut out, true),
+                "wiz" => wizard_typed(mut m, subject, value),
+                _ => (),
+            }
+            false
+        },
+        "change" => {
+            match verb {
+                "requests-status" => {
+                    m.requests.status_box = "$value"
+                    reset_requests(mut m, mut out)
+                    pump_requests(mut m, mut out, true)
+                },
+                "logs-level" => {
+                    m.logs.level_box = "$value"
+                    apply_log_filters(mut m, mut out)
+                },
+                "logs-wrap" => {
+                    m.logs.wrap = value == "true"
+                    patch(mut out, .Shell)
+                },
+                "config" => config_touched(mut m, mut out, false),
+                "account-enable" => account_enable(mut m, mut out, subject, value == "true"),
+                "wiz" => wizard_typed(mut m, subject, value),
+                _ => (),
+            }
+            false
+        },
+        "keydown" => verb == "wizard" && wizard_key(mut m, mut out, value),
+        "move" | "leave" => {
+            if verb == "pool" { pool_hover(mut m, mut out, subject, if kind == "move" { .Some(x) } else { .None }) }
+            false
+        },
+        "scroll" => {
+            if verb == "requests" { pump_requests(mut m, mut out, false) }
+            if verb == "logs" { pump_logs(mut m, mut out, false) }
+            false
+        },
+        "cancel" => {
+            if verb == "wizard" {
+                request_close(mut m, mut out)
+                return true
+            }
+            if verb == "request" { clear_request_detail(mut m, mut out) }
+            false
+        },
+        "close" => {
+            if verb == "wizard" { wizard_closed(mut m, mut out) }
+            if verb == "request" { clear_request_detail(mut m, mut out) }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn click(mut m: Model, mut out: Vec<Effect>, verb: str, subject: str) -> bool {
+    match verb {
+        "theme" => {
+            m.theme = next_theme(m.theme)
+            out.push(Effect.Store { key: "proxi.theme", value: m.theme.clone() })
+            out.push(Effect.Theme)
+            patch(mut out, .Shell)
+        },
+        "logout" => {
+            if !m.signing_out {
+                m.signing_out = true
+                patch(mut out, .Shell)
+                ask(mut m, mut out, .SignOut, "DELETE", "/session", "")
+            }
+        },
+        "tab" => {
+            if tab_named(subject) is .Some(tab) { open_tab(mut m, mut out, tab) }
+            return true
+        },
+        "failed-link" => {
+            m.requests.status_box = "failed"
+            m.requests.search_box = ""
+            m.rev += 1
+            m.log_view = "requests"
+            open_tab(mut m, mut out, .Logs)
+            return true
+        },
+        "pool-toggle" => {
+            if m.closed_pools.contains(subject) { m.closed_pools.retain { p => p != subject } } else { m.closed_pools.push("$subject") }
+            // Opening or closing a chart can move every tile, so all of them are drawn again.
+            m.pools_built += 1
+            patch(mut out, .Dashboard)
+            out.push(Effect.Focus("[data-pool=\"$subject\"] .pool-toggle"))
+        },
+        "quota-window" => {
+            m.quota_window = if subject == "session" { "session" } else { "week" }
+            reload_quota_history(mut m, mut out)
+        },
+        "quota-hours" => {
+            m.quota_hours = std.num.parse_u64(subject) ?? 24
+            reload_quota_history(mut m, mut out)
+        },
+        "quota-nav" => {
+            m.quota_weeks = if subject == "today" { 0 } else if subject == "previous" { m.quota_weeks + 1 } else { std.num.max(0, m.quota_weeks - 1) }
+            reload_quota_history(mut m, mut out)
+        },
+        "check-now" => check_now(mut m, mut out),
+        "provider-add" => open_wizard(mut m, mut out),
+        "account-remove" => account_remove(mut m, mut out, subject),
+        "tl-view" | "tl-scale" | "tl-measure" | "tl-nav" => timeline_click(mut m, mut out, verb, subject),
+        "wiz-close" => request_close(mut m, mut out),
+        "wiz-back" => wizard_back(mut m, mut out),
+        "wiz-kind" => choose_kind(mut m, mut out, subject),
+        "wiz-provider" => choose_provider(mut m, mut out, subject),
+        "wiz-source" => choose_source(mut m, mut out, subject),
+        "log-view" => {
+            if subject != m.log_view {
+                stop_logs(mut m, mut out)
+                stop_requests(mut m, mut out)
+                m.log_view = if subject == "server" { "server" } else { "requests" }
+                start_log_view(mut m, mut out)
+            }
+        },
+        "detail" => open_request_detail(mut m, mut out, subject),
+        "detail-close" => {
+            clear_request_detail(mut m, mut out)
+            out.push(Effect.Dialog { id: "request-dialog", open: false })
+        },
+        "key-add" => add_key(mut m, mut out),
+        "key-remove" => remove_key(mut m, mut out, subject),
+        _ => (),
+    }
+    false
+}
+
+priv fn confirmed(mut m: Model, mut out: Vec<Effect>, verb: str, subject: str, value: str) {
+    match verb {
+        "account-remove" => account_remove_confirmed(mut m, mut out, subject),
+        "config" => submit_config(mut m, mut out, value, true),
+        _ => (),
+    }
+}
+
+// ---------------------------------------------------------------- session
+
+priv fn on_bootstrap(mut m: Model, mut out: Vec<Effect>, ok: bool, status: u32, body: str) {
+    if status == 401 {
+        let parsed: Option<ErrorBody> = try std.json.decode<ErrorBody>(body)
+        let configured = if parsed is .Some(e) && e.password_configured is .Some(set) { set } else { true }
+        require_sign_in(mut m, mut out, if configured { "" } else { "Set password under [dashboard] in config.toml to enable dashboard sign-in." }, configured)
+        return
+    }
+    let session: Option<Session> = if ok { try std.json.decode<Session>(body) } else { .None }
+    if session is .Some(s) && s.token is .Some(token) {
+        enter_dashboard(mut m, mut out, token)
+    } else {
+        let why = if ok { "The dashboard answer was not understood." } else { error_text(status, body) }
+        require_sign_in(mut m, mut out, "Could not connect to the local dashboard. $why", false)
+    }
+}
+
+priv fn sign_in(mut m: Model, mut out: Vec<Effect>, form: str) {
+    if m.signing_in || !m.configured || m.connecting { return }
+    let fields = std.json.Value.parse(form) ?? .Null
+    let password = if fields.get_view("password") is .Some(p) { p.as_str() ?? "" } else { "" }
+    m.signing_in = true
+    m.signin_message = "Signing in…"
+    m.signin_kind = ""
+    // The field is emptied before the request leaves.
+    m.rev += 1
+    patch(mut out, .Shell)
+    ask(mut m, mut out, .SignIn, "POST", "/session", "{\"password\":${quoted(password)}}")
+}
+
+priv fn on_sign_in(mut m: Model, mut out: Vec<Effect>, ok: bool, status: u32, body: str) {
+    m.signing_in = false
+    let session: Option<Session> = if ok { try std.json.decode<Session>(body) } else { .None }
+    if session is .Some(s) && s.token is .Some(token) {
+        enter_dashboard(mut m, mut out, token)
+        run_checks(mut m, mut out)
+        return
+    }
+    m.configured = status != 503
+    m.signin_message = error_text(status, body)
+    m.signin_kind = "error"
+    patch(mut out, .Shell)
+    if m.configured { out.push(Effect.Focus("#dashboard-password")) }
+}
+
+/// Forgets everything the session showed and asks for the password again.
+pub fn require_sign_in(mut m: Model, mut out: Vec<Effect>, message: str, configured: bool) {
+    for p in m.pending { out.push(Effect.Abort(p.token)) }
+    let timers: [u32; 7] = [T_OVERVIEW, T_REQUESTS, T_DETAIL, T_LOGS, T_LOGIN, T_REQUEST_SEARCH, T_LOG_SEARCH]
+    for timer in timers { out.push(Effect.Cancel(timer)) }
+    if m.wizard.open { out.push(Effect.Dialog { id: "wizard-dialog", open: false }) }
+    out.push(Effect.Dialog { id: "request-dialog", open: false })
+    let kept = Model {
+        screen: m.screen,
+        scrolls: m.scrolls,
+        theme: m.theme.clone(),
+        path: m.path.clone(),
+        next_token: m.next_token,
+        rev: m.rev + 1,
+        config_rev: m.config_rev + 1,
+        connecting: false,
+        configured,
+        signin_message: "$message",
+        signin_kind: if message.is_empty() { "" } else { "error" },
+    }
+    m = move kept
+    let regions: [Region; 9] = [.Shell, .Dashboard, .Providers, .Wizard, .Requests, .Detail, .Logs, .Checks, .Settings]
+    for r in regions { patch(mut out, r) }
+    if configured { out.push(Effect.Focus("#dashboard-password")) }
+}
+
+priv fn enter_dashboard(mut m: Model, mut out: Vec<Effect>, token: str) {
+    m.admin = "$token"
+    m.booted = true
+    m.connecting = false
+    m.tab = .None
+    m.signin_message = ""
+    m.signin_kind = ""
+    m.rev += 1
+    navigate(mut m, mut out)
+}
+
+// ---------------------------------------------------------------- tabs
+
+priv fn open_tab(mut m: Model, mut out: Vec<Effect>, tab: Tab) {
+    if m.tab is .Some(now) && now == tab {
+        out.push(Effect.Top)
+        return
+    }
+    m.path = tab.path()
+    out.push(Effect.Push(tab.path()))
+    navigate(mut m, mut out)
+}
+
+pub fn navigate(mut m: Model, mut out: Vec<Effect>) {
+    if !m.booted { return }
+    let tab = tab_at(m.path) ?? Tab.Dashboard
+    if m.tab is .Some(now) && now == tab { return }
+    m.tab = .Some(tab)
+    out.push(Effect.Top)
+    m.error = ""
+    out.push(Effect.Reveal("[data-tab=\"${tab.name()}\"]"))
+    stop_logs(mut m, mut out)
+    stop_requests(mut m, mut out)
+    out.push(Effect.Cancel(T_OVERVIEW))
+    if tab != Tab.Dashboard { drop_requests(mut m, mut out, "quota-history") }
+    patch(mut out, .Shell)
+    match tab {
+        .Dashboard => {
+            load_overview(mut m, mut out, false)
+            out.push(Effect.Every { ms: 30000, timer: T_OVERVIEW })
+        },
+        .Providers => load_providers(mut m, mut out),
+        .Logs => start_log_view(mut m, mut out),
+        .Settings => {
+            load_config(mut m, mut out)
+            load_checks(mut m, mut out)
+            // Signing in runs the checks. A page reload keeps the session, so the first visit runs them instead.
+            if m.checks.is_none() { run_checks(mut m, mut out) }
+        },
+    }
+}
+
+// ---------------------------------------------------------------- dashboard
+
+/// One request serves the Dashboard tab and the server facts on the Settings tab.
+priv fn fetch_overview(mut m: Model, mut out: Vec<Effect>) {
+    if !waiting(m, "overview") { ask(mut m, mut out, .Overview, "GET", "/overview?since=24h", "") }
+}
+
+pub fn load_overview(mut m: Model, mut out: Vec<Effect>, silent: bool) {
+    if m.overview_loading { return }
+    if m.tab is .Some(tab) && tab == Tab.Dashboard { load_quota_history(mut m, mut out) }
+    m.overview_loading = true
+    m.overview_silent = silent
+    if m.overview.is_none() && !silent {
+        m.overview_waited = true
+        patch(mut out, .Dashboard)
+    }
+    fetch_overview(mut m, mut out)
+}
+
+priv fn on_overview(mut m: Model, mut out: Vec<Effect>, ok: bool, status: u32, body: str) {
+    let data: Option<Overview> = if ok { try std.json.decode<Overview>(body) } else { .None }
+    let failed = data.is_none()
+    if data is .Some(d) { m.server = .Some(ServerFacts { uptime: d.uptime_seconds ?? 0.0, listen: or_text(d.listen, "") }) }
+    if m.overview_loading {
+        m.overview_loading = false
+        if failed {
+            if !m.overview_silent { show_error(mut m, mut out, error_text(status, body)) }
+        } else {
+            m.overview = move data
+        }
+        patch(mut out, .Dashboard)
+    }
+    if m.checks_loading {
+        m.checks_loading = false
+        if failed { show_error(mut m, mut out, error_text(status, body)) }
+        patch(mut out, .Checks)
+    }
+}
+
+priv fn load_quota_history(mut m: Model, mut out: Vec<Effect>) {
+    let on_dashboard = m.tab is .Some(tab) && tab == Tab.Dashboard
+    if !on_dashboard || waiting(m, "quota-history") { return }
+    // The charts show two weeks. The newest range ends a week from now, where the forecast ends.
+    let from = m.screen.now_ms - (m.quota_weeks + 1).to_f64() * 7.0 * DAY_MS
+    let query = ""
+    push_query(mut query, "window", m.quota_window)
+    push_query(mut query, "hours", "${m.quota_hours}")
+    push_query(mut query, "from", num0(from))
+    ask(mut m, mut out, .QuotaHistory, "GET", "/quota/history?$query", "")
+}
+
+priv fn reload_quota_history(mut m: Model, mut out: Vec<Effect>) {
+    drop_requests(mut m, mut out, "quota-history")
+    patch(mut out, .Dashboard)
+    load_quota_history(mut m, mut out)
+}
+
+priv fn on_quota_history(mut m: Model, mut out: Vec<Effect>, ok: bool, body: str) {
+    let on_dashboard = m.tab is .Some(tab) && tab == Tab.Dashboard
+    if !on_dashboard { return }
+    let data: Option<History> = if ok { try std.json.decode<History>(body) } else { .None }
+    m.history = if data.is_some() { move data } else { .Some(History {}) }
+    m.pools_built += 1
+    patch(mut out, .Dashboard)
+}
+
+/// Shows the reading under the pointer. The point is kept in the model, so the readout survives
+/// the redraw that follows each poll.
+priv fn pool_hover(mut m: Model, mut out: Vec<Effect>, provider: str, share: Option<f64>) needs { Locale } {
+    let next: Option<f64> = .None
+    if share is .Some(x) && m.history is .Some(h) {
+        let found = h.groups.find_index { g => g.provider == provider }
+        if found is .Some(i) {
+            let f = frame(h.groups[i], h, m.screen)
+            let when = f.at(x)
+            if when >= f.start && when <= f.end { next = .Some(when) }
+        }
+    }
+    let before: Option<f64> = if m.hover is .Some(hv) && hv.provider == provider { .Some(hv.at) } else { .None }
+    if next.is_none() && before.is_none() { return }
+    m.hover = if next is .Some(when) { .Some(Hover { provider: "$provider", at: when }) } else { .None }
+    patch(mut out, .Dashboard)
+}

@@ -1,0 +1,258 @@
+namespace web.view
+
+// The Settings tab: what the running server reports, the system checks, and the settings form.
+
+/// The uptime, the listen address and the checks card.
+pub fn checks(mut b: html.Buffer, m: Model) {
+    if m.server is .Some(server) {
+        b.open("dl", [("class", "metrics")])
+        metric(mut b, "Uptime", ms(.Some(server.uptime * 1000.0)), "", "")
+        metric(mut b, "Listening on", if server.listen.is_empty() { "Unavailable" } else { server.listen }, "", "")
+        b.close("dl")
+    }
+    let none: Vec<Check> = []
+    let list: [Check] = if m.checks is .Some(found) { found.view_of() } else { none.view_of() }
+    let problems: u64 = 0
+    for c in list { if c.problem.is_some() { problems += 1 } }
+    let summary = if m.doctor_running {
+        "Checking the server and every account…"
+    } else if list.len > 0 {
+        "${if problems > 0 { "$problems of ${list.len} need attention" } else { "All ${list.len} OK" }} · checked ${date(m.checks_at, false, m.screen)}"
+    } else {
+        "The checks could not run."
+    }
+    b.open("section", [("class", "settings-card checks")])
+    b.open("div", [("class", "checks-head")])
+    b.open("div", [])
+    b.element("h2", [], "System checks")
+    b.element("p", [("class", "hint"), ("role", "status")], summary)
+    b.close("div")
+    b.element_with("button", { mut t =>
+        t.attr("type", "button")
+        t.attr("class", "button secondary")
+        t.attr("title", "Run system checks and read account usage")
+        t.attr("data-act", "check-now")
+        t.flag("disabled", m.doctor_running)
+    }, { mut b => b.text(if m.doctor_running { "Checking…" } else { "Check now" }) })
+    b.close("div")
+    for c in list {
+        b.open("div", [("class", "setting")])
+        b.open("div", [("class", "setting-text")])
+        b.open("div", [("class", "check-name")])
+        b.element("strong", [], dash(c.name))
+        if c.label is .Some(label) && !label.is_empty() { b.element("span", [], label) }
+        b.close("div")
+        if c.problem is .Some(problem) {
+            leaf(mut b, "p", "problem-text", dash(problem))
+        } else {
+            leaf(mut b, "p", "hint", dash(std.text.join(c.lines, " · ")))
+        }
+        b.close("div")
+        if c.problem.is_some() { status_text(mut b, "Needs attention", "bad") } else { status_text(mut b, "OK", "ok") }
+        b.close("div")
+    }
+    b.close("section")
+}
+
+/// A control's id, made from its name so it is the same on every drawing.
+priv fn id_of(name: str) -> str {
+    let out = "f-"
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let keep = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if keep {
+            let one: view str = name[i..i + 1]
+            out.push(one)
+        } else {
+            out.push("-")
+        }
+    }
+    out
+}
+
+/// One setting: what it is and does on the left, its control on the right.
+priv fn setting(mut b: html.Buffer, label: str, hint: str, id: str, unit: str, control: (mut html.Buffer) -> ()) {
+    b.open("div", [("class", "setting")])
+    b.open("div", [("class", "setting-text")])
+    b.element("label", [at("for", id)], label)
+    b.element("p", [("class", "hint"), at("id", "$id-hint")], hint)
+    b.close("div")
+    b.open("div", [("class", "setting-control")])
+    control(mut b)
+    if !unit.is_empty() { leaf(mut b, "span", "muted", unit) }
+    b.close("div")
+    b.close("div")
+}
+
+priv struct Extra {
+    priv min: str = ""
+    priv max: str = ""
+    priv step: str = ""
+    priv required: bool = false
+    priv placeholder: str = ""
+}
+
+priv fn input(mut b: html.Buffer, name: str, value: str, kind: str, id: str, rev: u64, extra: Extra) {
+    b.void_element_with("input", { mut t =>
+        t.attr("name", name)
+        t.attr("type", kind)
+        if !extra.min.is_empty() { t.attr("min", extra.min) }
+        if !extra.max.is_empty() { t.attr("max", extra.max) }
+        if !extra.step.is_empty() { t.attr("step", extra.step) }
+        t.flag("required", extra.required)
+        if !extra.placeholder.is_empty() { t.attr("placeholder", extra.placeholder) }
+        t.attr("id", id)
+        t.attr("aria-describedby", "$id-hint")
+        t.attr("value", value)
+        t.attr("data-rev", "$rev")
+    })
+}
+
+priv fn number_setting(mut b: html.Buffer, label: str, hint: str, name: str, value: str, unit: str, rev: u64, extra: Extra) {
+    let id = id_of(name)
+    setting(mut b, label, hint, id, unit) { mut b => input(mut b, name, value, "number", id, rev, extra) }
+}
+
+priv fn text_setting(mut b: html.Buffer, label: str, hint: str, name: str, value: str, placeholder: str, rev: u64) {
+    let id = id_of(name)
+    setting(mut b, label, hint, id, "") { mut b => input(mut b, name, value, "text", id, rev, Extra { placeholder: "$placeholder" }) }
+}
+
+priv fn toggle_setting(mut b: html.Buffer, label: str, hint: str, name: str, on: bool, id: str, rev: u64) {
+    setting(mut b, label, hint, id, "") { mut b =>
+        b.void_element_with("input", { mut t =>
+            t.attr("name", name)
+            t.attr("type", "checkbox")
+            t.attr("class", "account-switch")
+            t.attr("role", "switch")
+            t.attr("id", id)
+            t.attr("aria-describedby", "$id-hint")
+            t.flag("checked", on)
+            t.attr("data-rev", "$rev")
+        })
+    }
+}
+
+priv fn select_setting(mut b: html.Buffer, label: str, hint: str, name: str, value: str, options: [(str, str)], rev: u64) {
+    let id = id_of(name)
+    setting(mut b, label, hint, id, "") { mut b =>
+        b.element_with("select", { mut t =>
+            t.attr("name", name)
+            t.attr("id", id)
+            t.attr("aria-describedby", "$id-hint")
+            t.attr("data-rev", "$rev")
+        }, { mut b =>
+            for o in options { option(mut b, o.0, o.1, o.0 == value) }
+        })
+    }
+}
+
+priv fn card_open(mut b: html.Buffer, title: str) {
+    b.open("section", [("class", "settings-card")])
+    b.element("h2", [], title)
+}
+
+/// A share from 0 to 1 as a percentage, unrounded so saving does not rewrite a setting such as 87.5.
+priv fn share(value: Option<f64>) -> str {
+    let text = ""
+    std.text.push_f64_trimmed(mut text, (value ?? 0.0) * 100.0, 4)
+    text
+}
+
+priv fn whole(value: Option<f64>) -> str {
+    if value is .Some(v) { plain(v) } else { "" }
+}
+
+priv fn key_row(mut b: html.Buffer, row: KeyRow, rev: u64) {
+    b.open("div", [("class", "key-row"), at("data-key", "${row.id}")])
+    b.void_element("input", [("name", "client-key-name"), ("type", "text"), ("placeholder", "Key name"), ("autocomplete", "off"), ("aria-label", "Key name"), at("value", row.name), ("data-rev", "$rev")])
+    b.void_element("input", [("name", "client-key-value"), ("type", "password"), at("placeholder", if row.existing { "••••••••••••••••" } else { "Key value" }), ("autocomplete", "new-password"), at("aria-label", if row.existing { "New value for ${row.name}" } else { "Key value" }), ("data-rev", "$rev")])
+    b.element("button", [("type", "button"), ("class", "icon-button"), ("title", "Remove"), at("aria-label", if row.name.is_empty() { "Remove key row" } else { "Remove key ${row.name}" }), at("data-act", "key-remove:${row.id}")], "×")
+    b.close("div")
+}
+
+priv fn account_row(mut b: html.Buffer, m: Model, a: ConfigAccount, rev: u64) {
+    let name = if a.email is .Some(e) && !e.is_empty() { "$e" } else { a.id.clone() }
+    b.open("div", [("class", "setting")])
+    b.open("div", [("class", "setting-text")])
+    leaf(mut b, "p", "setting-account", dash(name))
+    leaf(mut b, "p", "hint", dash(m.provider_name(a.provider)))
+    b.close("div")
+    b.open("div", [("class", "setting-control")])
+    b.open("label", [])
+    leaf(mut b, "span", "muted", "Weight")
+    b.void_element("input", [at("name", "account.${a.id}.weight"), ("type", "number"), ("min", "0.1"), ("step", "any"), ("required", ""), at("aria-label", "Weight for $name"), at("value", whole(a.weight)), ("data-rev", "$rev")])
+    b.close("label")
+    b.open("label", [])
+    leaf(mut b, "span", "muted", "Order")
+    b.void_element("input", [at("name", "account.${a.id}.order"), ("type", "number"), ("step", "1"), ("placeholder", "Auto"), at("aria-label", "Order for $name"), at("value", whole(a.order)), ("data-rev", "$rev")])
+    b.close("label")
+    b.close("div")
+    b.close("div")
+}
+
+/// The settings form's fields. Without a loaded config it says so.
+pub fn settings(mut b: html.Buffer, m: Model) {
+    if !m.config_loaded {
+        leaf(mut b, "p", "muted", "Loading settings…")
+        return
+    }
+    let data: view Config = m.config
+    let rev = m.config_rev
+    let routing = if data.routing is .Some(r) { r } else { Routing {} }
+    let banked = if data.banked_resets is .Some(r) { r } else { Banked {} }
+    let server = if data.server is .Some(r) { r } else { ServerConfig {} }
+    let obs = if data.observability is .Some(r) { r } else { Observability {} }
+    // A shown config replaces the fields, so nothing typed or focused in the old ones stays.
+    b.open("div", [("class", "settings-grid"), ("data-key", "$rev")])
+
+    card_open(mut b, "Routing")
+    select_setting(mut b, "Strategy", "How a new session picks an account. Expiring first uses quota that would soon be lost at a reset.", "routing.strategy", routing.strategy, [("use-expiring", "Expiring first"), ("balanced", "Most room left"), ("fill-first", "One at a time, in order"), ("round-robin", "Take turns")], rev)
+    number_setting(mut b, "Avoid busy accounts", "New sessions skip an account used past this, while another has room.", "routing.avoid_above", share(routing.avoid_above), "%", rev, Extra { min: "0", max: "100", step: "any", required: true })
+    toggle_setting(mut b, "Weekly pacing", "Prefer accounts that are not using their week faster than it passes.", "routing.weekly_pacing", routing.weekly_pacing, "routing-weekly-pacing", rev)
+    number_setting(mut b, "Attempts", "How many subscriptions one request tries, and then how many API keys.", "routing.max_attempts", whole(routing.max_attempts), "", rev, Extra { min: "1", step: "1", required: true })
+    select_setting(mut b, "Paid extra usage", "Claude extra usage or ChatGPT credits, once a plan limit is used up.", "routing.extra_usage", routing.extra_usage, [("never", "Never"), ("fallback", "When no plan has room")], rev)
+    select_setting(mut b, "API keys", "Whether API keys serve requests when subscriptions cannot.", "routing.api_keys", routing.api_keys, [("fallback", "As a fallback"), ("off", "Never")], rev)
+    b.close("section")
+
+    card_open(mut b, "Banked resets")
+    toggle_setting(mut b, "Spend when quota runs out", "When an account reaches 100% and no other subscription has room.", "banked_resets.when_usage_exhausted", banked.when_usage_exhausted, "banked-when-exhausted", rev)
+    text_setting(mut b, "Only if the reset is farther than", "Otherwise proxi waits for the normal reset. For example 24h or 1d.", "banked_resets.redeem_if_reset_farther_than", banked.redeem_if_reset_farther_than, "24h", rev)
+    toggle_setting(mut b, "Spend before it expires", "In the last minutes before a banked reset would be lost.", "banked_resets.when_reset_expiring", banked.when_reset_expiring, "banked-when-expiring", rev)
+    number_setting(mut b, "Only if usage is at least", "0 spends it as soon as any quota has been used.", "banked_resets.before_expiry_above", share(banked.before_expiry_above), "%", rev, Extra { min: "0", max: "100", step: "any", required: true })
+    leaf(mut b, "p", "warning", "A banked reset cannot be taken back once it is spent.")
+    b.close("section")
+
+    card_open(mut b, "Server")
+    text_setting(mut b, "Listen address", "Where clients connect. A change needs a restart.", "server.listen", server.listen, "", rev)
+    let levels: Vec<(str, str)> = [("off", "off"), ("error", "error"), ("warn", "warn"), ("info", "info"), ("debug", "debug"), ("trace", "trace")]
+    // The file also accepts a full filter, which is kept as its own choice.
+    let listed = levels.any { l => l.0 == server.log }
+    if !server.log.is_empty() && !listed { levels.push((server.log.clone(), server.log.clone())) }
+    select_setting(mut b, "Log level", "How much the server log records.", "server.log", server.log, levels.view_of(), rev)
+    text_setting(mut b, "Trusted proxies", "Reverse proxies allowed to report the client address, as IPs or CIDRs separated by commas.", "observability.trusted_proxies", std.text.join(obs.trusted_proxies, ", "), "None", rev)
+    b.close("section")
+
+    card_open(mut b, "Request history")
+    number_setting(mut b, "Keep for", "Older requests are deleted.", "observability.retention_days", whole(obs.retention_days), "days", rev, Extra { min: "1", step: "1", required: true })
+    number_setting(mut b, "Keep at most", "The oldest go first when there are more.", "observability.max_requests", whole(obs.max_requests), "requests", rev, Extra { min: "1", step: "1", required: true })
+    toggle_setting(mut b, "Capture content", "Also store what each request sent and received.", "observability.capture_content", obs.capture_content, "capture-content", rev)
+    b.close("section")
+
+    if !data.accounts.is_empty() {
+        card_open(mut b, "Account priority")
+        leaf(mut b, "p", "hint", "Weight is the relative plan size, such as 4 for Max 20x next to 1 for Max 5x. Order is the position when accounts are used one at a time.")
+        for a in data.accounts { account_row(mut b, m, a, rev) }
+        b.close("section")
+    }
+
+    card_open(mut b, "Client keys")
+    leaf(mut b, "p", "hint", "What clients use to sign in to proxi. Saved keys stay hidden, and typing a new value replaces one.")
+    b.open("div", [("class", "config-key-list")])
+    for row in m.key_rows { key_row(mut b, row, rev) }
+    b.close("div")
+    b.element("button", [("type", "button"), ("class", "button secondary small"), ("data-act", "key-add")], "Add key")
+    b.close("section")
+
+    b.close("div")
+}

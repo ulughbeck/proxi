@@ -1,0 +1,83 @@
+/// Changes to a document. Everything else in the file keeps its text. Reference: toml_edit table.rs `entry`, `insert` and
+/// `remove`, and `set` and `table` in Rust's src/management/settings.rs.
+namespace tomledit
+
+/// A value to write.
+pub enum New { Text(str), Bool(bool), Int(i64), Float(f64), Texts(Vec<str>) }
+
+/// The table `name` in table `parent`, added as an empty section when missing. None when it is something else, such as a
+/// value or `[[name]]`.
+pub fn Document.table(mut d: Document, parent: u64, name: str) -> Option<u64> { d.table_with(parent, name, false) }
+
+/// `implicit` leaves a new table's own header out of the file until it holds a value.
+pub fn Document.table_with(mut d: Document, parent: u64, name: str, implicit: bool) -> Option<u64> {
+    if d.find(parent, name) is .Some(id) { return if d.nodes[id].shape == .Table { .Some(id) } else { .None } }
+    d.nodes.push(Node { shape: .Table, implicit })
+    let id = d.nodes.len() - 1
+    attach(mut d.nodes[parent], Key { name: name.clone() }, id)
+    .Some(id)
+}
+
+pub fn Document.find(d: Document, parent: u64, name: str) -> Option<u64> {
+    if index_of(d.nodes[parent], name) is .Some(i) { .Some(d.nodes[parent].kids[i]) } else { .None }
+}
+
+pub fn Document.is_table(d: Document, id: u64) -> bool { d.nodes[id].shape == .Table }
+
+/// The names in a table, in file order.
+pub fn Document.keys(d: Document, id: u64) -> Vec<str> { [k.name.clone() for k in d.nodes[id].keys] }
+
+/// Writes a value and keeps the spacing and comment around the one it replaces.
+pub fn Document.set(mut d: Document, parent: u64, name: str, move value: New) {
+    let node = made(mut d, move value)
+    if index_of(d.nodes[parent], name) is .Some(i) {
+        let old = d.nodes[parent].kids[i]
+        if !(d.nodes[old].shape == .Table || d.nodes[old].shape == .Tables) {
+            node.before = d.nodes[old].before.clone()
+            node.after = d.nodes[old].after.clone()
+        }
+        d.nodes[old] = move node
+        return
+    }
+    d.nodes.push(move node)
+    let id = d.nodes.len() - 1
+    attach(mut d.nodes[parent], Key { name: name.clone() }, id)
+}
+
+priv fn made(mut d: Document, move value: New) -> Node {
+    match value {
+        .Text(s) => Node { shape: .Text, text: s.clone() },
+        .Bool(b) => Node { shape: .Bool, flag: b },
+        .Int(i) => Node { shape: .Int, int: i },
+        .Float(f) => Node { shape: .Float, float: f },
+        .Texts(items) => {
+            let list = Node { shape: .Array }
+            for s in items {
+                d.nodes.push(Node { shape: .Text, text: s.clone() })
+                list.kids.push(d.nodes.len() - 1)
+            }
+            list
+        },
+    }
+}
+
+/// Removes an entry and the comments above it. Returns whether it was there.
+pub fn Document.remove(mut d: Document, parent: u64, name: str) -> bool {
+    let .Some(i) = index_of(d.nodes[parent], name) else { return false }
+    detach(mut d.nodes[parent], i)
+    true
+}
+
+/// The space and comments above a section's header, or none when an edit made the section.
+pub fn Document.above(d: Document, id: u64) -> Option<str> {
+    match d.nodes[id].before {
+        .Unset => .None,
+        .Text(s) => .Some(s.clone()),
+        .Span { from, to } => .Some(text_at(d.src, from, to)),
+    }
+}
+
+pub fn Document.set_above(mut d: Document, id: u64, text: str) { d.nodes[id].before = .Text(text.clone()) }
+
+/// The section's place in the file it was read from.
+pub fn Document.place(d: Document, id: u64) -> Option<u64> { d.nodes[id].position }

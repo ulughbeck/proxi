@@ -1,0 +1,197 @@
+/// Prompt cache breakpoints: the ones proxi places, their lifetimes, and Anthropic's limits on them. Ported from
+/// src/providers/anthropic/policy.rs.
+namespace providers.anthropic.caching
+
+priv fn ephemeral() -> json.Value { json.typed("ephemeral") }
+
+/// Turns the text in member `key` into a block, so it can carry a breakpoint. Blank text and blocks stay.
+priv fn text_as_block(mut parent: json.Value, key: str) {
+    let i = parent.index(key) ?? return
+    if parent.kids[i].kind != .String || trim.both(parent.kids[i].text).is_empty() { return }
+    let text = std.mem.take(mut parent.kids[i])
+    parent.kids[i] = json.array([json.typed("text").with("text", move text)])
+}
+
+/// The last tool that is not deferred.
+priv fn last_tool(tools: Vec<json.Value>) -> Option<u64> {
+    let i = tools.len()
+    while i > 0 {
+        i -= 1
+        if !providers.anthropic.policy.deferred(tools[i]) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn last_user(messages: Vec<json.Value>) -> Option<u64> {
+    let i = messages.len()
+    while i > 0 {
+        i -= 1
+        if messages[i].at("role").is("user") { return .Some(i) }
+    }
+    .None
+}
+
+/// A client that marks no cache breakpoints of its own gets Claude Code's: the tool list, the system prompt, and the
+/// conversation so far. Without them nothing of its conversation is cached. Reference: CLIProxyAPI
+/// shouldEnsureCacheControl.
+pub fn default_breakpoints(mut body: json.Value) {
+    body.edit_if("tools") { tools =>
+        if tools.is_array() { if last_tool(tools.kids) is .Some(i) { tools.kids[i].set("cache_control", ephemeral()) } }
+    }
+    text_as_block(mut body, "system")
+    body.edit_if("system") { system => if system.is_array() { mark_last(mut system.kids, ephemeral()) } }
+    body.edit("messages") { messages =>
+        if !messages.is_array() { return }
+        let i = last_user(messages.kids) ?? return
+        text_as_block(mut messages.kids[i], "content")
+        messages.kids[i].edit("content") { content =>
+            let n = content.items().len()
+            if n > 0 && !providers.anthropic.policy.thinking_block(content.kids[n - 1]) { content.kids[n - 1].set("cache_control", ephemeral()) }
+        }
+    }
+}
+
+priv fn mark_last(mut blocks: Vec<json.Value>, move cache: json.Value) {
+    if !blocks.is_empty() { let last = blocks.len() - 1; blocks[last].set("cache_control", move cache) }
+}
+
+/// A top-level `cache_control` asks Anthropic to cache automatically. Moving it onto the last cacheable block of the
+/// conversation, the system prompt, or the tools lets the cache limits and the long TTL rules count it. A block's own valid
+/// setting stays unless it is a bare one and the top-level setting says more. Reference: CLIProxyAPI beb43359
+/// materializeTopLevelCacheControlDoc.
+pub fn materialize_cache_control(mut body: json.Value) {
+    let top = body.at("cache_control").to_value()
+    if !top.at("type").is("ephemeral") { return }
+    let placed = false
+    body.edit("messages") { messages =>
+        if !messages.is_array() { return }
+        let i = last_user(messages.kids) ?? return
+        text_as_block(mut messages.kids[i], "content")
+        messages.kids[i].edit("content") { content =>
+            let n = content.items().len()
+            if n == 0 || providers.anthropic.policy.thinking_block(content.kids[n - 1]) { return }
+            take_top(mut content.kids[n - 1], top)
+            placed = true
+        }
+    }
+    if !placed {
+        text_as_block(mut body, "system")
+        body.edit("system") { system =>
+            let n = system.items().len()
+            if n > 0 { take_top(mut system.kids[n - 1], top); placed = true }
+        }
+    }
+    if !placed {
+        body.edit("tools") { tools =>
+            if tools.is_array() { if last_tool(tools.kids) is .Some(i) { take_top(mut tools.kids[i], top); placed = true } }
+        }
+    }
+    if placed { let _ = body.shift_remove("cache_control") }
+}
+
+priv fn take_top(mut block: json.Value, top: json.Value) {
+    let own = block.at("cache_control")
+    let bare = own.is_object() && own.to_value().kids.len() == 1
+    if !own.at("type").is("ephemeral") || (bare && top.kids.len() != 1) { block.set("cache_control", top.clone()) }
+}
+
+/// Runs `f` on every block that can carry a breakpoint, in Anthropic's order: tools, system, messages.
+priv fn each_block(mut body: json.Value, f: (mut json.Value) -> ()) {
+    for field in ["tools", "system"] {
+        body.edit_if(field) { list => if list.is_array() { for block in mut list.kids { f(mut block) } } }
+    }
+    body.edit_if("messages") { messages =>
+        if !messages.is_array() { return }
+        for message in mut messages.kids {
+            message.edit_if("content") { content => if content.is_array() { for block in mut content.kids { f(mut block) } } }
+        }
+    }
+}
+
+/// Claude Code caches its conversation for an hour on a subscription, so breakpoints proxi places for a request it sends as
+/// Claude Code do too. A TTL the caller wrote out stays, and a caller that asked only for five minutes keeps five minutes
+/// everywhere, since one-hour cache writes cost more. Reference: CLIProxyAPI upgradeClaudeCacheControlTTL and bb282dba.
+pub fn long_cache(mut body: json.Value) {
+    let short = false
+    let long = false
+    each_block(mut body) { block =>
+        let ttl = block.at("cache_control").at("ttl")
+        if ttl.is("5m") { short = true } else if ttl.is("1h") { long = true }
+    }
+    if short && !long { return }
+    each_block(mut body) { block =>
+        block.edit_if("cache_control") { cache => if cache.at("type").is("ephemeral") && !cache.has("ttl") { cache.set("ttl", json.string("1h")) } }
+    }
+}
+
+/// Whether some breakpoint asks for the one-hour TTL.
+pub fn long_ttl(body: json.Value) -> bool {
+    if any_long(body.at("tools").items()) || any_long(body.at("system").items()) { return true }
+    for message in body.at("messages").items() { if any_long(message.at("content").items()) { return true } }
+    false
+}
+
+priv fn any_long(blocks: [json.Value]) -> bool {
+    for block in blocks { if block.at("cache_control").at("ttl").is("1h") { return true } }
+    false
+}
+
+@derive(Copy)
+priv enum Place { Tool, System, Message(u64) }
+
+/// Where a breakpoint is: the list, and the block in it.
+@derive(Copy)
+priv struct Slot { place: Place, i: u64 }
+
+priv fn cached(place: Place, blocks: [json.Value], mut out: Vec<Slot>) {
+    for i in 0..blocks.len() { if blocks[i].at("cache_control").at("type").is("ephemeral") { out.push(Slot { place, i }) } }
+}
+
+priv fn edit_slot(mut body: json.Value, slot: Slot, f: (mut json.Value) -> ()) {
+    match slot.place {
+        .Tool => body.edit("tools") { list => f(mut list.kids[slot.i]) },
+        .System => body.edit("system") { list => f(mut list.kids[slot.i]) },
+        .Message(m) => body.edit("messages") { list => list.kids[m].edit("content") { content => f(mut content.kids[slot.i]) } },
+    }
+}
+
+/// Retains the last tool and system boundaries and recent messages when Anthropic's limit is exceeded. With `normalize_ttl`,
+/// a one-hour breakpoint after a five-minute one becomes five minutes too, because Anthropic rejects a longer TTL after a
+/// shorter one in tools, system, messages order.
+pub fn cache_limits(mut body: json.Value, normalize_ttl: bool) {
+    let slots: Vec<Slot> = []
+    cached(.Tool, body.at("tools").items(), mut slots)
+    let tools = slots.len()
+    cached(.System, body.at("system").items(), mut slots)
+    let system = slots.len()
+    let messages = body.at("messages").items()
+    for m in 0..messages.len() { cached(.Message(m), messages[m].at("content").items(), mut slots) }
+
+    let most: u64 = if body.at("thread").is_null() { 4 } else { 3 }
+    let excess = slots.len().saturating_sub(most)
+    if excess > 0 {
+        // The first to go: earlier system blocks, earlier tools, then messages from the oldest.
+        let priority: Vec<u64> = []
+        for i in tools..system { if i + 1 < system { priority.push(i) } }
+        for i in 0..tools { if i + 1 < tools { priority.push(i) } }
+        for i in system..slots.len() { priority.push(i) }
+        if system > tools { priority.push(system - 1) }
+        if tools > 0 { priority.push(tools - 1) }
+        for n in 0..excess { edit_slot(mut body, slots[priority[n]]) { block => let _ = block.shift_remove("cache_control") } }
+    }
+    // A global scope is valid only when every earlier breakpoint is global too. Cloaking puts an unscoped breakpoint on
+    // Claude Code's identity and moves the caller's globally scoped system blocks after it, so those fall back to the default
+    // scope. Reference: CLIProxyAPI normalizeCacheControlScopeDoc, commit 30828f57.
+    let short = false
+    let narrower = false
+    for slot in slots {
+        edit_slot(mut body, slot) { block =>
+            block.edit_if("cache_control") { cache =>
+                if normalize_ttl {
+                    if !cache.at("ttl").is("1h") { short = true } else if short { let _ = cache.shift_remove("ttl") }
+                }
+                if !cache.at("scope").is("global") { narrower = true } else if narrower { let _ = cache.shift_remove("scope") }
+            }
+        }
+    }
+}

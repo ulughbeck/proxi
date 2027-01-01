@@ -1,0 +1,107 @@
+/// Who is on the other end of a client's connection. The server hands requests over without the client's address, so
+/// this layer around `std.sys.Net` notes it when a connection is accepted, by descriptor. The server parses a request
+/// right after it read from, or wrote to, its connection, on one thread, so the descriptor touched last is the request's.
+namespace gateway
+
+pub shareable service Peers {
+    fn accepted(fd: i32, ip: Option<std.sys.IpAddr>);
+    fn touched(fd: i32);
+    fn closed(fd: i32);
+    /// The address of a connection, by the server's ID for it.
+    fn address(conn: u64) -> Option<std.sys.IpAddr>;
+    /// The descriptor of a connection. Its first request is parsed right after it was read; a later one may come out of what
+    /// was read before, when another connection was touched last, so the first request's answer is kept.
+    fn socket(conn: u64) -> i32;
+    /// The next thing sent on this connection is a head whose body follows at once. It waits for the body, so both go out in
+    /// one piece, as hyper sends them.
+    fn join(fd: i32);
+    /// Every head of this round went out.
+    fn joined();
+    /// Keeps what was to be sent if the connection was named to `join`. Whether it did.
+    fn held(fd: i32, bytes: [u8]) -> bool;
+    /// What was kept for the connection.
+    fn take(fd: i32) -> Option<std.bytes.Bytes>;
+    fn keep(fd: i32, move rest: std.bytes.Bytes);
+}
+
+priv struct Noted { by_fd: Map<i32, std.sys.IpAddr> = Map.new(), last: i32 = -1, conns: Map<u64, i32> = Map.new(), owners: Map<i32, u64> = Map.new(), joins: Vec<i32> = [], heads: Map<i32, std.bytes.Bytes> = Map.new() }
+priv fn Noted.find(mut k: Noted, conn: u64) -> i32 {
+    if k.conns.lookup(conn) is .Some(fd) { return fd }
+    k.forget(k.last)
+    k.conns.insert(conn, k.last)
+    k.owners.insert(k.last, conn)
+    k.last
+}
+priv fn Noted.forget(mut k: Noted, fd: i32) { if move k.owners.remove(fd) is .Some(conn) { let _ = k.conns.remove(conn) } }
+priv fn peers_cell() -> Shared<Mutex<Noted>> { Shared.new_mutex<Noted>(Noted {}) }
+
+pub layer Peers.Local: Peers {
+    let cell: Shared<Mutex<Noted>> = peers_cell()
+    fn accepted(fd: i32, ip: Option<std.sys.IpAddr>) {
+        Shared.with_mutex(cell) { mut k => k.forget(fd); let _ = k.heads.remove(fd); if ip is .Some(a) { k.by_fd.insert(fd, a) } else { let _ = k.by_fd.remove(fd) } }
+    }
+    fn touched(fd: i32) { Shared.with_mutex(cell) { mut k => k.last = fd } }
+    fn closed(fd: i32) { Shared.with_mutex(cell) { mut k => let _ = k.by_fd.remove(fd); let _ = k.heads.remove(fd); k.forget(fd) } }
+    fn socket(conn: u64) -> i32 { Shared.with_mutex(cell) { mut k => k.find(conn) } }
+    fn join(fd: i32) { Shared.with_mutex(cell) { mut k => k.joins.push(fd) } }
+    fn joined() { Shared.with_mutex(cell) { mut k => k.joins.clear() } }
+    fn held(fd: i32, bytes: [u8]) -> bool {
+        Shared.with_mutex(cell) { mut k =>
+            let at = k.joins.index_of(fd) ?? return false
+            let _ = k.joins.swap_remove(at) ?? return false
+            let copy = std.bytes.Bytes.with_capacity(bytes.len())
+            copy.push_bytes(bytes)
+            k.heads.insert(fd, move copy)
+            true
+        }
+    }
+    fn take(fd: i32) -> Option<std.bytes.Bytes> { Shared.with_mutex(cell) { mut k => if k.heads.is_empty() { .None } else { k.heads.remove(fd) } } }
+    fn keep(fd: i32, move rest: std.bytes.Bytes) {
+        let slot: Option<std.bytes.Bytes> = .Some(move rest)
+        Shared.with_mutex(cell) { mut k => if move std.mem.replace<Option<std.bytes.Bytes>>(mut slot, .None) is .Some(b) { k.heads.insert(fd, move b) } }
+    }
+    fn address(conn: u64) -> Option<std.sys.IpAddr> { Shared.with_mutex(cell) { mut k => let fd = k.find(conn); k.by_fd.lookup(fd) } }
+}
+
+/// The address at the other end. `std.os.peer_addr` knows IPv4 only.
+priv fn peer_of(fd: i32) -> Option<std.sys.IpAddr> needs { std.os.Libc } {
+    let (at, _) = std.os.sockaddr_encode(.V4 { ip: std.sys.Ipv4Addr { addr: 0 }, port: 0 })
+    let room = std.os.SockLen { len: 128 }
+    if (try std.os.Libc.getpeername(fd, mut at, mut room)) is .Err(_) { return .None }
+    match (try std.os.sockaddr_decode(at, room.len)) {
+        .Ok(.V4 { ip, .. }) => .Some(.V4(ip)),
+        .Ok(.V6 { ip, .. }) => .Some(.V6(ip)),
+        .Err(_) => .None,
+    }
+}
+
+/// Wrap only the server with this: upstream sockets need no note.
+pub layer Net.Noted: std.sys.Net needs { std.sys.Net, std.os.Libc, Peers } {
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Net.accept_nonblocking(listener)?
+        Peers.accepted(fd.borrow().raw_fd(), peer_of(fd.borrow().raw_fd()))
+        fd
+    }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        Peers.touched(fd.borrow().raw_fd())
+        std.sys.Net.recv_upto(fd, mut into, max_bytes)?
+    }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        Peers.touched(raw)
+        let bytes = tx.view_of()[std.num.min(from, tx.len())..]
+        if Peers.held(raw, bytes) { return bytes.len() }
+        let .Some(kept) = Peers.take(raw) else { return std.sys.Net.send_from(fd, tx, from)? }
+        let head = kept
+        let n = std.sys.Net.send_vectored2(fd, head.view_of(), bytes) catch { e => { Peers.keep(raw, move head); fail e } }
+        if n >= head.len() { return n - head.len() }
+        head.consume(n)
+        Peers.keep(raw, move head)
+        fail std.sys.io_of(std.os.EAGAIN, "")
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        Peers.closed(fd.borrow().raw_fd())
+        std.sys.Net.close(move fd)?
+    }
+    ..
+}

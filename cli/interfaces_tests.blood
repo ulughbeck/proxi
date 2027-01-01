@@ -1,0 +1,23 @@
+/// The interface list and the log bridge.
+namespace interfaces_tests
+
+test "this machine's loopback address is listed with its interface" {
+    provide { interfaces.Native } {
+        let all = interfaces.list()
+        assert all.any { i => i.0.starts_with("lo") && i.1.text() == "127.0.0.1" }
+    }
+}
+
+test "lines that name no address are skipped" {
+    let got = interfaces.parse("en0 192.168.1.2\nodd name fe80::1\nbroken\nen1 x\n")
+    assert got.len() == 2 && got[1].0 == "odd name" && got[1].1.text() == "fe80::1"
+}
+
+test "provider log lines reach the journal with their level and fields" {
+    provide { px.Journal.Memory, std.sys.Clock.Fixed, tracing.Log.Journal } {
+        std.Log.warn("could not read", [.Str("account", "work"), .Uint("tries", 3)])
+        let lines = px.JournalLog.lines()
+        assert lines.len() == 1 && lines[0].level == "WARN" && lines[0].target == "proxi::providers"
+        assert lines[0].fields.encode() == "{\"message\":\"could not read\",\"account\":\"work\",\"tries\":3}"
+    }
+}

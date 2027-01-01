@@ -1,0 +1,74 @@
+/// Keys from terminal bytes, and hostile input. The cases follow crossterm's own tests in src/event/sys/unix/parse.rs.
+namespace keys_tests
+
+priv fn read(chunks: Vec<str>) -> Vec<keys.Key> {
+    let r = keys.reader()
+    for c in chunks { r.feed(std.bytes.of_str(c), false) }
+    let out: Vec<keys.Key> = []
+    while r.next() is .Some(k) { out.push(k) }
+    out
+}
+
+priv fn key(code: keys.Code, mods: u8) -> keys.Key { keys.Key { code, mods } }
+priv fn char(c: u32, mods: u8) -> keys.Key { keys.Key { code: .Char, char: c, mods } }
+
+test "escape alone is a key, and starts a sequence when more follows" {
+    assert read(["\u{1b}"]) == [key(.Escape, 0)]
+    assert read(["\u{1b}", "[A"]) == [key(.Escape, 0), char('[', 0), char('A', keys.SHIFT)]
+    assert read(["\u{1b}[A\u{1b}OB"]) == [key(.Up, 0), key(.Down, 0)]
+    assert read(["\u{1b}\u{1b}"]) == [key(.Escape, 0)]
+    assert read(["\u{1b}c"]) == [char('c', keys.ALT)]
+}
+
+test "modifiers and special keys are read in every form terminals send" {
+    assert read(["\u{1b}[1;5A\u{1b}[5A\u{1b}[1;2D"]) == [key(.Up, keys.CONTROL), key(.Up, keys.CONTROL), key(.Left, keys.SHIFT)]
+    assert read(["\u{1b}[3~\u{1b}[3;5~\u{1b}[5~\u{1b}[6~\u{1b}[1~\u{1b}[8~"]) == [key(.Delete, 0), key(.Delete, keys.CONTROL), key(.PageUp, 0), key(.PageDown, 0), key(.Home, 0), key(.End, 0)]
+    // A key released or repeated is not pressed again.
+    assert read(["\u{1b}[1;1:3A\u{1b}[1;1:2A"]).is_empty()
+    assert read(["\u{1b}[97;5u\u{1b}[13u\u{1b}[57417u"]) == [char('a', keys.CONTROL), key(.Enter, 0), key(.Left, 0)]
+    assert read(["\u{3}\u{8}\u{7f}\t\r\n"]) == [char('c', keys.CONTROL), char('h', keys.CONTROL), key(.Backspace, 0), key(.Tab, 0), key(.Enter, 0), char('j', keys.CONTROL)]
+}
+
+test "mouse, focus and query reports are dropped whole" {
+    assert read(["\u{1b}[M !!x\u{1b}[<0;5;5My\u{1b}[Iz\u{1b}[?62;c\u{1b}[20;10Rw"]) == [char('x', 0), char('y', 0), char('z', 0), char('w', 0)]
+}
+
+test "a paste is typed, and its line breaks do not answer the prompt" {
+    assert read(["\u{1b}[200~a\r\nb\nc\u{1b}[201~"]) == [char('a', 0), char('\n', keys.ALT), char('b', 0), char('\n', keys.ALT), char('c', 0)]
+}
+
+test "text split between reads is put together, and broken text is skipped" {
+    let r = keys.reader()
+    r.feed([0xc3], false)
+    assert r.next().is_none()
+    r.feed([0xa9, 0xff, 'x'], false)
+    assert r.next() == .Some(char('é', 0)) && r.next() == .Some(char('x', 0)) && r.next().is_none()
+}
+
+test "no input makes a prompt trap" {
+    let rng = std.rand.seeded(20270101)
+    let pieces = ["\u{1b}", "\u{1b}[", "\u{1b}O", "[200~", "[201~", "~", ";", ":", "u", "M", "<", "?", "é", "漢", "\u{301}", "👩‍👩‍👧", "\r", "\n", "\t", "\u{7f}", "9", "57", "A", "D", "5", "\u{10}", "\u{e}", "a b", "\u{1b}[31m"]
+    for round in 0..400 {
+        let kind = round % 4
+        let p = if kind == 0 { prompt.list("Pick:", "help", ["one", "漢字 two", "three\u{1b}[1m", "four", "five"], true, 3) } else if kind == 1 { prompt.text("Name:", "help", "default") } else if kind == 2 { prompt.confirm("Sure?", "help") } else { prompt.secret("Key:", "help") }
+        let r = keys.reader()
+        let screen = frame.screen()
+        let out = std.bytes.Bytes.new()
+        for _ in 0..12 {
+            let bytes = std.bytes.Bytes.new()
+            for _ in 0..rng.below(6) {
+                if rng.below(4) == 0 { bytes.push_byte(rng.below(256).to_u8()) } else { bytes.push_str(pieces[rng.below(pieces.len())]) }
+            }
+            r.feed(bytes, rng.below(8) == 0)
+            let width = rng.below(40)
+            while r.next() is .Some(k) { let _ = p.press(k) }
+            screen.fit(width)
+            let f = frame.new(width)
+            p.draw(mut f, round % 2 == 0)
+            screen.draw(move f, rng.below(10) == 0, mut out)
+            assert p.line.cursor <= p.line.length && (p.at < p.shown.len() || p.at == 0)
+        }
+        screen.close(mut out)
+        assert out.len() > 0
+    }
+}

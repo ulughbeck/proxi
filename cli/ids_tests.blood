@@ -1,0 +1,13 @@
+namespace ids
+
+test "IDs from one draw of randomness are all different and are version 4" {
+    provide { std.sys.Random.Live, Ids.Live } {
+        let seen = std.BTreeMap.new<str, bool>()
+        for _ in 0..100 {
+            let id = px.Ids.uuid()
+            assert id.len() == 36 && id[14..15] == "4" && (id[19..20] is "8" | "9" | "a" | "b")
+            seen.insert(id, true)
+        }
+        assert seen.len() == 100
+    }
+}

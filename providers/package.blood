@@ -1,0 +1,5 @@
+/// What each upstream wants: request preparation, error classification, model lists, usage. Pure except calls to `Upstream`.
+Package {
+    name: "providers", caps: []
+    deps: [Dep { name: "contract" }, Dep { name: "formats" }, Dep { name: "tokens" }]
+}

@@ -1,0 +1,106 @@
+/// What a cross-format request may not hold, because the other format can't say it. Ported from src/formats/translate.rs.
+namespace formats
+
+priv fn refuse(message: view str) -> failure.Error { .Invalid(message.to_owned()) }
+
+priv fn unsupported(kind: view str) -> failure.Error {
+    refuse("cannot translate $kind; use the provider's native API format")
+}
+
+/// OpenAI's hosted tools that Claude has no counterpart for. The model goes without them rather than the request failing,
+/// so a client that always offers one, as Codex does image generation, still works on Claude. Reference: CLIProxyAPI
+/// isUnsupportedOpenAIBuiltinToolType.
+priv fn openai_only(kind: str) -> bool {
+    match kind { "image_generation" | "file_search" | "code_interpreter" | "computer_use_preview" => true, _ => false }
+}
+
+priv fn validate(from_format: ir.Format, to: ir.Upstream, body: json.Value, mut notes: Vec<record.Note>) fails { failure.Error } {
+    let responses = from_format == .Responses
+    let field = if responses { "input" } else { "messages" }
+    let turns = body.at(field)
+    if !turns.is_array() && !(responses && turns.str().is_some()) {
+        fail refuse(if responses { "input must be a string or array" } else { "messages must be an array" })
+    }
+    for tool in body.at("tools").items() {
+        let kind = tool.at("type")
+        let supported = match from_format {
+            .Responses => kind.is("function") || kind.is("custom") || formats.responses.web_search_tool(kind.text().to_owned())
+                || (to == .Claude && openai_only(kind.text().to_owned())),
+            .Chat => kind.is("function") || (kind.is("custom") && !formats.chat.custom_definition(tool).at("name").text().is_empty()),
+            .Claude => tool.at("input_schema").is_object() || formats.claude.web_search_tool(tool),
+            // `translate` refuses Gemini clients before this.
+            .Gemini => false,
+        }
+        if !supported { fail unsupported(if kind.str() is .Some(k) { k } else { "server tool" }) }
+        if responses && to == .Claude && openai_only(kind.text().to_owned()) {
+            notes.push(record.note("INFO", "proxi::formats::translate",
+                "Claude cannot run OpenAI's hosted ${kind.text()} tool; the model goes without it", json.object()))
+        }
+    }
+    // One answer per request: the other formats have no way to ask for more.
+    if from_format == .Chat && (body.at("n").u64() ?? 0) > 1 { fail unsupported("n greater than 1") }
+    // These two pairs carry a user's audio.
+    let audio = (from_format == .Chat && to == .Responses) || (responses && to == .Chat)
+    for item in turns.items() {
+        if !item.is_object() { fail refuse("each $field entry must be an object") }
+        if from_format == .Chat { for key in ["audio", "images", "function_call"] { if !item.at(key).is_null() { fail unsupported(key) } } }
+        let role = item.at("role")
+        let parts = item.at("content")
+        if role.is("system") || role.is("developer") {
+            for part in parts.items() {
+                let fits = match part.at("type").text() {
+                    "text" | "input_text" | "output_text" => true,
+                    // Claude Code's mid-conversation tool changes ride in system messages.
+                    "tool_addition" | "tool_removal" => from_format == .Claude,
+                    _ => false,
+                }
+                if !fits { fail unsupported("non-text system content") }
+            }
+        }
+        // Only user turns can carry images and files in the other formats.
+        if role.is("assistant") {
+            for part in parts.items() {
+                match part.at("type").text() {
+                    "image_url" | "input_image" | "image" | "file" | "input_file" | "document" =>
+                        fail unsupported("assistant image or file content"),
+                    _ => (),
+                }
+            }
+        }
+        // A reference stands for stored conversation that only OpenAI can read, so dropping it would lose that content.
+        // Other items the target cannot take are dropped, as CLIProxyAPI does.
+        if responses && item.at("type").is("item_reference") { fail unsupported("item_reference") }
+        for part in parts.items() {
+            if audio && role.is("user") && part.at("type").is("input_audio") {
+                if formats.openai.audio_field(part, "data").is_none() { fail unsupported("malformed input_audio") }
+                continue
+            }
+            validate_part(from_format, part)?
+        }
+        for part in item.at("output").items() { validate_part(from_format, part)? }
+    }
+}
+
+priv fn validate_part(from_format: ir.Format, part: json.Value) fails { failure.Error } {
+    let kind = part.at("type").text()
+    let supported = match from_format {
+        .Responses => match kind { "input_text" | "output_text" | "text" | "refusal" | "input_image" | "input_file" => true, _ => false },
+        .Chat => match kind { "text" | "input_text" | "image_url" | "file" => true, _ => false },
+        .Claude => match kind {
+            "text" | "image" | "thinking" | "redacted_thinking" | "tool_use" | "tool_result" | "web_search_tool_result"
+                | "tool_reference" | "tool_addition" | "tool_removal" => true,
+            "server_tool_use" => part.at("name").is("web_search"),
+            "document" => match part.at("source").at("type").text() { "text" | "url" | "base64" => true, _ => false },
+            _ => false,
+        },
+        .Gemini => false,
+    }
+    if !supported { fail unsupported(kind) }
+    match kind {
+        "input_file" => if !document.valid_openai(part.ref()) { fail unsupported("provider file ID or malformed file") },
+        "file" => if !document.valid_openai(part.at("file")) { fail unsupported("provider file ID or malformed file") },
+        "document" => if !part.at("source").at("type").is("text") && !document.valid_claude(part) { fail unsupported("malformed document") },
+        "tool_result" => for content in part.at("content").items() { validate_part(from_format, content)? },
+        _ => (),
+    }
+}

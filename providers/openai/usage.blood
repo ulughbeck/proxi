@@ -1,0 +1,132 @@
+/// ChatGPT reports usage on HTTP replies, in WebSocket events and at wham/usage.
+namespace providers.openai
+
+priv fn integer(s: Option<str>) -> Option<i64> {
+    let .Some(text) = s else { return .None }
+    try std.num.parse_i64(text)
+}
+
+priv fn absolute(v: Option<i64>) -> Option<stamp.At> { providers.oauth.after(stamp.seconds(0), v) }
+
+priv fn window(mut u: usage.Usage, percent: f64, seconds: u64, reset: Option<stamp.At>) {
+    let .Some(resets_at) = reset else { return }
+    if !std.f64.is_finite(percent) || percent < 0.0 || seconds == 0 { return }
+    let length = std.time.Duration { ns: std.num.min<u64>(seconds, 9_223_372_036).to_i64() * 1_000_000_000 }
+    u.windows.push(usage.Window { used: percent / 100.0, length, reported_seconds: .Some(seconds), resets_at })
+    if percent >= 100.0 { u.limited = true }
+}
+
+pub fn from_headers(h: wire.Headers, now: stamp.At) -> Option<usage.Usage> {
+    let u = usage.Usage { observed: .Some(now) }
+    for name in ["primary", "secondary"] {
+        let used = std.num.parse_f64(h.text("x-codex-$name-used-percent") ?? continue) ?? continue
+        let minutes = std.num.parse_u64(h.text("x-codex-$name-window-minutes") ?? continue) ?? continue
+        let reset = providers.oauth.after(now, integer(h.text("x-codex-$name-reset-after-seconds")))
+        if reset.is_none() { reset = absolute(integer(h.text("x-codex-$name-reset-at"))) }
+        window(mut u, used, minutes.saturating_mul(60), reset)
+    }
+    if u.windows.is_empty() { .None } else { .Some(move u) }
+}
+
+pub fn from_event(event: json.Value, now: stamp.At) -> Option<usage.Usage> {
+    if !event.at("type").is("codex.rate_limits") { return .None }
+    let u = usage.Usage { observed: .Some(now) }
+    for name in ["primary", "secondary"] {
+        let v = event.at("rate_limits").at(name)
+        let reset = providers.oauth.after(now, v.at("reset_after_seconds").i64())
+        if reset.is_none() { reset = absolute(v.at("reset_at").i64()) }
+        let minutes = v.at("window_minutes").u64() ?? continue
+        window(mut u, v.at("used_percent").f64() ?? continue, minutes.saturating_mul(60), reset)
+    }
+    if u.windows.is_empty() { .None } else { .Some(move u) }
+}
+
+pub fn from_usage(value: json.Value, now: stamp.At) -> usage.Usage {
+    let limit = value.at("rate_limit")
+    let u = usage.Usage { observed: .Some(now), redeemable: value.at("rate_limit_reset_credits").at("applicable_available_count").u64() }
+    for name in ["primary_window", "secondary_window"] {
+        let v = limit.at(name)
+        let reset = absolute(v.at("reset_at").i64())
+        if reset.is_none() { reset = providers.oauth.after(now, v.at("reset_after_seconds").i64()) }
+        window(mut u, v.at("used_percent").f64() ?? continue, v.at("limit_window_seconds").u64() ?? continue, reset)
+    }
+    u.limited = limit.at("limit_reached").is_true() || limit.at("allowed").bool() is .Some(false)
+    u
+}
+
+pub fn resets(value: json.Value) -> Vec<usage.BankedReset> {
+    let out: Vec<usage.BankedReset> = []
+    for v in value.at("credits").items() {
+        if !v.at("status").is("available") || v.at("is_supported_by_plan").bool() is .Some(false) { continue }
+        if v.at("reset_type").str() is .Some(t) && t != "codex_rate_limits" { continue }
+        let at = stamp.rfc3339(v.at("expires_at").text()) ?? continue
+        let id = v.at("id").text()
+        if !trim.both(id).is_empty() { out.push(usage.BankedReset { id: id.to_owned(), expires_at: .Some(at) }) }
+    }
+    out.sort_by { a, b =>
+        let x = a.expires_at ?? stamp.seconds(0)
+        let y = b.expires_at ?? stamp.seconds(0)
+        if x.before(y) { .Less } else if y.before(x) { .Greater } else { .Equal }
+    }
+    out
+}
+
+priv fn wham(at: provider.Endpoints, path: str, c: account.Credentials) -> wire.Request fails { failure.Error } {
+    let url = base(at)
+    if url.ends_with("/codex") { url = url[0..url.len() - 6].clone() }
+    backend(.OpenAiOAuth, "$url/wham/$path", c)?
+}
+
+/// Credit IDs and expiries never change. Keep them as long as the count agrees.
+/// Reference: CLIProxyAPI codex_quota.go.
+pub fn read_usage(at: provider.Endpoints, c: account.Credentials, known: Option<usage.Usage>, now: stamp.At) -> usage.Usage needs { px.Upstream, std.Log } fails { failure.Error } {
+    let req = wham(at, "usage", c)?
+    let value = providers.shared.fetch(move req, now)?
+    let u = from_usage(value, now)
+    let credits: Option<json.Value> = .None
+    let n = value.at("rate_limit_reset_credits").at("available_count").u64() ?? 0
+    if n > 0 {
+        if known is .Some(old) && old.resets_read.is_some() && old.resets.len() == n {
+            u.resets = old.resets.clone()
+            u.resets_read = old.resets_read
+            if old.report is .Some(report) { credits = report.credits.clone() }
+        } else {
+            try {
+                let request = wham(at, "rate-limit-reset-credits", c)?
+                let list = providers.shared.fetch(move request, now)?
+                u.resets = resets(list)
+                u.resets_read = .Some(now)
+                credits = .Some(move list)
+            } catch { e => {
+                std.Log.warn("could not read Codex banked reset credits: ${e.message()}")
+                u.retry_after = e.retry_after()
+            } }
+        }
+    }
+    u.report = .Some(usage.QuotaReport { usage: move value, credits })
+    u
+}
+
+/// UUID v5 under NAMESPACE_OID keeps hosts racing on the same expiring credit idempotent.
+pub fn request_id(id: str) -> str {
+    let oid: [u8; 16] = [0x6b, 0xa7, 0xb8, 0x12, 0x9d, 0xad, 0x11, 0xd1, 0x80, 0xb4, 0, 0xc0, 0x4f, 0xd4, 0x30, 0xc8]
+    let input = std.bytes.Bytes.new()
+    input.push_bytes(oid)
+    input.push_str("proxi:codex-reset:")
+    input.push_str(id)
+    let digest = std.crypto.sha1(input)
+    digest[6] = (digest[6] & 15) | 0x50
+    digest[8] = (digest[8] & 63) | 0x80
+    let hex = std.enc.hex_str(digest)
+    "${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}"
+}
+
+/// Reference: CLIProxyAPI Management Center 80a3727e, consumeCodexRateLimitResetCredit. The refusals are those of Codex
+/// (codex-rs/backend-client/src/client/rate_limit_resets.rs).
+pub fn redeem(at: provider.Endpoints, c: account.Credentials, id: str, now: stamp.At) -> providers.shared.Spent needs { px.Upstream } fails { failure.Error } {
+    let req = wham(at, "rate-limit-reset-credits/consume", c)?
+    req.method = .Post
+    req.headers.append("content-type", "application/json")
+    req.body = std.bytes.of_str(json.object().with_str("redeem_request_id", request_id(id)).with_str("credit_id", id).encode())
+    providers.shared.spend(move req, "code", ["reset", "already_redeemed"], ["nothing_to_reset", "no_credit"], "the reset was not confirmed", now)?
+}

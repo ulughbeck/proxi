@@ -1,0 +1,299 @@
+namespace web.view
+
+// The page around the tabs: theme and sign-out buttons, sign-in, masthead, the empty frames the
+// other regions fill, and the two dialogs. It is the body of web/index.html, drawn from the model.
+
+priv fn theme_title(mode: str) -> str {
+    "Theme: ${capital(mode)}. Switch to ${capital(next_theme(mode))}."
+}
+
+priv fn top_controls(mut b: html.Buffer, m: Model) {
+    b.open("div", [("class", "top-controls")])
+    let title = theme_title(m.theme)
+    b.element_with("button", { mut t =>
+        t.attr("id", "theme-toggle")
+        t.attr("type", "button")
+        t.attr("class", "icon-button")
+        t.attr("aria-label", title)
+        t.attr("title", title)
+        t.attr("data-act", "theme")
+    }, { mut b =>
+        b.element_with("svg", { mut t =>
+            t.attr("data-theme-icon", "system")
+            t.attr("viewBox", "0 0 24 24")
+            t.attr("aria-hidden", "true")
+        }, { mut b =>
+            b.void_element("rect", [("x", "3"), ("y", "4"), ("width", "18"), ("height", "13"), ("rx", "2")])
+            b.void_element("path", [("d", "M8 21h8M12 17v4")])
+        })
+        b.element_with("svg", { mut t =>
+            t.attr("data-theme-icon", "light")
+            t.attr("viewBox", "0 0 24 24")
+            t.attr("aria-hidden", "true")
+        }, { mut b =>
+            b.void_element("circle", [("cx", "12"), ("cy", "12"), ("r", "4")])
+            b.void_element("path", [("d", "M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5")])
+        })
+        b.element_with("svg", { mut t =>
+            t.attr("data-theme-icon", "dark")
+            t.attr("viewBox", "0 0 24 24")
+            t.attr("aria-hidden", "true")
+        }, { mut b => b.void_element("path", [("d", "M20.8 13A9 9 0 0 1 11 3.2 9 9 0 1 0 20.8 13Z")]) })
+    })
+    b.element_with("button", { mut t =>
+        t.attr("id", "logout-button")
+        t.attr("type", "button")
+        t.attr("class", "icon-button")
+        t.attr("aria-label", "Sign out")
+        t.attr("title", "Sign out")
+        t.attr("data-act", "logout")
+        t.flag("hidden", !m.booted)
+        t.flag("disabled", m.signing_out)
+    }, { mut b => icon(mut b, "0 0 24 24", "M9 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h4m7-13 5 5-5 5m-7-5h12") })
+    b.close("div")
+}
+
+priv fn signin(mut b: html.Buffer, m: Model) {
+    let usable = m.configured && !m.signing_in && !m.connecting
+    b.element_with("main", { mut t =>
+        t.attr("id", "signin")
+        t.attr("class", "signin")
+        t.attr("aria-labelledby", "signin-title")
+        t.flag("hidden", m.booted)
+    }, { mut b =>
+        b.open("div", [("class", "signin-content")])
+        b.element("h1", [("id", "signin-title"), ("class", "brand")], "PROXI")
+        b.element_with("form", { mut t =>
+            t.attr("id", "signin-form")
+            t.attr("data-submit", "signin")
+        }, { mut b =>
+            b.element("label", [("for", "dashboard-password"), ("class", "sr-only")], "Password")
+            b.void_element_with("input", { mut t =>
+                t.attr("id", "dashboard-password")
+                t.attr("name", "password")
+                t.attr("type", "password")
+                t.attr("autocomplete", "current-password")
+                t.flag("required")
+                t.flag("disabled", !usable)
+                t.attr("data-rev", "${m.rev}")
+            })
+            b.element("p", [("id", "signin-feedback"), at("class", if m.signin_kind.is_empty() { "feedback" } else { "feedback ${m.signin_kind}" }), ("role", "status")], m.signin_message)
+            b.element_with("button", { mut t =>
+                t.attr("id", "signin-submit")
+                t.attr("type", "submit")
+                t.attr("class", "button")
+                t.flag("disabled", !usable)
+            }, { mut b => b.text("Continue") })
+        })
+        b.close("div")
+    })
+}
+
+priv fn masthead(mut b: html.Buffer, m: Model) {
+    b.element_with("header", { mut t =>
+        t.attr("id", "dashboard-header")
+        t.attr("class", "masthead")
+        t.flag("hidden", !m.booted)
+    }, { mut b =>
+        b.element("a", [("class", "brand"), ("href", "/"), ("aria-label", "Proxi dashboard"), ("data-act", "tab:dashboard")], "PROXI")
+        b.open("nav", [("class", "tabs"), ("aria-label", "Management sections")])
+        for tab in TABS {
+            let here = m.tab is .Some(now) && now == tab
+            b.element_with("a", { mut t =>
+                t.attr("href", tab.path())
+                t.attr("data-tab", tab.name())
+                t.attr("data-act", "tab:${tab.name()}")
+                if here { t.attr("aria-current", "page") }
+            }, { mut b => b.text(tab.label()) })
+        }
+        b.close("nav")
+    })
+}
+
+/// A tab's page: only its frame is drawn here.
+priv fn page(mut b: html.Buffer, m: Model, tab: Tab, owned: bool, body: (mut html.Buffer) -> ()) {
+    let here = m.tab is .Some(now) && now == tab
+    b.element_with("section", { mut t =>
+        t.attr("id", tab.name())
+        t.attr("class", "page")
+        t.attr("aria-label", tab.label())
+        t.flag("hidden", !here)
+        t.flag("data-region", owned)
+    }, { mut b => body(mut b) })
+}
+
+priv fn logs_page(mut b: html.Buffer, m: Model) {
+    b.open("div", [("class", "page-heading")])
+    segmented(mut b, "Log view", "log-view", m.log_view, [("requests", "Requests"), ("server", "Server")], false, false)
+    b.close("div")
+    b.element_with("div", { mut t =>
+        t.attr("id", "requests-view")
+        t.flag("hidden", m.log_view != "requests")
+    }, { mut b =>
+        b.open("div", [("class", "viewer")])
+        b.open("div", [("class", "viewer-toolbar")])
+        b.open("label", [])
+        b.element("span", [("class", "sr-only")], "Status")
+        b.element_with("select", { mut t =>
+            t.attr("id", "requests-status")
+            t.attr("data-change", "requests-status")
+            t.attr("data-rev", "${m.rev}")
+        }, { mut b =>
+            option(mut b, "", "All requests", m.requests.status_box.is_empty())
+            option(mut b, "failed", "Failed", m.requests.status_box == "failed")
+        })
+        b.close("label")
+        b.open("label", [("class", "search-field")])
+        b.element("span", [("class", "sr-only")], "Search requests")
+        b.void_element("input", [("id", "requests-search"), ("type", "search"), ("autocomplete", "off"), ("maxlength", "256"), ("placeholder", "Search IP, client, user agent, model, path or request ID"), ("data-input", "requests-search"), at("value", m.requests.search_box), ("data-rev", "${m.rev}")])
+        b.close("label")
+        b.close("div")
+        b.open("div", [("id", "requests-output"), ("class", "viewer-body requests-output"), ("tabindex", "0"), ("role", "region"), ("aria-label", "Requests, newest first"), ("data-scroll", "requests"), ("data-anchor", "keep")])
+        b.open("table", [("class", "data-table requests-table")])
+        b.open("colgroup", [])
+        let widths: [str; 13] = ["c-time", "c-status", "c-device", "c-ip", "c-client", "c-model", "c-provider", "c-account", "c-duration", "c-ttft", "c-tokens", "c-cost", "c-id"]
+        for w in widths { b.void_element("col", [at("class", w)]) }
+        b.close("colgroup")
+        b.open("thead", [])
+        b.open("tr", [])
+        let plain_heads: [str; 8] = ["Time", "Status", "Device", "IP address", "Client key", "Model", "Provider", "Account"]
+        for h in plain_heads { b.element("th", [("scope", "col")], h) }
+        let num_heads: [str; 4] = ["Duration", "First token", "Tokens in / out", "Est. cost"]
+        for h in num_heads { b.element("th", [("scope", "col"), ("class", "num")], h) }
+        b.element("th", [("scope", "col")], "Request ID")
+        b.close("tr")
+        b.close("thead")
+        b.open("tbody", [("id", "requests-rows"), ("data-region", "")])
+        b.close("tbody")
+        b.close("table")
+        b.close("div")
+        b.open("div", [("class", "viewer-status")])
+        b.element("span", [("id", "requests-state"), ("role", "status"), at("data-live", if requests_live(m) { "true" } else { "false" })], requests_message(m))
+        b.close("div")
+        b.close("div")
+    })
+    b.element_with("div", { mut t =>
+        t.attr("id", "server-view")
+        t.flag("hidden", m.log_view != "server")
+    }, { mut b =>
+        b.open("div", [("class", "viewer")])
+        b.open("div", [("class", "viewer-toolbar")])
+        b.open("label", [])
+        b.element("span", [("class", "sr-only")], "Level")
+        b.element_with("select", { mut t =>
+            t.attr("id", "logs-level")
+            t.attr("data-change", "logs-level")
+            t.attr("data-rev", "${m.rev}")
+        }, { mut b =>
+            option(mut b, "all", "All levels", m.logs.level_box == "all")
+            let levels: [str; 5] = ["TRACE", "DEBUG", "INFO", "WARN", "ERROR"]
+            for level in levels {
+                b.element_with("option", { mut t => t.flag("selected", m.logs.level_box == level) }, { mut b => b.text(level) })
+            }
+        })
+        b.close("label")
+        b.open("label", [("class", "search-field")])
+        b.element("span", [("class", "sr-only")], "Search logs")
+        b.void_element("input", [("id", "logs-search"), ("type", "search"), ("autocomplete", "off"), ("maxlength", "256"), ("placeholder", "Search text in log fields"), ("data-input", "logs-search"), at("value", m.logs.search_box), ("data-rev", "${m.rev}")])
+        b.close("label")
+        b.open("label", [("class", "check-label")])
+        b.void_element_with("input", { mut t =>
+            t.attr("id", "logs-wrap")
+            t.attr("type", "checkbox")
+            t.attr("data-change", "logs-wrap")
+            t.flag("checked", m.logs.wrap)
+            t.attr("data-rev", "${m.rev}")
+        })
+        b.text(" Wrap lines")
+        b.close("label")
+        b.close("div")
+        b.open("div", [("id", "logs-output"), at("class", if m.logs.wrap { "viewer-body log-output wrap" } else { "viewer-body log-output" }), ("aria-live", "off"), ("aria-label", "Log lines, oldest first"), ("role", "region"), ("tabindex", "0"), ("data-scroll", "logs"), ("data-anchor", "keep"), ("data-region", "")])
+        b.close("div")
+        b.open("div", [("class", "viewer-status")])
+        b.element("span", [("id", "logs-state"), ("role", "status"), at("data-live", if logs_live(m) { "true" } else { "false" })], logs_message(m))
+        b.close("div")
+        b.close("div")
+    })
+}
+
+pub fn option(mut b: html.Buffer, value: str, label: str, selected: bool) {
+    b.element_with("option", { mut t =>
+        t.attr("value", value)
+        t.flag("selected", selected)
+    }, { mut b => b.text(label) })
+}
+
+priv fn settings_page(mut b: html.Buffer, m: Model) {
+    b.open("div", [("id", "config-checks"), ("data-region", "")])
+    b.close("div")
+    b.element_with("form", { mut t =>
+        t.attr("id", "config-form")
+        t.attr("data-submit", "config")
+        t.attr("data-input", "config")
+        t.attr("data-change", "config")
+        t.attr("data-dirty", if m.config_dirty { "true" } else { "false" })
+    }, { mut b =>
+        b.open("div", [("id", "config-content"), ("data-region", "")])
+        b.close("div")
+        b.open("div", [("class", "form-footer")])
+        b.element("span", [("id", "config-feedback"), at("class", if m.config_feedback_kind.is_empty() { "feedback" } else { "feedback ${m.config_feedback_kind}" }), ("role", "status")], m.config_feedback)
+        b.element_with("button", { mut t =>
+            t.attr("type", "submit")
+            t.attr("class", "button")
+            t.flag("disabled", m.saving)
+        }, { mut b => b.text("Save settings") })
+        b.close("div")
+    })
+}
+
+priv fn dialogs(mut b: html.Buffer) {
+    b.element_with("dialog", { mut t =>
+        t.attr("id", "wizard-dialog")
+        t.attr("aria-labelledby", "wizard-title")
+        t.attr("data-dialog", "wizard")
+    }, { mut b =>
+        b.element_with("form", { mut t =>
+            t.attr("id", "wizard-form")
+            t.attr("method", "dialog")
+            t.attr("data-submit", "wizard")
+            t.flag("data-region")
+        }, { mut _b => () })
+    })
+    b.element_with("dialog", { mut t =>
+        t.attr("id", "request-dialog")
+        t.attr("class", "detail-dialog")
+        t.attr("aria-labelledby", "request-dialog-title")
+        t.attr("data-dialog", "request")
+    }, { mut b =>
+        b.open("div", [("class", "dialog-heading")])
+        b.element("h2", [("id", "request-dialog-title")], "Request details")
+        b.element("button", [("type", "button"), ("class", "icon-button"), ("data-act", "detail-close"), ("aria-label", "Close")], "×")
+        b.close("div")
+        b.open("div", [("id", "request-detail"), ("data-region", ""), ("data-replace", "")])
+        b.close("div")
+    })
+}
+
+/// Everything inside `<body>`. The regions are left empty: each is patched on its own.
+pub fn shell(mut b: html.Buffer, m: Model) {
+    top_controls(mut b, m)
+    signin(mut b, m)
+    masthead(mut b, m)
+    b.element_with("main", { mut t =>
+        t.attr("id", "dashboard-workspace")
+        t.attr("class", "workspace")
+        t.flag("hidden", !m.booted)
+    }, { mut b =>
+        b.element_with("div", { mut t =>
+            t.attr("id", "page-error")
+            t.attr("class", "error-banner")
+            t.attr("role", "alert")
+            t.flag("hidden", m.error.is_empty())
+        }, { mut b => b.text(m.error) })
+        page(mut b, m, .Dashboard, true) { mut _b => () }
+        page(mut b, m, .Providers, true) { mut _b => () }
+        page(mut b, m, .Logs, false) { mut b => logs_page(mut b, m) }
+        page(mut b, m, .Settings, false) { mut b => settings_page(mut b, m) }
+    })
+    dialogs(mut b)
+}

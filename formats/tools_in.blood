@@ -1,0 +1,295 @@
+/// Codex input that only proxi gives meaning to, and the tools a Responses client declares, as ordinary input. Ported from
+/// src/formats/translate.rs.
+namespace formats
+
+/// Whether the input has items only proxi gives meaning to: subagent tasks and proxi's own compaction capsules.
+priv fn own_items(body: json.Value) -> bool {
+    body.at("input").items().any { item => item.at("type").is("agent_message") || item.at("type").is("compaction") }
+}
+
+/// Codex subagents receive their task as `agent_message` items. Other formats get them as user messages, with each
+/// `encrypted_content` part as text. Reference: CLIProxyAPI normalizeCodexAgentMessages.
+pub fn agent_messages(mut body: json.Value) {
+    body.edit("input") { input =>
+        if input.kind != .Array { return }
+        for item in mut input.kids {
+            if !item.at("type").is("agent_message") { continue }
+            item.edit("content") { content =>
+                if content.kind != .Array { return }
+                for part in mut content.kids {
+                    if !part.at("type").is("encrypted_content") { continue }
+                    if part.at("encrypted_content").owned() is .Some(text) { part = json.typed("input_text").with("text", json.string(text)) }
+                }
+            }
+            item.set("type", json.string("message"))
+            item.set("role", json.string("user"))
+            let _ = item.swap_remove("author")
+            let _ = item.swap_remove("recipient")
+        }
+    }
+}
+
+/// Declared tools by the flat names the other formats call them, in name order.
+priv struct Flat { index: std.BTreeMap<str, u64> = std.BTreeMap.new(), tools: Vec<json.Value> = [] }
+
+priv fn Flat.insert(mut f: Flat, wire: str, move tool: json.Value) {
+    if f.index.get_cloned(wire) is .Some(i) { f.tools[i] = move tool; return }
+    f.index.insert(wire.clone(), f.tools.len())
+    f.tools.push(move tool)
+}
+
+/// Moves the tools `keep` admits to `out`, by name.
+priv fn Flat.drain(mut f: Flat, mut out: Vec<json.Value>, keep: (str) -> bool) {
+    let order: Vec<u64> = []
+    f.index.for_each { wire, i => if keep(wire) { order.push(i) } }
+    for i in order { out.push(std.mem.replace(mut f.tools[i], json.null())) }
+}
+
+priv fn hosted(tool: json.Value) -> bool {
+    let kind = tool.at("type").text().to_owned()
+    formats.responses.web_search_tool(kind) || openai_only(kind)
+}
+
+priv fn deferred(tool: json.Value) -> bool { tool.at("defer_loading").is_true() }
+
+/// Responses Lite moves tools into input[].additional_tools. Namespace names must survive the return trip.
+///
+/// Every declared tool joins `tools`. For a Claude target, an `additional_tools` item after the conversation has started also
+/// stays in place with the tools it adds, so Claude can declare them where they appeared and leave the cached tool list and
+/// history alone (see `claude.build_request`). A tool the leading declarations already own, or one declared again unchanged,
+/// is not added again; a changed definition is. Reference: CLIProxyAPI 4f105a70, buildResponsesInlineToolAdditions.
+pub fn normalize_responses(mut body: json.Value, to: ir.Upstream) -> std.BTreeMap<str, ir.ToolIdentity> fails { failure.Error } {
+    let identities: std.BTreeMap<str, ir.ToolIdentity> = std.BTreeMap.new()
+    let all = declared(body)
+    let search = all.any { tool => tool.at("type").is("tool_search") && tool.at("execution").is("client") }
+    // Hosted tools keep their own entries; they have no name to flatten.
+    let kept: Vec<json.Value> = []
+    let flat = Flat {}
+    for tool in move all {
+        if hosted(tool) { kept.push(move tool) }
+        else if !search || !deferred(tool) { flatten(move tool, .None, mut flat, mut identities)? }
+    }
+    let more = Flat {}
+    for item in body.at("input").items() {
+        if item.at("type").is("tool_search_output") {
+            for tool in item.at("tools").items() { flatten(tool.clone(), .None, mut more, mut identities)? }
+        }
+    }
+    let in_place = if to == .Claude { tool_additions(body, identities, search)? } else { [] }
+    let found: Vec<json.Value> = []
+    more.drain(mut found) { wire => !flat.index.contains(wire) }
+    let tools: Vec<json.Value> = []
+    flat.drain(mut tools) { _ => true }
+    tools.append_move(move found)
+    tools.append_move(move kept)
+    body.set("tools", json.array(move tools))
+    choose_wire_name(mut body, identities)?
+    let i = body.ensure("input")
+    if body.kids[i].kind == .Array { normalize_items(mut body.kids[i].kids, move in_place, identities)? }
+    identities
+}
+
+/// Tools declared up front, then those in `additional_tools` items.
+priv fn declared(body: json.Value) -> Vec<json.Value> {
+    let out = [t.clone() for t in body.at("tools").items()]
+    for item in body.at("input").items() {
+        if item.at("type").is("additional_tools") { for t in item.at("tools").items() { out.push(t.clone()) } }
+    }
+    out
+}
+
+/// A forced choice names the tool the way its declaration did, so it gets the same wire name.
+priv fn choose_wire_name(mut body: json.Value, identities: std.BTreeMap<str, ir.ToolIdentity>) fails { failure.Error } {
+    let choice = body.at("tool_choice")
+    let .Some(name) = choice.at("name").owned() else { return }
+    let space = choice.at("namespace").owned()
+    let wire = if known_wire(space, name, identities) is .Some(w) { w }
+        else if space.is_none() && identities.contains(name) { name.clone() }
+        else { fail refuse("tool_choice names undeclared tool $name") }
+    body.edit("tool_choice") { c =>
+        c.set("name", json.string(wire))
+        let _ = c.swap_remove("namespace")
+    }
+}
+
+priv fn normalize_items(
+    mut items: Vec<json.Value>, move in_place: Vec<Vec<json.Value>>, identities: std.BTreeMap<str, ir.ToolIdentity>,
+) fails { failure.Error } {
+    let kept: Vec<json.Value> = Vec.with_capacity(items.len())
+    let additions: u64 = 0
+    for item in move std.mem.take(mut items) {
+        if !item.at("type").is("additional_tools") { kept.push(move item); continue }
+        let i = additions
+        additions += 1
+        if i >= in_place.len() || in_place[i].is_empty() { continue }
+        item.set("tools", json.array(std.mem.take(mut in_place[i])))
+        kept.push(move item)
+    }
+    items = move kept
+    for item in mut items {
+        if item.at("type").is("tool_search_call") {
+            if !item.at("execution").is("client") { fail unsupported("hosted tool search") }
+            item.set("type", json.string("function_call"))
+            item.set("name", json.string("tool_search"))
+            if item.at("arguments").str().is_none() { item.set("arguments", json.take(item.at("arguments").to_value().encode())) }
+        } else if item.at("type").is("tool_search_output") {
+            // The tools this search found, by the names the model calls them.
+            let names: Vec<str> = []
+            for tool in item.at("tools").items() { wire_names(tool, .None, identities, mut names) }
+            item.set("type", json.string("function_call_output"))
+            item.set("output", json.take("Tools now available to call: ${std.text.join(names, ", ")}."))
+        }
+        if item.at("type").is("function_call") || item.at("type").is("custom_tool_call") {
+            if known_wire(item.at("namespace").owned(), item.at("name").text().to_owned(), identities) is .Some(wire) {
+                item.set("name", json.take(wire.clone()))
+            }
+        }
+    }
+}
+
+/// For each `additional_tools` item in order, the flattened tools it adds in place, if any.
+priv fn tool_additions(
+    body: json.Value, identities: std.BTreeMap<str, ir.ToolIdentity>, search: bool,
+) -> Vec<Vec<json.Value>> fails { failure.Error } {
+    let items = body.at("input").items()
+    // Leading instructions and declarations come before the conversation, and belong to the cached prefix.
+    let started = items.find_index({ item =>
+        !item.at("type").is("additional_tools") && !item.at("role").is("system") && !item.at("role").is("developer")
+    }) ?? items.len()
+    let leading: Vec<str> = []
+    for tool in body.at("tools").items() { wire_names(tool, .None, identities, mut leading) }
+    for item in items[0..started] {
+        if item.at("type").is("additional_tools") { for tool in item.at("tools").items() { wire_names(tool, .None, identities, mut leading) } }
+    }
+    let owned: std.BTreeSet<str> = std.BTreeSet.new()
+    for wire in leading { let _ = owned.insert(wire.clone()) }
+    let latest: std.BTreeMap<str, json.Value> = std.BTreeMap.new()
+    let additions: Vec<Vec<json.Value>> = []
+    for index in 0..items.len() {
+        if !items[index].at("type").is("additional_tools") { continue }
+        if index < started { additions.push([]); continue }
+        // Tool search, hosted tools, and deferred tools keep their places in `tools`.
+        let flat = Flat {}
+        // Naming them again must not change what the first pass learned about a name declared twice.
+        let scratch = identities.clone()
+        for tool in items[index].at("tools").items() {
+            if !hosted(tool) && !tool.at("type").is("tool_search") && !(search && deferred(tool)) {
+                flatten(tool.clone(), .None, mut flat, mut scratch)?
+            }
+        }
+        let all: Vec<json.Value> = []
+        flat.drain(mut all) { wire => !owned.contains(wire) }
+        let tools: Vec<json.Value> = []
+        for tool in move all {
+            if search && deferred(tool) { continue }
+            let wire = tool.at("name").text().to_owned()
+            if latest.get_view(wire) is .Some(before) { if json.same(before, tool) { continue } }
+            latest.insert(wire, tool.clone())
+            tools.push(move tool)
+        }
+        additions.push(move tools)
+    }
+    additions
+}
+
+/// Adds a declared tool, or each tool of a declared namespace, under its flat name.
+priv fn flatten(
+    move tool: json.Value, space: Option<str>, mut flat: Flat, mut identities: std.BTreeMap<str, ir.ToolIdentity>,
+) fails { failure.Error } {
+    if tool.at("type").is("namespace") {
+        let .Some(name) = tool.at("name").owned() else { fail unsupported("unnamed tool namespace") }
+        if space.is_some() { fail unsupported("nested tool namespaces") }
+        for child in tool.at("tools").items() { flatten(child.clone(), .Some(name.clone()), mut flat, mut identities)? }
+        return
+    }
+    let search = tool.at("type").is("tool_search")
+    if search {
+        if !tool.at("execution").is("client") { fail unsupported("hosted tool search") }
+        tool = search_function(tool)
+    }
+    let kind = tool.at("type")
+    if !kind.is("function") && !kind.is("custom") { fail unsupported(if kind.str() is .Some(k) { k } else { "tool" }) }
+    let name = tool.at("name").text().to_owned()
+    if name.is_empty() { fail unsupported("unnamed tool") }
+    let wire = wire_name(space, name)
+    if identities.get_view(wire) is .Some(before) {
+        if before.name != name || before.namespace_name != space { fail unsupported("colliding tool namespace names") }
+    }
+    tool.set("name", json.string(wire))
+    identities.insert(wire.clone(), ir.ToolIdentity { name, namespace_name: space.clone(), search })
+    flat.insert(wire, move tool)
+}
+
+/// A client-side tool search as the function the model calls.
+priv fn search_function(tool: json.Value) -> json.Value {
+    let query = json.object().with("query", json.typed("string"))
+    let parameters = json.typed("object").with("properties", query.with("limit", json.typed("number")))
+        .with("required", json.array([json.string("query")])).with("additionalProperties", json.bool(false))
+    if tool.at("parameters").is_object() {
+        parameters = tool.at("parameters").to_value()
+        parameters.set("type", json.string("object"))
+        if !parameters.at("properties").is_object() { parameters.set("properties", json.object()) }
+        parameters.set_in("properties", "query", json.typed("string"))
+        if !parameters.at("required").is_array() { parameters.set("required", json.array([])) }
+        if !parameters.at("required").items().any({ v => v.is("query") }) {
+            parameters.edit("required") { list => list.push(json.string("query")) }
+        }
+    }
+    json.typed("function").with_str("name", "tool_search").with_str("description", "Find deferred tools available to this client.")
+        .with("parameters", move parameters)
+}
+
+/// The flat name of a tool: its namespace and name where the upstreams take that, else a prefix and a digest.
+priv fn wire_name(space: Option<str>, name: str) -> str {
+    let wire: str = if space is .Some(s) { "${s}__$name" } else { name.clone() }
+    let plain = true
+    for i in 0..wire.len() { if !name_byte(wire.byte(i)) { plain = false } }
+    if plain && wire.len() <= 64 { return wire }
+    let digest = std.enc.hex_str(std.crypto.sha256(wire))
+    let prefix = ""
+    let n: u64 = 0
+    for c in wire.chars() {
+        if n == 47 { break }
+        n += 1
+        let u: u32 = c
+        if u < 128 && name_byte(u.to_u8()) { prefix.push_scalar(u) } else { prefix.push("_") }
+    }
+    "${prefix}_${digest[0..16]}"
+}
+
+/// The flat name of a tool the client declared, if it did.
+priv fn known_wire(space: Option<str>, name: str, identities: std.BTreeMap<str, ir.ToolIdentity>) -> Option<str> {
+    let wire = wire_name(space, name)
+    if identities.get_view(wire) is .Some(i) { if i.name == name && i.namespace_name == space { return .Some(wire) } }
+    .None
+}
+
+priv fn wire_names(tool: json.Value, space: Option<str>, identities: std.BTreeMap<str, ir.ToolIdentity>, mut out: Vec<str>) {
+    if tool.at("type").is("namespace") {
+        let name = tool.at("name").owned()
+        for child in tool.at("tools").items() { wire_names(child, name, identities, mut out) }
+        return
+    }
+    let name = tool.at("name").owned() ?? if tool.at("type").is("tool_search") { "tool_search" } else { "" }
+    if known_wire(space, name, identities) is .Some(wire) { out.push(wire.clone()) }
+}
+
+/// Which tools wait for a search, and which each search returned. `body` is the request before its tools were flattened.
+priv fn note_searches(body: json.Value, mut req: ir.Request, mut ids: ir.Fresh) {
+    let names: Vec<str> = []
+    for tool in body.at("tools").items() { if !deferred(tool) { wire_names(tool, .None, req.responses_tools.identities, mut names) } }
+    for item in body.at("input").items() {
+        if !item.at("type").is("additional_tools") { continue }
+        for tool in item.at("tools").items() { if !deferred(tool) { wire_names(tool, .None, req.responses_tools.identities, mut names) } }
+    }
+    let ready: std.BTreeSet<str> = std.BTreeSet.new()
+    for name in names { let _ = ready.insert(name.clone()) }
+    for item in body.at("input").items() {
+        if !item.at("type").is("tool_search_output") { continue }
+        let found: Vec<str> = []
+        for tool in item.at("tools").items() { wire_names(tool, .None, req.responses_tools.identities, mut found) }
+        found.retain { name => !ready.contains(name) }
+        for name in found { let _ = req.responses_tools.deferred.insert(name.clone()) }
+        if item.at("call_id").owned() is .Some(id) { req.responses_tools.search_results.insert(formats.claude.sanitize_tool_id(id, mut ids), move found) }
+    }
+}

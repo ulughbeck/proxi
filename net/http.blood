@@ -1,0 +1,191 @@
+namespace net
+
+// Reference: src/runtime.rs, src/gateway/http.rs and wreq client/layer/decoder.rs.
+priv struct Stream {
+    id: Ticket, number: u32 = 0, deadline: u64, idle: u64,
+    credit: bool = true, pending: Option<Event> = .None,
+    head: bool = false, end: bool = false,
+    /// Why the exchange broke, told after what arrived before it.
+    fault: Option<wire.Broken> = .None,
+    /// The head of a request that waits until the upstream allows another stream.
+    waiting: Option<Vec<http.H2Field>> = .None,
+    ws_key: str = "", upgraded: bool = false,
+    body: std.bytes.Bytes = std.bytes.Bytes.new(), used: u64 = 0,
+    decoder: Decoder = Decoder {}, held: u64 = 0,
+    upload: Vec<u8> = [], offset: u64 = 0,
+}
+
+priv struct Protocol {
+    streams: Vec<Stream> = [], h2: Option<http.H2Conn> = .None,
+    rx: std.bytes.Bytes = std.bytes.Bytes.new(), tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    framing: http.BodyFraming = .Empty, interim: u8 = 0,
+    chunks: http.ChunkedDecoder = http.ChunkedDecoder.new(),
+    reusable: bool = true, eof: bool = false,
+}
+
+priv fn invalid() -> wire.Broken { broken(.Body, "invalid upstream response") }
+priv fn idle(now: u64) -> u64 { std.u64.saturating_add(now, 300_000_000_000) }
+
+pub fn Stream.begin(mut s: Stream, status: u16, move headers: wire.Headers, empty: bool) fails { wire.Broken } {
+    if s.head { fail invalid() }
+    if status == 101 {
+        if s.ws_key.is_empty() || !has_token(headers.get("connection") ?? "", "upgrade") ||
+            !std.text.eq_ignore_ascii_case(headers.get("upgrade") ?? "", "websocket") ||
+            (headers.get("sec-websocket-accept") ?? "") != http.websocket_accept_key(s.ws_key) ||
+            headers.has("sec-websocket-extensions") { fail ws_error() }
+        s.upgraded = true
+    } else if !empty {
+        let enc = headers.get("content-encoding") ?? ""
+        s.decoder.kind = coding(enc) ?? Coding.Plain
+        if s.decoder.kind != .Plain {
+            headers.remove("content-encoding")
+            headers.remove("content-length")
+        }
+    }
+    s.head = true
+    s.pending = .Some(.Head(status, move headers))
+}
+
+pub fn Stream.pull(mut s: Stream) -> Option<Event> needs { Codecs } fails { wire.Broken } {
+    if !s.credit { return .None }
+    if s.pending.is_some() { return std.mem.replace<Option<Event>>(mut s.pending, .None) }
+    if s.used > s.body.len() { fail invalid() }
+    if s.used < s.body.len() || s.decoder.more || (s.end && !s.decoder.ended && s.decoder.kind != .Plain) {
+        let n: u64 = 0
+        let bytes = s.decoder.read(s.body.view_of()[s.used..s.body.len()], mut n, s.end)?
+        if n > s.body.len() - s.used { fail invalid() }
+        s.used += n
+        if s.used == s.body.len() { s.body.clear(); s.used = 0 }
+        if !bytes.is_empty() { return .Some(.Data(move bytes)) }
+    }
+    if s.body.is_empty() && !s.decoder.more {
+        if s.fault is .Some(b) { return .Some(.Fault(b.clone())) }
+        if s.end { return .Some(.End) }
+    }
+    .None
+}
+
+priv fn headers_from(text: str) -> wire.Headers fails { wire.Broken } {
+    let h = wire.Headers {}
+    for line in text.split("\r\n") {
+        if line.is_empty() { continue }
+        let pair = std.text.split_once(line, ":") ?? fail invalid()
+        h.append(std.text.ascii_lower_str(pair.before), std.text.trim(pair.after))
+    }
+    h
+}
+
+pub fn Protocol.h1_read(mut p: Protocol) fails { wire.Broken } {
+    if p.streams.len() != 1 { fail invalid() }
+    while !p.streams[0].head {
+        if std.bytes.find(p.rx.view_of(), 0, p.rx.len(), b"\r\n\r\n") == p.rx.len() {
+            if p.eof || p.rx.len() > http.MAX_REPLY_HEAD { fail broken(.Sent, "upstream closed before headers") }
+            return
+        }
+        let head = http.parse_reply_head(p.rx.view_of(), false) ?? fail invalid()
+        if head.body_start > p.rx.len() { fail invalid() }
+        p.rx.consume(head.body_start)
+        if head.status < 200 && head.status != 101 {
+            if p.interim >= 16 { fail invalid() }
+            p.interim += 1
+            continue
+        }
+        let headers = headers_from(head.headers)?
+        let conn = headers.get("connection") ?? ""
+        p.reusable = p.reusable && !has_token(conn, "close") && (head.minor == 1 || has_token(conn, "keep-alive"))
+        p.framing = head.framing
+        p.streams[0].begin(head.status, move headers, p.framing is .Empty | .Sized { len: 0 })?
+        // A WebSocket that opened ends with its connection, which no later request may get.
+        if p.streams[0].upgraded { p.framing = .UntilClose; p.reusable = false }
+    }
+    let consumed: u64 = 0
+    match p.framing {
+        .Empty => p.streams[0].end = true,
+        .Sized { len } => {
+            consumed = std.num.min(len, p.rx.len())
+            p.streams[0].body.push_bytes(p.rx.view_of()[0..consumed])
+            p.framing = .Sized { len: len - consumed }
+            p.streams[0].end = consumed == len
+        },
+        .UntilClose => {
+            p.reusable = false
+            p.streams[0].body.push_bytes(p.rx.view_of())
+            consumed = p.rx.len()
+            p.streams[0].end = p.eof
+        },
+        .Chunked => {
+            if !p.rx.is_empty() { consumed = p.chunks.feed(p.rx.view_of(), mut p.streams[0].body) ?? fail invalid() }
+            p.streams[0].end = p.chunks.is_done()
+        },
+    }
+    if consumed != p.rx.len() || (p.eof && !p.streams[0].end) { fail invalid() }
+    p.rx.clear()
+}
+
+priv fn auth(hop: Hop) -> str {
+    if hop.user.is_empty() && hop.pass.is_empty() { return "" }
+    let value = std.enc.base64_str("${hop.user}:${hop.pass}", .Standard)
+    "Basic $value"
+}
+
+pub fn Request.fields(mut req: Request, h2: bool, mut s: Stream) needs { std.sys.Random } fails { wire.Broken } {
+    let bad = broken(.Connect, "invalid request fields")
+    if req.hops.is_empty() || req.hops.len() > 2 || !req.target.starts_with("/") ||
+        req.target.contains(" ") || req.authority.is_empty() || req.authority.contains(" ") { fail bad }
+    http.validate_header_name(req.method) ?? fail bad
+    http.validate_header_value("host", req.authority) ?? fail bad
+    http.validate_header_value("target", req.target) ?? fail bad
+    let h = wire.Headers {}
+    for e in req.headers.entries {
+        let name = std.text.ascii_lower_str(e.name)
+        http.validate_header_name(name) ?? fail bad
+        http.validate_header_value(name, e.value) ?? fail bad
+        if name is "proxy-authorization" | "content-length" | "transfer-encoding" { continue }
+        if h2 && (name is "connection" | "upgrade" | "keep-alive" | "host" | "proxy-connection") { continue }
+        h.append(name, e.value)
+    }
+    if req.websocket {
+        let nonce = std.sys.Random.bytes(16) ?? fail bad
+        if nonce.len() != 16 { fail bad }
+        s.ws_key = std.enc.base64_str(nonce.view_of(), .Standard)
+        // The order and the lower case wreq sends them in.
+        for name in ["sec-websocket-extensions", "sec-websocket-version", "upgrade", "connection", "sec-websocket-key"] { h.remove(name) }
+        h.append("sec-websocket-version", "13")
+        h.append("upgrade", "websocket")
+        h.append("connection", "upgrade")
+        h.append("sec-websocket-key", s.ws_key)
+    }
+    if !h.has("accept-encoding") && !h.has("range") { h.append("accept-encoding", "zstd,gzip,deflate,br") }
+    if !h2 && !h.has("host") { h.append("host", req.authority) }
+    if !req.body.is_empty() || (req.method is "POST" | "PUT" | "PATCH") { h.append("content-length", "${req.body.len()}") }
+    if req.hops.len() == 2 && req.hops[1].scheme == .Http && (req.hops[0].scheme is .Http | .Https) {
+        let basic = auth(req.hops[0])
+        if !basic.is_empty() { h.append("proxy-authorization", basic) }
+        req.target = "http://${req.authority}${req.target}"
+    }
+    req.headers = move h
+}
+
+pub fn Protocol.submit(mut p: Protocol, id: Ticket, move req: Request, now: u64)
+    needs { std.sys.Random } fails { wire.Broken }
+{
+    let s = Stream { id, deadline: req.deadline_ns, idle: idle(now) }
+    req.fields(p.h2.is_some(), mut s)?
+    if p.h2.is_some() {
+        let fields: Vec<http.H2Field> = [http.H2Field.new(":method", req.method), http.H2Field.new(":scheme", "https"),
+                      http.H2Field.new(":authority", req.authority), http.H2Field.new(":path", req.target)]
+        for e in req.headers.entries { fields.push(http.H2Field.new(e.name, e.value)) }
+        // The next pass opens it.
+        s.waiting = .Some(move fields)
+    } else {
+        if !p.streams.is_empty() { fail invalid() }
+        p.interim = 0
+        p.chunks = http.ChunkedDecoder.new()
+        p.tx.push_str("${req.method} ${req.target} HTTP/1.1\r\n")
+        for e in req.headers.entries { p.tx.push_str("${e.name}: ${e.value}\r\n") }
+        p.tx.push_str("\r\n")
+        if has_token(req.headers.get("connection") ?? "", "close") { p.reusable = false }
+    }
+    s.upload = move req.body
+    p.streams.push(move s)
+}

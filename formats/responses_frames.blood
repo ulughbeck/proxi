@@ -1,0 +1,33 @@
+/// Metadata that the gateway handles before relaying a Responses event.
+namespace formats.responses
+
+pub fn frame_status(event: json.Value) -> Option<u16> {
+    let n = event.at("status").u64() ?? event.at("status_code").u64() ?? 0
+    if n > 0 && n <= 65535 { .Some(n.to_u16()) } else { .None }
+}
+
+/// Timing telemetry and subscription usage stay private. Reference: CLIProxyAPI 86d951cd and ae65e26d.
+pub fn private_event(kind: str, codex_client: bool) -> bool {
+    kind == "response.subscription_usage" || kind.starts_with("responsesapi.") ||
+        (!codex_client && (kind.starts_with("codex.") || kind == "response.metadata"))
+}
+
+/// Close gaps left by withheld events. Reference: CLIProxyAPI edad474f, shiftResponsesPayloadSequenceNumberBytes.
+@derive(Copy)
+pub struct Sequence { priv withheld: u64 = 0 }
+
+pub fn sequence() -> Sequence { Sequence {} }
+
+pub fn Sequence.withhold(mut s: Sequence, event: json.Value) {
+    if event.at("sequence_number").u64().is_some() { s.withheld = s.withheld.saturating_add(1) }
+}
+
+pub fn Sequence.has_gap(s: Sequence) -> bool { s.withheld > 0 }
+
+pub fn Sequence.renumber(mut s: Sequence, mut event: json.Value) -> bool {
+    if event.at("type").is("response.created") { s.withheld = 0 }
+    if !s.has_gap() { return false }
+    let .Some(n) = event.at("sequence_number").u64() else { return false }
+    event.set("sequence_number", json.uint(n.saturating_sub(s.withheld)))
+    true
+}

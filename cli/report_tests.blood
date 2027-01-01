@@ -1,0 +1,20 @@
+/// Report tables and server log lines. The names are Rust's where it has the test.
+namespace report_tests
+
+test "a_log_line_reads_as_the_terminal_shows_it" {
+    let fields = json.object().with_str("message", "account accepted request").with_str("account", "anthropic-work")
+        .with_str("model", "\"claude-opus-5-5\"").with("seconds", json.uint(60))
+    let line = admin.LogLine { id: 1, at: 1_793_122_673_603, level: "INFO", request_id: .Some("e93fadef"), fields }
+    assert server_log.format(line) == "2026-10-27T17:37:53.603Z  INFO request{request_id=e93fadef}: account accepted request account=anthropic-work model=\"claude-opus-5-5\" seconds=60"
+}
+
+test "a log line without a message or a time still prints" {
+    let line = admin.LogLine { id: 1, at: std.i64.MAX, level: "WARNING", request_id: .None, fields: json.object().with("list", json.array([json.uint(1)])) }
+    assert server_log.format(line) == " WARNING  list=[1]"
+    let early = admin.LogLine { id: 1, at: -1, level: "ERROR", request_id: .None, fields: json.object() }
+    assert server_log.format(early) == "1969-12-31T23:59:59.999Z ERROR "
+}
+
+test "columns are padded by characters and rows end without spaces" {
+    assert reports.table([["A", "BB", "C"], ["é✓x", "", ""], ["1", "2", "3"]]) == "A    BB  C\né✓x\n1    2   3\n"
+}

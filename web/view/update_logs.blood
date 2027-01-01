@@ -1,0 +1,385 @@
+namespace web.view
+
+// Events of the Logs tab. Both lists keep a window of rows, load more at either edge as the
+// reader scrolls, and follow new arrivals only for a reader at the live edge.
+
+priv fn on_logs_tab(m: Model, view: str) -> bool {
+    m.tab is .Some(tab) && tab == Tab.Logs && m.log_view == view
+}
+
+pub fn start_log_view(mut m: Model, mut out: Vec<Effect>) {
+    patch(mut out, .Shell)
+    if m.log_view == "requests" { start_requests(mut m, mut out) } else { start_logs(mut m, mut out) }
+}
+
+// ---------------------------------------------------------------- requests
+
+pub fn reset_requests(mut m: Model, mut out: Vec<Effect>) {
+    drop_requests(mut m, mut out, "requests")
+    drop_requests(mut m, mut out, "request-updates")
+    let search = trim.both(m.requests.search_box).to_owned()
+    m.requests = RequestsState {
+        search: move search,
+        failed: m.requests.status_box == "failed",
+        search_box: m.requests.search_box.clone(),
+        status_box: m.requests.status_box.clone(),
+    }
+    patch(mut out, .Requests)
+    out.push(Effect.Scroll { id: "requests-output", bottom: false })
+    patch(mut out, .Shell)
+}
+
+priv fn start_requests(mut m: Model, mut out: Vec<Effect>) {
+    reset_requests(mut m, mut out)
+    out.push(Effect.Every { ms: 2000, timer: T_REQUESTS })
+    pump_requests(mut m, mut out, true)
+    load_provider_names(mut m, mut out)
+}
+
+pub fn stop_requests(mut m: Model, mut out: Vec<Effect>) {
+    let open = !m.detail.id.is_empty()
+    clear_request_detail(mut m, mut out)
+    if open { out.push(Effect.Dialog { id: "request-dialog", open: false }) }
+    out.push(Effect.Cancel(T_REQUESTS))
+    out.push(Effect.Cancel(T_REQUEST_SEARCH))
+    reset_requests(mut m, mut out)
+}
+
+/// Rows are newest first. Both edges remain reachable after trimming the window; only readers at
+/// the top follow new arrivals.
+priv fn request_wanted(m: Model, live: bool) -> str {
+    let r: view RequestsState = m.requests
+    if !r.loaded { return if live { "initial" } else { "" } }
+    if !r.available { return "" }
+    let top = m.scrolls.requests_top <= 80.0
+    if top && !r.head { return "after" }
+    if m.scrolls.requests_gap <= 80.0 && r.older { return "before" }
+    if live && r.head && (top || r.rows.len() + REQUEST_PAGE <= REQUEST_MAX) {
+        // A request fails after it starts, so a new failure can belong below the newest row.
+        return if r.failed { "refresh" } else { "after" }
+    }
+    ""
+}
+
+pub fn pump_requests(mut m: Model, mut out: Vec<Effect>, live: bool) {
+    if !on_logs_tab(m, "requests") || m.requests.busy || m.screen.hidden || m.requests.burst >= 5 { return }
+    let kind = request_wanted(m, live)
+    if kind.is_empty() { return }
+    m.requests.burst += 1
+    let query = ""
+    push_query(mut query, "limit", "$REQUEST_PAGE")
+    if !m.requests.search.is_empty() { push_query(mut query, "search", m.requests.search) }
+    if m.requests.failed { push_query(mut query, "status", "failed") }
+    let rows = m.requests.rows.len()
+    let wanted = if rows == 0 { "initial" } else { kind }
+    if wanted == "before" { push_query(mut query, "before", m.requests.rows[rows - 1].data.cursor) }
+    if wanted == "after" { push_query(mut query, "after", m.requests.rows[0].data.cursor) }
+    m.requests.busy = true
+    ask(mut m, mut out, .Requests { kind: move wanted }, "GET", "/requests?$query", "")
+}
+
+/// Splits a page into its rows, each with its own JSON.
+priv fn rows_of(body: str) -> Vec<RequestRow> {
+    let out: Vec<RequestRow> = []
+    let page = std.json.Value.parse(body) ?? .Null
+    let .Some(list) = page.get_view("requests") else { return out }
+    for i in 0..list.len() {
+        let .Some(item) = list.at_view(i) else { continue }
+        let raw = item.encode()
+        let data: Option<Request> = try std.json.decode<Request>(raw)
+        if data is .Some(d) { out.push(RequestRow { data: move d, raw: move raw }) }
+    }
+    out
+}
+
+priv fn started(row: RequestRow) -> f64 { row.data.started_at ?? 0.0 }
+
+pub fn on_requests(mut m: Model, mut out: Vec<Effect>, ok: bool, status: u32, body: str, kind: str) {
+    m.requests.busy = false
+    let page: Option<RequestPage> = if ok { try std.json.decode<RequestPage>(body) } else { .None }
+    let .Some(head) = page else {
+        m.requests.error = if ok { "The request log answer was not understood." } else { error_text(status, body) }
+        patch(mut out, .Shell)
+        return
+    }
+    m.requests.error = ""
+    let stick = !m.requests.loaded || (kind != "before" && m.scrolls.requests_top <= 8.0)
+    m.requests.loaded = true
+    m.requests.available = head.available
+    let fresh = rows_of(body)
+    let all = fresh.len()
+    fresh.retain { row => !m.requests.rows.any { have => have.data.id == row.data.id } }
+    let added = fresh.len()
+    if kind == "before" {
+        m.requests.rows.append_move(move fresh)
+        m.requests.older = head.has_older
+        let size = m.requests.rows.len()
+        if size > REQUEST_MAX {
+            let kept: Vec<RequestRow> = []
+            let rows = std.mem.take(mut m.requests.rows)
+            let skip = size - REQUEST_MAX
+            let at: u64 = 0
+            rows.drain_with { move row =>
+                if at >= skip { kept.push(move row) }
+                at += 1
+            }
+            m.requests.rows = move kept
+            m.requests.head = false
+        }
+    } else {
+        if kind == "refresh" {
+            // A full page of new rows does not reach the loaded ones, so they would leave a gap.
+            if head.has_older && added == all {
+                m.requests.rows = []
+                m.requests.older = true
+            }
+            m.requests.rows.append_move(move fresh)
+            m.requests.rows.sort_by { a, c =>
+                if started(a) > started(c) { .Less } else if started(a) < started(c) { .Greater } else if a.data.id > c.data.id { .Less } else if a.data.id < c.data.id { .Greater } else { .Equal }
+            }
+        } else {
+            fresh.append_move(std.mem.take(mut m.requests.rows))
+            m.requests.rows = move fresh
+        }
+        m.requests.head = !head.has_more
+        if kind == "initial" { m.requests.older = head.has_older }
+        if m.requests.rows.len() > REQUEST_MAX {
+            m.requests.rows.truncate(REQUEST_MAX)
+            m.requests.older = true
+        }
+    }
+    patch(mut out, .Requests)
+    if stick { out.push(Effect.Scroll { id: "requests-output", bottom: false }) }
+    patch(mut out, .Shell)
+    // The page has grown, so whether more is wanted is decided once it is measured again.
+    out.push(Effect.Settle)
+}
+
+pub fn request_tick(mut m: Model, mut out: Vec<Effect>) {
+    if !on_logs_tab(m, "requests") || m.requests.busy || m.screen.hidden { return }
+    m.requests.burst = 0
+    // A long-running request can be older than every page we just loaded. Refresh its ID
+    // directly instead of expecting it in the newest page.
+    let body = "{\"ids\":["
+    let running: u64 = 0
+    for row in m.requests.rows {
+        if (row.data.outcome ?? "") != "in_progress" { continue }
+        if running > 0 { body.push(",") }
+        body.push(quoted(row.data.id))
+        running += 1
+    }
+    if running == 0 {
+        pump_requests(mut m, mut out, true)
+        return
+    }
+    body.push("]}")
+    m.requests.busy = true
+    m.requests.burst += 1
+    ask(mut m, mut out, .RequestUpdates, "POST", "/requests/updates", body)
+}
+
+pub fn on_request_updates(mut m: Model, mut out: Vec<Effect>, ok: bool, status: u32, body: str) {
+    m.requests.busy = false
+    if ok {
+        let updates = rows_of(body)
+        let changed = false
+        let rows = std.mem.take(mut m.requests.rows)
+        let next: Vec<RequestRow> = []
+        rows.drain_with { move row =>
+            let found = updates.find_index { u => u.data.id == row.data.id }
+            if found is .Some(i) && updates[i].raw != row.raw {
+                let data: Option<Request> = try std.json.decode<Request>(updates[i].raw)
+                if data is .Some(d) {
+                    next.push(RequestRow { data: move d, raw: updates[i].raw.clone() })
+                    changed = true
+                } else {
+                    next.push(move row)
+                }
+            } else {
+                next.push(move row)
+            }
+        }
+        m.requests.rows = move next
+        m.requests.error = ""
+        if changed { patch(mut out, .Requests) }
+    } else {
+        m.requests.error = error_text(status, body)
+    }
+    patch(mut out, .Shell)
+    m.settle_live = true
+    out.push(Effect.Settle)
+}
+
+// ---------------------------------------------------------------- request details
+
+pub fn clear_request_detail(mut m: Model, mut out: Vec<Effect>) {
+    if m.detail.id.is_empty() && m.detail.request.is_none() { return }
+    out.push(Effect.Cancel(T_DETAIL))
+    drop_requests(mut m, mut out, "request-detail")
+    m.detail = DetailState {}
+    patch(mut out, .Detail)
+}
+
+/// The details dialog shows every field of one request and follows its live updates while it stays open.
+pub fn open_request_detail(mut m: Model, mut out: Vec<Effect>, id: str) {
+    let found = m.requests.rows.find_index { row => row.data.id == id }
+    let .Some(i) = found else { return }
+    clear_request_detail(mut m, mut out)
+    let data: Option<Request> = try std.json.decode<Request>(m.requests.rows[i].raw)
+    m.detail = DetailState { id: "$id", request: move data, following: true }
+    out.push(Effect.Dialog { id: "request-dialog", open: true })
+    patch(mut out, .Detail)
+    // The timer follows the request until it finishes.
+    out.push(Effect.Every { ms: 2000, timer: T_DETAIL })
+    load_request_detail(mut m, mut out)
+}
+
+pub fn load_request_detail(mut m: Model, mut out: Vec<Effect>) {
+    if m.detail.id.is_empty() || m.detail.loading || m.screen.hidden { return }
+    m.detail.loading = true
+    let id = m.detail.id.clone()
+    ask(mut m, mut out, .RequestDetail { id: id.clone() }, "GET", "/requests/${segment(id)}", "")
+}
+
+pub fn on_request_detail(mut m: Model, mut out: Vec<Effect>, ok: bool, status: u32, body: str, id: str) {
+    if m.detail.id != id { return }
+    m.detail.loading = false
+    let result: Option<RequestDetail> = if ok { try std.json.decode<RequestDetail>(body) } else { .None }
+    let .Some(detail) = move result else {
+        m.detail.error = if ok { "The request details were not understood." } else { error_text(status, body) }
+        patch(mut out, .Detail)
+        return
+    }
+    let had_error = !m.detail.error.is_empty()
+    m.detail.error = ""
+    if body != m.detail.snapshot {
+        m.detail.snapshot = "$body"
+        m.detail.request = try std.json.decode<Request>(std.json.encode(detail.request))
+        m.detail.detail = .Some(move detail)
+        patch(mut out, .Detail)
+        return
+    }
+    if had_error { patch(mut out, .Detail) }
+    // A finished request that read the same twice has no more log lines to come.
+    if (detail.request.outcome ?? "") != "in_progress" { out.push(Effect.Cancel(T_DETAIL)) }
+}
+
+// ---------------------------------------------------------------- server log
+
+priv fn reset_logs(mut m: Model, mut out: Vec<Effect>) {
+    drop_requests(mut m, mut out, "logs")
+    let search = trim.both(m.logs.search_box).to_owned()
+    m.logs = LogsState {
+        level: if m.logs.level_box == "all" { "" } else { m.logs.level_box.clone() },
+        search: move search,
+        level_box: m.logs.level_box.clone(),
+        search_box: m.logs.search_box.clone(),
+        wrap: m.logs.wrap,
+    }
+    patch(mut out, .Logs)
+    patch(mut out, .Shell)
+}
+
+priv fn start_logs(mut m: Model, mut out: Vec<Effect>) {
+    reset_logs(mut m, mut out)
+    out.push(Effect.Every { ms: 2000, timer: T_LOGS })
+    pump_logs(mut m, mut out, true)
+}
+
+pub fn stop_logs(mut m: Model, mut out: Vec<Effect>) {
+    out.push(Effect.Cancel(T_LOGS))
+    out.push(Effect.Cancel(T_LOG_SEARCH))
+    reset_logs(mut m, mut out)
+}
+
+pub fn apply_log_filters(mut m: Model, mut out: Vec<Effect>) {
+    let level = if m.logs.level_box == "all" { "" } else { m.logs.level_box.clone() }
+    if level == m.logs.level && trim.both(m.logs.search_box) == m.logs.search { return }
+    reset_logs(mut m, mut out)
+    pump_logs(mut m, mut out, true)
+}
+
+/// Which page the view needs now, if any. `live` also allows polling for new lines while the
+/// reader sits at the end of the log.
+priv fn log_wanted(m: Model, live: bool) -> str {
+    let l: view LogsState = m.logs
+    if !l.available { return "" }
+    if !l.loaded { return if live { "initial" } else { "" } }
+    let top = m.scrolls.logs_top <= LOG_EDGE
+    let bottom = m.scrolls.logs_gap <= LOG_EDGE
+    if top && l.older { return "before" }
+    if bottom && !l.tail { return "after" }
+    if live && l.tail && (bottom || l.rows.len() + LOG_PAGE <= LOG_MAX) { return "after" }
+    ""
+}
+
+pub fn pump_logs(mut m: Model, mut out: Vec<Effect>, live: bool) {
+    if !on_logs_tab(m, "server") || m.logs.busy || m.screen.hidden || m.logs.burst >= LOG_BURST { return }
+    let kind = log_wanted(m, live)
+    if kind.is_empty() { return }
+    m.logs.burst += 1
+    let rows = m.logs.rows.len()
+    // Without rows there is no cursor, so the newest lines are the answer.
+    let wanted = if rows == 0 { "initial" } else { kind }
+    let query = ""
+    push_query(mut query, "limit", "$LOG_PAGE")
+    if wanted == "before" { push_query(mut query, "before", plain(m.logs.rows[0].id)) }
+    if wanted == "after" { push_query(mut query, "after", plain(m.logs.rows[rows - 1].id)) }
+    if !m.logs.level.is_empty() { push_query(mut query, "level", m.logs.level) }
+    if !m.logs.search.is_empty() { push_query(mut query, "search", m.logs.search) }
+    m.logs.busy = true
+    ask(mut m, mut out, .Logs { kind: move wanted }, "GET", "/logs?$query", "")
+}
+
+pub fn on_logs(mut m: Model, mut out: Vec<Effect>, ok: bool, status: u32, body: str, kind: str) {
+    m.logs.busy = false
+    let page: Option<LogPage> = if ok { try std.json.decode<LogPage>(body) } else { .None }
+    let .Some(data) = move page else {
+        m.logs.error = if ok { "The server log answer was not understood." } else { error_text(status, body) }
+        patch(mut out, .Shell)
+        return
+    }
+    m.logs.error = ""
+    m.logs.available = data.available
+    let was_loaded = m.logs.loaded
+    m.logs.loaded = true
+    let LogPage { lines, has_more, has_older, .. } = move data
+    if kind == "before" {
+        let first = if m.logs.rows.is_empty() { std.f64.INFINITY } else { m.logs.rows[0].id }
+        lines.retain { line => line.id < first }
+        lines.append_move(std.mem.take(mut m.logs.rows))
+        m.logs.rows = move lines
+        m.logs.older = has_older
+        // Dropped newest rows come back when the reader scrolls down again.
+        if m.logs.rows.len() > LOG_MAX {
+            m.logs.rows.truncate(LOG_MAX)
+            m.logs.tail = false
+        }
+        patch(mut out, .Logs)
+    } else {
+        let size = m.logs.rows.len()
+        let last = if size == 0 { std.f64.NEG_INFINITY } else { m.logs.rows[size - 1].id }
+        lines.retain { line => line.id > last }
+        let stick = !was_loaded || m.scrolls.logs_gap <= 8.0
+        m.logs.rows.append_move(move lines)
+        if kind == "initial" { m.logs.older = has_older }
+        m.logs.tail = !has_more
+        let total = m.logs.rows.len()
+        if total > LOG_MAX {
+            let kept: Vec<LogLine> = []
+            let rows = std.mem.take(mut m.logs.rows)
+            let skip = total - LOG_MAX
+            let at: u64 = 0
+            rows.drain_with { move row =>
+                if at >= skip { kept.push(move row) }
+                at += 1
+            }
+            m.logs.rows = move kept
+            m.logs.older = true
+        }
+        patch(mut out, .Logs)
+        if stick { out.push(Effect.Scroll { id: "logs-output", bottom: true }) }
+    }
+    patch(mut out, .Shell)
+    out.push(Effect.Settle)
+}

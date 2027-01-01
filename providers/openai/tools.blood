@@ -1,0 +1,95 @@
+/// Codex hosted tools, Responses Lite and the account image setting.
+namespace providers.openai
+
+priv fn truthy(s: view str) -> bool {
+    let text = trim.both(s)
+    text == "1" || std.text.eq_ignore_ascii_case(text, "true")
+}
+
+/// Reference: Codex add_responses_lite_header and CLIProxyAPI IsCodexResponsesLiteRequest.
+/// An additional_tools item can be history from a different model. Only the flag selects Lite.
+priv fn lite(h: wire.Headers, body: json.Value) -> bool {
+    let metadata = body.at("client_metadata").at("ws_request_header_x_openai_internal_codex_responses_lite")
+    truthy(h.text("x-openai-internal-codex-responses-lite") ?? "") || metadata.is_true() || truthy(metadata.text())
+}
+
+/// Reference: CLIProxyAPI CodexModelUsesResponsesLite and CodexRequestHasReasoningForHostedImageDoc.
+priv fn blocked(model: str, body: json.Value) -> bool {
+    let (name, suffix) = thinking.split_suffix(model)
+    let slug = if (try name.rfind("/")).ok() is .Some(i) { name[i + 1..].clone() } else { name }
+    if !std.text.ascii_lower_str(trim.both(slug).to_owned()).starts_with("gpt-6") { return false }
+    let reasoning = body.at("reasoning")
+    if suffix.is_some() || !trim.both(reasoning.at("effort").text()).is_empty() || !trim.both(reasoning.text()).is_empty() { return true }
+    body.at("input").items().any { i => i.at("type").is("configuration_update") && !trim.both(i.at("reasoning").at("effort").text()).is_empty() }
+}
+
+priv fn add(mut body: json.Value, move tool: json.Value) {
+    if !body.at("tools").is_array() { body.set("tools", json.array([])) }
+    let i = body.ensure("tools")
+    body.kids[i].push(move tool)
+}
+
+/// Reference: CLIProxyAPI ensureWebSearchToolForHistory.
+priv fn reconcile(mut body: json.Value, is_lite: bool) {
+    if !body.at("input").items().any({ i => i.at("type").is("web_search_call") }) { return }
+    for t in body.at("tools").items() {
+        match t.at("type").text() {
+            "web_search" | "web_search_preview" | "web_search_preview_2025_03_11" => return,
+            _ => (),
+        }
+    }
+    if is_lite {
+        body.edit("input") { mut items => items.kids.retain { i => !i.at("type").is("web_search_call") } }
+    } else { add(mut body, json.typed("web_search")) }
+}
+
+/// Reference: CLIProxyAPI 8fb60326, normalizeCodexImageGenerationToolsDoc.
+priv fn strip_complexity(mut v: json.Value) {
+    v.edit("tools") { mut tools =>
+        if tools.is_array() {
+            for tool in mut tools.kids {
+                if tool.at("type").is("image_generation") { let _ = tool.swap_remove("complexity") }
+            }
+        }
+    }
+}
+
+/// Reference: CLIProxyAPI 714f0526, ensureImageGenerationToolDoc, and normalizeCodexWebsocketParallelToolCalls.
+pub fn tools(mut body: json.Value, model: str, headers: wire.Headers, op: provider.Operation, c: account.Credentials) {
+    let is_lite = lite(headers, body)
+    reconcile(mut body, is_lite)
+    if op != .Compact {
+        if !is_lite && !blocked(model, body) && !formats.compaction.triggered(body) && !model.ends_with("spark") &&
+            !(plan_type(c) is .Some("free")) && !body.at("tools").items().any({ t => formats.responses.image_tool(t) }) {
+            add(mut body, json.typed("image_generation").with_str("output_format", "png"))
+        }
+        strip_complexity(mut body)
+        body.edit("input") { mut items =>
+            if items.is_array() { for i in mut items.kids { if i.at("type").is("additional_tools") { strip_complexity(mut i) } } }
+        }
+    }
+    if is_lite { body.set("parallel_tool_calls", json.bool(false)) }
+    else if op != .WebSocket && body.at("tools").items().is_empty() { let _ = body.swap_remove("parallel_tool_calls") }
+    providers.openai.schema.body(mut body)
+}
+
+priv fn strip_images(mut v: json.Value) {
+    v.edit("tools") { mut tools => if tools.is_array() { tools.kids.retain { t => !formats.responses.image_tool(t) } } }
+}
+
+priv fn empty_tools(i: json.Value) -> bool { i.at("tools").is_array() && i.at("tools").items().is_empty() }
+
+/// Reference: CLIProxyAPI a44702ef, shouldStripImageGeneration and removeToolTypeFromAdditionalToolsInputDoc.
+pub fn fit_images(mut body: json.Value) {
+    strip_images(mut body)
+    body.edit("input") { mut items =>
+        if items.is_array() {
+            for i in mut items.kids { if i.at("type").is("additional_tools") { strip_images(mut i) } }
+            items.kids.retain { i => !i.at("type").is("additional_tools") || !empty_tools(i) }
+        }
+    }
+    let i = body.ensure("tool_choice")
+    let allowed = body.kids[i].at("type").is("allowed_tools")
+    if allowed { strip_images(mut body.kids[i]) }
+    if body.kids[i].at("type").is("image_generation") || (allowed && empty_tools(body.kids[i])) { let _ = body.swap_remove("tool_choice") }
+}

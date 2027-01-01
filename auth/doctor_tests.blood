@@ -1,0 +1,53 @@
+/// Ported from tests/diagnostics.rs and the tests in src/diagnostics.rs.
+namespace auth_tests
+
+priv fn ip(text: str) -> std.sys.IpAddr fails { std.Malformed } { std.sys.IpAddr.parse(text)? }
+
+test "addresses are sorted into networks" {
+    for (text, kind) in [("127.0.0.1", "this machine"), ("192.168.1.23", "LAN"), ("10.0.0.5", "LAN"), ("172.31.0.1", "LAN"), ("100.101.102.103", "Tailscale"), ("fd7a:115c:a1e0::1", "Tailscale"),
+        ("fd12::1", "LAN"), ("100.128.0.1", "other networks"), ("203.0.113.7", "other networks"), ("2001:db8::1", "other networks"), ("::1", "this machine")] {
+        assert auth.network(ip(text)?) == .Some(kind.clone())
+    }
+    assert auth.network(ip("169.254.1.1")?).is_none() && auth.network(ip("fe80::1")?).is_none() && auth.network(ip("febf::1")?).is_none()
+}
+
+test "a loopback server is reachable only here" {
+    let here = auth.reach(config.Listen {}, [])
+    assert here.len() == 1 && here[0] == "reachable from this machine only"
+    assert auth.reach(config.Listen { ip: ip("100.101.102.103")? }, [])[0] == "Tailscale: http://100.101.102.103:7769"
+    let all = [("en0", ip("192.168.1.2")?), ("docker0", ip("172.17.0.1")?), ("lo0", ip("127.0.0.1")?), ("en0", ip("fe80::1")?), ("en0", ip("fd00::2")?), ("utun3", ip("100.64.0.1")?), ("en1", ip("10.0.0.2")?)]
+    let four = auth.reach(config.Listen { ip: ip("0.0.0.0")?, port: 80 }, all)
+    assert std.text.join(four, "|") == "this machine: http://127.0.0.1:80|LAN: http://192.168.1.2:80, http://10.0.0.2:80|Tailscale: http://100.64.0.1:80"
+    assert auth.reach(config.Listen { ip: ip("::")?, port: 80 }, all)[1] == "LAN: http://192.168.1.2:80, http://[fd00::2]:80, http://10.0.0.2:80"
+}
+
+test "account and proxy failures are results without a terminal" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, px.Journal.Memory, px.Ids.Counting, px.Upstream.Script([]), auth.Interfaces.Fixed([]) } {
+        let t = std.r#test.TempDir.with_prefix("doctor")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        provide { home.Store("${t.path()}/auth") } {
+            provide { auth.Apart.Never, auth.Sessions.Live(auth.release()) } {
+                let none = auth.check_all(auth.release(), config.Listen {}, .None)?
+                assert none.checks.len() == 2 && none.checks[1].name == "accounts" && none.checks[1].problem == .Some("none saved; run `proxi login` to add one")
+                px.Accounts.create(account.Record { id: "broken", provider: "missing-provider", credentials: account.api_key("secret-test-key")? })?
+                std.sys.write_text("${t.path()}/auth/cut.json", "{")?
+                let r = auth.check_all(auth.release(), config.Listen {}, .None)?
+                assert auth.check_names()?.len() == 3 && (r.checks[0].problem ?? "").contains("not running")
+                assert r.checks[1].name == "broken" && r.checks[1].label == "missing-provider" && r.checks[1].problem == .Some("unknown provider missing-provider")
+                assert r.checks[2].problem == .Some("cannot read the account file: invalid JSON: EOF while parsing an object at line 1 column 1")
+                assert !std.json.encode(r).contains("secret-test-key")
+            }
+        }
+    }
+}
+
+test "a running server is asked for its models" {
+    let answers: Vec<Result<wire.Response, wire.Broken>> = [.Ok(wire.Response { status: 200 }), .Ok(wire.Response { status: 200, body: std.bytes.of_str(r#"{"data":[{"id":"a"},{"id":"b"}]}"#) }), .Ok(wire.Response { status: 200 }), .Ok(wire.Response { status: 401 }), .Ok(wire.Response { status: 404 })]
+    provide { px.Upstream.Script(move answers), auth.Interfaces.Fixed([]) } {
+        let r = auth.check_proxy(config.Listen {}, .Some("k"))
+        assert r.problem.is_none() && r.lines[0] == "running, 2 models served" && r.lines[1] == "reachable from this machine only" && r.label == "http://127.0.0.1:7769"
+        assert px.UpstreamLog.asked()[1].headers.text("authorization") == .Some("Bearer k")
+        assert (auth.check_proxy(config.Listen {}, .None).problem ?? "").starts_with("running, but it rejects the keys")
+        assert auth.check_proxy(config.Listen {}, .None).problem == .Some("another server answered HTTP 404 on /healthz")
+    }
+}

@@ -1,0 +1,491 @@
+namespace web.view
+
+// Dates, spans and numbers as the dashboard shows them. Numbers follow en-US, which is what
+// `toLocaleString` gave the reference page in the browsers it was checked in.
+
+pub const HOUR_MS: f64 = 3600000.0
+pub const DAY_MS: f64 = 86400000.0
+
+/// What the page knows about the browser. The loader fills it in, and tests set it by hand.
+@derive(Copy)
+pub struct Screen {
+    pub now_ms: f64 = 0.0
+    /// Local time minus UTC, now.
+    pub zone_ms: f64 = 0.0
+    /// The changes of that offset in the 400 days around now, so dates on the other side of a
+    /// daylight-saving change read right: the start of those days and the offset then, then each
+    /// instant a change happens and the offset from then on. A date outside them takes the offset
+    /// of the same time of year inside them. Without any change, every date has today's offset.
+    pub zone_from: f64 = 0.0
+    pub zone_before: f64 = 0.0
+    pub zone_at: [f64; 8] = [0.0; 8]
+    pub zone_to: [f64; 8] = [0.0; 8]
+    pub zone_changes: u64 = 0
+    /// The day the changes were last looked up, counted from 1970.
+    pub zone_day: i64 = -1
+    /// Width of the dashboard's content column.
+    pub width: f64 = 1000.0
+    /// The `(max-width: 760px)` media query.
+    pub narrow: bool = false
+    /// The system prefers a dark theme.
+    pub dark: bool = false
+    pub hidden: bool = false
+}
+
+/// A number from the server as a whole count. Anything that is not a number is 0, and a size no
+/// date or duration can have is held at the edge, so nothing a server sends can stop the page.
+pub fn whole_of(x: f64) -> i64 {
+    if std.f64.is_nan(x) { return 0 }
+    std.f64.floor(std.f64.clamp(x, -8640000000000000.0, 8640000000000000.0)).to_i64()
+}
+
+pub fn pad(n: i64) -> str { if n < 10 && n >= 0 { "0$n" } else { "$n" } }
+
+@derive(Copy)
+pub struct Local {
+    pub year: i64
+    pub month: i64
+    pub day: i64
+    pub weekday: u64
+    pub hour: i64
+    pub minute: i64
+    pub second: i64
+    /// Days since 1970-01-01 in local time.
+    pub days: i64
+}
+
+/// The days around now whose offset changes are known.
+pub const ZONE_SPAN: f64 = 400.0 * DAY_MS
+
+/// Local time minus UTC at an instant.
+pub fn Screen.zone(s: Screen, at_ms: f64) -> f64 {
+    if s.zone_changes == 0 || std.f64.is_nan(at_ms) { return s.zone_ms }
+    let year = 365.2425 * DAY_MS
+    let at = std.f64.clamp(at_ms, -8640000000000000.0, 8640000000000000.0)
+    // The changes come at the same time each year, near enough, so a far date borrows this year's.
+    let near = if at < s.zone_from || at >= s.zone_from + ZONE_SPAN { at - std.f64.floor((at - s.zone_from) / year) * year } else { at }
+    let offset = s.zone_before
+    for i in 0..std.num.min(s.zone_changes, 8) {
+        if near >= s.zone_at[i] { offset = s.zone_to[i] }
+    }
+    offset
+}
+
+/// The calendar fields of an instant in the browser's time zone.
+pub fn local(at_ms: f64, s: Screen) -> Local {
+    let ms = whole_of(at_ms + s.zone(at_ms))
+    let days = if ms >= 0 { ms / 86400000 } else { (ms - 86399999) / 86400000 }
+    let rest = ms - days * 86400000
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719468
+    let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    Local {
+        year: yoe + era * 400 + (if month <= 2 { 1 } else { 0 }),
+        month,
+        day: doy - (153 * mp + 2) / 5 + 1,
+        weekday: ((days % 7 + 11) % 7).to_u64(),
+        hour: rest / 3600000,
+        minute: rest % 3600000 / 60000,
+        second: rest % 60000 / 1000,
+        days,
+    }
+}
+
+/// The instant a local day starts, counting days from 1970-01-01.
+pub fn local_midnight(days: i64, s: Screen) -> f64 {
+    let utc = days.to_f64() * DAY_MS
+    utc - s.zone(utc - s.zone_ms)
+}
+
+pub const WEEKDAYS: [str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+
+/// Milliseconds since 1970 of an RFC 3339 time, or NaN.
+pub fn parse_time(text: str) -> f64 {
+    let stamp: Option<std.time.Timestamp> = try std.time.parse_rfc3339(text)
+    if stamp is .Some(t) { (t.ns / 1000000).to_f64() } else { std.f64.NAN }
+}
+
+pub fn time_of(text: Option<str>) -> f64 {
+    if text is .Some(t) { parse_time(t) } else { std.f64.NAN }
+}
+
+/// DD/MM/YYYY HH:mm:ss in local time, 24-hour.
+pub fn date(at: f64, seconds: bool, s: Screen) -> str {
+    if std.f64.is_nan(at) { return "—" }
+    let l = local(at, s)
+    let out = "${pad(l.day)}/${pad(l.month)}/${l.year} ${pad(l.hour)}:${pad(l.minute)}"
+    if seconds { out.push(":${pad(l.second)}") }
+    out
+}
+
+/// An RFC 3339 time shown as [[date]]. Text that is not a time shows as it is.
+pub fn date_text(text: str, seconds: bool, s: Screen) -> str {
+    if text.is_empty() { return "—" }
+    let when = parse_time(text)
+    if std.f64.is_nan(when) { "$text" } else { date(when, seconds, s) }
+}
+
+pub fn date_opt(text: Option<str>, seconds: bool, s: Screen) -> str {
+    if text is .Some(t) { date_text(t, seconds, s) } else { "—" }
+}
+
+pub fn day_month(at: f64, s: Screen) -> str {
+    let l = local(at, s)
+    "${pad(l.day)}/${pad(l.month)}"
+}
+
+pub fn day(at: f64, s: Screen) -> str {
+    let l = local(at, s)
+    "${WEEKDAYS[l.weekday]} ${pad(l.day)}/${pad(l.month)}"
+}
+
+pub fn day_time(at: f64, s: Screen) -> str {
+    let l = local(at, s)
+    "${WEEKDAYS[l.weekday]} ${pad(l.day)}/${pad(l.month)} ${pad(l.hour)}:${pad(l.minute)}"
+}
+
+/// [[day_time]] without the weekday.
+pub fn date_time_short(at: f64, s: Screen) -> str {
+    let l = local(at, s)
+    "${pad(l.day)}/${pad(l.month)} ${pad(l.hour)}:${pad(l.minute)}"
+}
+
+pub fn clock(at: f64, s: Screen) -> str {
+    let l = local(at, s)
+    "${pad(l.hour)}:${pad(l.minute)}"
+}
+
+pub fn span(ms: f64) -> str {
+    let minutes = whole_of(std.f64.round(std.f64.abs(ms) / 60000.0))
+    if minutes < 1 { return "now" }
+    if minutes < 60 { return "$minutes min" }
+    if minutes < 2880 {
+        let rest = minutes % 60
+        return if rest != 0 && minutes < 600 { "${minutes / 60} h $rest min" } else { "${minutes / 60} h" }
+    }
+    let hours = minutes % 1440 / 60
+    if hours != 0 { "${minutes / 1440} d $hours h" } else { "${minutes / 1440} d" }
+}
+
+pub fn relative(at: f64, s: Screen) -> str {
+    if std.f64.is_nan(at) { return "" }
+    let text = span(at - s.now_ms)
+    if text == "now" { return text }
+    if at > s.now_ms { "in $text" } else { "$text ago" }
+}
+
+/// Digits with a comma between each group of three.
+priv fn grouped(digits: str) -> str {
+    let out = ""
+    let n = digits.len()
+    for i in 0..n {
+        if i > 0 && (n - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+/// A number as decimal digits, the way `toLocaleString` reads it: the shortest digits that name
+/// the value, split at the point. Rounding these digits, not the binary value, is what makes
+/// 655.65 round to 655.7.
+priv struct Decimal {
+    priv whole: str
+    priv fraction: str
+}
+
+priv fn decimal(x: f64) -> Decimal {
+    let text = ""
+    std.text.push_f64_shortest(mut text, std.f64.abs(x))
+    if text.contains("e") || text.contains("E") {
+        // Too large or too small for plain digits: the fixed form is close enough to read.
+        text = std.text.fmt_f64_fixed(std.f64.abs(x), 6)
+    }
+    let dot = text.find(".") ?? text.len()
+    let whole: str = text[..dot].clone()
+    let fraction: str = if dot < text.len() { text[dot + 1..].clone() } else { "" }
+    Decimal { whole, fraction }
+}
+
+/// Rounds half away from zero to `places` fraction digits.
+priv fn rounded(d: Decimal, places: u64) -> Decimal {
+    if d.fraction.len() <= places { return Decimal { whole: d.whole.clone(), fraction: d.fraction.clone() } }
+    let digits: Vec<u8> = []
+    for i in 0..d.whole.len() { digits.push(d.whole.byte(i)) }
+    for i in 0..places { digits.push(d.fraction.byte(i)) }
+    if d.fraction.byte(places) >= '5' {
+        let at = digits.len()
+        let carry = true
+        while carry && at > 0 {
+            at -= 1
+            if digits[at] == '9' { digits[at] = '0' } else {
+                digits[at] = digits[at] + 1
+                carry = false
+            }
+        }
+        if carry { digits.insert(0, '1') ?? () }
+    }
+    let all = std.text.from_utf8_slice(digits.view_of()) ?? ""
+    let cut = all.len() - places
+    let whole: view str = all[..cut]
+    let rest: view str = all[cut..]
+    Decimal { whole: whole.to_owned(), fraction: rest.to_owned() }
+}
+
+/// The fraction without its trailing zeros.
+priv fn trimmed(fraction: str) -> str {
+    let end = fraction.len()
+    while end > 0 && fraction.byte(end - 1) == '0' { end -= 1 }
+    let kept: view str = fraction[..end]
+    kept.to_owned()
+}
+
+priv fn is_zero(d: Decimal) -> bool {
+    for i in 0..d.whole.len() { if d.whole.byte(i) != '0' { return false } }
+    for i in 0..d.fraction.len() { if d.fraction.byte(i) != '0' { return false } }
+    true
+}
+
+/// A number with thousands separators and at most `decimals` fraction digits.
+pub fn number(x: f64, decimals: u8) -> str {
+    let d = rounded(decimal(x), decimals.to_u64())
+    let out = if x < 0.0 && !is_zero(d) { "-" } else { "" }
+    out.push(grouped(d.whole))
+    let rest = trimmed(d.fraction)
+    if !rest.is_empty() {
+        out.push(".")
+        out.push(rest)
+    }
+    out
+}
+
+/// How the browser's language writes numbers and orders text, as `toLocaleString` and
+/// `localeCompare` do in the reference page. Money is not here: that page always writes it in en-US.
+pub service Locale {
+    /// A number with the language's separators and at most `fraction` digits after the point, or
+    /// `compact`, as 1.2K, with one.
+    fn number(x: f64, fraction: u32, compact: bool) -> str;
+    /// Negative, zero or positive as `a` sorts before, with or after `b`.
+    fn compare(a: str, b: str) -> i32;
+}
+
+/// en-US, written out in Blood: what tests use, and a page whose browser gave no answer.
+pub layer Locale.English: Locale {
+    fn number(x: f64, fraction: u32, compact: bool) -> str {
+        if compact { compact_english(x) } else { number(x, std.num.min(fraction, 18).to_u8()) }
+    }
+    fn compare(a: str, b: str) -> i32 {
+        match compare_text(a, b) {
+            .Less => -1,
+            .Equal => 0,
+            .Greater => 1,
+        }
+    }
+}
+
+pub fn count(x: Option<f64>) -> str needs { Locale } {
+    if x is .Some(v) && std.f64.is_finite(v) { Locale.number(v, 3, false) } else { "—" }
+}
+
+/// At most one fraction digit, as quota percentages show.
+pub fn tenth(x: Option<f64>) -> str needs { Locale } {
+    if x is .Some(v) && std.f64.is_finite(v) { Locale.number(v, 1, false) } else { "—" }
+}
+
+pub fn tenth_percent(x: Option<f64>) -> str needs { Locale } { "${tenth(x)}%" }
+
+/// 1234 as 1.2K, as `notation: "compact"` with one fraction digit.
+pub fn compact(x: Option<f64>) -> str needs { Locale } {
+    if x is .Some(v) && std.f64.is_finite(v) { Locale.number(v, 1, true) } else { "—" }
+}
+
+/// The indices of `keys` from the smallest to the largest. Equal keys keep their order.
+pub fn order(keys: [f64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..keys.len {
+        out.push(i)
+        let at = i
+        while at > 0 && keys[out[at - 1]] > keys[i] {
+            out[at] = out[at - 1]
+            at -= 1
+        }
+        out[at] = i
+    }
+    out
+}
+
+/// The indices of `first` in the language's order, with `second` deciding between equals.
+pub fn order_text(first: [str], second: [str]) -> Vec<u64> needs { Locale } {
+    let out: Vec<u64> = []
+    for i in 0..first.len {
+        out.push(i)
+        let at = i
+        while at > 0 && text_after(first, second, out[at - 1], i) {
+            out[at] = out[at - 1]
+            at -= 1
+        }
+        out[at] = i
+    }
+    out
+}
+
+priv fn text_after(first: [str], second: [str], a: u64, b: u64) -> bool needs { Locale } {
+    let by = Locale.compare(first[a], first[b])
+    if by != 0 { return by > 0 }
+    a < second.len && b < second.len && Locale.compare(second[a], second[b]) > 0
+}
+
+pub fn money(x: Option<f64>) -> str {
+    let .Some(v) = x else { return "—" }
+    if !std.f64.is_finite(v) { return "—" }
+    let d = rounded(decimal(v), 2)
+    let out = if v < 0.0 && !is_zero(d) { "-" } else { "" }
+    out.push(DOLLAR)
+    out.push(grouped(d.whole))
+    out.push(".")
+    out.push(d.fraction)
+    for _ in d.fraction.len()..2 { out.push("0") }
+    out
+}
+
+const DOLLAR: str = r#"$"#
+
+/// One request often costs less than a cent.
+pub fn request_cost(x: Option<f64>) -> str {
+    if x is .Some(v) && std.f64.is_finite(v) {
+        let out = DOLLAR.clone()
+        out.push(std.text.fmt_f64_fixed(v, 4))
+        out
+    } else {
+        "—"
+    }
+}
+
+/// A share from 0 to 1 as a whole percentage.
+pub fn percent(x: Option<f64>) -> str {
+    if x is .Some(v) && std.f64.is_finite(v) { "${num0(std.f64.round(v * 100.0))}%" } else { "—" }
+}
+
+/// A whole number without separators.
+pub fn num0(x: f64) -> str {
+    let text = ""
+    std.text.push_f64_trimmed(mut text, x, 0)
+    text
+}
+
+/// A number as JavaScript prints it: no fraction when it is whole.
+pub fn plain(x: f64) -> str {
+    let text = ""
+    std.text.push_f64_shortest(mut text, x)
+    if text.ends_with(".0") { text[..text.len() - 2].clone() } else { text }
+}
+
+/// 1234 as 1.2K in en-US.
+priv fn compact_english(v: f64) -> str {
+    let units: [str; 5] = ["", "K", "M", "B", "T"]
+    let d = decimal(v)
+    let unit: u64 = 0
+    let shown = rounded(d, 1)
+    // The point moves three digits per unit, and once more when rounding reaches the next thousand.
+    while unit < 4 && shown.whole.len() > 3 {
+        unit += 1
+        let shift = unit * 3
+        let head = ""
+        let tail = ""
+        if d.whole.len() > shift {
+            let cut = d.whole.len() - shift
+            let before: view str = d.whole[..cut]
+            let after: view str = d.whole[cut..]
+            head.push(before)
+            tail.push(after)
+        } else {
+            head.push("0")
+            for _ in d.whole.len()..shift { tail.push("0") }
+            tail.push(d.whole)
+        }
+        tail.push(d.fraction)
+        shown = rounded(Decimal { whole: move head, fraction: move tail }, 1)
+    }
+    let out = if v < 0.0 && !is_zero(shown) { "-" } else { "" }
+    out.push(grouped(shown.whole))
+    let rest = trimmed(shown.fraction)
+    if !rest.is_empty() {
+        out.push(".")
+        out.push(rest)
+    }
+    out.push(units[unit])
+    out
+}
+
+/// Every duration in the dashboard goes through here, in milliseconds.
+pub fn ms(x: Option<f64>) -> str {
+    let .Some(v) = x else { return "—" }
+    if !std.f64.is_finite(v) { return "—" }
+    if v < 1000.0 { return "${num0(std.f64.round(v))} ms" }
+    if v < 60000.0 {
+        let whole = std.f64.floor(v / 1000.0) * 1000.0 == v
+        return "${std.text.fmt_f64_fixed(v / 1000.0, if whole { 0 } else { 2 })} s"
+    }
+    let m = whole_of(v / 60000.0)
+    if m < 60 { return "$m min" }
+    let h = m / 60
+    if h < 24 { return "$h hr ${m % 60} min" }
+    let d = h / 24
+    "$d ${if d == 1 { "day" } else { "days" }} ${h % 24} hr"
+}
+
+/// Request outcomes are snake_case enum names from the request log.
+pub fn outcome_name(outcome: Option<str>) -> str {
+    let .Some(o) = outcome else { return "Unknown" }
+    if o.is_empty() { return "Unknown" }
+    let name = match o {
+        "in_progress" => "Running",
+        "connect_error" => "Connection error",
+        "http_fallback" => "HTTP fallback",
+        "upgraded" => "Upgraded to WebSocket",
+        _ => o.replace("_", " "),
+    }
+    capital(name)
+}
+
+/// The text with its first letter in upper case.
+pub fn capital(text: str) -> str {
+    let out = ""
+    if text.is_empty() { return out }
+    if !text.is_char_boundary(1) {
+        out.push(text)
+        return out
+    }
+    let upper: [u8; 1] = [std.text.ascii_upper(text.byte(0))]
+    out.push(std.text.from_utf8_slice(upper) ?? "")
+    let rest: view str = text[1..]
+    out.push(rest)
+    out
+}
+
+pub fn outcome_tone(outcome: Option<str>, status: Option<f64>) -> str {
+    let o = outcome ?? ""
+    if o == "in_progress" { return "warn" }
+    if (status ?? 0.0) >= 400.0 { return "bad" }
+    let bad: [str; 6] = ["error", "refused", "rejected", "interrupted", "cancelled", "disconnected"]
+    for word in bad { if o.contains(word) { return "bad" } }
+    "ok"
+}
+
+/// Window labels are "session", "week", or a length such as "5h" or "2d".
+pub fn window_name(label: str) -> str {
+    if label.is_empty() { "Window" } else { capital(label) }
+}
+
+/// Orders text as a person reads it: letters before case, as `localeCompare` does for plain names.
+pub fn compare_text(a: str, b: str) -> Ordering {
+    let x = std.text.ascii_lower_str(a)
+    let y = std.text.ascii_lower_str(b)
+    if x < y { return .Less }
+    if x > y { return .Greater }
+    if a < b { .Greater } else if a > b { .Less } else { .Equal }
+}

@@ -1,0 +1,335 @@
+/// What could make proxi spend a banked reset it should keep, each driven to the moment that matters. `Vendor` stands for
+/// ChatGPT, the account store and the clock at once and counts redemptions, which can't be undone.
+namespace gateway
+
+/// What happens while a request is on its way.
+@derive(Copy, Eq)
+priv enum Meanwhile { Nothing, NewLogin, Removed, SpendingOff, Disabled, WallAhead, WallBack }
+
+priv struct VendorState {
+    credits: Vec<str> = ["credit-0", "credit-1"]
+    /// Seconds from now until the first credit expires.
+    expires: i64 = 864_000
+    percent: u64 = 100
+    /// The usage endpoint keeps saying used up after a spend.
+    lags: bool = true
+    /// What the spend answers; "" loses the answer on the way.
+    answer: str = r#"{"code":"reset"}"#
+    /// The spend does not get through.
+    unreachable: bool = false
+    /// What a usage reading answers instead of usage, with the status.
+    refuses: u16 = 0
+    while_reading: Meanwhile = .Nothing
+    while_spending: Meanwhile = .Nothing
+    login: u64 = 1
+    gone: bool = false
+    config: config.Config = config.Config {}
+    mono: u64 = 1_000_000_000
+    wall: i64 = 1_900_000_000_000_000_000
+    redeemed: Vec<str> = []
+    asked: u64 = 0
+}
+
+priv shareable service Vendor {
+    fn change(f: (mut VendorState) -> ());
+}
+
+priv fn vendor_cell(move s: VendorState) -> Shared<Mutex<VendorState>> { Shared.new_mutex<VendorState>(move s) }
+
+priv fn happen(mut s: VendorState, what: Meanwhile) {
+    match what {
+        .Nothing => (),
+        .NewLogin => s.login += 1,
+        .Removed => s.gone = true,
+        .SpendingOff => s.config.banked_resets = config.BankedResets { when_usage_exhausted: false, when_reset_expiring: false },
+        .Disabled => s.config.accounts.insert("a", config.Account { disabled: true }),
+        .WallAhead => s.wall += 20 * 86_400 * 1_000_000_000,
+        .WallBack => s.wall -= 20 * 86_400 * 1_000_000_000,
+    }
+}
+
+priv fn vendor_answer(mut s: VendorState, req: wire.Request) -> Result<wire.Response, wire.Broken> {
+    s.asked += 1
+    let now = stamp.wall(std.time.Timestamp { ns: s.wall })
+    if req.url.ends_with("/consume") {
+        if s.unreachable { return .Err(wire.Broken { phase: .Connect, detail: "refused" }) }
+        let id = (json.parse_bytes(req.body) ?? json.null()).at("credit_id").text().to_owned()
+        s.redeemed.push("$id ${(json.parse_bytes(req.body) ?? json.null()).at("redeem_request_id").text()}")
+        s.credits.retain { c => c != id }
+        if !s.lags { s.percent = 0 }
+        happen(mut s, s.while_spending)
+        if s.answer.is_empty() { return .Err(wire.Broken { phase: .Body, detail: "the connection closed" }) }
+        return .Ok(wire.Response { status: 200, body: std.bytes.of_str(s.answer) })
+    }
+    if req.url.ends_with("/rate-limit-reset-credits") {
+        let list: Vec<json.Value> = []
+        for c in s.credits { list.push(json.object().with_str("id", c).with_str("status", "available").with("expires_at", json.take(now.plus(std.time.seconds(s.expires)).text()))) }
+        return .Ok(wire.Response { status: 200, body: std.bytes.of_str(json.object().with("credits", json.array(move list)).encode()) })
+    }
+    happen(mut s, s.while_reading)
+    if s.refuses != 0 { return .Ok(wire.Response { status: s.refuses, headers: wire.Headers { entries: [wire.Header { name: "retry-after", value: "3600" }] } }) }
+    let n = s.credits.len()
+    .Ok(wire.Response { status: 200, body: std.bytes.of_str("{\"rate_limit\":{\"primary_window\":{\"used_percent\":${s.percent},\"limit_window_seconds\":604800,\"reset_after_seconds\":432000}},\"rate_limit_reset_credits\":{\"available_count\":$n,\"applicable_available_count\":$n}}") })
+}
+
+priv layer Vendor.Live(move s: VendorState): Vendor, px.Upstream, px.Settings, auth.Sessions, std.sys.Clock {
+    let cell: Shared<Mutex<VendorState>> = vendor_cell(move s)
+    fn change(f: (mut VendorState) -> ()) { Shared.with_mutex(cell) { mut v => f(mut v) } }
+    fn call(req: wire.Request) -> wire.Response fails { wire.Broken } {
+        let answer = Shared.with_mutex(cell) { mut v => vendor_answer(mut v, req) }
+        match answer { .Ok(r) => r.clone(), .Err(b) => fail b.clone() }
+    }
+    fn current() -> config.Config { Shared.with_mutex(cell) { mut v => v.config.clone() } }
+    fn text() -> str fails { failure.Error } { "" }
+    fn replace(_expected: str, _text: str) -> bool fails { failure.Error } { false }
+    fn loaded() -> Vec<account.Loaded> {
+        Shared.with_mutex(cell) { mut v => if v.gone { [] } else { [account.Loaded { login: v.login, ..sub("a") }] } }
+    }
+    fn reload() -> auth.Reloaded fails { failure.Error } { auth.Reloaded {} }
+    fn credentials(_id: str, _rejected: Option<str>, _request: Option<str>) -> account.Credentials fails { failure.Error } {
+        account.Credentials { access_token: std.Redacted.new("token"), account_id: .Some("account") }
+    }
+    fn reject_current(_id: str) -> bool { false }
+    fn sync(_id: str) fails { failure.Error } {}
+    fn renew(_id: str, _lead: std.time.Duration) -> bool fails { failure.Error } { false }
+    fn needs_renewal(_id: str, _lead: std.time.Duration) -> bool { false }
+    fn is_spent(_id: str) -> bool { false }
+    fn now() -> u64 { Shared.with_mutex(cell) { mut v => v.mono } }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: Shared.with_mutex(cell) { mut v => v.wall } } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+priv fn vendor_core() -> Core { Core { state: router(), at: [provider.Endpoints { base: "http://vendor", token: "" } for _p in provider.ALL] } }
+
+priv fn pass(seconds: u64) needs { Vendor } { Vendor.change { mut v => v.mono += seconds * SECOND; v.wall += (seconds * SECOND).to_i64() } }
+priv fn redeemed() -> Vec<str> needs { Vendor } { let out: Vec<str> = []; Vendor.change { mut v => out = v.redeemed.clone() }; out }
+
+/// One account's login as the store has it now.
+priv fn one() -> account.Loaded needs { auth.Sessions } { auth.Sessions.loaded().get_cloned(0) ?? sub("a") }
+
+/// The first reading, then a request every minute for `minutes`, and what was redeemed.
+priv fn requests_each_minute(move s: VendorState, minutes: u64) -> Vec<str> needs { std.tasks.Tasks } {
+    provide { std.sys.MemFs(), Hub.Live(vendor_core()), Vendor.Live(move s), px.Ids.Counting, px.Journal.Memory, std.Log.Null } {
+        read_usage(std.time.seconds(0))
+        for _ in 0..minutes {
+            let notes: Vec<Note> = []
+            let _ = try select(question(), mut notes)
+            tend_resets()
+            pass(61)
+        }
+        redeemed()
+    }
+}
+
+test "a_login_replaced_during_the_call_still_counts_as_spent" {
+    provide { std.tasks.PoolTasks } {
+        // Usage lags for the whole settle period. Forgetting the spend would take the second credit a minute later.
+        assert requests_each_minute(VendorState { while_spending: .NewLogin }, 9).len() == 1
+        assert requests_each_minute(VendorState {}, 9).len() == 1
+    }
+}
+
+test "a_second_credit_waits_for_the_settle_period_and_a_reading_that_still_calls_for_it" {
+    provide { std.tasks.PoolTasks } {
+        assert requests_each_minute(VendorState {}, 12).len() == 2
+        assert requests_each_minute(VendorState { lags: false }, 30).len() == 1
+    }
+}
+
+test "what_changes_during_the_reading_keeps_the_reset" {
+    let changes: Vec<Meanwhile> = [.Removed, .SpendingOff, .Disabled, .WallAhead]
+    for change in changes {
+        // The reading at startup must not see the change, so it is set after it.
+        let spent = provide { std.sys.MemFs(), Hub.Live(vendor_core()), Vendor.Live(VendorState {}), px.Ids.Counting, px.Journal.Memory, std.Log.Null, std.tasks.PoolTasks } {
+            read_usage(std.time.seconds(0))
+            Vendor.change { mut v => v.while_reading = change }
+            let notes: Vec<Note> = []
+            let _ = try select(question(), mut notes)
+            redeemed().len()
+        }
+        assert spent == 0
+    }
+}
+
+test "a_name_that_returns_during_the_reading_is_another_account" {
+    provide { std.sys.MemFs(), Hub.Live(vendor_core()), Vendor.Live(VendorState {}), px.Ids.Counting, px.Journal.Memory, std.Log.Null, std.tasks.PoolTasks } {
+        read_usage(std.time.seconds(0))
+        let old = one()
+        // The account was removed and added again: a reload counts its name's revision up.
+        Hub.core { mut core => core.jobs.revision.insert("a", 1) }
+        assert !spend_reset(old, 0, .UsedUp)
+        assert redeemed().is_empty()
+    }
+}
+
+test "a_request_whose_client_left_spends_nothing" {
+    provide { std.sys.MemFs(), Hub.Live(vendor_core()), Vendor.Live(VendorState {}), px.Ids.Counting, px.Journal.Memory, std.Log.Null, std.tasks.PoolTasks } {
+        read_usage(std.time.seconds(0))
+        Hub.core { mut core => let _ = core.jobs.departed.insert("request-1") }
+        assert !spend_reset(one(), 0, .UsedUp, "request-1") && redeemed().is_empty()
+        // Another request's spend is its own.
+        assert spend_reset(one(), 0, .UsedUp, "request-2") && redeemed().len() == 1
+    }
+}
+
+test "an_expiring_reset_is_judged_by_the_wall_clock_at_the_moment_of_spending" {
+    let jumps: Vec<(Meanwhile, u64)> = [(.Nothing, 1), (.WallAhead, 0), (.WallBack, 1)]
+    for jump in jumps {
+        let spent = provide { std.sys.MemFs(), Hub.Live(vendor_core()), Vendor.Live(VendorState { expires: 200, percent: 40 }), px.Ids.Counting, px.Journal.Memory, std.Log.Null, std.tasks.PoolTasks } {
+            read_usage(std.time.seconds(0))
+            Vendor.change { mut v => v.while_reading = jump.0 }
+            tend_resets()
+            redeemed().len()
+        }
+        // Ahead, the window in the reading is over, so nothing is used. Back, the vendor lists the credit as lapsing in 200
+        // seconds from then on too.
+        assert spent == jump.1
+    }
+    // A reading taken before the clock jumped back says "later", and the reset is kept.
+    let c = config.Config {}
+    let u = windows(0.5, 0.5)
+    let s = router()
+    s.wall = stamp.seconds(-3600)
+    assert reset_due(s, c, sub("a"), u, .Expiring, 0).is_none()
+    s.wall = stamp.seconds(3600)
+    assert reset_due(s, c, sub("a"), u, .Expiring, 0).is_none()
+}
+
+test "the_settle_period_does_not_follow_the_wall_clock" {
+    provide { std.sys.MemFs(), Hub.Live(vendor_core()), Vendor.Live(VendorState {}), px.Ids.Counting, px.Journal.Memory, std.Log.Null, std.tasks.PoolTasks } {
+        read_usage(std.time.seconds(0))
+        assert spend_reset(one(), 0, .UsedUp)
+        pass(61)
+        // The wall clock is set a day ahead; nine minutes of real time are still to pass.
+        Vendor.change { mut v => v.wall += 86_400 * 1_000_000_000 }
+        assert !spend_reset(one(), 0, .UsedUp) && redeemed().len() == 1
+    }
+}
+
+test "a_throttled_usage_endpoint_is_not_asked_and_nothing_is_spent_until_it_allows" {
+    provide { std.sys.MemFs(), Hub.Live(vendor_core()), Vendor.Live(VendorState {}), px.Ids.Counting, px.Journal.Memory, std.Log.Null, std.tasks.PoolTasks } {
+        read_usage(std.time.seconds(0))
+        Vendor.change { mut v => v.refuses = 429 }
+        assert !spend_reset(one(), 0, .UsedUp)
+        let asked: u64 = 0
+        Vendor.change { mut v => asked = v.asked; v.refuses = 0 }
+        for _ in 0..5 { pass(61); assert !spend_reset(one(), 0, .UsedUp) }
+        Vendor.change { mut v => assert v.asked == asked }
+        pass(3600)
+        assert spend_reset(one(), 0, .UsedUp) && redeemed().len() == 1
+    }
+}
+
+/// A minute passes and a spend is tried `times` times.
+priv fn try_each_minute(times: u64, why: Spend = .UsedUp) -> u64 needs { Hub, Vendor, auth.Sessions, px.Settings, px.Upstream, px.Ids, px.Journal, std.sys.Clock, std.sys.Fs, std.Log } {
+    let confirmed: u64 = 0
+    for _ in 0..times { pass(61); if spend_reset(one(), 0, why) { confirmed += 1 } }
+    confirmed
+}
+
+/// Rust would spend the second credit a minute after the lost answer.
+test "after_a_lost_answer_only_the_same_reset_is_asked_for_under_the_same_id" {
+    for answer in ["", "{}", "<html>", r#"{"code":"new"}"#] {
+        provide { std.sys.MemFs(), Hub.Live(vendor_core()), Vendor.Live(VendorState { answer: answer.clone() }), px.Ids.Counting, px.Journal.Memory, std.Log.Null, std.tasks.PoolTasks } {
+            read_usage(std.time.seconds(0))
+            assert !spend_reset(one(), 0, .UsedUp)
+            pass(59)
+            assert !spend_reset(one(), 0, .UsedUp) && redeemed().len() == 1
+            // The vendor lists only the second credit from here on.
+            assert try_each_minute(5) == 0
+            let calls = redeemed()
+            assert calls.len() == 6 && calls[0].starts_with("credit-0 ")
+            for c in calls { assert c == calls[0] }
+            // A refusal now does not say what the first request did.
+            Vendor.change { mut v => v.answer = r#"{"code":"no_credit"}"# }
+            assert try_each_minute(1) == 0
+            Vendor.change { mut v => v.answer = r#"{"code":"already_redeemed"}"# }
+            assert try_each_minute(1) == 1
+            assert redeemed().len() == 8 && redeemed()[7] == calls[0]
+            // Confirmed, so the settle period begins.
+            assert try_each_minute(9) == 0 && redeemed().len() == 8
+            assert try_each_minute(1) == 1 && redeemed()[8].starts_with("credit-1 ")
+        }
+    }
+}
+
+test "a_spend_that_is_never_answered_frees_the_account_ten_minutes_after_the_last_try" {
+    provide { std.sys.MemFs(), Hub.Live(vendor_core()), Vendor.Live(VendorState { answer: "" }), px.Ids.Counting, px.Journal.Memory, std.Log.Null, std.tasks.PoolTasks } {
+        read_usage(std.time.seconds(0))
+        let _ = spend_reset(one(), 0, .UsedUp)
+        // Nine more in the first ten minutes, and then none for ten.
+        let _ = try_each_minute(18)
+        assert redeemed().len() == 10 && redeemed()[9].starts_with("credit-0 ")
+        let _ = try_each_minute(1)
+        assert redeemed().len() == 11 && redeemed()[10].starts_with("credit-1 ")
+    }
+}
+
+test "a_lost_answer_about_an_expiring_reset_is_asked_again_before_it_expires" {
+    provide { std.sys.MemFs(), Hub.Live(vendor_core()), Vendor.Live(VendorState { credits: ["credit-0"], expires: 280, percent: 40, answer: "" }), px.Ids.Counting, px.Journal.Memory, std.Log.Null, std.tasks.PoolTasks } {
+        read_usage(std.time.seconds(0))
+        for _ in 0..12 { tend_resets(); pass(61) }
+        // At 0, 61, 122, 183 and 244 seconds. Then it is over.
+        assert redeemed().len() == 5
+    }
+}
+
+test "a_refusal_and_a_request_that_never_left_hold_nothing" {
+    provide { std.sys.MemFs(), Hub.Live(vendor_core()), Vendor.Live(VendorState { answer: r#"{"code":"nothing_to_reset"}"# }), px.Ids.Counting, px.Journal.Memory, std.Log.Null, std.tasks.PoolTasks } {
+        read_usage(std.time.seconds(0))
+        assert !spend_reset(one(), 0, .UsedUp) && redeemed().len() == 1
+        Vendor.change { mut v => v.unreachable = true }
+        assert try_each_minute(1) == 0 && redeemed().len() == 1
+        Vendor.change { mut v => v.unreachable = false; v.answer = r#"{"code":"reset"}"# }
+        assert try_each_minute(1) == 1 && redeemed()[1].starts_with("credit-1 ")
+    }
+}
+
+/// A server on the same home as the last one tries a spend each minute.
+priv fn next_run(times: u64) -> u64 needs { Vendor, auth.Sessions, px.Settings, px.Upstream, px.Journal, std.sys.Clock, std.sys.Fs, std.Log, std.tasks.Tasks } {
+    let core = vendor_core()
+    core.home = "/home"
+    provide { Hub.Live(move core), px.Ids.Counting } { load_claims(); read_usage(std.time.seconds(0)); try_each_minute(times) }
+}
+
+test "a_restart_forgets_neither_a_lost_answer_nor_a_spend" {
+    provide { std.sys.MemFs(), Vendor.Live(VendorState { answer: "" }), px.Journal.Memory, std.Log.Null, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/home")?
+        assert next_run(1) == 0
+        // The process's own clock starts over with the machine.
+        Vendor.change { mut v => v.mono = 5 * SECOND; v.answer = r#"{"code":"reset"}"# }
+        assert next_run(1) == 1 && redeemed().len() == 2 && redeemed()[0] == redeemed()[1]
+        assert next_run(7) == 0 && redeemed().len() == 2
+        assert next_run(3) == 1 && redeemed().len() == 3
+    }
+}
+
+test "requests_sockets_and_the_upkeep_at_once_spend_one" {
+    provide { std.tasks.PoolTasks } {
+        for round in 0..12 {
+            let total = provide { std.sys.MemFs(), Hub.Live(vendor_core()), Vendor.Live(VendorState { expires: 200 }), px.Ids.Counting, px.Journal.Memory, std.Log.Null } {
+                read_usage(std.time.seconds(0))
+                let _ = std.tasks.par_map(Vec.from_fn<u64>(12) { i => i }) { i =>
+                    let notes: Vec<Note> = []
+                    let w = question()
+                    if i % 3 == 0 { w.operation = .WebSocket }
+                    if i % 4 == round % 4 { tend_resets() } else { let _ = try select(w, mut notes, "request-$i") }
+                }
+                redeemed().len()
+            }
+            assert total == 1
+        }
+    }
+}
+
+test "the_same_account_keeps_its_check_and_settle_times_when_a_login_changes_during_a_read" {
+    provide { std.sys.MemFs(), Hub.Live(vendor_core()), Vendor.Live(VendorState {}), px.Ids.Counting, px.Journal.Memory, std.Log.Null, std.tasks.PoolTasks } {
+        read_usage(std.time.seconds(0))
+        Vendor.change { mut v => v.while_reading = .NewLogin }
+        assert spend_reset(one(), 0, .UsedUp)
+        pass(61)
+        assert !spend_reset(one(), 0, .UsedUp)
+        assert redeemed().len() == 1
+    }
+}

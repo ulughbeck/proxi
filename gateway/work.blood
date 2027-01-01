@@ -1,0 +1,334 @@
+/// The slow parts of a turn, carried out on a worker that owns the turn meanwhile: reading a request, ranking accounts,
+/// translating, refreshing tokens, compressing and resolving hosts. Ported from src/gateway/{attempt,http}.rs.
+namespace gateway
+
+pub fn clock() -> Now needs { std.sys.Clock } { Now { mono: std.sys.Clock.now(), wall: stamp.wall(std.sys.Clock.wall()) } }
+
+/// Does the work and says how it went.
+pub fn perform(mut t: Turn, move task: Task, proxies: net.Proxies) -> Input
+    needs { Hub, auth.Sessions, px.Settings, px.Upstream, px.Journal, px.Ids, net.Codecs, http.HostLookup, std.Log, std.sys.Clock, std.sys.Fs } {
+    match move task {
+        .Begin => {
+            if t.unpack() is .Some((status, message)) { return .Unread { status, message } }
+            let r: Option<failure.Error> = try { t.begin()?; .None } catch { e => .Some(e) };
+            if move r is .Some(e) { .Refused(move e) } else { .Began }
+        },
+        .Prepare { rejected } => t.prepare(move rejected, proxies),
+    }
+}
+
+pub fn invalid(message: str) -> failure.Error { .Invalid(message.clone()) }
+
+/// Decompresses the body, or says why it can't be.
+priv fn Turn.unpack(mut t: Turn) -> Option<(u16, str)> needs { net.Codecs } {
+    let .Some(raw) = std.mem.replace<Option<Raw>>(mut t.raw, .None) else { return .None }
+    let r = raw
+    let encoding: str = (r.headers.get("content-encoding") ?? "identity").to_owned()
+    let refused: Option<(u16, str)> = .None
+    if encoding != "identity" && !r.body.is_empty() {
+        r.body = net.decode_body(encoding, r.body) catch { b => {
+            let (status, why): (u16, str) = if b.phase == .TooLarge { (413, "length limit exceeded") } else { (400, misread(encoding, r.body, b.detail.starts_with("short"))) }
+            refused = .Some((status, unbuffered(why)))
+            []
+        } }
+        if r.body.len() > turn.MAX_BODY { refused = .Some((413, unbuffered("length limit exceeded"))) }
+    }
+    t.raw = .Some(move r)
+    refused
+}
+
+priv fn begins(body: [u8], magic: [u8]) -> bool { body.len() >= magic.len() && body[0..magic.len()] == magic }
+
+/// What Rust's decoders say of a body they can't decompress.
+priv fn misread(encoding: str, body: [u8], short: bool) -> str {
+    match encoding {
+        "gzip" => if short { "unexpected end of file" } else if begins(body, [0x1f, 0x8b]) { "deflate decompression error" } else { "Invalid gzip header" },
+        "deflate" => if short { "unexpected BufError" } else { "deflate decompression error" },
+        "br" => if short { "reached unexpected EOF" } else { "brotli error" },
+        _ => if short { "zstd stream did not finish" } else if begins(body, [0x28, 0xb5, 0x2f, 0xfd]) { "Data corruption detected" } else { "Unknown frame descriptor" },
+    }
+}
+
+/// The body as a JSON object.
+priv fn object(body: [u8]) -> json.Value fails { failure.Error } {
+    let v = json.parse_bytes(body) catch { json.Bad { .. } => json.null() }
+    if v.is_object() { v } else { fail invalid("body must be a JSON object") }
+}
+
+/// Reads the request and ranks the accounts that may take it.
+priv fn Turn.begin(mut t: Turn)
+    needs { Hub, auth.Sessions, px.Settings, px.Upstream, px.Journal, px.Ids, net.Codecs, std.Log, std.sys.Clock, std.sys.Fs } fails { failure.Error } {
+    let .Some(raw) = std.mem.replace<Option<Raw>>(mut t.raw, .None) else { return }
+    let Raw { source, operation, headers, body: bytes, gemini } = move raw
+    let large = bytes.len() > HEAVY
+    let body = object(bytes)?
+    bytes.clear()
+    if move gemini is .Some((model, stream)) {
+        body.set("model", json.string(model))
+        body.set("stream", json.bool(stream))
+    }
+    let trigger = source == .Responses && operation == .Generate && formats.compaction.triggered(body)
+    let session = session_identity(headers, body)
+    t.trace.asked(asked(t.trace.on, body, if trigger { .Compact } else { operation }, session))
+    check_fields(body)?
+    t.saves_much = large && source == .Responses && operation == .Generate
+    t.open(source, operation, move headers, move body, session)?
+}
+
+/// The code that writes into these fields replaces a value of another type, so a malformed one would be dropped
+/// or overwritten silently, or only fail at the upstream after it was rewritten. Every route refuses it alike.
+priv fn check_fields(body: json.Value) fails { failure.Error } {
+    for field in ["reasoning", "output_config", "metadata"] {
+        let v = body.at(field)
+        if !v.is_null() && !v.is_object() { fail invalid("$field must be an object") }
+    }
+    if body.has("stream") && body.at("stream").bool().is_none() { fail invalid("stream must be a boolean") }
+}
+
+pub fn requested_model(body: json.Value) -> Option<str> {
+    let .Some(name) = body.at("model").owned() else { return .None }
+    if name.is_empty() || name.len() > 256 { .None } else { .Some(name) }
+}
+
+/// Makes the request a `Call` and finds its candidates. `session` is the request's `session_identity`.
+pub fn Turn.open(mut t: Turn, source: ir.Format, operation: provider.Operation, move headers: wire.Headers, move body: json.Value, session: Option<str>)
+    needs { Hub, auth.Sessions, px.Settings, px.Upstream, px.Journal, px.Ids, std.Log, std.sys.Clock, std.sys.Fs } fails { failure.Error } {
+    let now = clock()
+    let .Some(name) = requested_model(body) else { fail invalid("model must be a nonempty string of at most 256 bytes") }
+    let (route, wanted) = routed(name)
+    let model = routed_to(route)?
+    if model.is_empty() { fail invalid("model name is missing after the provider prefix") }
+    let stream = body.at("stream").is_true()
+    if operation != .Generate && stream { fail invalid("this operation does not support streaming") }
+    let binding: Option<str> = if session is .Some(id) { .Some("$route:$id") } else { .None }
+    let owner: str = if session is .Some(id) { id.clone() } else { "" }
+    let keeps = source == .Responses && operation == .Generate
+    let trigger = keeps && formats.compaction.triggered(body)
+    let capture: Option<Capture> = .None
+    if keeps {
+        continued(mut body, owner, route, now)?
+        capture = .Some(Capture { owner, model: route.clone(), items: formats.history.input(body) ?? [] })
+    }
+    let images = source == .Responses && formats.responses.requests_images(body)
+    let notes: Vec<Note> = []
+    let writer = held_to(binding, headers, body, now, mut notes)
+    t.trace.notes(move notes, now)
+    let want = routing.Want { model: route.clone(), operation, binding: binding.clone(), writer: writer.clone(), images }
+    t.candidates = t.rank(want)?
+    let session_id: str = if session is .Some(id) { id.clone() } else { px.Ids.uuid() }
+    t.call = .Some(Call {
+        source, operation, headers, body, model, route, thinking: wanted, stream, session: session_id, binding, writer, trigger, capture
+    })
+}
+
+/// Puts the turns a Responses request continues in front of its input.
+pub fn continued(mut body: json.Value, owner: str, route: str, now: Now) needs { Hub } fails { failure.Error } {
+    if body.at("previous_response_id").is_null() { return }
+    let error: Option<failure.Error> = .None
+    Hub.history { mut h => error = try { h.resolve(mut body, owner, route, now.mono)?; .None } catch { e => .Some(e) } }
+    if move error is .Some(e) { fail e }
+}
+
+/// The model without the provider prefix that routes it.
+pub fn routed_to(route: str) -> str needs { Hub, auth.Sessions } fails { failure.Error } {
+    let accounts = auth.Sessions.loaded()
+    let found: Result<(Option<provider.Id>, str), failure.Error> = .Ok((.None, ""))
+    Hub.core { mut c => found = try route_model(c.state, accounts, route) }
+    match move found { .Ok((_, model)) => model, .Err(e) => fail e }
+}
+
+/// Joins a review to its parent's account, and finds the one account that can read a compaction in the input.
+pub fn held_to(binding: Option<str>, headers: wire.Headers, body: json.Value, now: Now, mut notes: Vec<Note>) -> Option<str>
+    needs { Hub, px.Journal, std.sys.Clock, std.sys.Fs } {
+    let parent = review_parent(headers)
+    let writer: Option<str> = .None
+    let save = false
+    Hub.core { mut c =>
+        c.state.wall = now.wall
+        if binding is .Some(key) { if parent is .Some(thread) { inherit(mut c.state, key, thread, now.mono) } }
+        let (found, changed) = compacted_on(mut c.state, binding, body, now.mono, mut notes)
+        writer = found
+        save = changed
+    }
+    if save { save_compactions() }
+    writer
+}
+
+/// The accounts to try, best first.
+pub fn Turn.rank(mut t: Turn, want: routing.Want) -> Vec<account.Loaded>
+    needs { Hub, auth.Sessions, px.Settings, px.Upstream, px.Journal, px.Ids, std.Log, std.sys.Clock, std.sys.Fs } fails { failure.Error } {
+    let notes: Vec<Note> = []
+    let found: Result<Vec<account.Loaded>, failure.Error> = try select(want, mut notes, t.trace.request.id)
+    let now = clock()
+    t.trace.notes(move notes, now)
+    match move found {
+        .Ok(list) => list,
+        .Err(e) => {
+            t.trace.log(.Line { level: .Warn, target: ATTEMPT, fields: json.object().with_str("model", want.model).with_str("message", e.message()) }, now)
+            fail e
+        },
+    }
+}
+
+/// What routing and the catalog say about one account and model, copied out so nothing slow runs under their lock.
+pub struct Known {
+    pub at: provider.Endpoints
+    /// Only the model's own entry.
+    pub catalog: catalog.Catalog
+    pub entry: json.Value
+    pub listed: Vec<str>
+    pub searches: Vec<Option<bool>>
+}
+
+pub fn known(who: account.Loaded, model: str) -> Known needs { Hub } {
+    let out = Known { at: provider.Endpoints { base: "", token: "" }, catalog: catalog.Catalog {}, entry: json.null(), listed: [], searches: [] }
+    Hub.core { mut c =>
+        out.at = c.endpoints(who.provider)
+        out.listed = listed_variants(c.state, who.id, model)
+        out.searches = providers.models.listed_search(c.known, out.listed)
+        if c.known.key(model) is .Some(key) {
+            out.entry = c.known.entry(model)
+            out.catalog.models.insert(key.clone(), out.entry.clone())
+        }
+    }
+    out
+}
+
+/// The account's token. An authentication failure (such as a dead refresh token) keeps the account out of
+/// rotation until its login changes so clients see 401 rather than a fake 429 cooldown; a temporary failure rests
+/// the account for as long as the upstream asked, or a minute.
+pub fn credentials(who: account.Loaded, rejected: Option<str>, request: str, mut notes: Vec<Note>) -> account.Credentials
+    needs { Hub, auth.Sessions, std.sys.Clock } fails { failure.Error } {
+    auth.Sessions.credentials(who.id, rejected, .Some(request.clone())) catch { e => {
+        let now = clock()
+        notes.push(line(.Warn, ATTEMPT, who.id, "credentials unavailable: ${e.message()}"))
+        let accounts = auth.Sessions.loaded()
+        let login = who.login
+        for a in accounts { if a.id == who.id { login = a.login } }
+        Hub.core { mut c =>
+            c.state.wall = now.wall
+            if e is .Authentication(_) { credentials_rejected(mut c.state, accounts, who, login, mut notes) }
+            else { credentials_unavailable(mut c.state, accounts, who, failure.account(503, .Some(e.retry_after() ?? std.time.seconds(60))), now.mono, mut notes) }
+        }
+        fail e
+    } }
+}
+
+/// The provider could not build a request from the account's credentials, as when a Google account has no
+/// project yet. Nothing was sent, so the account rests a minute and another one takes the request. Any other
+/// error is about the request itself. Reference: CLIProxyAPI 33130f18, which moves to the next auth.
+pub fn unprepared(who: account.Loaded, move error: failure.Error, mut notes: Vec<Note>) -> After needs { Hub, auth.Sessions, std.sys.Clock } {
+    if !(error is .Authentication(_)) { return .Stop(move error) }
+    let now = clock()
+    notes.push(line(.Warn, ATTEMPT, who.id, "credentials cannot serve the request: ${error.message()}"))
+    let accounts = auth.Sessions.loaded()
+    Hub.core { mut c =>
+        c.state.wall = now.wall
+        credentials_unavailable(mut c.state, accounts, who, failure.account(401, .Some(std.time.seconds(60))), now.mono, mut notes)
+    }
+    .Next(move error)
+}
+
+/// `YYYY-MM-DD` where proxi runs.
+priv fn local_date() -> str needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    let offset = std.sys.Clock.zone_offset(t) ?? 0
+    std.time.format_rfc3339(std.time.Timestamp { ns: t.ns.saturating_add(offset.saturating_mul(1_000_000_000)) })[0..10].clone()
+}
+
+/// A large body takes long to prepare, so the lock is held for each lookup and not for the whole of it.
+priv layer Recall.Hub: provider.Recall needs { Hub } {
+    fn memory(f: (mut provider.Memory) -> ()) { Hub.memory(f) }
+}
+
+/// Lets the provider build its request for this account.
+pub fn prepared(who: account.Loaded, at: provider.Endpoints, move r: provider.Prepare, c: account.Credentials, seed: str) -> provider.Prepared
+    needs { Hub, std.sys.Clock } fails { failure.Error } {
+    let now = provider.Now { at: clock().wall, local_date: local_date(), ids: ir.Fresh { seed: seed.clone() } }
+    provide { Recall.Hub } { providers.prepare(who.provider, at, move r, c, mut now)? }
+}
+
+/// The request's bytes: signed or changed by the provider, and compressed when it may be. Returns whether it was.
+priv fn seal(p: provider.Id, op: provider.Operation, mut request: wire.Request, body: json.Value, compress: bool) -> bool needs { px.Settings } fails { failure.Error } {
+    let plain = std.mem.take(mut request.body)
+    // Some providers print the body themselves.
+    if plain.is_empty() { plain = std.bytes.of_str(body.encode()) }
+    request.body = providers.finalize(p, op, move plain)?
+    if !request.headers.has("content-type") { request.headers.append("content-type", "application/json") }
+    if !compress || request.headers.has("content-encoding") { return false }
+    let .Some((encoding, small)) = providers.compress(p, px.Settings.current(), request.body) else { return false }
+    request.headers.append("content-encoding", encoding)
+    request.body = move small
+    true
+}
+
+/// Builds the attempt's request with its account's token.
+priv fn Turn.prepare(mut t: Turn, move rejected: Option<str>, proxies: net.Proxies) -> Input
+    needs { Hub, auth.Sessions, px.Settings, px.Journal, http.HostLookup, std.sys.Clock } {
+    let nowhere = invalid("")
+    let who = t.attempt.who.clone() ?? return .Refused(nowhere)
+    let p = who.provider
+    let request_id = t.trace.request.id.clone()
+    let .Some(c) = t.call else { return .Refused(nowhere) }
+    let facts = known(who, c.model)
+    if t.attempt.plan.is_none() {
+        for i in 0..t.plans.len() { if t.plans[i].provider == p { t.attempt.plan = .Some(i) } }
+        if t.attempt.plan.is_none() {
+            let said: Vec<record.Note> = []
+            let made: Result<Plan, failure.Error> = try plan(p, c, facts.catalog, mut t.ids, mut said)
+            write_notes(move said, request_id, clock().wall)
+            match move made { .Ok(done) => t.plans.push(move done), .Err(e) => return .Unplanned(move e) }
+            t.attempt.plan = .Some(t.plans.len() - 1)
+        }
+    }
+    let .Some(sent) = t.plans.get_view(t.attempt.plan ?? 0) else { return .Refused(nowhere) }
+    if !t.attempt.busy {
+        let notes: Vec<Note> = []
+        if t.attempt.reserve {
+            t.attempt.reserve = false
+            let now = clock()
+            Hub.core { mut core => reserve(mut core.state, c.binding, who.id, now.mono, mut notes) }
+            t.trace.notes(move notes, now)
+        }
+        // An answer proxi gives by itself sends nothing.
+        let own: Result<Option<json.Value>, failure.Error> = try providers.local_response(p, sent.operation, sent.body, c.model, facts.entry, clock().wall)
+        match move own {
+            .Err(e) => return .Unready { error: move e, next: false },
+            .Ok(.Some(value)) => return .Local(move value),
+            .Ok(.None) => (),
+        }
+        Hub.core { mut core => busy(mut core.state, who.id) }
+        t.attempt.busy = true
+    }
+    let notes: Vec<Note> = []
+    let made: Result<account.Credentials, failure.Error> = try credentials(who, rejected, request_id, mut notes)
+    let token: account.Credentials = match move made {
+        .Ok(got) => got,
+        .Err(e) => { t.trace.notes(move notes, clock()); return .Unready { error: move e, next: true } },
+    }
+    t.attempt.token = std.Redacted.new(token.access_token.expose().to_owned())
+    t.attempt.renewable = token.refresh_token.is_some()
+    let ask = provider.Prepare {
+        model: c.model.clone(), headers: c.headers.clone(), body: if t.attempt.repaired is .Some(fixed) { fixed.clone() } else { sent.body.clone() }
+        stream: sent.stream, operation: sent.operation, session_id: c.session.clone(), client_session: c.binding.is_some(), native: sent.native
+        listed: facts.listed.clone(), listed_search: facts.searches.clone(), entry: facts.entry.clone()
+        image_generation: px.Settings.current().account(who.id).image_generation
+    }
+    let ready: Result<provider.Prepared, failure.Error> = try prepared(who, facts.at, move ask, token, t.ids.next(""))
+    let built: provider.Prepared = match move ready {
+        .Ok(done) => done,
+        .Err(e) => {
+            let result = unprepared(who, move e, mut notes)
+            t.trace.notes(move notes, clock())
+            return match move result { .Next(error) => .Unready { error: move error, next: true }, .Stop(error) => .Unready { error: move error, next: false } }
+        },
+    }
+    let provider.Prepared { request, body, restore, notes: said } = move built
+    for note in move said { notes.push(.Said(move note)) }
+    t.trace.notes(move notes, clock())
+    t.attempt.compressed = seal(p, sent.operation, mut request, body, t.attempt.compress) catch { e => return .Unready { error: e, next: false } }
+    t.attempt.restore = move restore
+    let now = clock()
+    let record = attempt(t.trace.on, who, c.model, body, t.trace.request.session_id, now)
+    .Ready { request: try net.prepare(move request, proxies, now.mono), record: move record }
+}

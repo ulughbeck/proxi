@@ -1,0 +1,333 @@
+/// Provider-neutral request model: every client format parses into `Request`, and every upstream format is built from
+/// it, so N formats need 2N translators. Ported from src/ir.rs; stream events are in `event.blood`.
+namespace ir
+
+@derive(Copy, Eq, Show)
+pub enum Format { Chat, Responses, Claude, Gemini }
+
+/// The wire format a provider sends upstream.
+@derive(Copy, Eq, Show)
+pub enum Upstream { Chat, Responses, Claude, Gemini }
+
+/// The same wire format as a client speaks it.
+pub fn Upstream.format(u: Upstream) -> Format {
+    match u { .Chat => .Chat, .Responses => .Responses, .Claude => .Claude, .Gemini => .Gemini }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Role {
+    User
+    Assistant
+    /// Instructions given mid-conversation. Leading instructions go to `Request.system`.
+    System
+}
+
+/// `BTreeMap` in Rust means sorted iteration, which reaches the wire, so those stay `std.BTreeMap`.
+pub struct Request {
+    pub responses_tools: ResponsesTools = ResponsesTools {}
+    pub system: Vec<str> = []
+    /// Original text-block boundaries for OpenAI system messages with cache markers, by index in `system`.
+    pub system_cache_blocks: std.BTreeMap<u64, Vec<CacheTextBlock>> = std.BTreeMap.new()
+    pub messages: Vec<Message> = []
+    pub tools: Vec<Tool> = []
+    pub tool_choice: ToolChoice = .Auto
+    pub max_tokens: Option<u64> = .None
+    pub temperature: Option<f64> = .None
+    pub top_p: Option<f64> = .None
+    pub stop: Vec<str> = []
+    pub thinking: Option<thinking.Thinking> = .None
+    /// Whether the client asked for reasoning summaries; `None` when it did not say.
+    pub summary: Option<bool> = .None
+    pub response_format: Option<ResponseFormat> = .None
+    pub parallel_tool_calls: Option<bool> = .None
+    /// Chat clients that asked for usage in the final stream chunk.
+    pub include_usage: bool = false
+    /// Freeform tools by name, each as the client declared it. Other upstreams see a function whose single argument is
+    /// `input`.
+    pub custom_tools: std.BTreeMap<str, json.Value> = std.BTreeMap.new()
+    /// The client offered the vendor's hosted web search, which both upstream APIs run themselves.
+    pub web_search: Option<SearchTool> = .None
+    /// Names given to tools whose own names the upstream refuses, mapped to the client's names.
+    pub tool_names: std.BTreeMap<str, str> = std.BTreeMap.new()
+    /// The client asked for faster output at a higher price, as Claude Code's fast mode does.
+    pub fast: bool = false
+    /// JSON mode was only an instruction, so a code block around the answer is removed.
+    pub json_text: bool = false
+}
+
+/// Hosted web search settings both APIs share.
+pub struct SearchTool {
+    pub allowed_domains: Option<json.Value> = .None
+    pub blocked_domains: Option<json.Value> = .None
+    pub user_location: Option<json.Value> = .None
+    pub max_uses: Option<u64> = .None
+}
+
+/// A web search the upstream ran by itself, and the pages it found.
+pub struct WebSearch { pub id: str = "", pub query: str = "", pub results: Vec<WebPage> = [] }
+
+@derive(Eq)
+pub struct WebPage { pub url: str, pub title: str }
+
+/// The search as plain text, for history going to the other vendor, whose result blocks are sealed.
+pub fn WebSearch.text(s: WebSearch) -> str {
+    let text = "Searched the web for \"${s.query}\"."
+    for page in s.results { text.push("\n- ${page.title}: ${page.url}") }
+    text
+}
+
+/// How a Responses client's namespaced and searchable tools map to the flat tool names of the other formats.
+pub struct ResponsesTools {
+    /// Each flat wire name's tool as the client declared it.
+    pub identities: std.BTreeMap<str, ToolIdentity> = std.BTreeMap.new()
+    /// Tools that only a client-side tool search loads.
+    pub deferred: std.BTreeSet<str> = std.BTreeSet.new()
+    /// The tools each tool search call returned, by call ID.
+    pub search_results: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+}
+
+pub struct ToolIdentity { pub name: str, pub namespace_name: Option<str> = .None, pub search: bool = false }
+
+/// The client declared a tool search, so some of its tools load only when a search returns them.
+pub fn ResponsesTools.searches(t: ResponsesTools) -> bool {
+    let found = false
+    t.identities.for_each { _, identity => if identity.search { found = true } }
+    found
+}
+
+pub struct Message { pub role: Role, pub parts: Vec<Part> }
+
+pub enum Sig {
+    /// Opaque OpenRouter reasoning details, including encrypted state.
+    Chat(Vec<json.Value>)
+    Claude(str)
+    /// A Gemini thought signature, including one attached to a function call.
+    Gemini(str)
+    /// A Codex reasoning item's encrypted_content.
+    Codex(str)
+    /// Commentary GPT wrote before its tool calls, which a Claude client shows as thinking.
+    Commentary
+}
+
+pub enum Part {
+    Text(str)
+    /// The model declined to answer. Only upstream output carries one; request history keeps refusals as text.
+    Refusal(str)
+    Image(Image)
+    Audio { data: str, format: str }
+    Document(document.Document)
+    /// OpenAI explicit cache boundary immediately after the preceding content part.
+    CacheBreakpoint
+    Reasoning { text: str, sig: Option<Sig> }
+    RedactedReasoning(str)
+    ToolCall { id: str, name: str, args: str }
+    ToolResult { id: str, content: Vec<Part>, is_error: bool }
+    WebSearch(WebSearch)
+    /// A tool declared at this point in the conversation. `Request.tools` lists it too.
+    ToolAddition(Tool)
+}
+
+pub struct CacheTextBlock { pub text: str, pub breakpoint: bool }
+
+pub enum Image { Base64 { mime: str, data: str }, Url(str) }
+
+pub struct Tool {
+    pub name: str
+    pub description: str = ""
+    pub parameters: json.Value = json.Value {}
+    /// The client asked for arguments that always match the schema.
+    pub strict: bool = false
+}
+
+pub enum ToolChoice { Auto, None, Required, Tool(str) }
+
+pub enum ResponseFormat {
+    JsonObject
+    JsonSchema { name: str, schema: json.Value, strict: bool }
+}
+
+/// Fresh IDs for one request, drawn from a seed so a replay makes the same ones. `service.Ids` gives the seed.
+pub struct Fresh { pub seed: str, pub made: u64 = 0 }
+
+/// `prefix` and 24 hex digits, as src/ir.rs `new_id` makes them.
+pub fn Fresh.next(mut f: Fresh, prefix: str) -> str {
+    f.made += 1
+    let digest = std.crypto.sha256("${f.seed}:${f.made}")
+    let hex = std.enc.hex_str(digest)
+    "$prefix${hex[0..24]}"
+}
+
+pub fn Image.to_url(i: Image) -> str {
+    match i { .Base64 { mime, data } => "data:$mime;base64,$data", .Url(u) => u.clone() }
+}
+
+/// A `data:` URL as its parts, or the URL itself.
+pub fn image_from_url(url: view str) -> Image {
+    if url.starts_with("data:") {
+        if (try std.text.find(url, ",")) is .Ok(comma) {
+            let meta: view str = url[5..comma]
+            let end = if meta.ends_with(";base64") { comma - 7 } else { comma }
+            return .Base64 { mime: url[5..end].clone(), data: url[comma + 1..].clone() }
+        }
+    }
+    .Url(url.to_owned())
+}
+
+/// Parses tool arguments as a JSON object. Blank or null arguments are an empty object; anything else is wrapped as
+/// `{"_raw": <text>}`. Reference: CLIProxyAPI c975104f.
+pub fn parse_args(args: str) -> json.Value {
+    let trimmed = trim.both(args)
+    if trimmed.is_empty() || trimmed == "null" { return json.object() }
+    let parsed = json.parse(trimmed) catch { json.Bad { .. } => json.null() }
+    if parsed.is_object() { return parsed }
+    json.object().with_str("_raw", args)
+}
+
+/// Merges adjacent messages with the same role (required by Claude).
+pub fn merge_adjacent(move messages: Vec<Message>) -> Vec<Message> {
+    let out: Vec<Message> = Vec.with_capacity(messages.len())
+    for m in move messages {
+        if m.parts.is_empty() { continue }
+        let n = out.len()
+        if n > 0 && out[n - 1].role == m.role {
+            let Message { parts, .. } = move m
+            out[n - 1].parts.append_move(move parts)
+        } else {
+            out.push(move m)
+        }
+    }
+    out
+}
+
+priv fn interrupted(mut open: Vec<str>, mut out: Vec<Part>) {
+    for id in move std.mem.take(mut open) {
+        out.push(.ToolResult {
+            id: move id,
+            content: [.Text("The tool call was interrupted before any output was recorded.")],
+            is_error: true,
+        })
+    }
+}
+
+/// Moves the calls a later message answers out of `open`.
+priv fn carry(later: std.BTreeSet<str>, mut open: Vec<str>, mut carried: Vec<str>) {
+    for id in move std.mem.take(mut open) {
+        if later.contains(id) { carried.push(move id) } else { open.push(move id) }
+    }
+}
+
+/// Answers each turn's tool calls before the next assistant turn, as both upstream APIs require: a missing result
+/// becomes an error result, and a stray one becomes its content as user input. With `late` (Responses), a call whose
+/// ID is unique stays open past its batch when a later message answers it.
+/// Reference: CLIProxyAPI repairClaudeToolPairing, commit 2bcebaa8, and c8c22496.
+pub fn pair_tool_calls(mut messages: Vec<Message>, late: bool) {
+    let later: std.BTreeSet<str> = if late { answered_later(messages) } else { std.BTreeSet.new() }
+    let carried: Vec<str> = []
+    let open: Vec<str> = []
+    let out: Vec<Message> = Vec.with_capacity(messages.len() + 1)
+    for message in move std.mem.take(mut messages) {
+        match message.role {
+            .Assistant => {
+                if !continues_turn(out) {
+                    carry(later, mut open, mut carried)
+                    if !open.is_empty() {
+                        let parts: Vec<Part> = []
+                        interrupted(mut open, mut parts)
+                        out.push(Message { role: .User, parts })
+                    }
+                }
+                for part in message.parts { if part is .ToolCall { id, .. } { open.push(id.clone()) } }
+                out.push(move message)
+            },
+            .User => {
+                let Message { parts: old, .. } = move message
+                let parts: Vec<Part> = Vec.with_capacity(old.len())
+                for part in move old { place(move part, mut open, mut carried, mut parts) }
+                // Results the client sent come first; a message of results alone leaves the other calls open.
+                let results: u64 = 0
+                while results < parts.len() && parts[results] is .ToolResult { .. } { results += 1 }
+                if results < parts.len() {
+                    carry(later, mut open, mut carried)
+                    if !open.is_empty() {
+                        let joined: Vec<Part> = Vec.with_capacity(parts.len() + open.len())
+                        let i: u64 = 0
+                        for part in move parts {
+                            if i == results { interrupted(mut open, mut joined) }
+                            joined.push(move part)
+                            i += 1
+                        }
+                        parts = move joined
+                    }
+                }
+                out.push(Message { role: .User, parts })
+            },
+            .System => out.push(move message),
+        }
+    }
+    open.append_move(move carried)
+    if !open.is_empty() {
+        let parts: Vec<Part> = []
+        interrupted(mut open, mut parts)
+        out.push(Message { role: .User, parts })
+    }
+    messages = move out
+}
+
+/// Consecutive assistant messages are one turn. A tool added between them does not end it.
+priv fn continues_turn(out: Vec<Message>) -> bool {
+    let i = out.len()
+    while i > 0 {
+        i -= 1
+        let only_additions = true
+        for part in out[i].parts { if !(part is .ToolAddition(_)) { only_additions = false } }
+        if !only_additions { return out[i].role == .Assistant }
+    }
+    false
+}
+
+priv fn drop_id(mut ids: Vec<str>, id: str) -> bool {
+    for i in 0..ids.len() {
+        if ids[i] == id { let _ = ids.try_remove(i); return true }
+    }
+    false
+}
+
+priv fn place(move part: Part, mut open: Vec<str>, mut carried: Vec<str>, mut parts: Vec<Part>) {
+    let stray = if part is .ToolResult { id, .. } { !(drop_id(mut open, id) || drop_id(mut carried, id)) } else { false }
+    if !stray { parts.push(move part); return }
+    match move part {
+        .ToolResult { content, .. } => {
+            if content.is_empty() { parts.push(.Text("Tool result was empty.")) } else { parts.append_move(move content) }
+        },
+        other => parts.push(move other),
+    }
+}
+
+/// The IDs of calls that no other call shares and that a later message answers.
+priv fn answered_later(messages: Vec<Message>) -> std.BTreeSet<str> {
+    let calls: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i in 0..messages.len() {
+        for part in messages[i].parts {
+            if part is .ToolCall { id, .. } {
+                // A second call with the ID makes it ambiguous.
+                if !id.is_empty() { calls.insert(id.clone(), if calls.contains(id) { std.u64.MAX } else { i }) }
+            }
+        }
+    }
+    let later: std.BTreeSet<str> = std.BTreeSet.new()
+    for i in 0..messages.len() {
+        for part in messages[i].parts {
+            if part is .ToolResult { id, .. } {
+                if (calls.get_cloned(id) ?? std.u64.MAX) < i { let _ = later.insert(id.clone()) }
+            }
+        }
+    }
+    later
+}
+
+/// The text parts of tool result content, one per line.
+pub fn parts_text(parts: Vec<Part>) -> str {
+    let out = ""
+    for p in parts { if p is .Text(t) { if !out.is_empty() { out.push("\n") }; out.push(t) } }
+    out
+}

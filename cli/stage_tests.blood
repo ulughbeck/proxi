@@ -1,0 +1,395 @@
+/// The whole server on a free port, beside an upstream that a test scripts. Both speak over loopback sockets, every provider
+/// is at that upstream and every host name is this machine, so no test can reach a real provider. Ported from
+/// tests/common/mod.rs.
+namespace stage_tests
+
+/// An answer of the upstream. A request takes the first one left that is for its path and its token.
+pub struct Reply {
+    /// What the request's path begins with.
+    pub path: str
+    /// The token of the request, which is the name of the account, or any when empty.
+    pub token: str = ""
+    pub status: u64 = 200
+    pub headers: Vec<(str, str)> = []
+    /// An event stream when it begins like one.
+    pub body: str = ""
+    /// A WebSocket's events, for each event the gateway sends. Only a handshake takes such a reply.
+    pub turns: Vec<Vec<str>> = []
+    /// Answers every such request.
+    pub always: bool = false
+    /// Hangs up instead of answering.
+    pub lost: bool = false
+    /// The client starts once the gateway has asked for this by itself.
+    pub awaited: bool = false
+}
+
+/// A request the upstream got, or with `event` as its line, an event over a WebSocket.
+pub struct Asked { pub line: str, pub token: str, pub headers: wire.Headers, pub body: str }
+pub fn Asked.json(a: Asked) -> json.Value { json.parse(a.body) ?? json.null() }
+
+/// What a client got. Status 0 is no answer.
+pub struct Answer { pub status: u64 = 0, pub headers: wire.Headers = wire.Headers {}, pub body: str = "", pub events: Vec<str> = [] }
+pub fn Answer.json(a: Answer) -> json.Value { json.parse(a.body) ?? json.null() }
+pub fn Answer.error(a: Answer) -> str { a.json().at("error").at("message").text().to_owned() }
+/// The types of the events, over either kind of stream.
+pub fn Answer.types(a: Answer) -> Vec<str> { [(json.parse(e) ?? json.null()).at("type").text().to_owned() for e in a.events] }
+
+/// How a test went.
+pub struct Played { pub answers: Vec<Answer>, pub asked: Vec<Asked> }
+pub fn Played.statuses(p: Played) -> Vec<u64> { [a.status for a in p.answers] }
+/// The requests whose line holds `path`.
+pub fn Played.at(p: Played, path: str) -> Vec<Asked> { p.asked.filter({ a => a.line.contains(path) }) }
+/// The accounts that requests went to, in order.
+pub fn Played.went_to(p: Played, path: str) -> Vec<str> { [a.token.clone() for a in p.at(path)] }
+
+/// A saved account, whose token is its name.
+pub struct Login { pub name: str, pub provider: provider.Id, pub expires: Option<i64> = .None }
+pub fn codex(name: str) -> Login { Login { name: name.clone(), provider: .OpenAiOAuth } }
+pub fn claude(name: str) -> Login { Login { name: name.clone(), provider: .AnthropicOAuth } }
+pub fn api(name: str, provider: provider.Id) -> Login { Login { name: name.clone(), provider } }
+
+pub const FILL_FIRST: str = "[routing]\nstrategy = \"fill-first\"\n"
+/// The key that `stage_tests` sends with its own requests, for settings that ask for one.
+pub const KEY: str = "client-key"
+
+// ---------------------------------------------------------------- answers of the providers
+
+pub fn sse(events: [str]) -> str {
+    let out = ""
+    for e in events {
+        if (json.parse(e) ?? json.null()).at("type").str() is .Some(kind) { out.push("event: $kind\n") }
+        out.push("data: $e\n\n")
+    }
+    out
+}
+
+/// A turn of Codex that says `text`.
+pub fn codex_events(text: str) -> Vec<str> {
+    let output = "[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"$text\"}]}]"
+    [r#"{"type":"response.created","response":{"id":"resp-1","model":"gpt-5.4"}}"#
+        "{\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"$text\"}"
+        "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp-1\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"gpt-5.4\",\"output\":$output,\"usage\":{\"input_tokens\":10,\"output_tokens\":1},\"native_extension\":true}}"]
+}
+pub fn codex_says(token: str, text: str) -> Reply { Reply { path: "/responses", token: token.clone(), body: sse(codex_events(text)) } }
+
+/// A turn of Claude with `block` in it, whose text or arguments come in one piece as `delta`.
+pub fn claude_events(block: str, delta: str, reason: str) -> Vec<str> {
+    [r#"{"type":"message_start","message":{"id":"msg-1","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"usage":{"input_tokens":5,"output_tokens":0}}}"#
+        "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":$block}"
+        "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":$delta}"
+        r#"{"type":"content_block_stop","index":0}"#
+        "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"$reason\"},\"usage\":{\"output_tokens\":1}}", r#"{"type":"message_stop"}"#]
+}
+pub fn claude_says(token: str, text: str) -> Reply {
+    Reply { path: "/v1/messages?", token: token.clone(), body: sse(claude_events(r#"{"type":"text","text":""}"#, "{\"type\":\"text_delta\",\"text\":\"$text\"}", "end_turn")) }
+}
+
+pub const GEMINI_HELLO: str = r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"hello"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":3,"thoughtsTokenCount":2,"cachedContentTokenCount":4}}"#
+
+pub fn refuses(path: str, token: str, status: u64, body: str) -> Reply { Reply { path: path.clone(), token: token.clone(), status, body: body.clone() } }
+
+/// A moment this many seconds from now, as the providers write it.
+pub fn ahead(seconds: i64) -> str needs { std.sys.Clock } { stamp.wall(std.sys.Clock.wall()).plus(std.time.seconds(seconds)).text() }
+
+/// What the gateway asks for by itself. These answers are not in `Played.asked`.
+priv fn standing(logins: [Login]) -> Vec<Reply> {
+    // ChatGPT reads `models`, and the public API `data`.
+    let listed = r#"{"models":[{"slug":"gpt-5.4","display_name":"GPT-5.4","supported_in_api":true,"visibility":"list"}],"data":[{"id":"gpt-5.4","object":"model"}]}"#
+    if logins.any({ l => l.provider == .GeminiApi }) { listed = r#"{"models":[{"name":"models/gemini-test","displayName":"Gemini Test","inputTokenLimit":1000,"outputTokenLimit":100,"supportedGenerationMethods":["generateContent"]}]}"# }
+    let all = [("/models/user", 200u64, r#"{"data":[{"id":"google/gemini-test","name":"google/gemini-test","context_length":200000,"architecture":{"input_modalities":["text","image"],"output_modalities":["text"]},"supported_parameters":["tools","reasoning"]}]}"#)
+        ("/models", 200, listed), ("/v1/models", 200, r#"{"data":[{"id":"claude-sonnet-4-6","type":"model"}]}"#)
+        ("/wham/", 404, "{}"), ("/api/oauth/profile", 200, r#"{"account":{"uuid":"account","email":"test@example.invalid"},"organization":{"uuid":"11111111-2222-3333-4444-555555555555"}}"#)
+        ("/api/oauth/", 404, "{}"), ("/v1internal:retrieveUserQuotaSummary", 200, "{}"), ("/v1internal:fetchAvailableModels", 200, r#"{"models":{"gemini-test":{"displayName":"Gemini Test"}}}"#)]
+    [Reply { path: path.clone(), status, body: body.clone(), always: true } for (path, status, body) in all]
+}
+
+// ---------------------------------------------------------------- the upstream
+
+/// What the upstream's connections share with the test.
+pub shareable service Script {
+    fn take(path: str, token: str, socket: bool) -> Reply;
+    fn note(a: Asked);
+    fn asked() -> Vec<Asked>;
+    /// Whether nothing is awaited any more.
+    fn ready() -> bool;
+    fn end();
+    fn over() -> bool;
+}
+priv struct Book { replies: Vec<Reply>, standing: Vec<Reply>, asked: Vec<Asked> = [], over: bool = false }
+priv fn book(move replies: Vec<Reply>, move standing: Vec<Reply>) -> Shared<Mutex<Book>> { Shared.new_mutex<Book>(Book { replies, standing }) }
+
+layer Script.Told(move replies: Vec<Reply>, move standing: Vec<Reply>): Script {
+    let book: Shared<Mutex<Book>> = book(move replies, move standing)
+    fn take(path: str, token: str, socket: bool) -> Reply {
+        Shared.with_mutex(book) { mut b =>
+            for i in 0..b.replies.len() {
+                if !path.starts_with(b.replies[i].path) || !(b.replies[i].token.is_empty() || b.replies[i].token == token) { continue }
+                if !b.replies[i].turns.is_empty() && !socket { continue }
+                // A test may watch a reply that stays, so it is not taken for the gateway's own question.
+                if b.replies[i].always { return Reply { always: false, ..b.replies[i].clone() } }
+                return b.replies.remove(i) ?? Reply { path: "" }
+            }
+            for r in b.standing { if path.starts_with(r.path) { return r.clone() } }
+            Reply { path: "", status: 404, body: r#"{"error":{"message":"nothing scripted"}}"# }
+        }
+    }
+    fn note(a: Asked) { Shared.with_mutex(book) { mut b => b.asked.push(a.clone()) } }
+    fn asked() -> Vec<Asked> { Shared.with_mutex(book) { mut b => b.asked.clone() } }
+    fn ready() -> bool { Shared.with_mutex(book) { mut b => !b.replies.any({ r => r.awaited }) } }
+    fn end() { Shared.with_mutex(book) { mut b => b.over = true } }
+    fn over() -> bool { Shared.with_mutex(book) { mut b => b.over } }
+}
+
+/// Connections served at once: a few sockets, requests and questions of the gateway's own.
+const HANDS: u64 = 8
+
+/// Each hand accepts for itself, because a fork can't take a descriptor from outside.
+priv fn serve(n: u64, listener: std.os.Fd) needs { Script, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    if n == 0 { return }
+    scope {
+        let one = fork { hand(listener) }
+        serve(n - 1, listener)
+        one.join_ok()
+    }
+}
+
+priv fn hand(listener: std.os.Fd) needs { Script, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    while !Script.over() {
+        if !(readable(listener, 50_000_000) ?? false) { continue }
+        // Another hand may have taken the connection.
+        let .Ok(fd) = try std.sys.Net.accept_nonblocking(listener) else { continue }
+        // A gateway that hangs up early shows in what it asked.
+        if (try std.sys.Net.set_nonblocking(fd, false)).is_ok() { let _ = try answer(fd) }
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn answer(fd: std.os.Fd) needs { Script, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.new()
+    let .Some((line, headers)) = head(fd, mut rx)? else { return }
+    let length = (try std.num.parse_u64(headers.get("content-length") ?? "")).ok() ?? 0
+    while rx.len() < length { if receive(fd, mut rx)? == 0 { return } }
+    let token = ""
+    for name in ["authorization", "x-api-key", "x-goog-api-key"] { if headers.text(name) is .Some(given) { token = given.replace("Bearer ", "") } }
+    let key = headers.text("sec-websocket-key")
+    let path = line.split(" ").get_cloned(1) ?? ""
+    let r = Script.take(path, token, key.is_some())
+    if !r.always { Script.note(Asked { line, token: token.clone(), headers, body: std.text.from_utf8_lossy(rx.view_range(0, length)) }) }
+    rx.consume(length)
+    if r.lost { return }
+    if key is .Some(k) { if !r.turns.is_empty() { return converse(fd, mut rx, k, token, r)? } }
+    let kind = if r.body.starts_with("data:") || r.body.starts_with("event:") { "text/event-stream" } else { "application/json" }
+    let out = "HTTP/1.1 ${r.status} OK\r\ncontent-type: $kind\r\ncontent-length: ${r.body.len()}\r\nconnection: close\r\n"
+    for (name, value) in r.headers { out.push("$name: $value\r\n") }
+    std.sys.Net.send(fd, "$out\r\n${r.body}")?
+}
+
+priv fn converse(fd: std.os.Fd, mut rx: std.bytes.Bytes, key: str, token: str, r: Reply) needs { Script, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Net.send(fd, "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: ${http.websocket_accept_key(key)}\r\n\r\n")?
+    for turn in r.turns {
+        let .Some(event) = frame(fd, mut rx)? else { return }
+        Script.note(Asked { line: "event", token: token.clone(), headers: wire.Headers {}, body: event })
+        for e in turn { std.sys.Net.send(fd, http.ws_encode_frame(true, http.WS_OPCODE_TEXT, e, .None).view_of())? }
+    }
+    // Open until the gateway is done with it.
+    let _ = frame(fd, mut rx)?
+}
+
+// ---------------------------------------------------------------- sockets
+
+priv fn close_poll(mut poll: std.sys.Poller) needs { std.sys.Poll } { std.sys.Poll.close(mut poll) ?? () }
+
+/// Whether `fd` has something to read within `ns`.
+priv fn readable(fd: std.os.Fd, ns: u64) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer close_poll(mut poll)
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.empty().with(.Readable))?
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(1)
+    let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(ns))?
+    !ready.is_empty()
+}
+
+/// Reads more, 0 at the end. A silent peer is an error, so that a stuck server fails its test and does not hold the run.
+priv fn receive(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> u64 needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    if !readable(fd, 30_000_000_000)? { fail std.sys.io(.TimedOut, "a peer that said nothing for 30 s") }
+    std.sys.Net.recv_upto(fd, mut rx, 65_536)?
+}
+
+/// The first line and the headers of a message. What follows stays in `rx`.
+priv fn head(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> Option<(str, wire.Headers)> needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    loop {
+        let seen = std.text.from_utf8_lossy(rx.view_of())
+        if (try seen.find("\r\n\r\n")).ok() is .Some(end) {
+            let text: str = seen[..end].clone()
+            let lines = text.split("\r\n")
+            let headers = wire.Headers {}
+            for i in 1..lines.len() {
+                let colon = lines[i].find(":") ?? continue
+                let name: str = lines[i][..colon].clone()
+                headers.append(std.text.ascii_lower_str(name), lines[i][colon + 1..].trim().clone())
+            }
+            rx.consume(end + 4)
+            return .Some((lines[0].clone(), headers))
+        }
+        if receive(fd, mut rx)? == 0 { return .None }
+    }
+}
+
+/// The next text over a WebSocket, or `None` when it closed.
+priv fn frame(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> Option<str> needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    loop {
+        match http.ws_decode_frame(rx.view_of(), 1_048_576) {
+            .Frame { frame, consumed } => {
+                rx.consume(consumed)
+                if frame.opcode == http.WS_OPCODE_CLOSE { return .None }
+                if frame.opcode == http.WS_OPCODE_TEXT { return .Some(std.text.from_utf8_lossy(frame.payload.view_of())) }
+            },
+            .Incomplete => if receive(fd, mut rx)? == 0 { return .None },
+            .TooLarge { .. } | .Malformed => return .None,
+        }
+    }
+}
+
+/// A body sent in chunks.
+priv fn joined(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    loop {
+        let end = (try text.find_from("\r\n", at)).ok() ?? return out
+        let size: u64 = 0
+        for i in at..end { size = size * 16 + std.num.digit_value(text.byte(i)).to_u64() }
+        if size == 0 || end + 2 + size > text.len() { return out }
+        out.push(text[end + 2..end + 2 + size])
+        at = end + 4 + size
+    }
+}
+
+// ---------------------------------------------------------------- the client
+
+/// One request on a connection of its own.
+pub fn ask(port: u16, method: str, path: str, body: str = "", headers: Vec<(str, str)> = []) -> Answer needs { std.sys.Net, std.sys.Poll } {
+    (try exchange(port, method, path, body, headers)).ok() ?? Answer {}
+}
+pub fn post(port: u16, path: str, body: str) -> Answer needs { std.sys.Net, std.sys.Poll } { ask(port, "POST", path, body) }
+
+priv fn exchange(port: u16, method: str, path: str, body: str, headers: Vec<(str, str)>) -> Answer needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }, .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "$method $path HTTP/1.1\r\n${sent(headers)}connection: close\r\ncontent-type: application/json\r\ncontent-length: ${body.len()}\r\n\r\n$body")?
+    let rx = std.bytes.Bytes.new()
+    let (line, got) = head(fd, mut rx)? ?? return Answer {}
+    while receive(fd, mut rx)? > 0 {}
+    let text = std.text.from_utf8_lossy(rx.view_of())
+    if got.get("transfer-encoding") == .Some("chunked") { text = joined(text) }
+    let events: Vec<str> = []
+    if (got.get("content-type") ?? "").starts_with("text/event-stream") { for l in text.lines() { if l.starts_with("data: ") { events.push(l[6..].clone()) } } }
+    Answer { status: status(line), headers: got, body: text, events }
+}
+
+/// The headers of a request, with a host and a key unless it has its own.
+priv fn sent(headers: Vec<(str, str)>) -> str {
+    let out = ""
+    for (name, value) in [("host", "127.0.0.1"), ("authorization", "Bearer $KEY")] { if !headers.any({ h => h.0 == name }) { out.push("$name: $value\r\n") } }
+    for (name, value) in headers { if !value.is_empty() { out.push("$name: $value\r\n") } }
+    out
+}
+priv fn status(line: str) -> u64 { (try std.num.parse_u64(line.split(" ").get_cloned(1) ?? "")).ok() ?? 0 }
+
+/// Sends events over a WebSocket, each once the response to the one before it ended, and gives all that came back.
+pub fn talk(port: u16, events: Vec<str>) -> Answer needs { std.sys.Net, std.sys.Poll } { talk_while(port, events) { _i => } }
+
+/// `talk`, with something to do before each event.
+pub fn talk_while(port: u16, events: Vec<str>, before: u64 -> ()) -> Answer needs { std.sys.Net, std.sys.Poll } {
+    let out = Answer {}
+    let _ = try converse_with(port, events, before, mut out)
+    out
+}
+
+priv fn converse_with(port: u16, events: Vec<str>, before: u64 -> (), mut out: Answer) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }, .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "GET /v1/responses HTTP/1.1\r\n${sent([])}upgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-version: 13\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")?
+    let rx = std.bytes.Bytes.new()
+    let (line, headers) = head(fd, mut rx)? ?? return
+    out.status = status(line)
+    out.headers = move headers
+    if out.status != 101 { return }
+    for i in 0..events.len() {
+        before(i)
+        std.sys.Net.send(fd, http.ws_encode_frame(true, http.WS_OPCODE_TEXT, events[i], .Some([1, 2, 3, 4])).view_of())?
+        loop {
+            let got = frame(fd, mut rx)? ?? return
+            let kind: str = (json.parse(got) ?? json.null()).at("type").text().to_owned()
+            out.events.push(got)
+            if kind == "response.completed" || kind == "error" { break }
+        }
+    }
+}
+
+/// Tries again until `done`, for what the gateway notices by itself: its settings and accounts are looked at every two seconds.
+pub fn until(done: () -> bool) -> bool needs { std.sys.Clock } {
+    for _ in 0..600 { if done() { return true }; std.sys.Clock.sleep(std.time.millis(50)) }
+    false
+}
+
+// ---------------------------------------------------------------- playing
+
+/// What a test provides to play.
+pub layer Machine = { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, net.Boring, net.Codecs, supervise.Family, mount.Hangups, interfaces.Native }
+
+/// Every name is this machine.
+layer Here: http.HostLookup { fn resolve(_host: str) -> Vec<str> fails { http.FetchError } { ["127.0.0.1"] } }
+
+/// Serves these accounts in a home of their own while `client` runs.
+pub fn play(logins: Vec<Login>, settings: str, replies: Vec<Reply>, client: u16 -> Vec<Answer>) -> Played needs { Machine } fails { stop.Stop, std.sys.IoError, failure.Error } {
+    let dir = std.r#test.TempDir.with_prefix("proxi-stage")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    save(dir.path(), logins)?
+    play_in(dir.path(), logins, settings, replies, client)?
+}
+
+pub fn save(folder: str, logins: Vec<Login>) needs { std.sys.Fs, std.sys.Clock } fails { failure.Error } {
+    provide { home.Store("$folder/auth") } {
+        for l in logins {
+            let oauth = l.provider.name().ends_with("-oauth")
+            let c = account.Credentials { access_token: std.Redacted.new(l.name.clone()) }
+            if oauth {
+                c.refresh_token = .Some(std.Redacted.new("refresh-${l.name}"))
+                // Ten years, since a login that ends within days is refreshed ahead of time.
+                c.expires_at = .Some(stamp.wall(std.sys.Clock.wall()).plus(std.time.seconds(l.expires ?? 315_360_000)))
+                c.account_id = .Some("account")
+                c.email = .Some("test@example.invalid")
+                c.project_id = .Some("project")
+                c.device_id = .Some(std.text.repeat("a", 64))
+            }
+            px.Accounts.create(account.Record { id: l.name.clone(), provider: l.provider.name().clone(), credentials: c })?
+        }
+    }
+}
+
+/// Serves the home `folder`, which a test can do more than once.
+pub fn play_in(folder: str, logins: Vec<Login>, settings: str, replies: Vec<Reply>, client: u16 -> Vec<Answer>) -> Played needs { Machine } fails { stop.Stop, std.sys.IoError, failure.Error } {
+    let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    let at: Vec<provider.Endpoints> = [provider.Endpoints { base: url.clone(), token: "$url/token", extra: if p == .GeminiOAuth { ["$url/userinfo"] } else { [] } } for p in provider.ALL]
+    provide { Here, Script.Told(replies.clone(), standing(logins)) } {
+        provide { net.Upstream.Live(net.Proxies {}) } {
+            scope {
+                let upstream = fork { serve(HANDS, listener) }
+                let got = try up_tests.served(folder, settings, at) { port =>
+                    // An account serves only what it lists. One whose login is spent lists nothing.
+                    let waits = logins.any({ l => (l.expires ?? 1) > 0 })
+                    if waits { let _ = until({ => ask(port, "GET", "/v1/models").body.contains("\"id\"") }) }
+                    let _ = until({ => Script.ready() })
+                    client(port)
+                }
+                Script.end()
+                upstream.join_ok()
+                let answers = got?
+                Played { answers, asked: Script.asked() }
+            }
+        }
+    }
+}

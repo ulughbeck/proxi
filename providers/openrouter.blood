@@ -1,0 +1,127 @@
+/// OpenRouter keys spend account credits, including keys issued by browser PKCE.
+namespace providers.openrouter
+
+/// Reference: https://openrouter.ai/docs/guides/overview/auth/oauth
+pub fn oauth(at: provider.Endpoints) -> providers.oauth.Config {
+    providers.oauth.Config {
+        authorize_url: "https://openrouter.ai/auth", token_url: at.token.clone(), client_id: ""
+        redirect_uri: "http://127.0.0.1:7767/oauth/callback", redirect_parameter: "callback_url"
+        encoding: .Json, extra_authorize: [("key_label", "proxi")]
+    }
+}
+
+pub fn exchange(at: provider.Endpoints, code: str, verifier: str) -> account.Credentials needs { px.Upstream } fails { failure.Error } {
+    let body = json.object().with_str("code", code).with_str("code_verifier", verifier).with_str("code_challenge_method", "S256")
+    let headers = wire.Headers {}
+    headers.append("accept", "application/json")
+    headers.append("content-type", "application/json")
+    let req = wire.Request { url: at.token.clone(), headers, body: std.bytes.of_str(body.encode()), timeout: .Some(std.time.seconds(30)), limit: 65536 }
+    let res = px.Upstream.call(req) catch { b => {
+        if b.phase == .Body || b.phase == .TooLarge { fail .Authentication("OpenRouter key exchange response could not be read") }
+        fail .Transport(b)
+    } }
+    if res.status < 200 || res.status >= 300 { fail .Authentication("OpenRouter key exchange returned HTTP ${res.status}") }
+    if res.body.len() > req.limit { fail .Authentication("OpenRouter key exchange response could not be read") }
+    let value = json.parse_bytes(res.body) ?? fail .Authentication("OpenRouter key exchange returned invalid JSON")
+    let key = value.at("key").owned() ?? fail .Authentication("OpenRouter key exchange returned no key")
+    account.api_key(key)?
+}
+
+pub fn import_key(v: json.Value) -> account.Credentials fails { failure.Error } {
+    if v.has("type") && !v.at("type").is("api_key") && !v.at("type").is("openrouter") {
+        fail .Authentication("credential file is not an OpenRouter API key")
+    }
+    providers.shared.import_api_key(v, ["OPENROUTER_API_KEY"])?
+}
+
+pub fn prepare(at: provider.Endpoints, move r: provider.Prepare, c: account.Credentials) -> provider.Prepared fails { failure.Error } {
+    if r.operation != .Generate { fail .Invalid("OpenRouter supports chat generation only") }
+    let body = std.mem.replace(mut r.body, json.null())
+    if !body.is_object() { fail .Invalid("expected an object") }
+    body.set("model", json.string(r.model))
+    body.set("stream", json.bool(r.stream))
+    // Reference: OpenRouter reasoning tokens API.
+    if body.swap_remove("reasoning_effort") is .Some(effort) && !effort.is_null() {
+        if !body.has("reasoning") { body.set("reasoning", json.object()) }
+        if !body.at("reasoning").is_object() { fail .Invalid("reasoning must be an object") }
+        if body.at("reasoning").at("effort").v.is_none() { body.set_in("reasoning", "effort", effort.clone()) }
+    }
+    if r.stream {
+        if body.has("stream_options") && !body.at("stream_options").is_object() { fail .Invalid("stream_options must be an object") }
+        body.set_in("stream_options", "include_usage", json.bool(true))
+    }
+    let headers = providers.openai.bearer(c)?
+    headers.append("content-type", "application/json")
+    headers.append("accept", if r.stream { "text/event-stream" } else { "application/json" })
+    let request = wire.Request { url: "${providers.openai.base(at)}/chat/completions", headers, body: std.bytes.of_str(body.encode()) }
+    provider.Prepared { request, body }
+}
+
+/// Reference: CLIProxyAPI 9717e325 and OpenRouter errors-and-debugging.
+pub fn classify(status: u16, headers: wire.Headers, body: json.Value, now: stamp.At) -> failure.Failure {
+    let f = providers.shared.by_status(status, headers, now)
+    if status == 429 && f.retry_after.is_none() {
+        let code = std.text.ascii_lower_str(body.at("error").at("code").text().to_owned())
+        let message = std.text.ascii_lower_str(providers.shared.error_message(body) ?? "")
+        if code.contains("tpmratelimitexceeded") || (message.contains("tokens per minute") && message.contains("limit") && message.contains("exceeded")) {
+            f.retry_after = .Some(std.time.seconds(60))
+        }
+    }
+    let meta = body.at("error").at("metadata")
+    if status == 403 && (meta.at("reasons").is_array() || meta.at("patterns").is_array() || meta.at("error_type").is("content_policy_violation")) {
+        return failure.request(status)
+    }
+    f
+}
+
+/// Reference: OpenRouter reasoning tokens API, Discovering per-model reasoning options.
+pub fn entry(model: json.Value) -> Option<json.Value> {
+    let id = model.at("id").text()
+    let arch = model.at("architecture")
+    if id.is_empty() || !arch.at("output_modalities").items().any({ m => m.is("text") }) { return .None }
+    let top = model.at("top_provider")
+    let length = top.at("context_length").u64()
+    if length.is_none() { length = model.at("context_length").u64() }
+    let params = model.at("supported_parameters")
+    let out = json.object().with_str("id", id).with("display_name", model.at("name").to_value())
+        .with("context_length", if length is .Some(n) { json.uint(n) } else { json.null() })
+        .with("max_completion_tokens", top.at("max_completion_tokens").to_value())
+        .with("input_modalities", arch.at("input_modalities").to_value()).with("output_modalities", arch.at("output_modalities").to_value())
+        .with("supported_parameters", params.to_value()).with("pricing", model.at("pricing").to_value())
+    if params.is_array() {
+        let available = params.items().any { v => v.is("reasoning") || v.is("reasoning_effort") || v.is("include_reasoning") }
+        out.set("thinking", json.bool(available))
+    }
+    let reasoning = model.at("reasoning")
+    if reasoning.at("supported_efforts").v is .Some(efforts) {
+        let levels = json.array([])
+        if efforts.is_null() {
+            for level in ["minimal", "low", "medium", "high", "xhigh", "max"] { levels.push(json.string(level)) }
+        } else {
+            for effort in efforts.items() {
+                if effort.str() is .Some(s) && thinking.from_effort(s) is .Some(.Level(l)) { levels.push(json.string(l.name())) }
+            }
+        }
+        if !levels.kids.is_empty() {
+            out.set("thinking", json.object().with("levels", move levels).with("zero_allowed", json.bool(!reasoning.at("mandatory").is_true()))
+                .with("dynamic_allowed", json.bool(true)).with("budget_allowed", json.bool(reasoning.at("supports_max_tokens").is_true())))
+        }
+    }
+    .Some(move out)
+}
+
+/// Reference: OpenRouter GET /api/v1/models/user, also used by Pi's personalized catalog.
+pub fn list_models(at: provider.Endpoints, c: account.Credentials, now: stamp.At) -> Vec<json.Value> needs { px.Upstream } fails { failure.Error } {
+    let req = providers.openai.backend(.OpenRouter, "${providers.openai.base(at)}/models/user", c)?
+    let value = providers.shared.model_list(move req, now)?
+    let out: Vec<json.Value> = []
+    for model in value.at("data").items() { if entry(model) is .Some(m) { out.push(m.clone()) } }
+    out
+}
+
+pub fn check(at: provider.Endpoints, c: account.Credentials, now: stamp.At) -> Vec<str> needs { px.Upstream } fails { failure.Error } {
+    let req = providers.openai.backend(.OpenRouter, "${providers.openai.base(at)}/key", c)?
+    let v = providers.shared.fetch(move req, now)?
+    if !v.at("data").is_object() { fail providers.shared.upstream(502, "key response has no data object") }
+    ["API key accepted"]
+}

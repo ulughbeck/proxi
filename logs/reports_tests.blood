@@ -1,0 +1,51 @@
+namespace logs
+
+test "agents_drop_versions_and_percentiles_use_nearest_rank" {
+    assert agent("claude-cli/2.0.14 (external, cli)") == "claude-cli"
+    assert agent("codex_cli_rs/0.46.0 (Arch Linux; x86_64)") == "codex_cli_rs"
+    assert agent("OpenAI/Python 1.2.3") == "OpenAI/Python"
+    let v: Vec<i64> = [5, 1, 4, 2, 3]
+    v.sort()
+    assert percentile(v, 50).text == "3" && percentile(v, 95).text == "5"
+    assert percentile([], 50).is_null()
+}
+
+test "request_reports_cache_writes_session_and_prefix_continuity_without_adding_hourly_writes" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("px-reports")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "logs.sqlite")
+        provide { Live(path, config.Observability {}, true), ReadOnly(path) } { scope {
+            let t = fork { Writer.run() }
+            defer { Writer.stop(); t.join_ok() }
+            Writer.ready()?
+            let r = row("r", now(), .Completed)
+            r.request.session_id = .Some("session")
+            r.request.stream = true
+            r.request.events.push(json.parse(r#"{"kind":"affinity","data":{"key":"v"}}"#)?)
+            r.attempts[0].tokens = catalog.Tokens { cache_write: .Some(100), cache_write_1h: .Some(10), input: .Some(200), output: .Some(10) }
+            r.attempts[0].prefix = .Some(record.Prefix { segments: 2, previous: 2, reused: 1, changed: .Some("messages[0]") })
+            px.Journal.record(move r)
+            px.Journal.quota(usage.Sample { account: "a", provider: "p", at: now(), windows: [] })
+            px.Journal.flush() catch { e => { std.sys.Stdio.eprintln(e.message()); fail e } }
+            assert px.Journal.lost() == 0
+            let page = px.Reports.requests(admin.RequestFilter {})?
+            assert page.requests.len() == 1 && page.requests[0].session_id == .Some("session")
+            assert page.requests[0].stream
+            assert page.requests[0].attempts[0].prefix_reused == .Some(1)
+            assert page.requests[0].cache_write_tokens == .Some(100)
+            assert px.Reports.updates(["r"])?.requests.len() == 1
+            assert px.Reports.detail("r")?.is_some()
+            assert px.Reports.lines(admin.LogFilter {})?.lines.is_empty()
+            assert px.Reports.samples(0)?.len() == 1
+            assert px.Reports.earliest_sample()?.is_some()
+            let by: [admin.GroupBy; 5] = [.Account, .Agent, .Client, .Ip, .Model]
+            for group in by {
+                let stats = px.Reports.stats(admin.StatsFilter { since: 0 }, group) catch { e => { std.sys.Stdio.eprintln(e.message()); fail e } }
+                assert stats.groups.len() == 1
+                assert stats.groups[0].at("cache_write_tokens").i64() == .Some(100)
+                assert stats.groups[0].at("completed").i64() == .Some(1)
+            }
+        } }
+    }
+}

@@ -1,0 +1,21 @@
+/// `proxi web`: opens the page on the running gateway, without changing its settings or accounts. Ported from
+/// src/cli/web.rs.
+namespace web
+
+/// Whether the gateway at an address answers its health check within a time.
+pub fn healthy(url: str, within: std.time.Duration) -> bool needs { px.Upstream } {
+    let ask = wire.Request { method: .Get, url: "${url}healthz", timeout: .Some(within) }
+    let answer = (try px.Upstream.call(ask)).ok() ?? return false
+    answer.status >= 200 && answer.status < 300
+}
+
+pub fn open(address: config.Listen)
+    needs { machine.Machine, px.Upstream, std.sys.Stdio } fails { stop.Stop }
+{
+    let url = "http://${address.local().text()}/"
+    if !healthy(url, std.time.seconds(3)) { fail stop.of("proxi is not running at $url; start it with `proxi up`") }
+    let opener = match machine.Machine.system() { .MacOs => "open", .Linux => "xdg-open", _ => fail stop.of("open $url in your browser") }
+    let done = machine.Machine.show([opener, url.clone()]) catch { e => fail stop.io("could not open the browser; open $url", e) }
+    if !done { fail stop.of("could not open the browser; open $url") }
+    say.line("Opened $url")?
+}

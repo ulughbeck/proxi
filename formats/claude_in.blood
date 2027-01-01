@@ -1,0 +1,188 @@
+/// Anthropic Messages, the request direction in. Ported from src/formats/claude.rs `parse_request`.
+namespace formats.claude
+
+pub fn parse_request(v: json.Value) -> ir.Request fails { failure.Error } {
+    let req = ir.Request { max_tokens: v.at("max_tokens").u64(), temperature: v.at("temperature").f64(), top_p: v.at("top_p").f64() }
+    for s in v.at("stop_sequences").items() { if s.kind == .String { req.stop.push(s.text.clone()) } }
+
+    let system = v.at("system")
+    if !system.text().is_empty() { req.system.push(system.text().to_owned()) }
+    for b in system.items() {
+        let t = b.at("text").text()
+        // Claude Code's billing line means nothing to another model, and its per-conversation fingerprint would start every
+        // prompt differently. Reference: CLIProxyAPI IsClaudeCodeAttributionSystemText.
+        if !t.is_empty() && !t.starts_with("x-anthropic-billing-header:") { req.system.push(t.to_owned()) }
+    }
+
+    req.thinking = formats.thinking.from_claude(v)
+    // `display` counts only with thinking that is on. Another model shows its thoughts for either visible mode.
+    // Reference: CLIProxyAPI claudeSummaryConfigFromGetter, commit 13fdcc5e.
+    let mode = v.at("thinking").at("type")
+    if mode.is("enabled") || mode.is("adaptive") {
+        req.summary = match v.at("thinking").at("display").text() { "summarized" | "updates" => .Some(true), "omitted" => .Some(false), _ => .None }
+    }
+    req.fast = v.at("speed").is("fast")
+    // Anthropic's structured output is always enforced, and OpenAI enforces a schema only in strict mode, whose rules are
+    // narrower. Claude Code's own session-title schema breaks them, so such a schema goes unenforced rather than refused.
+    // Reference: CLIProxyAPI aa365277.
+    let format = v.at("output_config").at("format")
+    if format.at("type").is("json_schema") {
+        let schema = format.at("schema").to_value()
+        let strict = !loose(schema)
+        req.response_format = .Some(.JsonSchema { name: "response", schema, strict })
+    }
+
+    if !v.at("messages").is_array() { fail .Invalid("`messages` must be an array") }
+    let turns: Vec<ir.Message> = []
+    let added: Vec<ir.Tool> = []
+    for m in v.at("messages").items() {
+        let content = m.at("content")
+        let role = m.at("role")
+        if role.is("system") {
+            // A mid-conversation system message keeps its place.
+            let text = formats.chat.text_of(content)
+            if !text.is_empty() { turns.push(ir.Message { role: .System, parts: [ir.Part.Text(text)] }) }
+            // Claude Code can declare a tool in the middle of the conversation. Another model only sees tools in the request's
+            // list, so the definition joins it. Reference: CLIProxyAPI 12d97cfe.
+            for block in content.items() {
+                if !block.at("type").is("tool_addition") { continue }
+                let definition = block.at("tool").at("definition")
+                if definition.at("type").text().starts_with("web_search_") { continue }
+                if parse_tool(definition) is .Some(tool) { added.push(tool.clone()) }
+            }
+            continue
+        }
+        turns.push(ir.Message { role: if role.is("assistant") { .Assistant } else { .User }, parts: parts_of(content, 128) })
+    }
+    req.messages = ir.merge_adjacent(move turns)
+
+    for t in v.at("tools").items() {
+        if web_search_tool(t) { req.web_search = .Some(search_tool(t)) } else if parse_tool(t.ref()) is .Some(tool) { req.tools.push(tool.clone()) }
+    }
+    // A tool declared again later replaces the earlier one in place.
+    for tool in added {
+        if req.tools.find_index({ t => t.name == tool.name }) is .Some(i) { req.tools[i] = tool.clone() } else { req.tools.push(tool.clone()) }
+    }
+    let choice = v.at("tool_choice")
+    req.tool_choice = match choice.at("type").text() {
+        "any" => .Required, "none" => .None, "tool" => .Tool(choice.at("name").text().to_owned()), _ => .Auto,
+    }
+    if choice.at("disable_parallel_tool_use").is_true() { req.parallel_tool_calls = .Some(false) }
+    req
+}
+
+/// A client-defined tool. Anthropic-defined server and client tools (bash_*, ...) have no schema.
+priv fn parse_tool(t: json.Ref) -> Option<ir.Tool> {
+    let .Some(name) = t.at("name").owned() else { return .None }
+    let schema = t.at("input_schema")
+    if schema.v.is_none() { return .None }
+    .Some(ir.Tool { name, description: t.at("description").text().to_owned(), parameters: formats.chat.params_or_empty(schema), strict: t.at("strict").is_true() })
+}
+
+priv fn given(t: json.Value, key: str) -> Option<json.Value> { if t.at(key).is_null() { .None } else { .Some(t.at(key).to_value()) } }
+
+priv fn search_tool(t: json.Value) -> ir.SearchTool {
+    ir.SearchTool {
+        allowed_domains: given(t, "allowed_domains"), blocked_domains: given(t, "blocked_domains"), user_location: given(t, "user_location")
+        max_uses: t.at("max_uses").u64()
+    }
+}
+
+/// Anthropic's hosted web search, in any of its versions.
+pub fn web_search_tool(tool: json.Value) -> bool { tool.at("type").text().starts_with("web_search_") }
+
+/// Content as parts. Documents nest at most 128 deep, so `depth` never runs out.
+priv fn parts_of(content: json.Ref, depth: u64) -> Vec<ir.Part> {
+    let parts: Vec<ir.Part> = []
+    if content.str().is_some() { parts.push(.Text(content.text().to_owned())) }
+    if depth == 0 { return parts }
+    for b in content.items() {
+        match b.at("type").text() {
+            "text" => if b.at("text").owned() is .Some(t) { parts.push(.Text(t.clone())) },
+            "image" => {
+                let source = b.at("source")
+                match source.at("type").text() {
+                    "base64" => parts.push(.Image(.Base64 { mime: source.at("media_type").owned() ?? "image/png", data: source.at("data").text().to_owned() })),
+                    "url" => parts.push(.Image(.Url(source.at("url").text().to_owned()))),
+                    _ => (),
+                }
+            },
+            "thinking" => {
+                let signature = b.at("signature").text()
+                let sig: Option<ir.Sig> = if signature.is_empty() { .None } else { .Some(sig_from_signature(signature)) }
+                parts.push(.Reasoning { text: b.at("thinking").text().to_owned(), sig })
+            },
+            "redacted_thinking" => parts.push(.RedactedReasoning(b.at("data").text().to_owned())),
+            "tool_use" => parts.push(.ToolCall { id: b.at("id").text().to_owned(), name: b.at("name").text().to_owned(), args: b.at("input").to_value().encode() }),
+            "tool_result" => parts.push(.ToolResult {
+                id: b.at("tool_use_id").text().to_owned(), content: parts_of(b.at("content"), depth - 1), is_error: b.at("is_error").is_true(),
+            }),
+            // Claude Code's tool search names the deferred tools it loads. A translated request offers every tool from the
+            // start, so the model is told the tool is there. A `tool_addition` that defines a tool joins the request's tools,
+            // and the markers for tools coming and going have nothing else to do.
+            "tool_reference" => {
+                let name = if b.at("tool_name").str().is_some() { b.at("tool_name") } else { b.at("name") }
+                if name.str().is_some() { parts.push(.Text("Loaded the ${name.text()} tool; it can be called now.")) }
+            },
+            "server_tool_use" => if b.at("name").is("web_search") {
+                parts.push(.WebSearch(ir.WebSearch { id: b.at("id").text().to_owned(), query: b.at("input").at("query").text().to_owned() }))
+            },
+            "web_search_tool_result" => found(mut parts, b.at("tool_use_id").text().to_owned(), web_pages(b.at("content"))),
+            "document" => {
+                if document.from_claude(b) is .Some(doc) { parts.push(.Document(doc.clone())) }
+                let source = b.at("source")
+                if source.at("type").is("text") && source.at("data").str().is_some() { parts.push(.Text(source.at("data").text().to_owned())) }
+            },
+            _ => (),
+        }
+    }
+    parts
+}
+
+/// Gives the latest search with this ID its pages, or adds a search that lost its call.
+priv fn found(mut parts: Vec<ir.Part>, id: str, pages: Vec<ir.WebPage>) {
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        let query: Option<str> = if parts[i] is .WebSearch(s) { if s.id == id { .Some(s.query.clone()) } else { .None } } else { .None }
+        if query is .Some(q) { parts[i] = .WebSearch(ir.WebSearch { id: id.clone(), query: q.clone(), results: pages.clone() }); return }
+    }
+    parts.push(.WebSearch(ir.WebSearch { id: id.clone(), results: pages.clone() }))
+}
+
+/// Whether a schema breaks OpenAI's strict-mode rules: some object leaves a property out of `required` or does not close
+/// itself with `additionalProperties: false`. Only schema keywords are visited, so a property that happens to be named
+/// `properties` is not mistaken for one.
+priv fn loose(schema: json.Value) -> bool {
+    if schema.kind == .Array { return schema.kids.any { s => loose(s) } }
+    if schema.kind != .Object { return false }
+    if schema.find("properties") is .Some(properties) {
+        if properties.kind == .Object {
+            if schema.at("additionalProperties").kind() != .False { return true }
+            let required: std.BTreeSet<str> = std.BTreeSet.new()
+            for name in schema.at("required").items() { if name.kind == .String { let _ = required.insert(name.text.clone()) } }
+            for i in 0..properties.keys.len() {
+                if !required.contains(properties.keys[i]) || loose(properties.kids[i]) { return true }
+            }
+        }
+    }
+    for keyword in ["$$defs", "definitions"] {
+        if schema.find(keyword) is .Some(map) { if map.kind == .Object { if (map.kids.any { s => loose(s) }) { return true } } }
+    }
+    for keyword in ["items", "prefixItems", "additionalProperties", "anyOf", "oneOf", "allOf", "not"] {
+        if schema.find(keyword) is .Some(sub) { if loose(sub) { return true } }
+    }
+    false
+}
+
+/// The pages a `web_search_tool_result` block found. An error result found none.
+priv fn web_pages(content: json.Ref) -> Vec<ir.WebPage> {
+    let pages: Vec<ir.WebPage> = []
+    for result in content.items() {
+        let url = result.at("url").text()
+        if url.is_empty() { continue }
+        let title = result.at("title").text()
+        pages.push(ir.WebPage { url: url.to_owned(), title: if title.is_empty() { url.to_owned() } else { title.to_owned() } })
+    }
+    pages
+}

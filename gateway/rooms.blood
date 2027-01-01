@@ -1,0 +1,348 @@
+/// WebSocket clients on the server's reactor. Each room has the client's socket and up to two upstream exchanges: the one
+/// its turn runs on, and one being tried for it. Events are read from either side only as the relay asks for them.
+namespace gateway
+
+/// An upstream that hung up without a close frame, in the words of Rust's WebSocket library, which the log keeps.
+const VANISHED: str = "websocket error: WebSocket protocol error: Connection reset without closing handshake"
+
+/// The low half of a client socket's poll token. Exchanges use smaller numbers there, so theirs never meet it.
+const ROOM: u64 = 0x7fff_ffff
+/// Upstream events wait while the client has this much still to take.
+const SLOW: u64 = 262_144
+
+/// One upstream exchange, a WebSocket once `codec` is there.
+priv struct Line { attempt: u64, codec: Option<net.WebSocket> = .None }
+
+linear struct Room {
+    id: u64
+    client: net.Upgraded
+    /// `None` while a worker has it.
+    socket: Option<Socket>
+    main: Option<Line> = .None
+    trial: Option<Line> = .None
+    attempts: u64 = 0
+    /// What happened while a worker had the socket.
+    inbox: Vec<Heard> = []
+    /// The relay wants the next upstream event and waits for the client.
+    waits: bool = false
+    /// The client's descriptor may have something to say.
+    stirred: bool = true
+    /// The goodbye went out; what is queued goes first.
+    parting: bool = false
+    gone: bool = false
+    spare: Vec<net.Ticket> = []
+}
+
+linear struct Rooms {
+    list: Vec<Room> = Vec.new_linear<Room>()
+    /// Exchanges nothing more is needed from, for the floor to see out.
+    spare: Vec<net.Ticket> = []
+}
+
+priv fn token(id: u64) -> std.sys.Token { std.sys.Token { raw: 0x8000_0000_0000_0000 | ((id & 0x3fff_ffff) << 32) | ROOM } }
+
+/// A poller for closing sockets no reactor holds. A machine out of descriptors gets one back in time.
+priv fn spare_poller() -> std.sys.Poller needs { std.sys.Poll, std.sys.Clock } {
+    loop {
+        if move (try std.sys.Poll.open()) is .Ok(p) { return move p }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+/// Lets go of clients left when the layer ends. Their reactor closed them already, so none should be.
+pub fn Rooms.abandon(move r: Rooms) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Rooms { list, .. } = move r
+    let poll = spare_poller()
+    for room in move list { let Room { client, .. } = move room; client.close(mut poll) }
+    std.sys.Poll.close(mut poll) ?? ()
+}
+
+pub fn Rooms.due(r: Rooms) -> Option<u64> {
+    let soonest: Option<u64> = .None
+    for i in 0..r.list.len_linear() {
+        if r.list[i].stirred && r.list[i].socket.is_some() { return .Some(0) }
+        if r.list[i].socket is .Some(s) { if s.deadline is .Some(at) { if at < (soonest ?? std.u64.MAX) { soonest = .Some(at) } } }
+    }
+    soonest
+}
+
+priv fn Rooms.place(r: Rooms, id: u64) -> Option<u64> {
+    for i in 0..r.list.len_linear() { if r.list[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// A client's socket after its handshake.
+pub fn Rooms.admit(mut r: Rooms, id: u64, move g: Guest, now: Now) needs { px.Ids, std.sys.Net } {
+    let Guest { conn, trace, headers } = move g
+    match net.Upgraded.take(move conn, token(id)) {
+        .Ok(client) => {
+            let made = socket(move trace, move headers, px.Ids.uuid(), now)
+            r.list.push_linear(Room { id, client, socket: .Some(move made) })
+        },
+        .Err(back) => back.close(),
+    }
+}
+
+/// Reads and writes the clients that can be, wakes relays whose wait ended, and closes finished rooms.
+pub fn Rooms.serve(mut r: Rooms, ready: [std.sys.PollEvent], now: Now, mut poll: std.sys.Poller, jobs: Crew)
+    needs { Hub, auth.Sessions, px.Settings, px.Journal, net.Transport, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    for ev in ready {
+        if (ev.token.raw & 0xffff_ffff) != ROOM { continue }
+        for i in 0..r.list.len_linear() { if token(r.list[i].id).raw == ev.token.raw { r.list[i].stirred = true } }
+    }
+    let i: u64 = 0
+    while i < r.list.len_linear() {
+        r.list[i].attend(now, mut poll, jobs)
+        r.spare.append_move(std.mem.take(mut r.list[i].spare))
+        if r.list[i].finished() {
+            r.list.swap(i, r.list.len_linear() - 1)
+            if move (try r.list.pop_linear()) is .Ok(last) { last.leave(mut poll) }
+        } else { i += 1 }
+    }
+}
+
+/// Closes every room, as when the server stops.
+pub fn Rooms.close(mut r: Rooms, now: Now, mut poll: std.sys.Poller) needs { Hub, auth.Sessions, px.Settings, px.Journal, net.Transport, std.sys.Net, std.sys.Poll } {
+    while move (try r.list.pop_linear()) is .Ok(room) {
+        let mine = room
+        if move std.mem.replace<Option<Socket>>(mut mine.socket, .None) is .Some(s) {
+            let t = s
+            let none: Vec<Do> = []
+            listen(mut t, .ClientGone, now, mut none)
+        }
+        mine.leave(mut poll)
+    }
+}
+
+/// An upstream exchange has news.
+pub fn Rooms.deliver(mut r: Rooms, id: net.Ticket, move event: net.Event, now: Now, mut poll: std.sys.Poller, jobs: Crew)
+    needs { Hub, auth.Sessions, px.Settings, px.Journal, net.Transport, std.sys.Random } {
+    let .Some(i) = r.place(id.request) else { return }
+    r.list[i].upstream(id.attempt, move event, now, mut poll, jobs)
+}
+
+/// A worker is done with a socket.
+pub fn Rooms.settle(mut r: Rooms, id: u64, move socket: Socket, move wants: Vec<Do>, now: Now, mut poll: std.sys.Poller, jobs: Crew)
+    needs { Hub, auth.Sessions, px.Settings, px.Journal, net.Transport, std.sys.Random } {
+    let .Some(i) = r.place(id) else {
+        // The client left meanwhile.
+        let s = socket
+        let none: Vec<Do> = []
+        listen(mut s, .ClientGone, now, mut none)
+        return
+    }
+    r.list[i].socket = .Some(move socket)
+    r.list[i].stirred = true
+    if r.list[i].gone { r.list[i].hear(.ClientGone, now, mut poll, jobs); return }
+    r.list[i].carry(move wants, now, mut poll, jobs)
+    r.list[i].catch_up(now, mut poll, jobs)
+}
+
+/// Whether nothing is left to do for the client.
+priv fn Room.finished(r: Room) -> bool { r.socket.is_some() && (r.gone || (r.parting && r.client.queued() == 0)) }
+
+priv fn Room.leave(move r: Room, mut poll: std.sys.Poller) needs { net.Transport, std.sys.Net, std.sys.Poll } {
+    let Room { id, client, main, trial, .. } = move r
+    for line in [main, trial] { if line is .Some(l) { net.Transport.cancel(mut poll, net.Ticket { request: id, attempt: l.attempt }) } }
+    client.close(mut poll)
+}
+
+/// The client can't be reached any more.
+priv fn Room.lose(mut r: Room, now: Now, mut poll: std.sys.Poller, jobs: Crew)
+    needs { Hub, auth.Sessions, px.Settings, px.Journal, net.Transport, std.sys.Random } {
+    if r.gone { return }
+    r.gone = true
+    r.inbox = []
+    if r.socket.is_some() { r.hear(.ClientGone, now, mut poll, jobs) }
+}
+
+priv fn Room.attend(mut r: Room, now: Now, mut poll: std.sys.Poller, jobs: Crew)
+    needs { Hub, auth.Sessions, px.Settings, px.Journal, net.Transport, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if r.gone { return }
+    if r.socket is .Some(s) { if s.deadline is .Some(at) { if at <= now.mono { r.hear(.Tick, now, mut poll, jobs) } } }
+    if !r.stirred && r.client.queued() == 0 { return }
+    r.stirred = false
+    let listens = if r.socket is .Some(s) { !r.parting && s.listens() } else { false }
+    let there = try r.client.step(mut poll, listens)
+    if there is .Err(_) || there is .Ok(false) { if !r.parting || there is .Err(_) { r.lose(now, mut poll, jobs); return } }
+    while !r.gone && !r.parting && (if r.socket is .Some(s) { s.listens() } else { false }) {
+        let next = try r.client.next()
+        match move next {
+            .Err(_) => { r.lose(now, mut poll, jobs); return },
+            .Ok(.None) => break,
+            .Ok(.Some(message)) => {
+                // There may be more behind it.
+                r.stirred = true
+                match move message {
+                    .Text(text) => r.hear(.Text(move text), now, mut poll, jobs),
+                    .Binary(_) => r.hear(.Binary, now, mut poll, jobs),
+                    .Ping(payload) => if (try r.client.send(10, payload)) is .Err(_) { r.lose(now, mut poll, jobs); return },
+                    .Pong(_) => (),
+                    .Close(_) => { r.lose(now, mut poll, jobs); return },
+                }
+            },
+        }
+    }
+    if r.client.queued() > 0 && (try r.client.flush(mut poll)) is .Err(_) { r.lose(now, mut poll, jobs); return }
+    if r.waits && r.client.queued() < SLOW { r.waits = false; r.more(mut poll); r.catch_up(now, mut poll, jobs) }
+}
+
+/// Whether an event is too much work for the reactor.
+priv fn weighty(heard: Heard) -> bool {
+    match heard { .Main(.Text(t)) | .Trial(.Text(t)) => t.len() > HEAVY, .Trial(.End) => false, _ => false }
+}
+
+/// Tells the relay what happened, now or once a worker gives it back.
+priv fn Room.hear(mut r: Room, move heard: Heard, now: Now, mut poll: std.sys.Poller, jobs: Crew)
+    needs { Hub, auth.Sessions, px.Settings, px.Journal, net.Transport, std.sys.Random } {
+    r.inbox.push(move heard)
+    r.catch_up(now, mut poll, jobs)
+}
+
+/// What the relay has not heard yet: what came while it was away, and what came of carrying out its last wants. One read can
+/// hold thousands of events, each asked for by the one before, so this is a loop and `carry` never calls back.
+priv fn Room.catch_up(mut r: Room, now: Now, mut poll: std.sys.Poller, jobs: Crew)
+    needs { Hub, auth.Sessions, px.Settings, px.Journal, net.Transport, std.sys.Random } {
+    while !r.inbox.is_empty() {
+        let .Some(socket) = std.mem.replace<Option<Socket>>(mut r.socket, .None) else { return }
+        let s = socket
+        let heard = r.inbox.remove(0) ?? return
+        if weighty(heard) { let _ = jobs.send(job(.HeavySocket { id: r.id, socket: move s, heard: move heard })); return }
+        let wants: Vec<Do> = []
+        listen(mut s, move heard, now, mut wants)
+        r.socket = .Some(move s)
+        r.carry(move wants, now, mut poll, jobs)
+    }
+}
+
+/// Carries out what the relay wants. What comes of it waits in the inbox for `catch_up`.
+priv fn Room.carry(mut r: Room, move wants: Vec<Do>, now: Now, mut poll: std.sys.Poller, jobs: Crew)
+    needs { net.Transport, std.sys.Random } {
+    r.stirred = true
+    for want in move wants {
+        match move want {
+            .Work(chore) => if move std.mem.replace<Option<Socket>>(mut r.socket, .None) is .Some(s) { let _ = jobs.send(job(.Chore { id: r.id, socket: move s, chore: move chore })) },
+            .Open(request) => {
+                r.close_trial(mut poll)
+                r.attempts += 1
+                let attempt = r.attempts
+                r.trial = .Some(Line { attempt })
+                if (try net.Transport.open(mut poll, net.Ticket { request: r.id, attempt }, move request, now.mono)) is .Err(b) {
+                    r.trial = .None
+                    r.inbox.push(.Trial(.Broken(b)))
+                }
+            },
+            .Adopt => {
+                let tried = std.mem.replace<Option<Line>>(mut r.trial, .None)
+                if move std.mem.replace<Option<Line>>(mut r.main, move tried) is .Some(old) { net.Transport.cancel(mut poll, net.Ticket { request: r.id, attempt: old.attempt }) }
+            },
+            .Drop => r.close_trial(mut poll),
+            .Rest => if move std.mem.replace<Option<Line>>(mut r.trial, .None) is .Some(l) {
+                let id = net.Ticket { request: r.id, attempt: l.attempt }
+                if (try net.Transport.refill(mut poll, id)).is_ok() { r.spare.push(id) } else { net.Transport.cancel(mut poll, id) }
+            },
+            .More => if r.client.queued() >= SLOW { r.waits = true } else { r.more(mut poll) },
+            .Up(text) => r.pass_up(1, text),
+            .Say(text) => if !r.parting { if (try r.client.send(1, text)) is .Err(_) { r.inbox = []; r.stirred = true } },
+            .Close(why) => if !r.parting {
+                let payload = std.bytes.Bytes.new()
+                if why is .Some((code, reason)) { payload.push_u16_be(code); payload.push_str(reason) }
+                r.client.send(8, payload.view_of()) ?? ()
+                r.parting = true
+            },
+        }
+    }
+}
+
+priv fn Room.close_trial(mut r: Room, mut poll: std.sys.Poller) needs { net.Transport } {
+    if move std.mem.replace<Option<Line>>(mut r.trial, .None) is .Some(l) { net.Transport.cancel(mut poll, net.Ticket { request: r.id, attempt: l.attempt }) }
+}
+
+/// Sends a frame on the exchange being tried, or else on the one the turn runs on.
+priv fn Room.pass_up(mut r: Room, opcode: u8, body: [u8]) needs { net.Transport, std.sys.Random } {
+    let tried = r.trial.is_some()
+    let line = if tried { std.mem.replace<Option<Line>>(mut r.trial, .None) } else { std.mem.replace<Option<Line>>(mut r.main, .None) }
+    let .Some(open) = move line else { return }
+    let l = open
+    let fault: Option<wire.Broken> = .None
+    if move std.mem.replace<Option<net.WebSocket>>(mut l.codec, .None) is .Some(codec) {
+        let ws = codec
+        let sent: Result<(), wire.Broken> = try { let frame = ws.encode(opcode, body)?; net.Transport.send(net.Ticket { request: r.id, attempt: l.attempt }, move frame)? }
+        if sent is .Err(b) { fault = .Some(b) }
+        l.codec = .Some(move ws)
+    }
+    if tried { r.trial = .Some(move l) } else { r.main = .Some(move l) }
+    if move fault is .Some(b) { r.inbox.push(if tried { Heard.Trial(.Broken(move b)) } else { Heard.Main(.Broken(move b)) }) }
+}
+
+/// The next event of the exchange being tried, or else of the one the turn runs on: one already here, or a new read.
+priv fn Room.more(mut r: Room, mut poll: std.sys.Poller) needs { net.Transport, std.sys.Random } {
+    let tried = r.trial.is_some()
+    let line = if tried { std.mem.replace<Option<Line>>(mut r.trial, .None) } else { std.mem.replace<Option<Line>>(mut r.main, .None) }
+    let .Some(open) = move line else { return }
+    let l = open
+    let attempt = l.attempt
+    let news: Option<Up> = .None
+    let pong: Option<Vec<u8>> = .None
+    if move std.mem.replace<Option<net.WebSocket>>(mut l.codec, .None) is .Some(codec) {
+        let ws = codec
+        match (try ws.next()) {
+            .Err(b) => news = .Some(.Broken(b)),
+            .Ok(.None) => (),
+            .Ok(.Some(message)) => match message {
+                .Text(text) => news = .Some(.Text(text.clone())),
+                .Binary(_) => news = .Some(.Binary),
+                .Ping(payload) => { pong = .Some(payload.clone()); news = .Some(.Alive) },
+                .Pong(_) => news = .Some(.Alive),
+                .Close(_) => news = .Some(.Closed),
+            },
+        }
+        l.codec = .Some(move ws)
+    }
+    if tried { r.trial = .Some(move l) } else { r.main = .Some(move l) }
+    if move pong is .Some(payload) { r.pass_up(10, payload) }
+    if news.is_none() { if (try net.Transport.refill(mut poll, net.Ticket { request: r.id, attempt })) is .Err(b) { news = .Some(.Broken(b)) } }
+    if move news is .Some(up) { r.inbox.push(if tried { Heard.Trial(move up) } else { Heard.Main(move up) }) }
+}
+
+/// An exchange's news, from the wire's words into the relay's.
+priv fn Room.upstream(mut r: Room, attempt: u64, move event: net.Event, now: Now, mut poll: std.sys.Poller, jobs: Crew)
+    needs { Hub, auth.Sessions, px.Settings, px.Journal, net.Transport, std.sys.Random } {
+    let tried = if r.trial is .Some(l) { l.attempt == attempt } else { false }
+    let current = tried || (if r.main is .Some(l) { l.attempt == attempt } else { false })
+    if !current { return }
+    let up: Option<Up> = .None
+    match move event {
+        .Head(status, headers) => {
+            if status == 101 && tried { r.trial = .Some(Line { attempt, codec: .Some(net.WebSocket.client()) }) }
+            up = .Some(.Head { status, headers })
+        },
+        .Data(bytes) => {
+            let line = if tried { std.mem.replace<Option<Line>>(mut r.trial, .None) } else { std.mem.replace<Option<Line>>(mut r.main, .None) }
+            let .Some(open) = move line else { return }
+            let l = open
+            if move std.mem.replace<Option<net.WebSocket>>(mut l.codec, .None) is .Some(codec) {
+                let ws = codec
+                if (try ws.feed(bytes)) is .Err(b) { up = .Some(.Broken(b)) }
+                l.codec = .Some(move ws)
+            } else { up = .Some(.Bytes(move bytes)) }
+            if tried { r.trial = .Some(move l) } else { r.main = .Some(move l) }
+            // The relay asked for one event, and this may hold it.
+            if up.is_none() { r.more(mut poll); r.catch_up(now, mut poll, jobs); return }
+        },
+        .End => {
+            // A WebSocket ends with a close frame, and the relay stops reading at one.
+            up = .Some(if r.framed(tried) { Up.Broken(wire.Broken { phase: .Body, detail: VANISHED }) } else { Up.End })
+            r.shut(tried)
+        },
+        .Fault(b) => { r.shut(tried); up = .Some(.Broken(move b)) },
+    }
+    if move up is .Some(news) { r.hear(if tried { Heard.Trial(move news) } else { Heard.Main(move news) }, now, mut poll, jobs) }
+}
+
+/// Whether the exchange speaks WebSocket frames.
+priv fn Room.framed(r: Room, tried: bool) -> bool {
+    if tried { if r.trial is .Some(l) { l.codec.is_some() } else { false } } else if r.main is .Some(l) { l.codec.is_some() } else { false }
+}
+
+priv fn Room.shut(mut r: Room, tried: bool) { if tried { r.trial = .None } else { r.main = .None } }

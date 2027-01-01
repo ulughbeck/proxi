@@ -1,0 +1,140 @@
+/// Request cases from tests/gemini_formats.rs and tests/gemini_compatibility.rs.
+namespace formats.tests
+
+test "claude_history_and_controls_become_native_gemini" {
+    let sent = wire(.Claude, .Gemini, r#"{"model":"claude-test","max_tokens":512,"temperature":0.4,"top_p":0.8,"stop_sequences":["END"],"system":[{"type":"text","text":"Be concise"}],"thinking":{"type":"enabled","budget_tokens":2048},"output_config":{"format":{"type":"json_schema","schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}}},"tools":[{"name":"lookup","description":"Look up a city","input_schema":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}],"tool_choice":{"type":"tool","name":"lookup"},"messages":[{"role":"user","content":[{"type":"text","text":"Look here"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"aW1n"}},{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"cGRm"}}]},{"role":"assistant","content":[{"type":"thinking","thinking":"check","signature":"cpx-gemini:sig-1"},{"type":"tool_use","id":"call-1","name":"lookup","input":{"city":"Paris"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-1","content":"{\"weather\":\"sunny\"}"},{"type":"text","text":"Summarize"}]}]}"#, "gemini-2.5-pro")?
+    assert at(sent, "systemInstruction.parts.0.text").is("Be concise")
+    assert at(sent, "contents.0.parts.1.inlineData.mimeType").is("image/png")
+    assert at(sent, "contents.0.parts.2.inlineData.mimeType").is("application/pdf")
+    assert at(sent, "contents.1.parts.0.thoughtSignature").is("sig-1")
+    assert at(sent, "contents.1.parts.1.functionCall.id").is("call-1")
+    assert at(sent, "contents.2.parts.0.text").is("Summarize")
+    assert at(sent, "contents.2.parts.1.functionResponse.name").is("lookup")
+    assert at(sent, "contents.2.parts.1.functionResponse.response.result").is(r#"{"weather":"sunny"}"#)
+    assert eq(sent, "toolConfig.functionCallingConfig", r#"{"mode":"ANY","allowedFunctionNames":["lookup"]}"#)
+    assert at(sent, "generationConfig.responseMimeType").is("application/json")
+    assert at(sent, "generationConfig.responseJsonSchema").is_object()
+    assert eq(sent, "generationConfig.thinkingConfig.thinkingBudget", "2048")
+    assert eq(sent, "generationConfig.stopSequences", r#"["END"]"#)
+}
+
+test "unsupported_remote_media_is_refused_before_translation" {
+    for raw in [r#"{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.com/a.png"}}]}]}"#, r#"{"model":"m","messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"call-1","type":"function","function":{"name":"read","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call-1","content":[{"type":"file","file":{"file_url":"https://example.com/report.pdf"}}]}]}"#] {
+        let .Err(e) = try wire(.Chat, .Gemini, raw, "gemini-3-pro") else { assert false; return }
+        assert e.message().contains("inline image and document")
+    }
+}
+
+priv fn level(model: str, intent: thinking.Thinking, expected: str) -> bool {
+    let body = json.object()
+    formats.thinking.write(.Gemini, mut body, intent, model, json.null().ref())
+    let config = if expected == "auto" { v(r#"{"thinkingBudget":-1}"#) } else { json.object().with_str("thinkingLevel", expected) }
+    json.same(at(body, "generationConfig.thinkingConfig"), config)
+}
+
+test "gemini_levels_and_summary_use_supported_controls" {
+    assert level("gemini-3-pro", .Level(.High), "high")
+    assert level("gemini-3-pro", .Level(.XHigh), "high")
+    assert level("gemini-3-pro", .Level(.Max), "high")
+    assert level("gemini-3-pro", .Level(.Medium), "low")
+    assert level("gemini-3-pro", .Off, "low") && level("gemini-3-pro", .Auto, "auto")
+    assert level("gemini-3-flash", .Level(.Minimal), "minimal")
+    assert level("gemini-4-argon", .Level(.Max), "high")
+    assert level("gemini-4-argon", .Level(.XHigh), "high")
+    for model in ["gemini-4-hydrogen", "gemini-4-hydrogen-xhigh", "gemini-4-neon-xhigh"] {
+        assert level(model, .Level(.XHigh), "xhigh")
+    }
+    for summary in ["auto", "none"] {
+        let body = v(r#"{"model":"m","input":"hi","reasoning":{"effort":"high"}}"#)
+        body.set_in("reasoning", "summary", json.string(summary))
+        let sent = go(.Responses, .Gemini, body, "gemini-3-pro")?
+        assert json.same(at(sent.body, "generationConfig.thinkingConfig.includeThoughts"), json.bool(summary == "auto"))
+    }
+    let a = answer(full_events(.Gemini, r#"{"candidates":[{"content":{"parts":[{"functionCall":{"id":"call-2","name":"lookup","args":{}},"thoughtSignature":"hidden-sig"}]},"finishReason":"STOP"}]}"#))
+    let .Reasoning { text, sig: .Some(.Gemini(signature)) } = a.parts[0] else { assert false; return }
+    assert text.is_empty() && signature == "hidden-sig"
+    let req = ir.Request { messages: [ir.Message { role: .Assistant, parts: a.parts.clone() }] }
+    let sent = formats.gemini.build_request(req, "gemini-3-pro", json.null().ref())
+    assert at(sent, "contents.0.parts.0.thoughtSignature").is("hidden-sig")
+}
+
+test "summary_visibility_does_not_reenable_thinking_on_an_unsupported_model" {
+    let model = "gemini-no-thinking-summary-check"
+    let known = catalog.Catalog {}
+    known.learn([json.object().with_str("id", model).with("thinking", json.bool(false))])
+    let body = v(r#"{"input":"question","reasoning":{"effort":"high","summary":"auto"}}"#)
+    let ids = ir.Fresh { seed: "test" }
+    let notes: Vec<record.Note> = []
+    let sent = formats.translate(.Responses, .Gemini, body, model, .None, known, mut ids, mut notes)?
+    assert !sent.body.at("generationConfig").to_value().has("thinkingConfig")
+}
+
+test "trailing_assistant_prefill_is_removed_but_signed_tool_history_remains" {
+    let sent = wire(.Chat, .Gemini, r#"{"model":"m","messages":[{"role":"user","content":"continue"},{"role":"assistant","content":"unfinished"}]}"#, "gemini-3-pro")?
+    assert each(sent, "contents", "role") == "user"
+}
+
+test "a_single_call_limit_does_not_turn_tools_off" {
+    let chat = v(r#"{"messages":[{"role":"user","content":"question"}],"parallel_tool_calls":false,"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]}"#)
+    let forced = r#"{"mode":"ANY","allowedFunctionNames":["lookup"]}"#
+    for choice in [json.string("auto"), json.string("required"), v(r#"{"type":"function","function":{"name":"lookup"}}"#)] {
+        chat.set("tool_choice", choice.clone())
+        let sent = go(.Chat, .Gemini, chat, "gemini-test")?
+        let expected = if choice.is("auto") { r#"{"mode":"AUTO"}"# } else if choice.is("required") { r#"{"mode":"ANY"}"# } else { forced }
+        assert eq(sent.body, "toolConfig.functionCallingConfig", expected)
+    }
+    let sent = wire(.Claude, .Gemini, r#"{"messages":[{"role":"user","content":"question"}],"tool_choice":{"type":"tool","name":"lookup","disable_parallel_tool_use":true},"tools":[{"name":"lookup","input_schema":{"type":"object"}}]}"#, "gemini-test")?
+    assert eq(sent, "toolConfig.functionCallingConfig", forced)
+}
+
+test "tool_output_stays_a_string_and_failures_go_under_error" {
+    let sent = wire(.Claude, .Gemini, r#"{"model":"claude-test","max_tokens":64,"tools":[{"name":"read","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"go"},{"role":"assistant","content":[{"type":"tool_use","id":"ok","name":"read","input":{}},{"type":"tool_use","id":"bad","name":"read","input":{}},{"type":"tool_use","id":"lost","name":"read","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"ok","content":"{\"a\":1}"},{"type":"tool_result","tool_use_id":"bad","content":"no such file","is_error":true}]}]}"#, "gemini-2.5-pro")?
+    let parts = at(sent, "contents.2.parts")
+    assert eq(parts, "0.functionResponse.response", r#"{"result":"{\"a\":1}"}"#)
+    assert eq(parts, "1.functionResponse.response", r#"{"error":"no such file"}"#)
+    assert at(parts, "2.functionResponse.response.error").text.contains("interrupted")
+    for part in parts.items() { assert !part.at("functionResponse").at("response").to_value().has("isError") }
+}
+
+test "parallel_results_stay_in_one_turn_in_call_order_across_developer_notices" {
+    let sent = wire(.Responses, .Gemini, r#"{"model":"m","tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}],"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"go"}]},{"type":"function_call","call_id":"a","name":"lookup","arguments":"{}"},{"type":"function_call","call_id":"b","name":"lookup","arguments":"{}"},{"type":"function_call","call_id":"c","name":"lookup","arguments":"{}"},{"type":"function_call_output","call_id":"c","output":"out-c"},{"type":"message","role":"developer","content":[{"type":"input_text","text":"first notice"}]},{"type":"function_call_output","call_id":"a","output":"out-a"},{"type":"message","role":"developer","content":[{"type":"input_text","text":"second notice"}]},{"type":"function_call_output","call_id":"b","output":"out-b"},{"type":"message","role":"user","content":[{"type":"input_text","text":"next"}]}]}"#, "gemini-2.5-pro")?
+    assert each(sent, "contents", "role") == "user model user user"
+    assert at(sent, "contents.1.parts").items().len() == 3
+    let results = at(sent, "contents.2.parts")
+    assert [part.at("functionResponse").at("id").owned() ?? "" for part in results.items()] == ["a", "b", "c"]
+    assert at(results, "0.functionResponse.response.result").is("out-a")
+    assert at(sent, "contents.3.parts.0.text").text.contains("first notice")
+    assert at(sent, "contents.3.parts.1.text").text.contains("second notice")
+    assert at(sent, "contents.3.parts.2.text").is("next")
+}
+
+test "tool_result_media_rides_inside_the_function_response" {
+    // Reference: CLIProxyAPI be864305, 728ea8b8, 4e26182d.
+    let sent = wire(.Claude, .Gemini, r#"{"model":"claude-test","max_tokens":64,"tools":[{"name":"read","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"go"},{"role":"assistant","content":[{"type":"tool_use","id":"one","name":"read","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"one","content":[{"type":"text","text":"a picture"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}]}]}]}"#, "gemini-2.5-pro")?
+    let parts = at(sent, "contents.2.parts")
+    assert parts.items().len() == 1
+    assert eq(parts, "0.functionResponse.response", r#"{"result":"a picture"}"#)
+    assert eq(parts, "0.functionResponse.parts", r#"[{"inlineData":{"mimeType":"image/png","data":"AAAA"}}]"#)
+}
+
+test "gemini_translation_orders_followup_media_normalizes_args_and_accepts_extra_body_thinking" {
+    let sent = wire(.Claude, .Gemini, r#"{"max_tokens":256,"messages":[{"role":"user","content":"check this"},{"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"inspect","input":[1,2,3]}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"done"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}]}]}"#, "gemini-3-flash")?
+    assert eq(sent, "contents.1.parts.0.functionCall.args", r#"{"_raw":"[1,2,3]"}"#)
+    assert at(sent, "contents.2.parts.0.inlineData").is_object()
+    assert at(sent, "contents.2.parts.1.functionResponse").is_object()
+    let chat = wire(.Chat, .Gemini, r#"{"messages":[{"role":"user","content":"hi"}],"stop":["","END"],"extra_body":{"google":{"thinking_config":{"thinking_level":"HIGH"}}},"tools":[{"type":"function","function":{"name":"a","parameters":{"type":"object"}}},{"type":"function","function":{"name":"b","parameters":{"type":"object"}}}],"tool_choice":{"type":"allowed_tools","mode":"none","tools":[{"type":"function","function":{"name":"a"}}]}}"#, "gemini-3-flash")?
+    assert eq(chat, "generationConfig.stopSequences", r#"["END"]"#)
+    assert at(chat, "generationConfig.thinkingConfig.thinkingLevel").is("high")
+    assert at(chat, "toolConfig.functionCallingConfig.mode").is("NONE")
+    assert each(chat, "tools.0.functionDeclarations", "name") == "a"
+    for choice in ["auto", "none", "required"] {
+        let req = v(r#"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"a","parameters":{"type":"object"}}}]}"#)
+        req.set("tool_choice", json.typed(choice))
+        let wire = go(.Chat, .Gemini, req, "gemini-3-flash")?
+        let mode = match choice { "auto" => "AUTO", "none" => "NONE", _ => "ANY" }
+        assert at(wire.body, "toolConfig.functionCallingConfig.mode").is(mode)
+    }
+    let audio = v(r#"{"candidates":[{"content":{"role":"model","parts":[{"audio_transcription":{"text":"spoken answer"}}]},"finishReason":"MALFORMED_RESPONSE"}]}"#)
+    formats.gemini.mark_zero_output(mut audio)
+    assert !audio.has("error")
+}

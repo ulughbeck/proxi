@@ -1,0 +1,80 @@
+/// Session pins expire after one idle hour. Compactions keep their writer across restarts.
+namespace gateway
+
+const PIN_TTL: u64 = 3_600_000_000_000
+
+priv fn pin(mut pins: std.SecureMap<str, routing.Binding>, key: str, id: str, now: u64) {
+    if pins.len() >= 2048 && !pins.contains(key) {
+        let oldest = std.u64.MAX
+        let evict = ""
+        pins.for_each { k, b => if b.used <= oldest { oldest = b.used; evict = k.clone() } }
+        let _ = pins.remove(evict)
+    }
+    pins.insert(key.clone(), routing.Binding { account: id.clone(), used: now })
+}
+
+/// A review follows the parent thread across models. Reference: CLIProxyAPI 2f6f2924.
+pub fn inherit(mut s: routing.State, binding: str, parent: str, now: u64) {
+    if s.bindings.get_view(binding) is .Some(b) { if now.saturating_sub(b.used) < PIN_TTL { return } }
+    let .Some(b) = s.threads.get_view(parent) else { return }
+    if now.saturating_sub(b.used) < PIN_TTL { pin(mut s.bindings, binding, b.account, now) }
+}
+
+priv fn remember_writer(mut s: routing.State, id: str, key: str, now: u64) -> bool {
+    if s.compactions.contains(key) { return false }
+    if s.compactions.len() >= 2048 {
+        let oldest = std.u64.MAX
+        let evict = ""
+        s.compactions.for_each { k, b => if b.used <= oldest { oldest = b.used; evict = k.clone() } }
+        let _ = s.compactions.remove(evict)
+    }
+    s.compactions.insert(key.clone(), routing.Binding { account: id.clone(), used: now })
+    true
+}
+
+/// The first request carrying a compaction comes from the session that wrote it.
+/// Reference: magpie native_compaction.go.
+pub fn compacted_on(mut s: routing.State, binding: Option<str>, body: json.Value, now: u64, mut notes: Vec<Note>) -> (Option<str>, bool) {
+    let .Some(key) = compaction_key(body) else { return (.None, false) }
+    if s.compactions.get_view(key) is .Some(writer) {
+        let id = writer.account.clone()
+        s.compactions.insert(key.clone(), routing.Binding { account: id.clone(), used: now })
+        return (.Some(id), false)
+    }
+    let .Some(k) = binding else { return (.None, false) }
+    let session = if (try k.rfind(":")) is .Ok(i) { k[i + 1..].clone() } else { k.clone() }
+    let b = s.bindings.get_cloned(k) ?? s.threads.get_cloned(session) ?? return (.None, false)
+    if now.saturating_sub(b.used) >= PIN_TTL { return (.None, false) }
+    let save = remember_writer(mut s, b.account, key, now)
+    notes.push(line(.Info, ROUTING, b.account, "conversation compacted; it stays on the account that compacted it"))
+    (.Some(b.account.clone()), save)
+}
+
+priv fn compaction_key(body: json.Value) -> Option<str> {
+    let items = body.at("input").items()
+    let i = items.len()
+    while i > 0 {
+        i -= 1
+        if formats.compaction.sealed(items[i]) is .Some(text) { return .Some(std.enc.hex_str(std.crypto.sha256(text))) }
+    }
+    .None
+}
+
+pub fn compacted_with(mut s: routing.State, id: str, body: json.Value, now: u64) -> bool {
+    let .Some(key) = compaction_key(body) else { return false }
+    remember_writer(mut s, id, key, now)
+}
+
+priv fn affinity(id: str, previous: Option<routing.Binding>, reason: str) -> Note {
+    let old = if previous is .Some(b) { json.string(b.account) } else { json.null() }
+    .Event { kind: "affinity", data: json.object().with_str("account", id).with("previous_account", move old).with_str("reason", reason) }
+}
+
+/// A failover reserves its replacement before sending, so overlapping turns see the same account.
+pub fn reserve(mut s: routing.State, binding: Option<str>, id: str, now: u64, mut notes: Vec<Note>) {
+    let .Some(key) = binding else { return }
+    let old = s.bindings.get_cloned(key)
+    pin(mut s.bindings, key, id, now)
+    if old is .Some(b) { if b.account == id { return } }
+    notes.push(affinity(id, old, "failover"))
+}

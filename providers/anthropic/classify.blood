@@ -1,0 +1,156 @@
+/// Anthropic's error answers and its subscription rate-limit headers. Ported from src/providers/anthropic/mod.rs.
+namespace providers.anthropic
+
+/// The `anthropic-ratelimit-unified-*` headers, lowercased.
+priv struct Limits { headers: wire.Headers }
+
+priv fn Limits.get(l: Limits, name: str) -> Option<str> {
+    let text = l.headers.text("anthropic-ratelimit-unified-$name") ?? return .None
+    .Some(std.text.ascii_lower_str(text))
+}
+priv fn Limits.status(l: Limits, window: str) -> str { l.get("${window}status") ?? "" }
+priv fn Limits.reset(l: Limits, window: str) -> Option<stamp.At> { providers.shared.reset_time(l.get("${window}reset") ?? return .None) }
+priv fn Limits.used(l: Limits, window: str) -> Option<f64> { try std.num.parse_f64(l.get("${window}utilization") ?? return .None) }
+
+/// A unified rate-limit status that lets requests through.
+priv fn allowed(status: str) -> bool { status == "allowed" || status == "allowed_warning" }
+
+const HOUR: i64 = 3_600_000_000_000
+
+/// Reads Anthropic's subscription rate-limit headers. A rejected shared 5-hour or 7-day window covers every model on the
+/// account. A rejection only of overage or a model-family window covers only the model. The cooldown runs to the latest
+/// reset of the rejected windows, ignoring a billing-period boundary or anything past the 7-day window. Reference:
+/// CLIProxyAPI claude_ratelimit.go, including 80809679.
+pub fn classify(status: u16, headers: wire.Headers, body: json.Value, now: stamp.At) -> failure.Failure {
+    let message = std.text.ascii_lower_str(providers.shared.error_message(body) ?? "")
+    let kind = body.at("error").at("type")
+    // An unknown model is `not_found_error` with the message `model: <id>`. Another account may have it.
+    if status == 404 && kind.is("not_found_error") && (providers.shared.error_message(body) ?? "").starts_with("model:") {
+        return failure.unsupported_model(status)
+    }
+    // The account's plan does not cover this request, and its extra usage is off or spent. Another account may be able to
+    // serve it.
+    if status == 400 && (message.contains("draw from your extra usage") || message.contains("out of extra usage")) {
+        return failure.account(status, .Some(std.time.seconds(3600)))
+    }
+    // An API key with no credit left gets a plain 400, which would read as a fault in the request. It is a payment failure of
+    // the account, so the request moves on and the key rests. Reference: CLIProxyAPI d00267c3.
+    if status == 400 && message.starts_with("your credit balance is too low") { return failure.account(402, .Some(std.time.seconds(1800))) }
+    let out = providers.shared.by_status(status, headers, now)
+    if status != 429 { return out }
+
+    let limits = Limits { headers: headers.clone() }
+    let unified = limits.status("")
+    let five = limits.status("5h-")
+    let seven = limits.status("7d-")
+    let model_window = limits.status("7d_oi-")
+    let claim = limits.get("representative-claim") ?? ""
+    let overage = overage_only(limits, unified, five, seven, model_window, claim)
+    if five == "rejected" || seven == "rejected" || (unified == "rejected" && !overage) { out.scope = .Account }
+    else if message.contains("fast request rejected")
+        || (message.contains("fast") && (message.contains("usage credits") || message.contains("credits are required"))) {
+        // "Usage credits are required for fast mode" refuses the request's `speed`, not the account, which still serves
+        // everything else. Trying it elsewhere would cool down every account in turn. Reference: CLIProxyAPI
+        // classifyClaudeUpstreamError.
+        return failure.request(status)
+    }
+
+    let latest = Latest { now }
+    if !overage { if out.retry_after is .Some(after) { latest.offer(.Some(now.plus(after))) } }
+    if five == "rejected" { latest.offer(limits.reset("5h-")) }
+    if seven == "rejected" { latest.offer(limits.reset("7d-")) }
+    if model_window == "rejected" && !overage { latest.offer(limits.reset("7d_oi-")) }
+    let unified_rejected = !overage && (unified == "rejected" || five == "rejected" || seven == "rejected" || model_window == "rejected"
+        || (unified.is_empty() && !allowed(five) && !allowed(seven)))
+    // With an overage claim, a unified reset equal to the overage reset is the end of the billing period.
+    let unified_reset = limits.reset("")
+    let billing_boundary = claim.contains("overage") && unified_reset.is_some() && unified_reset == limits.reset("overage-")
+    let per_minute = kind.is("rate_limit_error") && per_minute(message, limits)
+    if unified_rejected && !billing_boundary && !per_minute { latest.offer(unified_reset) }
+
+    out.retry_after = .None
+    let until = latest.at ?? return out
+    // Claude Code shows its own "limit reached" message for a spent plan window when a rejection carries these. A per-minute
+    // limit and a window that is not shared by the account do not qualify. Reference: CLIProxyAPI cb70eacf, which synthesizes
+    // them for local cooldown answers.
+    if out.scope == .Account && !overage && !per_minute { out.plan_limit = plan_limit_headers(limits, five, seven, claim, until) }
+    // A little slack keeps accounts that share a reset time from all returning in the same second. The clock's last digits
+    // stand in for Rust's random number, so this stays pure.
+    let slack = 1 + (now.nanos / 1000 % 30).to_i64()
+    out.retry_after = .Some(std.time.Duration { ns: until.since(now).ns + slack * 1_000_000_000 })
+    out
+}
+
+/// The latest deadline that is ahead and not past the 7-day window.
+priv struct Latest { now: stamp.At, at: Option<stamp.At> = .None }
+
+priv fn Latest.offer(mut l: Latest, deadline: Option<stamp.At>) {
+    let at = deadline ?? return
+    if at <= l.now || at.since(l.now).ns > 169 * HOUR { return }
+    if l.at is .Some(best) { if at <= best { return } }
+    l.at = .Some(at)
+}
+
+/// A per-minute limit has its own Retry-After. The unified reset belongs to the plan window, often hours away. Reference:
+/// CLIProxyAPI ParseClaudeRateLimitResetForError.
+priv fn per_minute(message: str, limits: Limits) -> bool {
+    let named = false
+    for kind in ["requests", "input tokens", "output tokens"] { if message.contains("exceed the $kind per minute rate limit") { named = true } }
+    if !named { return false }
+    for window in ["", "5h-", "7d-", "7d_oi-", "overage-"] { if limits.get("${window}status").is_some() { return false } }
+    true
+}
+
+/// The `anthropic-ratelimit-unified-*` headers for a rejected plan window, rebuilt from parsed values so nothing the upstream
+/// sent goes out as received. `reset` is the end of the cooldown.
+priv fn plan_limit_headers(limits: Limits, five: str, seven: str, claim: str, reset: stamp.At) -> Vec<wire.Header> {
+    let out = wire.Headers {}
+    let add = "anthropic-ratelimit-unified-"
+    out.append("${add}status", "rejected")
+    out.append("${add}reset", "${reset.seconds()}")
+    let named: str = match claim {
+        "five_hour" | "seven_day" | "seven_day_opus" | "seven_day_sonnet" => claim.clone(),
+        _ => if five == "rejected" { "five_hour" } else if seven == "rejected" { "seven_day" } else { "" },
+    }
+    if !named.is_empty() { out.append("${add}representative-claim", named) }
+    for window in ["5h", "7d"] {
+        let status = if window == "5h" { five } else { seven }
+        if !allowed(status) && status != "rejected" { continue }
+        out.append("$add$window-status", status)
+        if limits.reset("$window-") is .Some(at) { out.append("$add$window-reset", "${at.seconds()}") }
+        if limits.used("$window-") is .Some(used) { if std.f64.is_finite(used) && used >= 0.0 { out.append("$add$window-utilization", decimal(used)) } }
+    }
+    out.entries
+}
+
+/// A number of at least zero as Rust's `Display` writes it: no exponent, and no fraction on a whole number.
+pub fn decimal(n: f64) -> str {
+    let text = std.json.encode(n)
+    let e = text.find("e") ?? { return if text.ends_with(".0") { text[0..text.len() - 2].clone() } else { text } }
+    let point = text.find(".") ?? e
+    let digits: str = "${text[0..point]}${text[std.num.min<u64>(point + 1, e)..e]}"
+    while digits.len() > point && digits.ends_with("0") { digits = digits[0..digits.len() - 1].clone() }
+    let power = std.num.parse_i64(text[e + 1..]) ?? 0
+    let whole = point.to_i64() + power
+    if whole <= 0 { return "0.${"0".repeat((0 - whole).to_u64())}$digits" }
+    let at = whole.to_u64()
+    if at >= digits.len() { "$digits${"0".repeat(at - digits.len())}" } else { "${digits[0..at]}.${digits[at..]}" }
+}
+
+/// The rejection is about overage or a model-family window while the shared windows still have room. A rejected response that
+/// omits the 5h headers entirely, with 7d allowed, is such a case too. Reference: CLIProxyAPI 0130d6f3.
+priv fn overage_only(limits: Limits, unified: str, five: str, seven: str, model_window: str, claim: str) -> bool {
+    if five == "rejected" || seven == "rejected" { return false }
+    let overage = model_window == "rejected" || limits.get("overage-status") == .Some("rejected")
+        || limits.get("overage-disabled-reason").is_some() || claim.contains("overage")
+    if !overage { return false }
+    (allowed(five) && allowed(seven))
+        || (allowed(seven) && five.is_empty() && (healthy(limits, "5h-") || (unified == "rejected" && !measured(limits, "5h-"))))
+        || (allowed(five) && seven.is_empty() && healthy(limits, "7d-"))
+        || (unified == "rejected" && five.is_empty() && seven.is_empty() && claim.contains("overage")
+            && (!measured(limits, "5h-") || healthy(limits, "5h-")) && (!measured(limits, "7d-") || healthy(limits, "7d-")))
+}
+
+priv fn measured(limits: Limits, window: str) -> bool { limits.get("${window}utilization").is_some() }
+/// A healthy utilization is a valid number in [0, 1).
+priv fn healthy(limits: Limits, window: str) -> bool { if limits.used(window) is .Some(n) { n >= 0.0 && n < 1.0 } else { false } }

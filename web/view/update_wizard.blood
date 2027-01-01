@@ -1,0 +1,476 @@
+namespace web.view
+
+// The add-provider dialog's steps. Every answer from the server checks that the dialog it was
+// asked for is still the one open, so a closed or replaced wizard ignores late responses.
+
+priv const FOCUS: str = "#wizard-body input:not([type=radio]), #wizard-body select, #wizard-body input:checked, #wizard-body .choice:not(:disabled)"
+
+priv const SAVING: str = "The account is being saved. Try again in a moment."
+
+/// Draws the dialog for a new step: the fields take the model's values and the first one gets the focus.
+priv fn show(mut m: Model, mut out: Vec<Effect>) {
+    m.wizard.rev += 1
+    m.wizard.feedback = ""
+    m.wizard.feedback_kind = ""
+    patch(mut out, .Wizard)
+    // While the dialog is busy its controls are disabled, and a disabled control takes no focus.
+    if !m.wizard.busy { out.push(Effect.Focus(FOCUS)) }
+}
+
+priv fn say(mut m: Model, mut out: Vec<Effect>, message: str, kind: str) {
+    m.wizard.feedback = "$message"
+    m.wizard.feedback_kind = "$kind"
+    patch(mut out, .Wizard)
+}
+
+priv fn busy(mut m: Model, mut out: Vec<Effect>, on: bool) {
+    m.wizard.busy = on
+    patch(mut out, .Wizard)
+}
+
+pub fn open_wizard(mut m: Model, mut out: Vec<Effect>) {
+    if m.adding { return }
+    m.adding = true
+    patch(mut out, .Providers)
+    ask(mut m, mut out, .WizardOpen, "GET", "/providers", "")
+}
+
+pub fn on_wizard_open(mut m: Model, mut out: Vec<Effect>, ok: bool, status: u32, body: str) {
+    m.adding = false
+    patch(mut out, .Providers)
+    let data: Option<Providers> = if ok { try std.json.decode<Providers>(body) } else { .None }
+    let .Some(d) = data else {
+        show_error(mut m, mut out, error_text(status, body))
+        return
+    }
+    if m.wizard.open { return }
+    m.providers = d.providers.clone()
+    m.wizard = Wizard { open: true, providers: d.providers.clone(), accounts: d.accounts.clone(), rev: m.wizard.rev }
+    out.push(Effect.Dialog { id: "wizard-dialog", open: true })
+    show(mut m, mut out)
+}
+
+/// The dialog closed: nothing of it stays, so a typed key or redirect leaves the page too.
+pub fn wizard_closed(mut m: Model, mut out: Vec<Effect>) {
+    if !m.wizard.open { return }
+    out.push(Effect.Cancel(T_LOGIN))
+    let names: [str; 6] = ["login-start", "login-poll", "login-cancel", "login-recheck", "login-complete", "save-account"]
+    for name in names { drop_requests(mut m, mut out, name) }
+    m.wizard = Wizard { rev: m.wizard.rev + 1 }
+    patch(mut out, .Wizard)
+}
+
+/// Keeps what the person types, so it is still there when they step back.
+pub fn wizard_typed(mut m: Model, name: str, value: str) {
+    if !m.wizard.open { return }
+    match name {
+        "name" => m.wizard.name = "$value",
+        "path" => m.wizard.path = "$value",
+        "provider" => m.wizard.import_provider = "$value",
+        "method" => m.wizard.method = "$value",
+        "redirect" => m.wizard.redirect = "$value",
+        _ => (),
+    }
+}
+
+priv fn go(mut m: Model, mut out: Vec<Effect>, step: str) {
+    let from = m.wizard.step.clone()
+    m.wizard.history.push(move from)
+    m.wizard.step = "$step"
+    m.wizard.name = trim.both(m.wizard.name).to_owned()
+    m.wizard.path = trim.both(m.wizard.path).to_owned()
+    if step == "name" && m.wizard.kind != "import" && m.wizard.provider is .Some(p) {
+        let offered = methods_of(p)
+        if !offered.contains(m.wizard.method) { m.wizard.method = if offered.is_empty() { "" } else { offered[0].clone() } }
+    }
+    show(mut m, mut out)
+}
+
+pub fn choose_kind(mut m: Model, mut out: Vec<Effect>, kind: str) {
+    if !m.wizard.open || m.wizard.busy { return }
+    if m.wizard.kind != kind {
+        // Switching branch drops everything entered for the previous one.
+        m.wizard.provider = .None
+        m.wizard.name = ""
+        m.wizard.method = ""
+        m.wizard.source = ""
+        m.wizard.path = ""
+        m.wizard.import_provider = ""
+    }
+    m.wizard.kind = "$kind"
+    go(mut m, mut out, if kind == "import" { "source" } else { "provider" })
+}
+
+pub fn choose_provider(mut m: Model, mut out: Vec<Effect>, id: str) {
+    if !m.wizard.open || m.wizard.busy { return }
+    let found = m.wizard.providers.find_index { p => p.id == id }
+    let .Some(i) = found else { return }
+    let same = m.wizard.provider is .Some(now) && now.id == id
+    if !same {
+        m.wizard.name = ""
+        m.wizard.method = ""
+    }
+    let p: view Provider = m.wizard.providers[i]
+    m.wizard.provider = .Some(Provider { id: p.id.clone(), label: p.label.clone(), kind: p.kind.clone(), oauth: p.oauth, device: p.device })
+    go(mut m, mut out, if m.wizard.kind == "key" { "details" } else { "name" })
+}
+
+pub fn choose_source(mut m: Model, mut out: Vec<Effect>, source: str) {
+    if !m.wizard.open || m.wizard.busy { return }
+    if m.wizard.source != source {
+        m.wizard.path = ""
+        m.wizard.import_provider = ""
+    }
+    m.wizard.source = "$source"
+    go(mut m, mut out, if source == "file" { "path" } else { "name" })
+}
+
+/// The choices of the current step that can be used, as their actions, in page order.
+priv fn choices(w: Wizard) -> Vec<str> needs { Locale } {
+    let out: Vec<str> = []
+    match w.step {
+        "kind" => {
+            let account = w.providers.any { p => p.oauth || p.device }
+            let key = w.providers.any { p => p.kind == "api-key" }
+            if account { out.push("wiz-kind:account") }
+            if key { out.push("wiz-kind:key") }
+            if !w.providers.is_empty() { out.push("wiz-kind:import") }
+        },
+        "provider" => {
+            let order = offered(w)
+            for i in order { out.push("wiz-provider:${w.providers[i].id}") }
+        },
+        "source" => {
+            out.push("wiz-source:codex")
+            out.push("wiz-source:claude")
+            out.push("wiz-source:file")
+        },
+        _ => (),
+    }
+    out
+}
+
+/// Arrow keys move between choices, like a menu. `value` is the key and the focused action.
+pub fn wizard_key(mut m: Model, mut out: Vec<Effect>, value: str) -> bool needs { Locale } {
+    if !m.wizard.open { return false }
+    let cut = value.find("\n") ?? value.len()
+    let key: view str = value[..cut]
+    if key != "ArrowDown" && key != "ArrowUp" { return false }
+    let focused: view str = if cut < value.len() { value[cut + 1..] } else { "" }
+    let list = choices(m.wizard)
+    let found = list.find_index { c => c == focused }
+    let .Some(here) = found else { return false }
+    let n = list.len()
+    let next = if key == "ArrowDown" { (here + 1) % n } else { (here + n - 1) % n }
+    out.push(Effect.Focus("#wizard-body [data-act=\"${list[next]}\"]"))
+    true
+}
+
+pub fn wizard_back(mut m: Model, mut out: Vec<Effect>) {
+    if !m.wizard.open || m.wizard.busy || m.wizard.history.is_empty() { return }
+    if m.wizard.step == "login" {
+        cancel_login(mut m, mut out, "back")
+        return
+    }
+    step_back(mut m, mut out)
+}
+
+priv fn step_back(mut m: Model, mut out: Vec<Effect>) {
+    m.wizard.name = trim.both(m.wizard.name).to_owned()
+    m.wizard.path = trim.both(m.wizard.path).to_owned()
+    let last = m.wizard.history.len()
+    if last == 0 { return }
+    m.wizard.step = m.wizard.history[last - 1].clone()
+    m.wizard.history.truncate(last - 1)
+    show(mut m, mut out)
+}
+
+pub fn request_close(mut m: Model, mut out: Vec<Effect>) {
+    if !m.wizard.open {
+        out.push(Effect.Dialog { id: "wizard-dialog", open: false })
+        return
+    }
+    if m.wizard.busy { return }
+    if m.wizard.step == "login" {
+        cancel_login(mut m, mut out, "close")
+        return
+    }
+    out.push(Effect.Dialog { id: "wizard-dialog", open: false })
+}
+
+/// What follows a sign-in that is no longer pending: the step back, or the dialog closing.
+priv fn after_cancel(mut m: Model, mut out: Vec<Effect>, after: str) {
+    // A login that finished while cancelling stays on its result.
+    if !m.wizard.open || m.wizard.step != "login" { return }
+    if after == "close" {
+        out.push(Effect.Dialog { id: "wizard-dialog", open: false })
+        return
+    }
+    m.wizard.login = .None
+    step_back(mut m, mut out)
+}
+
+priv fn login_status(m: Model) -> str {
+    if m.wizard.login is .Some(l) { or_text(l.status, "") } else { "" }
+}
+
+priv fn login_id(m: Model) -> str {
+    if m.wizard.login is .Some(l) { or_text(l.id, "") } else { "" }
+}
+
+/// Asks the server to cancel the sign-in. The server answers with the real outcome: a login that
+/// finished first stays finished.
+priv fn cancel_login(mut m: Model, mut out: Vec<Effect>, after: str) {
+    if login_status(m) != "pending" {
+        after_cancel(mut m, mut out, after)
+        return
+    }
+    if login_fixed(m.wizard) {
+        say(mut m, mut out, SAVING, "error")
+        return
+    }
+    let id = login_id(m)
+    busy(mut m, mut out, true)
+    ask(mut m, mut out, .LoginCancel { id: id.clone(), after: "$after" }, "DELETE", "/logins/${segment(id)}", "")
+}
+
+pub fn on_login_cancel(mut m: Model, mut out: Vec<Effect>, ok: bool, status: u32, body: str, id: str, after: str) {
+    if !m.wizard.open { return }
+    if !ok {
+        busy(mut m, mut out, false)
+        if status == 404 {
+            // The server no longer knows this sign-in, so nothing is left to cancel.
+            if login_id(m) == id { apply_login(mut m, mut out, Login { status: .Some("cancelled") }) }
+            after_cancel(mut m, mut out, after)
+            return
+        }
+        say(mut m, mut out, if status == 409 { SAVING } else { error_text(status, body) }, "error")
+        return
+    }
+    let result: Option<Login> = try std.json.decode<Login>(body)
+    let state = if result is .Some(r) { or_text(r.status, "") } else { "" }
+    if state == "complete" || state == "failed" {
+        // The answer to a cancel says only how it ended; the sign-in itself has the account.
+        ask(mut m, mut out, .LoginRecheck { id: "$id", after: "$after" }, "GET", "/logins/${segment(id)}", "")
+        return
+    }
+    if login_id(m) != id {
+        busy(mut m, mut out, false)
+        return
+    }
+    if result is .Some(r) { apply_login(mut m, mut out, copy_login(r)) }
+    busy(mut m, mut out, false)
+    if login_status(m) != "pending" { after_cancel(mut m, mut out, after) }
+}
+
+pub fn on_login_recheck(mut m: Model, mut out: Vec<Effect>, ok: bool, body: str, id: str, after: str) {
+    if !m.wizard.open { return }
+    if login_id(m) != id {
+        busy(mut m, mut out, false)
+        return
+    }
+    let result: Option<Login> = if ok { try std.json.decode<Login>(body) } else { .None }
+    if result is .Some(r) { apply_login(mut m, mut out, copy_login(r)) }
+    busy(mut m, mut out, false)
+    if login_status(m) != "pending" { after_cancel(mut m, mut out, after) }
+}
+
+priv fn copy_account(a: Account) -> Account {
+    Account { id: a.id.clone(), provider: a.provider.clone(), email: opt(a.email), expires_at: opt(a.expires_at), shared_with: opt(a.shared_with), disabled: a.disabled }
+}
+
+priv fn copy_login(l: Login) -> Login {
+    Login { id: opt(l.id), status: opt(l.status), method: opt(l.method), url: opt(l.url), user_code: opt(l.user_code), error: opt(l.error), cancellable: l.cancellable, account: if l.account is .Some(a) { .Some(copy_account(a)) } else { .None } }
+}
+
+/// Merges a server status into the wizard. Only a change in what the person sees draws the body
+/// again; what they typed is in the model either way.
+priv fn apply_login(mut m: Model, mut out: Vec<Effect>, next: Login) {
+    let .Some(before) = m.wizard.login else { return }
+    let merged = Login {
+        id: if next.id.is_some() { opt(next.id) } else { opt(before.id) },
+        status: if next.status.is_some() { opt(next.status) } else { opt(before.status) },
+        method: if next.method.is_some() { opt(next.method) } else { opt(before.method) },
+        url: if next.url.is_some() { opt(next.url) } else { opt(before.url) },
+        user_code: if next.user_code.is_some() { opt(next.user_code) } else { opt(before.user_code) },
+        error: if next.error.is_some() { opt(next.error) } else { opt(before.error) },
+        cancellable: if next.cancellable.is_some() { next.cancellable } else { before.cancellable },
+        account: if next.account is .Some(a) { .Some(copy_account(a)) } else if before.account is .Some(a) { .Some(copy_account(a)) } else { .None },
+    }
+    let changed = merged.status != before.status || merged.error != before.error || merged.cancellable != before.cancellable
+    let state = or_text(merged.status, "")
+    m.wizard.login = .Some(move merged)
+    if state == "complete" || state == "failed" || state == "cancelled" { out.push(Effect.Cancel(T_LOGIN)) }
+    if state == "complete" {
+        settle_login(mut m, mut out)
+        return
+    }
+    if changed { show(mut m, mut out) }
+}
+
+priv fn settle_login(mut m: Model, mut out: Vec<Effect>) {
+    if m.wizard.settled { return }
+    m.wizard.settled = true
+    load_providers(mut m, mut out)
+    let account = if m.wizard.login is .Some(l) && l.account is .Some(a) { copy_account(a) } else { Account {} }
+    let error = if m.wizard.login is .Some(l) { or_text(l.error, "") } else { "" }
+    m.wizard.result = .Some(WizardResult { account: move account, error: move error, verb: "Signed in" })
+    m.wizard.history = []
+    m.wizard.step = "done"
+    show(mut m, mut out)
+}
+
+priv fn start_login(mut m: Model, mut out: Vec<Effect>) {
+    if m.wizard.busy { return }
+    let .Some(p) = m.wizard.provider else { return }
+    let body = "{\"provider\":${quoted(p.id)}"
+    if !m.wizard.name.is_empty() { body.push(",\"name\":${quoted(m.wizard.name)}") }
+    body.push(",\"method\":${quoted(m.wizard.method)}}")
+    m.wizard.busy = true
+    say(mut m, mut out, "Starting sign-in…", "")
+    ask(mut m, mut out, .LoginStart, "POST", "/logins", body)
+}
+
+pub fn on_login_start(mut m: Model, mut out: Vec<Effect>, ok: bool, status: u32, body: str) {
+    if !m.wizard.open { return }
+    let login: Option<Login> = if ok { try std.json.decode<Login>(body) } else { .None }
+    if login.is_none() {
+        m.wizard.busy = false
+        say(mut m, mut out, error_text(status, body), "error")
+        return
+    }
+    m.wizard.login = move login
+    m.wizard.settled = false
+    m.wizard.redirect = ""
+    go(mut m, mut out, "login")
+    out.push(Effect.Every { ms: 1400, timer: T_LOGIN })
+    busy(mut m, mut out, false)
+}
+
+pub fn poll_login(mut m: Model, mut out: Vec<Effect>) {
+    if !m.wizard.open || m.wizard.polling || login_status(m) != "pending" { return }
+    let id = login_id(m)
+    m.wizard.polling = true
+    ask(mut m, mut out, .LoginPoll { id: id.clone() }, "GET", "/logins/${segment(id)}", "")
+}
+
+pub fn on_login_poll(mut m: Model, mut out: Vec<Effect>, ok: bool, status: u32, body: str, id: str) {
+    if !m.wizard.open { return }
+    m.wizard.polling = false
+    if login_id(m) != id { return }
+    if ok {
+        let next: Option<Login> = try std.json.decode<Login>(body)
+        if m.wizard.step == "login" && next is .Some(n) { apply_login(mut m, mut out, copy_login(n)) }
+        return
+    }
+    // The server drops a sign-in after 15 minutes and on restart.
+    if status == 404 { apply_login(mut m, mut out, Login { status: .Some("cancelled") }) }
+    say(mut m, mut out, error_text(status, body), "error")
+}
+
+priv fn submit_redirect(mut m: Model, mut out: Vec<Effect>) {
+    let redirect = trim.both(m.wizard.redirect).to_owned()
+    if redirect.is_empty() {
+        say(mut m, mut out, "Paste the full redirect URL first.", "error")
+        return
+    }
+    let id = login_id(m)
+    busy(mut m, mut out, true)
+    ask(mut m, mut out, .LoginComplete, "POST", "/logins/${segment(id)}/complete", "{\"redirect\":${quoted(redirect)}}")
+}
+
+pub fn on_login_complete(mut m: Model, mut out: Vec<Effect>, ok: bool, status: u32, body: str) {
+    if !m.wizard.open { return }
+    m.wizard.busy = false
+    if ok {
+        m.wizard.redirect = ""
+        m.wizard.rev += 1
+        say(mut m, mut out, "Redirect submitted. Waiting for account…", "")
+    } else {
+        say(mut m, mut out, error_text(status, body), "error")
+    }
+}
+
+priv fn save_account(mut m: Model, mut out: Vec<Effect>, key: str) {
+    let w: view Wizard = m.wizard
+    let body = "{"
+    let path = "/accounts"
+    let verb = "API key saved"
+    let file = w.kind != "key" && w.source == "file"
+    // In an import from a file the provider is the one chosen there, and only if one was chosen.
+    let provider = if file { w.import_provider.clone() } else if w.provider is .Some(p) { p.id.clone() } else { "" }
+    if !provider.is_empty() { body.push("\"provider\":${quoted(provider)}") }
+    if !w.name.is_empty() { body.push("${if body.len() > 1 { "," } else { "" }}\"name\":${quoted(w.name)}") }
+    let comma = if body.len() > 1 { "," } else { "" }
+    if w.kind == "key" {
+        body.push("$comma\"key\":${quoted(key)}")
+    } else {
+        path = "/accounts/import"
+        verb = "Imported"
+        if file { body.push("$comma\"path\":${quoted(w.path)}") } else { body.push("$comma\"source\":${quoted(w.source)}") }
+    }
+    body.push("}")
+    m.wizard.busy = true
+    say(mut m, mut out, "Saving…", "")
+    ask(mut m, mut out, .SaveAccount { verb: "$verb" }, "POST", path, body)
+}
+
+pub fn on_save_account(mut m: Model, mut out: Vec<Effect>, ok: bool, status: u32, body: str, verb: str) {
+    if ok { load_providers(mut m, mut out) }
+    if !m.wizard.open { return }
+    let data: Option<AccountResult> = if ok { try std.json.decode<AccountResult>(body) } else { .None }
+    let .Some(d) = data else {
+        m.wizard.busy = false
+        say(mut m, mut out, error_text(status, body), "error")
+        return
+    }
+    let account = if d.account is .Some(a) { copy_account(a) } else { Account {} }
+    let note = if d.config is .Some(c) { or_text(c.error, "") } else { "" }
+    m.wizard.result = .Some(WizardResult { account: move account, config_error: move note, verb: "$verb" })
+    m.wizard.history = []
+    m.wizard.step = "done"
+    show(mut m, mut out)
+    busy(mut m, mut out, false)
+}
+
+priv fn form_field(form: std.json.Value, name: str) -> str {
+    if form.get_view(name) is .Some(v) { v.as_str() ?? "" } else { "" }
+}
+
+/// The dialog's main button, or Enter in one of its fields.
+pub fn submit_wizard(mut m: Model, mut out: Vec<Effect>, form_text: str) {
+    if !m.wizard.open || m.wizard.busy { return }
+    let step = m.wizard.step.clone()
+    if step == "done" {
+        out.push(Effect.Dialog { id: "wizard-dialog", open: false })
+        return
+    }
+    if step == "login" {
+        if login_status(m) == "pending" {
+            let manual = m.wizard.login is .Some(l) && (l.method ?? "") == "manual"
+            if manual { submit_redirect(mut m, mut out) }
+        } else {
+            wizard_back(mut m, mut out)
+        }
+        return
+    }
+    let form = std.json.Value.parse(form_text) ?? .Null
+    m.wizard.name = trim.both(m.wizard.name).to_owned()
+    m.wizard.path = trim.both(m.wizard.path).to_owned()
+    if step == "path" {
+        if m.wizard.path.is_empty() {
+            say(mut m, mut out, "Enter a file path.", "error")
+            return
+        }
+        save_account(mut m, mut out, "")
+    } else if step == "name" {
+        if m.wizard.kind == "import" { save_account(mut m, mut out, "") } else { start_login(mut m, mut out) }
+    } else if step == "details" {
+        let key = form_field(form, "key")
+        if trim.both(key).is_empty() {
+            say(mut m, mut out, "Enter an API key.", "error")
+            return
+        }
+        save_account(mut m, mut out, key)
+    }
+}

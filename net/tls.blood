@@ -1,0 +1,109 @@
+namespace net
+
+priv struct Contexts { values: Vec<(wire.Profile, Ctx)> = [] }
+priv struct Tls { ssl: Ssl, rx: Bio, tx: Bio, protocol: i32 = 0 }
+priv struct Duplex {
+    rx: std.bytes.Bytes = std.bytes.Bytes.new(), tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    eof: bool = false,
+}
+
+priv fn tls_error() -> wire.Broken { broken(.Tls, "TLS handshake or verification failed") }
+
+pub fn Contexts.context(mut c: Contexts, kind: wire.Profile) -> Ctx needs { Boring } fails { wire.Broken } {
+    for pair in c.values {
+        let (key, ctx) = pair
+        if key == kind { return ctx }
+    }
+    let .Some(ctx) = Boring.init(Boring.method()) else { fail tls_error() }
+    errdefer Boring.release(ctx)
+    let name = match kind { .Standard => "standard", .Http1 => "http1", .Node => "node", .Chrome => "chrome" }
+    if !profile(ctx, name) || Boring.trust(ctx) != 1 { fail tls_error() }
+    Boring.verify(ctx, 1, 0)
+    c.values.push((kind, ctx))
+    ctx
+}
+
+pub fn Contexts.release(mut c: Contexts) needs { Boring } {
+    for pair in c.values { let (_, ctx) = pair; Boring.release(ctx) }
+    c.values.clear()
+}
+
+pub fn Contexts.start(mut c: Contexts, kind: wire.Profile, host: str, http1: bool) -> Tls
+    needs { Boring } fails { wire.Broken }
+{
+    let ctx = c.context(kind)?
+    let .Some(ssl) = Boring.create(ctx) else { fail tls_error() }
+    errdefer Boring.free(ssl)
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(host) ?? fail tls_error()
+        if (try std.sys.IpAddr.parse(host)) is .Ok(_) {
+            let .Some(param) = Boring.param(ssl) else { fail tls_error() }
+            if Boring.ip(param, name) != 1 { fail tls_error() }
+        } else if host.is_empty() || Boring.sni(ssl, name) != 1 || Boring.host(ssl, name) != 1 { fail tls_error() }
+    }
+    let alpn = if http1 || (kind is .Node | .Http1) { "\x08http/1.1" } else { "\x02h2\x08http/1.1" }
+    if Boring.alpn(ssl, alpn) != 0 { fail tls_error() }
+    let .Some(rx) = Boring.new_bio(Boring.mem()) else { fail tls_error() }
+    let .Some(tx) = Boring.new_bio(Boring.mem()) else {
+        let _ = Boring.free_bio(rx)
+        fail tls_error()
+    }
+    Boring.attach(ssl, rx, tx)
+    Tls { ssl, rx, tx }
+}
+
+/// Takes what came up from below: handshake messages, and then every record there is, since the buffer under the library
+/// shifts what is left at each read. Returns whether some of it is still waiting.
+pub fn Tls.open(mut t: Tls, mut down: Duplex, mut up: Duplex, mut buf: [u8]) -> bool
+    needs { Boring } fails { wire.Broken }
+{
+    if buf.len() != SLICE { fail tls_error() }
+    loop {
+        let had = down.rx.len()
+        if had > 0 && Boring.pending(t.rx) < SLICE {
+            let n = std.num.min(SLICE, had)
+            if Boring.b_write(t.rx, down.rx.view_of(), n.to_i32()) != n.to_i32() { fail tls_error() }
+            down.rx.consume(n)
+        }
+        if t.protocol == 0 {
+            Boring.clear_errors()
+            let rc = Boring.connect(t.ssl)
+            if rc == 1 {
+                t.protocol = Boring.protocol(t.ssl)
+                if t.protocol == 0 { fail tls_error() }
+            } else if !(Boring.error(t.ssl, rc) is 2 | 3) || down.eof { fail tls_error() }
+        }
+        while t.protocol != 0 && !up.eof && up.rx.len() < 65_536 {
+            Boring.clear_errors()
+            let rc = Boring.read(t.ssl, mut buf, SLICE.to_i32())
+            if rc > 0 && rc.to_u64() <= SLICE { up.rx.push_bytes(buf[0..rc.to_u64()]); continue }
+            let err = Boring.error(t.ssl, rc)
+            if err == 6 { up.eof = true }
+            // What was read before the connection broke still counts, so the failure waits for the next pass.
+            else if (!(err is 2 | 3) || down.eof) && up.rx.is_empty() { fail broken(.Sent, "truncated TLS stream") }
+            break
+        }
+        if down.rx.is_empty() || down.rx.len() == had || up.rx.len() >= 65_536 { break }
+    }
+    !down.rx.is_empty() || Boring.buffered(t.ssl) > 0 || up.rx.len() >= 65_536 || (down.eof && !up.eof)
+}
+
+/// Sends down what waits above, and what the library itself has to say. Returns whether some of it is still waiting.
+pub fn Tls.seal(mut t: Tls, mut down: Duplex, mut up: Duplex, mut buf: [u8]) -> bool
+    needs { Boring } fails { wire.Broken }
+{
+    loop {
+        while Boring.pending(t.tx) > 0 && down.tx.len() < 65_536 {
+            let n = Boring.b_read(t.tx, mut buf, SLICE.to_i32())
+            if n <= 0 || n.to_u64() > SLICE { fail tls_error() }
+            down.tx.push_bytes(buf[0..n.to_u64()])
+        }
+        if t.protocol == 0 || up.tx.is_empty() || down.tx.len() >= 65_536 { break }
+        let n = std.num.min(SLICE, up.tx.len())
+        Boring.clear_errors()
+        let rc = Boring.write(t.ssl, up.tx.view_of(), n.to_i32())
+        if rc <= 0 || rc.to_u64() > n { fail broken(.Sent, "TLS write failed") }
+        up.tx.consume(rc.to_u64())
+    }
+    !up.tx.is_empty() || Boring.pending(t.tx) > 0
+}

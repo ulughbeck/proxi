@@ -1,0 +1,591 @@
+/// One Responses WebSocket client as a state machine, driven like a `Turn`. An accepted upstream turn is never replayed.
+/// This file reads the first event and finds an account that takes it; `socket_run.blood` relays afterwards, and
+/// `socket_fallback.blood` serves accounts without a WebSocket endpoint. Ported from src/gateway/websocket.rs.
+namespace gateway
+
+/// A close code that tells the client to reconnect and send the turn again with its whole conversation.
+const REPLAY: u16 = 1012
+/// A close code that tells the client to wait before it reconnects.
+const BACKOFF: u16 = 1013
+/// A turn whose upstream sends nothing for this long has stalled. Codex uses the same limit for streams.
+const IDLE_LIMIT: std.time.Duration = std.time.Duration { ns: 300_000_000_000 }
+const FIRST_EVENT: std.time.Duration = std.time.Duration { ns: 60_000_000_000 }
+/// The most of a refused handshake's body that is read.
+const MAX_HANDSHAKE_BODY: u64 = 65_536
+const SOCKET: str = "proxi::gateway::websocket"
+
+/// What an upstream exchange did.
+pub enum Up {
+    Head { status: u16, headers: wire.Headers }
+    /// Of a refused handshake, or of the HTTP fallback.
+    Bytes(Vec<u8>)
+    End
+    Text(str)
+    Binary
+    /// A ping, which was answered, or a pong.
+    Alive
+    Closed
+    Broken(wire.Broken)
+}
+
+pub enum Heard {
+    Text(str)
+    Binary
+    ClientGone
+    /// From the connection the turn runs on.
+    Main(Up)
+    /// From one being tried.
+    Trial(Up)
+    Tick
+
+    // A worker's answers.
+    Began
+    Failed(failure.Error)
+    /// The handshake request, with the first event ready to follow it.
+    Ready { request: Result<net.Request, wire.Broken>, record: record.Attempt }
+    Unready { error: failure.Error, next: bool }
+    /// The accounts a refused turn can move to.
+    Movable(Vec<account.Loaded>)
+    /// A client event went upstream.
+    Passed
+    Inner(Input)
+}
+
+pub enum Do {
+    Work(Chore)
+    /// Opens the exchange being tried.
+    Open(net.Request)
+    /// The tried exchange replaces the one the turn ran on.
+    Adopt
+    /// Closes the tried exchange.
+    Drop
+    /// Nothing more is needed from the tried exchange. What is left of it is read, as for `Action.Release`.
+    Rest
+    /// Asks an exchange for its next piece: the tried one while there is one.
+    More
+    /// An event for the upstream: the tried exchange while there is one.
+    Up(str)
+    /// An event for the client.
+    Say(str)
+    /// Says goodbye, with a reason when there is one.
+    Close(Option<(u16, str)>)
+}
+
+/// What a worker does with the socket before the next step.
+pub enum Chore {
+    /// Read the first event and rank the accounts.
+    Begin(str)
+    Connect { rejected: Option<str> }
+    /// Prepare a client event for the connection the turn runs on.
+    Pass(str)
+    /// Find the accounts a refused turn can move to.
+    Move
+    /// Start a turn over HTTP.
+    Fall(str)
+    Inner(Task)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Stage {
+    /// Nothing came yet.
+    First
+    /// Finding an account for an event.
+    Opening
+    Running
+    /// Over HTTP, one turn at a time.
+    Fallback
+    Over
+}
+
+/// Why an account is being looked for.
+@derive(Copy, Eq, Show)
+pub enum Purpose {
+    First
+    /// The running turn was refused before any output.
+    Move
+    /// The upstream connection is too old for another turn.
+    Renew
+}
+
+@derive(Copy, Eq, Show)
+priv enum Handshake { Preparing, Upgrading, Refusing, Holding }
+
+/// Offers an event to each account in turn until one takes it.
+pub struct Opening {
+    pub purpose: Purpose
+    pub candidates: Vec<account.Loaded> = []
+    priv next: u64 = 0
+    /// Accounts the event went to.
+    pub tried: Vec<str> = []
+    priv last_error: failure.Error = failure.Error.Upstream { status: 503, message: "no account accepted the WebSocket connection", retry_after: .None }
+    /// The frames of the last account that refused the turn before any output, for the client if no other
+    /// account takes it.
+    priv refused: Vec<str> = []
+    pub alone: bool = false
+
+    pub who: Option<account.Loaded> = .None
+    priv stage: Handshake = .Preparing
+    pub refreshed: bool = false
+    pub credentials: account.Credentials = account.Credentials {}
+    pub restore: provider.Restore = .None
+    /// The prepared event, sent when the handshake is through.
+    pub event: str = ""
+    priv dispatch: routing.Dispatch = routing.Dispatch { login: 0, sequence: 0, started: 0 }
+    priv at: u64 = 0
+    priv status: u16 = 0
+    priv headers: wire.Headers = wire.Headers {}
+    priv body: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv held: Vec<str> = []
+    priv held_bytes: u64 = 0
+    /// Something no relay accepts came after the held frames.
+    priv spoiled: bool = false
+}
+
+pub struct Socket {
+    /// The handshake's record, which each turn's record names as its parent.
+    pub connection: Trace
+    pub headers: wire.Headers
+    pub stage: Stage = .First
+    pub deadline: Option<u64> = .None
+    pub ids: ir.Fresh
+    /// The client's session, by hash, when it named one, and one that always exists.
+    pub session_key: Option<str> = .None
+    pub session: str = ""
+    /// The session's key in the routing table.
+    pub binding: Option<str> = .None
+    pub route: str = ""
+    pub model: str = ""
+    pub writer: Option<str> = .None
+    /// The event being offered to accounts.
+    pub body: json.Value = json.Value {}
+    pub tries: Tries = Tries {}
+    /// The running turn's record.
+    pub trace: Trace
+    pub opening: Opening = Opening { purpose: .First }
+    pub run: Run = Run {}
+    pub fall: Fall = Fall {}
+}
+
+pub fn socket(move connection: Trace, move headers: wire.Headers, seed: str, now: Now) -> Socket {
+    let trace = connection.child("", now)
+    Socket { connection, headers, ids: ir.Fresh { seed: seed.clone() }, trace, deadline: deadline(now, FIRST_EVENT) }
+}
+
+/// Whether the client's next event may be read now.
+pub fn Socket.listens(s: Socket) -> bool {
+    match s.stage { .First | .Running => true, .Opening | .Over => false, .Fallback => s.fall.inner.is_none() }
+}
+
+/// An error as the frame the upstream sends for a failed request: the HTTP error body with its status and headers,
+/// so the client learns the kind of error and how long to wait. Reference: CLIProxyAPI
+/// buildResponsesWebsocketErrorPayload.
+pub fn error_frame(error: failure.Error) -> json.Value {
+    let frame = error_json(.Responses, error)
+    frame.set("type", json.string("error"))
+    frame.set("status", json.uint(error.status().to_u64()))
+    if error.retry_after() is .Some(delay) {
+        frame.set("headers", json.object().with_str("retry-after", "${std.num.max<u64>(whole_seconds(delay), 1)}"))
+    }
+    for h in described(error) { frame.set_in("headers", h.name, json.string(h.value)) }
+    frame
+}
+
+/// Ends the connection with an error the client sees.
+pub fn Socket.fail(mut s: Socket, error: failure.Error, now: Now, mut out: Vec<Do>) needs { Hub, px.Journal } {
+    out.push(.Say(error_frame(error).encode()))
+    s.over(now, mut out)
+}
+
+/// Ends the turn's record as failed, then the connection.
+pub fn Socket.fail_turn(mut s: Socket, error: failure.Error, now: Now, mut out: Vec<Do>) needs { Hub, px.Journal } {
+    // An event that could not be read has no record.
+    if !s.trace.request.id.is_empty() {
+        s.trace.request.status = .Some(error.status())
+        s.trace.end(.Error, now)
+    }
+    s.fail(error, now, mut out)
+}
+
+/// The connection is done. A turn still running did not finish.
+pub fn Socket.over(mut s: Socket, now: Now, mut out: Vec<Do>) needs { Hub, px.Journal } {
+    if s.stage == .Over { return }
+    out.push(.Close(.None))
+    let started = s.stage != .First
+    s.release()
+    if started { s.trace.end(if s.stage == .Running { .ClientDisconnected } else { .Cancelled }, now); s.trace.save() }
+    s.stage = .Over
+    s.deadline = .None
+}
+
+/// Advances the connection. Nothing here waits.
+pub fn listen(mut s: Socket, move heard: Heard, now: Now, mut out: Vec<Do>) needs { Hub, auth.Sessions, px.Settings, px.Journal } {
+    if s.stage == .Over { return }
+    match move heard {
+        .ClientGone => { s.lost(now); s.over(now, mut out) },
+        .Binary => s.fail(invalid("Responses accepts text events"), now, mut out),
+        .Text(text) => match s.stage {
+            .First => { s.stage = .Opening; s.deadline = .None; out.push(.Work(.Begin(move text))) },
+            .Running => out.push(.Work(.Pass(move text))),
+            .Fallback => out.push(.Work(.Fall(move text))),
+            .Opening | .Over => (),
+        },
+        .Began => s.offer(now, mut out),
+        .Failed(error) => if s.stage == .Running { s.fail(error, now, mut out) } else { s.fail_turn(error, now, mut out) },
+        .Ready { request, record } => s.ready(move request, move record, now, mut out),
+        .Unready { error, next } => if next { s.turned_away(move error, [], now, mut out) } else { s.stopped(error, now, mut out) },
+        .Movable(accounts) => s.movable(move accounts, now, mut out),
+        .Trial(up) => if s.stage == .Fallback { s.fallback(up_input(move up), now, mut out) } else { s.trial(move up, now, mut out) },
+        .Main(up) => s.relayed(move up, now, mut out),
+        .Inner(input) => s.fallback(move input, now, mut out),
+        .Passed => { s.set_deadline(); s.catch_up(now, mut out) },
+        .Tick => s.ticked(now, mut out),
+    }
+    s.trace.save()
+}
+
+/// A client that left while a turn ran over HTTP takes that turn with it.
+priv fn Socket.lost(mut s: Socket, now: Now) needs { Hub, auth.Sessions, px.Settings, px.Journal } {
+    if move std.mem.replace<Option<Turn>>(mut s.fall.inner, .None) is .Some(turn) {
+        let t = turn
+        let none: Vec<Action> = []
+        step(mut t, .ClientGone, now, mut none)
+        s.trace = move t.trace
+        s.trace.end(.ClientDisconnected, now)
+    }
+}
+
+priv fn Socket.ticked(mut s: Socket, now: Now, mut out: Vec<Do>) needs { Hub, auth.Sessions, px.Settings, px.Journal } {
+    match s.stage {
+        .First => if now.mono >= (s.deadline ?? std.u64.MAX) { s.fail(invalid("WebSocket initial request timed out"), now, mut out) },
+        .Opening => if now.mono >= (s.deadline ?? std.u64.MAX) { s.held_long_enough(now, mut out) },
+        .Running => s.run_ticked(now, mut out),
+        .Fallback => s.fallback(.Tick, now, mut out),
+        .Over => (),
+    }
+}
+
+// ---------------------------------------------------------------- offering an event to accounts
+
+/// Offers the event to the next account that may be tried. A turn already running on the client's socket cannot use the
+/// HTTP fallback, so then an account without a WebSocket endpoint is skipped.
+pub fn Socket.offer(mut s: Socket, now: Now, mut out: Vec<Do>) needs { Hub, auth.Sessions, px.Settings, px.Journal } {
+    s.stage = .Opening
+    s.deadline = .None
+    let midstream = s.opening.purpose != .First
+    let settings = px.Settings.current()
+    while s.opening.next < s.opening.candidates.len() {
+        let index = s.opening.next
+        s.opening.next += 1
+        let who = s.opening.candidates[index].clone()
+        let notes: Vec<Note> = []
+        let ok = true
+        let tries = s.tries
+        let there = providers.supports_websocket(who.provider)
+        Hub.core { mut c =>
+            // A renewed connection stays on its account, which was counted when the turn began.
+            if s.opening.purpose != .Renew { ok = admits(mut c.state, mut tries, settings, who, s.model, now.mono, mut notes) }
+            if ok && there && (index > 0 || s.opening.purpose == .Move) { reserve(mut c.state, s.binding, who.id, now.mono, mut notes) }
+        }
+        s.tries = tries
+        s.trace.notes(move notes, now)
+        if !ok { continue }
+        if !there {
+            if midstream { continue }
+            s.fall_back(now, mut out)
+            return
+        }
+        s.opening.tried.push(who.id.clone())
+        s.opening.who = .Some(who)
+        s.opening.stage = .Preparing
+        s.opening.refreshed = false
+        out.push(.Work(.Connect { rejected: .None }))
+        return
+    }
+    s.unopened(now, mut out)
+}
+
+/// The account's try, for the rules in outcome.blood.
+priv fn Socket.offering(s: Socket) -> Option<Try> {
+    let .Some(who) = s.opening.who else { return .None }
+    .Some(Try { who: who.clone(), model: s.model.clone(), dispatch: s.opening.dispatch, keep: s.opening.alone })
+}
+
+/// The handshake request is ready to go out.
+priv fn Socket.ready(mut s: Socket, move request: Result<net.Request, wire.Broken>, move record: record.Attempt, now: Now, mut out: Vec<Do>)
+    needs { Hub, auth.Sessions, px.Settings, px.Journal } {
+    let login: u64 = if s.opening.who is .Some(who) { who.login } else { 0 }
+    let sent = s.opening.dispatch
+    Hub.core { mut c => sent = dispatch(mut c.state, login, now.mono) }
+    s.opening.dispatch = sent
+    s.opening.at = s.trace.begin(move record, now)
+    s.opening.stage = .Upgrading
+    match move request { .Ok(r) => out.push(.Open(move r)), .Err(b) => s.trial(.Broken(move b), now, mut out) }
+}
+
+/// What the exchange being tried did.
+priv fn Socket.trial(mut s: Socket, move up: Up, now: Now, mut out: Vec<Do>) needs { Hub, auth.Sessions, px.Settings, px.Journal } {
+    if s.stage != .Opening { return }
+    match s.opening.stage {
+        .Preparing => (),
+        .Upgrading => match move up {
+            .Head { status, headers } => s.shaken(status, move headers, now, mut out),
+            .Broken(b) => s.unconnected(move b, now, mut out),
+            _ => s.unconnected(wire.Broken { phase: .Sent, detail: "connection closed before a response" }, now, mut out),
+        },
+        .Refusing => match move up {
+            .Bytes(chunk) => {
+                s.opening.body.push_bytes(chunk)
+                if s.opening.body.len() < MAX_HANDSHAKE_BODY { out.push(.More) } else { s.unwelcome(now, mut out) }
+            },
+            _ => s.unwelcome(now, mut out),
+        },
+        .Holding => s.hold(move up, now, mut out),
+    }
+}
+
+/// The handshake got no answer.
+priv fn Socket.unconnected(mut s: Socket, move b: wire.Broken, now: Now, mut out: Vec<Do>) needs { Hub, auth.Sessions, px.Settings, px.Journal } {
+    let at = s.opening.at
+    s.trace.error(at, b.detail)
+    s.trace.finish(at, if b.sent() { .TransportError } else { .ConnectError }, now)
+    out.push(.Drop)
+    if b.sent() { s.stopped(.Transport(b), now, mut out) } else { s.turned_away(.Transport(move b), [], now, mut out) }
+}
+
+/// The upstream answered the handshake.
+priv fn Socket.shaken(mut s: Socket, status: u16, move headers: wire.Headers, now: Now, mut out: Vec<Do>) needs { Hub, auth.Sessions, px.Settings, px.Journal } {
+    let .Some(who) = s.opening.who else { return }
+    let at = s.opening.at
+    observed(who, providers.usage_from_headers(who.provider, headers, now.wall))
+    s.trace.headers(at, status, headers)
+    if status == 101 {
+        out.push(.Up(std.mem.take(mut s.opening.event)))
+        // A renewed connection takes the turn at once: the client has seen nothing of it, and a failure is its own.
+        if s.opening.purpose == .Renew { s.renewed(now, mut out); return }
+        s.opening.stage = .Holding
+        s.opening.held = []
+        s.opening.held_bytes = 0
+        s.opening.spoiled = false
+        s.deadline = deadline(now, turn.STALL_WAIT)
+        out.push(.More)
+        return
+    }
+    if status == 401 && !s.opening.refreshed && s.opening.credentials.refresh_token.is_some() {
+        s.trace.error(at, "upstream rejected the access token (401); refreshing it")
+        s.trace.finish(at, .TokenRefresh, now)
+        s.opening.refreshed = true
+        s.opening.stage = .Preparing
+        out.push(.Rest)
+        out.push(.Work(.Connect { rejected: .Some(s.opening.credentials.access_token.expose().to_owned()) }))
+        return
+    }
+    if status is 404 | 405 | 426 | 501 {
+        s.trace.finish(at, .HttpFallback, now)
+        out.push(.Rest)
+        if s.opening.purpose == .First { s.fall_back(now, mut out) } else { s.offer(now, mut out) }
+        return
+    }
+    // The body says why, such as a usage limit and when it resets.
+    s.opening.status = status
+    s.opening.headers = move headers
+    s.opening.body = std.bytes.Bytes.new()
+    s.opening.stage = .Refusing
+    out.push(.More)
+}
+
+/// The upstream refused the handshake, and its body is here.
+priv fn Socket.unwelcome(mut s: Socket, now: Now, mut out: Vec<Do>) needs { Hub, auth.Sessions, px.Settings, px.Journal } {
+    let .Some(try_) = s.offering() else { return }
+    out.push(.Drop)
+    let at = s.opening.at
+    let status = s.opening.status
+    let bytes = std.mem.replace<std.bytes.Bytes>(mut s.opening.body, std.bytes.Bytes.new())
+    if providers.shared.signature_block(status, bytes.view_of()) {
+        s.trace.error(at, "error code: 1010")
+        s.trace.finish(at, .Rejected, now)
+        s.stopped(.Upstream { status, message: "error code: 1010", retry_after: .None }, now, mut out)
+        return
+    }
+    let body = json.parse_bytes(bytes.view_of()) ?? json.null()
+    s.trace.value(at, .Responses, body)
+    let message = upstream_message(body) ?? "WebSocket upgrade returned HTTP $status"
+    s.trace.error(at, message)
+    s.trace.finish(at, .Rejected, now)
+    let notes: Vec<Note> = []
+    let f = read(try_.who, status, s.opening.headers, body, now, mut notes)
+    let result = failed(try_, f, .Upstream { status: f.status, message, retry_after: f.retry_after }, now, mut notes)
+    s.trace.notes(move notes, now)
+    match move result { .Next(error) => s.turned_away(move error, [], now, mut out), .Stop(error) => s.stopped(error, now, mut out) }
+}
+
+/// Holds the first turn's frames until it has output or ends, as an HTTP stream does, so an account that refuses
+/// the turn before any output (a usage limit, capacity, a server error) is replaced by another without the client
+/// seeing it or its socket closing. After the turn is committed the frames go to the client and are never
+/// replayed. Reference: CLIProxyAPI 86a1aabf, which holds Codex bootstrap frames the same way.
+priv fn Socket.hold(mut s: Socket, move up: Up, now: Now, mut out: Vec<Do>) needs { Hub, auth.Sessions, px.Settings, px.Journal } {
+    match move up {
+        .Alive => out.push(.More),
+        .Text(text) => {
+            s.opening.held_bytes += text.len()
+            let first = s.opening.held.is_empty()
+            let i = formats.item(ir.Sse { data: text.clone() })
+            let parser = responses_parser()
+            let end = parser.end(i)
+            let bad = end == .Some(.Failed) || parser.failed(i)
+            s.opening.held.push(move text)
+            if bad {
+                let notes: Vec<Note> = []
+                let error = s.refusal(i, now, mut notes)
+                s.trace.notes(move notes, now)
+                if move error is .Some(e) { let frames = std.mem.take(mut s.opening.held); s.declined(move e, move frames, now, mut out); return }
+            }
+            let more = end.is_none() && parser.holdable(i) && s.opening.held.len() <= turn.BOOTSTRAP_EVENTS && s.opening.held_bytes <= turn.BOOTSTRAP_BYTES
+            if !more { s.opened(now, mut out); return }
+            if first { s.deadline = deadline(now, turn.BOOTSTRAP_WAIT) }
+            out.push(.More)
+        },
+        // A frame the relay rejects is for the relay to report after the others.
+        .Binary => { s.opening.spoiled = true; s.opened(now, mut out) },
+        // A pre-output close or transport error fails over to another account, as for an HTTP stream.
+        .Broken(b) => s.dropped(disconnected(b.detail), now, mut out),
+        _ => s.dropped(disconnected("upstream WebSocket closed before any output"), now, mut out),
+    }
+}
+
+/// The upstream left the turn before any output, so the client has seen nothing and another account can take it.
+/// Reference: CLIProxyAPI readStreamBootstrap, which moves to the next auth.
+priv fn Socket.dropped(mut s: Socket, refusal: Refusal, now: Now, mut out: Vec<Do>) needs { Hub, auth.Sessions, px.Settings, px.Journal } {
+    let .Some(try_) = s.offering() else { return }
+    let notes: Vec<Note> = []
+    let f = read(try_.who, refusal.status, refusal.headers, refusal.body, now, mut notes)
+    let result = failed(try_, f, .Upstream { status: f.status, message: refusal.message.clone(), retry_after: f.retry_after }, now, mut notes)
+    s.trace.notes(move notes, now)
+    s.declined(result.error(), [], now, mut out)
+}
+
+/// The hold or the wait for a first event ended.
+priv fn Socket.held_long_enough(mut s: Socket, now: Now, mut out: Vec<Do>) needs { Hub, auth.Sessions, px.Settings, px.Journal } {
+    if s.opening.stage != .Holding { return }
+    if s.opening.held.is_empty() { s.dropped(stalled(), now, mut out) } else { s.opened(now, mut out) }
+}
+
+/// Cools the account for a first turn it refused before any output, and returns the error when another account
+/// should take the turn. A rejected token or a request every account would refuse is left to the relay.
+priv fn Socket.refusal(s: Socket, i: formats.Item, now: Now, mut notes: Vec<Note>) -> Option<failure.Error> needs { Hub, auth.Sessions } {
+    let .Some(try_) = s.offering() else { return .None }
+    let .Some(r) = frame_reading(try_.who, i, now, mut notes) else { return .None }
+    if r.status == 401 || !r.failure.retryable { return .None }
+    match failed(try_, r.failure, r.error.clone(), now, mut notes) { .Next(error) => .Some(error.clone()), .Stop(_) => .None }
+}
+
+/// The account refused the event before any output.
+priv fn Socket.declined(mut s: Socket, move error: failure.Error, move frames: Vec<str>, now: Now, mut out: Vec<Do>) needs { Hub, auth.Sessions, px.Settings, px.Journal } {
+    out.push(.Drop)
+    s.trace.error(s.opening.at, error.message())
+    s.trace.finish(s.opening.at, .Refused, now)
+    s.turned_away(move error, move frames, now, mut out)
+}
+
+/// Goes to the next account after a refusal.
+priv fn Socket.turned_away(mut s: Socket, move error: failure.Error, move frames: Vec<str>, now: Now, mut out: Vec<Do>) needs { Hub, auth.Sessions, px.Settings, px.Journal } {
+    if s.opening.purpose == .Renew { s.unopened(now, mut out); return }
+    let id: str = if s.opening.who is .Some(who) { who.id.clone() } else { "" }
+    s.trace.event("failover", json.object().with_str("account", id).with("status", json.uint(error.status().to_u64())), now)
+    s.opening.last_error = move error
+    s.opening.refused = move frames
+    s.offer(now, mut out)
+}
+
+/// An error no other account would answer differently.
+priv fn Socket.stopped(mut s: Socket, error: failure.Error, now: Now, mut out: Vec<Do>) needs { Hub, auth.Sessions, px.Settings, px.Journal } {
+    if s.opening.purpose == .First { s.fail_turn(error, now, mut out) } else { s.unmoved(now, mut out) }
+}
+
+/// The account took the event.
+priv fn Socket.opened(mut s: Socket, now: Now, mut out: Vec<Do>) needs { Hub, auth.Sessions, px.Settings, px.Journal } {
+    let o = std.mem.replace<Opening>(mut s.opening, Opening { purpose: .First })
+    out.push(.Adopt)
+    s.begin_run(move o, now)
+    s.catch_up(now, mut out)
+}
+
+/// Every account refused the event before any output, or none could be tried.
+priv fn Socket.unopened(mut s: Socket, now: Now, mut out: Vec<Do>) needs { Hub, auth.Sessions, px.Settings, px.Journal } {
+    if s.opening.purpose != .First { s.unmoved(now, mut out); return }
+    let o = std.mem.replace<Opening>(mut s.opening, Opening { purpose: .First })
+    let Opening { last_error: error, refused: frames, tried, .. } = move o
+    let asking = Asking { route: s.route.clone(), writer: s.writer.clone(), operation: .WebSocket }
+    // The client has seen nothing of the turn, so it gets the upstream's own error rather than a summary of it.
+    if frames.is_empty() { let shown = pool_cooldown_error(move error, asking, tried, now); s.fail_turn(shown, now, mut out); return }
+    let overload = false
+    let n = frames.len() - 1
+    if (try json.parse(frames[n])) is .Ok(parsed) {
+        let value = parsed.clone()
+        let status = error.status()
+        let recovery: Option<(std.time.Duration, Vec<wire.Header>)> = if status == 429 { pool_recovery(asking, now) } else { .None }
+        if recovery is .Some((wait, limits)) {
+            let _ = fit_waits(mut value, .Some(wait))
+            let _ = fit_resets(mut value, wait, now.wall)
+            if !value.at("headers").is_object() { value.set("headers", json.object()) }
+            value.set_in("headers", "retry-after", json.take("${recovery_seconds(wait)}"))
+            for h in limits { value.set_in("headers", h.name, json.string(h.value)) }
+        } else if (status == 502 || status == 503) && overloaded(value) {
+            fit_pool_wait(pool_now(asking, tried, now), mut value)
+            overload = true
+        }
+        frames[n] = value.encode()
+    }
+    s.trace.request.status = .Some(error.status())
+    s.trace.end(.Error, now)
+    let codex = codex_client(s.headers)
+    let sequence = formats.responses.sequence()
+    for text in move frames {
+        let value = json.parse(text) ?? json.null()
+        if value.at("type").str().is_some() && formats.responses.private_event(value.at("type").text().to_owned(), codex) { sequence.withhold(value); continue }
+        if sequence.renumber(mut value) { out.push(.Say(value.encode())) } else { out.push(.Say(move text)) }
+    }
+    if overload { out.push(.Close(.Some((BACKOFF, close_reason(error.message()))))) }
+    s.over(now, mut out)
+}
+
+/// A close frame holds a reason of 123 bytes.
+pub fn close_reason(text: str) -> str { text[0..text.floor_char_boundary(std.num.min<u64>(text.len(), 123))].clone() }
+
+/// Fits an overload frame's waits to the pool: none when an account the turn has not been to is ready, and the soonest
+/// recovery when every account is cooling. Otherwise the frame keeps its own. Reference: CLIProxyAPI df35c451 and
+/// 187dc5e6.
+pub fn fit_pool_wait(state: PoolState, mut frame: json.Value) {
+    match state {
+        .Open => { let _ = fit_waits(mut frame, .None) },
+        .Recovers { wait, summary, .. } => { let _ = fit_waits(mut frame, .Some(wait)); append_blocking_summary(mut frame, summary) },
+        .Retried | .Stuck => (),
+    }
+}
+
+/// What a failed frame means for the account. `status` is the frame's own, which the provider may read as another.
+pub struct Reading { pub status: u16, pub failure: failure.Failure, pub error: failure.Error }
+
+/// Reads a failed frame as an HTTP error. `None` when the frame is not a failure, or when it says the connection, not
+/// the account, is the problem.
+pub fn frame_reading(who: account.Loaded, i: formats.Item, now: Now, mut notes: Vec<Note>) -> Option<Reading> {
+    let value = if i.value is .Some(v) { v.clone() } else { json.null() }
+    // An age limit is about the connection, not the account.
+    if connection_limit(value) { return .None }
+    let body = event_error_value(value)
+    // The event's status, or else the one its error code implies, as for an HTTP stream.
+    let parser = responses_parser()
+    let events: Vec<ir.Event> = []
+    parser.feed(i, mut events)
+    let status: u16 = 0
+    for e in events { if status == 0 { if e is .Error { status: named, .. } { status = named } } }
+    if status == 0 { return .None }
+    let incomplete = value.at("type").is("response.incomplete")
+    // A failed response with no error object says nothing about the account, unless the frame names a status or
+    // ended empty-incomplete (synthesized 502).
+    if body.is_null() && formats.responses.frame_status(value).is_none() && !incomplete { return .None }
+    // The frame carries the headers of the response it stands for, such as the time to wait.
+    let f = read(who, status, event_headers(value), body, now, mut notes)
+    let message = upstream_message(body) ?? if incomplete { "upstream generation failed" } else { "turn failed" }
+    let error: failure.Error = .Upstream { status: f.status, message, retry_after: f.retry_after }
+    .Some(Reading { status, failure: f, error })
+}

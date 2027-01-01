@@ -1,0 +1,18 @@
+/// The proxi command: composition, commands, prompts, services.
+Package {
+    name: "proxi", entry: "proxi.main"
+    ffi: Ffi { symbols: ["tcgetattr", "tcsetattr", "cfmakeraw", "getppid", "px_interfaces", "px_follow", "px_left"], common: Link { c_sources: ["interfaces.c", "family.c", "hangup.c"] } }
+    deps: [
+        Dep { name: "contract" }
+        Dep { name: "formats" }
+        Dep { name: "providers" }
+        Dep { name: "net", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "home" }
+        Dep { name: "logs", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "auth" }
+        Dep { name: "gateway", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "admin" }
+        Dep { name: "assets" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

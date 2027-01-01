@@ -1,0 +1,5 @@
+/// The gateway can collect evidence even when there is no database.
+Package {
+    name: "evidence", caps: []
+    deps: [Dep { name: "contract" }, Dep { name: "regex", source: .Blood }]
+}

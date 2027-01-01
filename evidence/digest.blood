@@ -1,0 +1,48 @@
+namespace evidence
+
+/// Hash the ordered serialized bytes, including quotes, as the upstream sees them. They are written to `out`, one buffer
+/// for a whole body, which a long conversation would otherwise grow anew for every message.
+priv fn hash(value: json.Value, mut out: std.bytes.Bytes) -> (u64, u64) {
+    out.clear()
+    value.write(mut out)
+    (std.hash.xxh64(out.view_of(), 0), out.len())
+}
+
+pub fn digest(body: json.Value, capture: bool) -> (json.Value, Vec<(str, u64)>) {
+    let inner = if body.at("request").at("contents").is_array() { body.at("request") } else { body.ref() }
+    let fields = json.object()
+    let segments: Vec<(str, u64)> = []
+    let written = std.bytes.Bytes.new()
+    let names = ["tools", "system", "instructions", "messages", "input", "systemInstruction", "contents",
+        "cache_control", "prompt_cache_key", "prompt_cache_retention", "prompt_cache_options", "reasoning",
+        "reasoning_effort", "thinking", "output_config", "generationConfig", "toolConfig"]
+    for i in 0..names.len() {
+        let name = names[i]
+        let .Some(v) = inner.at(name).v else { continue }
+        let (id, bytes) = if v.is_array() && (name == "messages" || name == "input" || name == "contents") {
+            let joined = std.bytes.Bytes.new()
+            let size: u64 = 0
+            for j in 0..v.kids.len() {
+                let (h, len) = hash(v.kids[j], mut written)
+                segments.push(("${name}[$j]", h))
+                joined.push_u64_le(h)
+                size = size.saturating_add(len)
+            }
+            (std.hash.xxh64(joined.view_of(), 0), size)
+        } else {
+            let pair = hash(v, mut written)
+            if i < 7 { segments.push((name.clone(), pair.0)) }
+            pair
+        }
+        let summary = json.object().with_str("hash", std.text.fmt_hex_u64(id, 16)).with("bytes", json.uint(bytes))
+        if v.is_array() { summary.set("items", json.uint(v.kids.len())) }
+        fields.set(name, move summary)
+    }
+    if capture { fields.set("content", captured(body)) }
+    (move fields, move segments)
+}
+
+pub fn body(value: json.Value, capture: bool) -> json.Value {
+    let (fields, _) = digest(value, capture)
+    fields
+}

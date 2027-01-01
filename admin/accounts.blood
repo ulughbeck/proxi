@@ -1,0 +1,95 @@
+/// Saved accounts: the list, API keys, imports and removal. Ported from src/management/accounts.rs.
+namespace admin
+
+const RELOAD_FAILED: str = "Gateway reload failed; restart proxi."
+
+priv fn list_providers(c: config.Config, at: [provider.Endpoints]) -> Reply needs { px.Accounts, px.Ids } fails { Refused } {
+    let rows: Vec<AccountRow> = []
+    for r in saved() catch { e => fail from_error(e) } { rows.push(AccountRow { account: r.summary(), disabled: c.account(r.id).disabled }) }
+    let known: Vec<Provider> = []
+    for p in provider.ALL {
+        let kind: str = if providers.kind(p) == .ApiKey { "api-key" } else { "subscription" }
+        known.push(Provider { id: p.name(), label: p.label(), kind, oauth: providers.sign_in(p, at_of(at, p), .None).is_some(), device: providers.device(p, at_of(at, p)).is_some() })
+    }
+    ok(Providers { providers: known, accounts: rows })
+}
+
+priv fn add_key(call: Call) -> Reply needs { px.Accounts, px.Control, px.Ids, home.Sections } fails { Refused } {
+    let input = key_input(call) catch { e => fail unread(e) }
+    let p = provider.find(input.provider) ?? fail bad("Unknown provider")
+    if providers.kind(p) != .ApiKey { fail bad("This provider does not accept API keys") }
+    let secret = json.object().with_str("api_key", trim.both(input.key))
+    let credentials = providers.import(p, secret) catch { _ => fail bad("Invalid API key") }
+    let change = auth.save(p, credentials, input.name) catch { e => fail from_error(e) }
+    ok(reloaded(change))
+}
+
+priv fn key_input(call: Call) -> AddKey fails { Unread } {
+    let f = body(call, ["provider", "name", "key"])?
+    AddKey { provider: f.text("provider")?, name: f.maybe_text("name")?, key: f.text("key")? }
+}
+
+/// Loads the changed account into the gateway. A failure does not undo the change; the page shows it as a warning.
+priv fn reloaded(change: account.Change) -> account.Change needs { px.Control } {
+    if (try px.Control.reload()).is_ok() { return change.clone() }
+    account.Change { account: change.account.clone(), config: account.ConfigUpdate { error: .Some(RELOAD_FAILED), ..change.config.clone() } }
+}
+
+priv fn import_account(call: Call, places: Places) -> Reply needs { px.Accounts, px.Control, px.Ids, home.Sections, std.sys.Fs } fails { Refused } {
+    let input = import_input(call) catch { e => fail unread(e) }
+    let path = ""
+    if input.path is .Some(given) {
+        if input.source.is_some() { fail bad("Set either path or source") }
+        path = places.expand(given)
+    } else {
+        let source = input.source.clone() ?? fail bad("Set path or source")
+        let native: account.Native = match source { "codex" => .Codex, "claude" => .ClaudeCode, _ => fail bad("Unknown import source") }
+        path = places.login_file(native) ?? fail bad("Home directory is unavailable")
+    }
+    let fits: Vec<provider.Id> = []
+    if input.provider is .Some(name) { fits.push(provider.find(name) ?? fail bad("unknown provider")) }
+    else { fits = auth.matching_providers(path, provider.ALL) catch { e => fail from_error(e) } }
+    if fits.len() != 1 { fail bad("Choose a provider for this credential file") }
+    let change = auth.import(fits[0], path, input.name) catch { e => fail from_error(e) }
+    ok(reloaded(change))
+}
+
+priv fn import_input(call: Call) -> Import fails { Unread } {
+    let f = body(call, ["provider", "name", "path", "source"])?
+    Import { provider: f.maybe_text("provider")?, name: f.maybe_text("name")?, path: f.maybe_text("path")?, source: f.maybe_text("source")? }
+}
+
+priv fn remove_account(id: str) -> Reply needs { px.Accounts, px.Control, home.Sections } fails { Refused } {
+    let names = px.Accounts.names() catch { e => fail from_error(e) }
+    if !names.contains(id) { fail refuse(404, "Account not found") }
+    let update = auth.remove(id) catch { e => fail from_error(e) }
+    if (try px.Control.reload()).is_err() { update.error = .Some(RELOAD_FAILED) }
+    json_reply(200, json.object().with("config", (try json.parse(std.json.encode(update))).ok() ?? json.null()).encode())
+}
+
+/// Where people and the native clients keep things on this machine.
+pub struct Places { pub home: Option<str> = .None, pub codex: Option<str> = .None, pub claude: Option<str> = .None }
+
+pub fn places() -> Places needs { std.sys.Env } {
+    Places { home: home.user_home(), codex: set_variable("CODEX_HOME"), claude: set_variable("CLAUDE_CONFIG_DIR") }
+}
+
+priv fn set_variable(name: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(value) = std.sys.Env.var(name) else { return .None }
+    if value.is_empty() { .None } else { .Some(value.clone()) }
+}
+
+/// A typed path, with a leading `~` meaning the home directory.
+pub fn Places.expand(p: Places, path: str) -> str {
+    let text: str = trim.both(path).to_owned()
+    if text.starts_with("~/") { if p.home is .Some(home) { let rest: str = text[2..].clone(); return std.path.join(home, rest) } }
+    text
+}
+
+/// Where a native client keeps its login.
+pub fn Places.login_file(p: Places, n: account.Native) -> Option<str> {
+    let (own, folder, file) = match n { .Codex => (p.codex.clone(), ".codex", "auth.json"), .ClaudeCode => (p.claude.clone(), ".claude", ".credentials.json") }
+    if own is .Some(dir) { return .Some(std.path.join(dir, file)) }
+    let .Some(home) = p.home else { return .None }
+    .Some(std.path.join(std.path.join(home, folder), file))
+}

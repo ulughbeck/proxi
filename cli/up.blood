@@ -1,0 +1,172 @@
+/// `proxi up` in the foreground: opens the log, loads the gateway, listens, and serves until interrupted. Ported from `run`
+/// and `serve` in src/cli/mod.rs and from src/runtime.rs.
+namespace up
+
+/// Rust's module paths, which the log stores as each line's target.
+const CLI: str = "proxi::cli"
+const RUNTIME: str = "proxi::runtime"
+
+/// What `up` starts from, read before anything listens.
+/// `helper` starts this program to refresh one login; where it is empty, the server refreshes by itself. `at` says where the
+/// providers are, and only tests say anything else than `auth.release()`.
+pub struct Start { pub helper: Vec<str> = [], pub home: str, pub address: config.Listen, pub config: config.Config, pub at: Vec<provider.Endpoints> }
+
+pub fn note(level: str, target: str, message: str) needs { px.Journal, std.sys.Clock } {
+    px.Journal.line(record.Line {
+        at: stamp.wall(std.sys.Clock.wall()).ms(), level: level.clone(), target: target.clone(), fields: json.object().with_str("message", message)
+    })
+}
+
+/// Records why a server could not start, where `proxi logs` finds it: a server without a terminal has nowhere else to say
+/// it. Old rows stay, since the configured retention may be what could not be read.
+pub fn record_failure(home: str, level_message: str)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+{
+    provide { logs.Live(paths.join(home, "logs.sqlite"), config.Observability {}, false) } {
+        scope {
+            let writer = fork { logs.Writer.run() }
+            if (try logs.Writer.ready()).is_ok() {
+                note("ERROR", CLI, level_message)
+                let _ = try px.Journal.flush()
+            }
+            logs.Writer.stop()
+            writer.join_ok()
+        }
+    }
+}
+
+/// Serves until interrupted. An error ends the server, and is in the request log too.
+pub fn run(s: Start)
+    needs { http.HostLookup, interfaces.Native, net.Boring, net.Codecs, px.Accounts, px.Ids, px.Reports, px.Upstream, supervise.Family, mount.Hangups, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
+    fails { stop.Stop }
+{
+    // Watched before any thread starts, so that on Linux every thread leaves the signals to this one.
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail stop.io("watching for signals", e) }
+    let supervisor = supervise.supervisor()
+    let ended = try { provide { logs.Live(paths.join(s.home, "logs.sqlite"), s.config.observability, true) } {
+        scope {
+            let writer = fork { logs.Writer.run() }
+            let done = std.sync.WaitFlag.new()
+            let family = fork {
+                supervise.follow(supervisor, done) { =>
+                    note("WARN", CLI, "the process this server ran under was killed; stopping with requests unfinished")
+                    let _ = try px.Journal.flush()
+                }
+            }
+            let opened = try logs.Writer.ready()
+            let result: Result<(), stop.Stop> = try { if opened.is_ok() { logs.Writer.filter(s.config.server.log); serve(s, admin.Bundle { files: assets.built() }, signals, supervisor)? } }
+            if result is .Err(e) { note("ERROR", CLI, "proxi stopped: ${e.line()}") }
+            let flushed: Result<(), failure.Error> = if opened.is_ok() { try px.Journal.flush() } else { .Ok(()) }
+            done.notify_all()
+            family.join_ok()
+            std.sync.WaitFlag.close(move done)
+            logs.Writer.stop()
+            writer.join_ok()
+            if opened is .Err(e) { fail unopened(e) }
+            result?
+            if flushed is .Err(e) { fail stop.from(e) }
+        }
+    } }
+    let _ = try std.sys.Signals.close(move signals)
+    ended?
+}
+
+/// The log could not be opened. The lock's own error is under it, as in Rust.
+priv fn unopened(e: failure.Error) -> stop.Stop {
+    if e.message() != "another proxi owns this log database" { return stop.from(e) }
+    stop.Stop { text: e.message(), causes: ["lock acquisition failed because the operation would block"] }
+}
+
+/// Loopback serves anyone on this machine. Beyond it a client needs a key, so there has to be one.
+priv fn guard(s: Start) fails { stop.Stop } {
+    let loopback = match s.address.ip { .V4(ip) => ip.addr >> 24 == 127, .V6(ip) => ip.hi == 0 && ip.lo == 1 }
+    if !loopback && s.config.keys.len() == 0 {
+        fail stop.of("add a key to [keys] in ${paths.join(s.home, "config.toml")} before listening outside loopback")
+    }
+}
+
+priv fn listen(at: config.Listen) -> std.os.Fd needs { std.sys.Net } fails { stop.Stop } {
+    std.sys.Net.listen(at.socket(), std.sys.ListenOptions { backlog: 1024 }) catch { e => fail stop.io("binding proxy listener", e) }
+}
+
+priv fn serve(s: Start, move files: admin.Bundle, signals: std.sys.SignalWatcher, supervisor: Option<i64>)
+    needs { http.HostLookup, interfaces.Native, net.Boring, net.Codecs, px.Accounts, px.Ids, px.Journal, px.Reports, px.Upstream, logs.Writer, supervise.Family, mount.Hangups, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
+    fails { stop.Stop }
+{
+    guard(s)?
+    let began = std.sys.Clock.now()
+    let proxies = net.Proxies.environment()
+    let core = gateway.Core { state: routing.state(std.crypto.SipKey.random() catch { _ => fail stop.of("the system has no randomness") }), at: s.at.clone(), home: s.home.clone() }
+    provide { tracing.Log.Journal } {
+        provide { home.ConfigFile(paths.join(s.home, "config.toml")), auth.Apart.Process(s.helper.clone(), auth.PATIENCE), auth.Sessions.Live(s.at.clone()), gateway.Hub.Live(core) } {
+            let _ = auth.Sessions.reload() catch { e => fail stop.from(e) }
+            gateway.load_models()
+            gateway.load_compactions()
+            gateway.load_claims()
+            let count = auth.Sessions.loaded().len()
+            if count == 0 { note("WARN", RUNTIME, "no accounts yet; sign in with `proxi login` and they are used without a restart") }
+            let pool = front.pool()?
+            defer pool.release()
+            let listener = listen(s.address)?
+            let port = (try std.sys.Net.local_port(listener)).ok() ?? s.address.port
+            let address = config.Listen { port, ..s.address }
+            let (server, handle) = http.BoundServer.from_listener(move listener, .Tcp { addr: 0, port }, http.ServerConfig { drain_ms: DRAIN, config: gateway.limits() })
+            defer handle.release()
+            if pidfile.write(s.home, address, supervisor.is_some()) is .Some(problem) { note("WARN", "proxi::cli::service", problem) }
+            defer { if !supervise.abandoned(supervisor) { pidfile.remove(s.home) } }
+            note("INFO", CLI, "listening on http://${address.text()} with $count account(s)")
+            provide { gateway.Control(.Some(address), began), auth.Interfaces.Fixed(interfaces.list()) } {
+                provide { admin.Dashboard.Live(move files, s.at.clone(), admin.places()) } { beside(s.home, move server, handle, pool, signals, proxies)? }
+            }
+        }
+    }
+}
+
+/// Serves with the background jobs beside it. They stop after the last request, and the process does not wait for them long.
+priv fn beside(folder: str, move server: http.BoundServer, handle: http.ServerHandle, pool: http.WorkerPool, signals: std.sys.SignalWatcher, proxies: net.Proxies)
+    needs {
+        admin.Dashboard, auth.Sessions, gateway.Hub, home.Sections, http.HostLookup, logs.Writer, mount.Hangups, net.Boring, net.Codecs, px.Accounts, px.Ids, px.Journal, px.Settings, px.Upstream
+        std.Log, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.tasks.Tasks
+    }
+    fails { stop.Stop }
+{
+    let stopping = std.sync.WaitFlag.new()
+    let done = std.sync.WaitFlag.new()
+    let read = std.sync.WaitFlag.new()
+    let served: Result<(), stop.Stop> = scope {
+        let guard = fork {
+            let _ = stopping.wait_cancel(.None)
+            background.watchdog(done, background.PATIENCE) { => leave(folder) }
+        }
+        let served = scope {
+            let first = fork { gateway.first_readings(stopping); read.notify_all() }
+            let jobs = fork { background.run(stopping) }
+            let served = try front.run(move server, handle, pool, signals, proxies)
+            stopping.notify_all()
+            jobs.join_ok()
+            // Rust drops the first readings here. A scope waits for its tasks, so with one stuck on a provider the process ends.
+            if served.is_ok() && !read.wait_timeout(GRACE) { leave(folder); std.sys.Process.exit(0) }
+            first.join_ok()
+            served
+        }
+        done.notify_all()
+        guard.join_ok()
+        served
+    }
+    std.sync.WaitFlag.close(move stopping)
+    std.sync.WaitFlag.close(move done)
+    std.sync.WaitFlag.close(move read)
+    served?
+}
+
+/// What an orderly end would have done, for a process that ends with tasks still running.
+priv fn leave(folder: str) needs { px.Journal, std.sys.Fs, std.sys.Process } {
+    let _ = try px.Journal.flush()
+    pidfile.remove(folder)
+}
+
+/// For readings whose answers are on their way, so that most servers end in order.
+const GRACE: u64 = 100_000_000
+
+/// Requests finish before the server stops, however long they take, as in Rust. `proxi down` gives up after 15 seconds.
+const DRAIN: u64 = 86_400_000

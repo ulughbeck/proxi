@@ -1,0 +1,57 @@
+namespace providers.openai.persistent
+
+test "tool_replay_recovers_the_start_even_after_the_deadline_and_keeps_callers_separate" {
+    provide { provider.Recall.Own } {
+        let h = wire.Headers {}
+        h.append("x-api-key", "a")
+        let first = stamp.seconds(1)
+        let later = stamp.seconds(90001)
+        let items = json.parse(r#"[{"role":"user","content":"go"},{"type":"function_call","call_id":"call"},{"role":"user","content":"also"}]"#)?
+        let (_, save) = turn(h, "model", .None, items.kids[0..1], 0, first)
+        let .Some(s) = save else { assert false; return }
+        let answer = json.object().with("response", json.object().with("output", json.array([items.kids[1].clone()])))
+        provider.Recall.memory { mut m => remember(mut m, s, answer) }
+        let (retrieved, _) = turn(h, "model", .None, items.items(), 0, later)
+        assert retrieved == first
+        let _ = turn(h, "model", .Some("s"), items.kids[0..1], 0, first)
+        let (same, _) = turn(h, "model", .Some("s"), items.items(), 0, later)
+        let (next, _) = turn(h, "model", .Some("s"), items.items(), 2, later)
+        assert same == first && next == later
+        h.set("x-api-key", "b")
+        let (other, _) = turn(h, "model", .None, items.items(), 0, later)
+        let (other_session, _) = turn(h, "model", .Some("s"), items.items(), 0, later)
+        assert other == later && other_session == later
+    }
+}
+
+test "persistent_uses_the_models_template_and_keeps_the_sdk_deadline" {
+    provide { provider.Recall.Own } {
+        let entry = json.parse(r#"{"client":{"supported_reasoning_levels":[{"effort":"persistent"}],"model_messages":{"persistent_instructions":"Use {{ async_message_tool }}.\n\nUse update_up_next.","persistent_turn_budget":{"instructions":"Read clock.curr_time","deadline_template":"Due {{ deadline }}."}}}}"#)?
+        let input = json.parse(r#"{"reasoning":{"experimental":{"persistent":{"deadline":"24h"}}},"tools":[{"type":"clock"},{"type":"function","name":"clock"}],"input":[{"role":"user","content":"go"},{"type":"reasoning_deadline","deadline":"2030-12-21T14:10:00Z"},{"type":"clock_call"},{"type":"clock_call_output"},{"type":"configuration_update","reasoning":{"experimental":{"persistent":{"deadline":"24h"}}}},{"role":"developer","content":"<current_time_reminder>It is 2025-01-01 10:00:00 UTC.</current_time_reminder>"},{"role":"user","content":"also check this"}]}"#)?
+        let body = input.clone()
+        let _ = apply(mut body, "model", .Generate, wire.Headers {}, .None, entry, stamp.seconds(0))?
+        let text = body.encode()
+        assert text.contains("Due 2030-12-21 14:10:00 UTC.") && text.contains("progress channel")
+        assert !text.contains("2025-01-01") && !text.contains("clock_call") && !text.contains("update_up_next")
+        assert text.contains("1970-01-01 00:00:00 UTC")
+        assert body.at("reasoning").at("effort").is("disabled")
+        assert body.at("input").items()[3].at("reasoning").at("effort").is("disabled")
+        assert body.at("tools").items().len() == 1 && body.at("tools").items()[0].at("name").is("clock")
+        assert text.contains("also check this") && text.split("<current_time_reminder>").len() == 2
+        let answer = providers.local_response(.OpenAiOAuth, .CountTokens, input, "model", entry, stamp.seconds(0))?
+        assert answer is .Some(v) && (v.at("input_tokens").u64() ?? 0) > 20
+        let retry = input.clone()
+        retry.edit("input") { mut items => items.push(json.typed("configuration_update").with("reasoning", json.object().with_str("effort", "high"))) }
+        let _ = apply(mut retry, "model", .Generate, wire.Headers {}, .None, entry, stamp.seconds(0))?
+        assert !retry.encode().contains("persistent_mode")
+        for key in ["tools", "reasoning", "model"] {
+            let bad = input.clone()
+            if key == "tools" { bad.set("tools", json.array([])) }
+            if key == "reasoning" { bad.set_in("reasoning", "effort", json.string("high")) }
+            let empty = json.null()
+            let e: view json.Value = if key == "model" { empty } else { entry }
+            let result = try apply(mut bad, "model", .Generate, wire.Headers {}, .None, e, stamp.seconds(0))
+            assert result.is_err()
+        }
+    }
+}

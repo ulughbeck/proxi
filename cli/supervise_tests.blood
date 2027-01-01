@@ -1,0 +1,55 @@
+/// The supervisor over real child processes. It has no counterpart in Rust.
+namespace supervise_tests
+
+/// Runs a shell script under supervision in a folder of its own and gives the exit code and what was reported.
+priv fn supervised(script: str, settled: std.time.Duration) -> (u8, Vec<str>, str)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { stop.Stop, std.sys.IoError }
+{
+    let dir = std.r#test.TempDir.with_prefix("proxi-supervise")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let heard: Vec<str> = []
+    let code = supervise.run(["/bin/sh", "-c", script.clone(), "server", dir.path()], settled, { why => heard.push(why.clone()) })?
+    let log = std.sys.Fs.read_text("${dir.path()}/runs") ?? ""
+    (code, heard, log)
+}
+
+const NOW: i64 = 0
+
+test "an exit code passes through and starts nothing again" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (code, heard, runs) = supervised("echo run >> $$1/runs; exit 3", std.time.seconds(NOW))?
+        assert code == 3 && heard.is_empty() && runs == "run\n"
+    }
+}
+
+test "a crashed server starts again and says why" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let script = "echo run >> $$1/runs; test -e $$1/once && exit 0; touch $$1/once; echo 'blood trap: bounds_check in x' >&2; exit 101"
+        let (code, heard, runs) = supervised(script, std.time.seconds(NOW))?
+        assert code == 0 && runs == "run\nrun\n"
+        assert heard == ["proxi crashed: blood trap: bounds_check in x"]
+    }
+}
+
+test "a server that crashes at once is not started again" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (code, heard, runs) = supervised("echo run >> $$1/runs; exit 101", supervise.patience())?
+        assert code == 101 && runs == "run\n"
+        assert heard == ["proxi crashed: it stopped with exit status 101"]
+    }
+}
+
+test "the child is marked and does not supervise" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (code, _, _) = supervised("test \"$$PROXI_SUPERVISED\" = \"$$PPID\"", std.time.seconds(NOW))?
+        assert code == 0
+    }
+}
+
+test "a fault is a crash whether or not it left a core, and an ordinary end is not" {
+    assert supervise.crash(.Signal(11)) == "memory fault" && supervise.crash(.Signal(139)) == "memory fault"
+    assert supervise.crash(.Signal(9)).is_empty() && supervise.crash(.Signal(143)).is_empty()
+    assert supervise.crash(.Code(0)).is_empty() && !supervise.crash(.Code(101)).is_empty()
+    assert supervise.crash(.Code(139)) == "memory fault" && supervise.crash(.Code(134)) == "aborted"
+    assert supervise.crash(.Code(1)).is_empty() && supervise.crash(.Code(143)).is_empty()
+}

@@ -1,0 +1,179 @@
+/// The record of one client request while it runs. Every change marks it dirty, and the caller journals dirty records.
+/// Ported from `Trace` and `AttemptTrace` in src/observability/mod.rs.
+namespace gateway
+
+/// Both clocks at one step. Cooldowns and deadlines count on `mono`; records, tokens and quota windows on `wall`.
+@derive(Copy)
+pub struct Now { pub mono: u64, pub wall: stamp.At }
+
+pub struct Trace {
+    /// Requests are recorded at all.
+    pub on: bool
+    pub request: record.Request
+    pub attempts: Vec<record.Attempt> = []
+    pub dirty: bool = false
+    priv start: u64
+    priv starts: Vec<u64> = []
+}
+
+priv fn since(start: u64, now: Now) -> u64 { now.mono.saturating_sub(start) / 1_000_000 }
+
+pub fn trace(on: bool, id: str, caller: record.Caller, path: str, now: Now) -> Trace {
+    Trace { on, request: record.Request { id: id.clone(), started_at: now.wall.ms(), caller: caller.clone(), path: path.clone() }, start: now.mono }
+}
+
+/// The record of one WebSocket turn, below its connection's.
+pub fn Trace.child(t: Trace, id: str, now: Now) -> Trace {
+    let out = trace(t.on, id, t.request.caller, t.request.path, now)
+    out.request.parent_id = .Some(t.request.id.clone())
+    out.request.transport = "websocket"
+    out.request.status = .Some(200)
+    out
+}
+
+/// Rust's `Debug` name.
+pub fn operation_name(op: provider.Operation) -> str {
+    match op { .Generate => "Generate", .WebSocket => "WebSocket", .Search => "Search", .CountTokens => "CountTokens", .Compact => "Compact" }
+}
+
+/// What a client's body adds to its record. Hashing a long conversation takes a while, so a worker makes this.
+pub struct Asked {
+    pub operation: str
+    pub model: Option<str>
+    pub session: Option<str>
+    pub stream: bool
+    pub input: Option<json.Value>
+}
+
+pub fn asked(on: bool, body: json.Value, op: provider.Operation, session: Option<str>) -> Asked needs { px.Journal } {
+    let prewarm = body.at("generate").kind() == .False
+    let model: Option<str> = if body.at("model").str() is .Some(name) { .Some(evidence.bounded(name, 256)) } else { .None }
+    let input: Option<json.Value> = if on { .Some(evidence.body(body, px.Journal.capture_content())) } else { .None }
+    Asked { operation: if prewarm { "Prewarm" } else { operation_name(op) }, model, session: session.clone(), stream: body.at("stream").is_true(), input }
+}
+
+/// Records the client's request and writes the record as in progress.
+pub fn Trace.asked(mut t: Trace, move a: Asked) {
+    t.request.operation = .Some(move a.operation)
+    t.request.requested_model = move a.model
+    t.request.session_id = move a.session
+    t.request.stream = a.stream
+    t.request.input = move a.input
+    t.dirty = true
+}
+
+pub fn Trace.event(mut t: Trace, kind: str, move data: json.Value, now: Now) {
+    if !t.on || t.request.events.len() >= 128 { return }
+    t.request.events.push(json.object().with_str("kind", kind).with("elapsed_ms", json.uint(since(t.start, now))).with("data", move data))
+    t.dirty = true
+}
+
+/// Adds the events that routing noted and writes its log lines.
+pub fn Trace.notes(mut t: Trace, move notes: Vec<Note>, now: Now) needs { px.Journal } {
+    for (kind, data) in move write_lines(move notes, .Some(t.request.id.clone()), now.wall) { t.event(kind, move data, now) }
+}
+
+/// Writes a log line with this request's ID.
+pub fn Trace.log(t: Trace, move note: Note, now: Now) needs { px.Journal } { let _ = write_lines([move note], .Some(t.request.id.clone()), now.wall) }
+
+/// One upstream dispatch, including token refresh and repair retries. A worker makes it with the request it sends.
+pub fn attempt(on: bool, who: account.Loaded, model: str, body: json.Value, session: Option<str>, now: Now) -> record.Attempt needs { px.Journal } {
+    let request = json.null()
+    let prefix: Option<record.Prefix> = .None
+    if on {
+        let (fields, segments) = evidence.digest(body, px.Journal.capture_content())
+        request = move fields
+        if session is .Some(id) { prefix = px.Journal.prefix("${who.id}:$model:$id", segments) }
+    }
+    record.Attempt {
+        number: 0, provider: who.provider.name(), account: who.id.clone(), model: model.clone()
+        billing: if providers.kind(who.provider) == .ApiKey { "api_estimate" } else { "subscription_equivalent" }
+        started_at: now.wall.ms(), price: if on { px.Journal.price(who.provider.name(), model) } else { .None }, prefix, request
+        ..served(evidence.requested(body))
+    }
+}
+
+/// An attempt with only what the request says about its price.
+priv fn served(s: catalog.Served) -> record.Attempt {
+    record.Attempt {
+        number: 0, provider: "", account: "", model: "", billing: "", started_at: 0
+        service_tier: s.service_tier.clone(), speed: s.speed.clone(), inference_geo: s.inference_geo.clone()
+    }
+}
+
+/// Starts an attempt and returns its index.
+pub fn Trace.begin(mut t: Trace, move a: record.Attempt, now: Now) -> u64 {
+    a.number = t.attempts.len() + 1
+    t.attempts.push(move a)
+    t.starts.push(now.mono)
+    t.dirty = true
+    t.attempts.len() - 1
+}
+
+pub fn Trace.headers(mut t: Trace, at: u64, status: u16, headers: wire.Headers) {
+    if at >= t.attempts.len() { return }
+    t.attempts[at].status = .Some(status)
+    let id = evidence.header_text(headers, "x-request-id")
+    t.attempts[at].upstream_request_id = if id.is_some() { move id } else { evidence.header_text(headers, "request-id") }
+    t.dirty = true
+}
+
+/// Notes why the attempt fails. The write that ends the attempt saves it.
+pub fn Trace.error(mut t: Trace, at: u64, message: str) {
+    if at < t.attempts.len() { t.attempts[at].error = .Some(evidence.bounded(message, 1000)) }
+}
+
+pub fn Trace.output(mut t: Trace, at: u64, now: Now) {
+    if at >= t.attempts.len() { return }
+    if t.request.first_output_ms.is_none() { t.request.first_output_ms = .Some(since(t.start, now)) }
+    if t.attempts[at].first_output_ms.is_some() { return }
+    t.attempts[at].first_output_ms = .Some(since(t.starts[at], now))
+    t.dirty = true
+}
+
+pub fn Trace.events(mut t: Trace, at: u64, events: Vec<ir.Event>, now: Now) {
+    for e in events {
+        let shown = match e { .Text(s) => !s.is_empty(), .Reasoning(s) => !s.is_empty(), .ToolStart { .. } | .ToolArgs { .. } => true, _ => false }
+        if shown { t.output(at, now); return }
+    }
+}
+
+/// Reads usage, IDs, and the served model from an upstream body or event.
+pub fn Trace.value(mut t: Trace, at: u64, format: ir.Upstream, value: json.Value) needs { px.Journal } {
+    if t.on && at < t.attempts.len() { evidence.value(mut t.attempts[at], format, value) }
+}
+
+pub fn Trace.finish(mut t: Trace, at: u64, outcome: record.Outcome, now: Now) {
+    if at < t.attempts.len() && evidence.close(mut t.attempts[at], outcome, since(t.starts[at], now)) { t.dirty = true }
+}
+
+/// Ends the attempt with the upstream's final answer, which the request's outcome follows.
+pub fn Trace.terminal(mut t: Trace, at: u64, outcome: record.Outcome, now: Now) {
+    if at < t.attempts.len() && evidence.close(mut t.attempts[at], outcome, since(t.starts[at], now)) {
+        t.request.upstream_outcome = .Some(outcome)
+        t.dirty = true
+    }
+}
+
+/// Ends the request once. Attempts still open are interrupted.
+pub fn Trace.end(mut t: Trace, outcome: record.Outcome, now: Now) {
+    if t.request.duration_ms.is_some() { return }
+    t.request.duration_ms = .Some(since(t.start, now))
+    t.request.outcome = outcome
+    for i in 0..t.attempts.len() { let _ = evidence.close(mut t.attempts[i], .Interrupted, since(t.starts[i], now)) }
+    t.dirty = true
+}
+
+/// Ends the request when its whole answer went out.
+pub fn Trace.sent(mut t: Trace, now: Now) {
+    let status = t.request.status ?? 0
+    let outcome: record.Outcome = if status == 101 { .Upgraded } else if status >= 400 { .Error }
+        else { t.request.upstream_outcome ?? if t.request.stream { .Incomplete } else { .Completed } }
+    t.end(outcome, now)
+}
+
+/// Queues the record when it changed since the last call.
+pub fn Trace.save(mut t: Trace) needs { px.Journal } {
+    if t.on && t.dirty && !t.request.id.is_empty() { px.Journal.record(record.Snapshot { request: t.request.clone(), attempts: t.attempts.clone() }) }
+    t.dirty = false
+}

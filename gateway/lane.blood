@@ -1,0 +1,511 @@
+/// Carries turns on the server's own reactor: their exchanges run on `net.Transport`, their slow parts on workers, and
+/// their answers go out through the server's pipe lane, which reads on only as the client does.
+namespace gateway
+
+/// Threads for the slow parts of turns. Some wait for a token refresh or a banked reset instead of computing, so there are
+/// more than cores: with few, a sign-in server that hangs would hold up every other account's requests too.
+pub const WORKERS: u64 = 32
+
+/// Work for a worker, which owns the turn until it answers. A turn is large, and a thread that waits on a channel keeps room
+/// for a few messages on its stack, so the message only points to it: 32 idle workers would hold 17 MB otherwise.
+pub struct Job { work: Box<Errand> }
+
+priv fn job(move e: Errand) -> Job { Job { work: Box.new(move e) } }
+
+pub enum Errand {
+    Turn { id: u64, turn: Box<Turn>, task: Task }
+    /// An input too large for the reactor.
+    Heavy { id: u64, turn: Box<Turn>, input: Input }
+    Chore { id: u64, socket: Socket, chore: Chore }
+    HeavySocket { id: u64, socket: Socket, heard: Heard }
+}
+
+/// What came of a job. The turn or socket is back, with what it wants done.
+pub struct Done { news: Box<Return> }
+
+pub enum Return {
+    Turn { id: u64, turn: Box<Turn>, actions: Vec<Action> }
+    Socket { id: u64, socket: Socket, wants: Vec<Do> }
+}
+
+/// Requests on their way from `http.Exchange` to the lane. Both run on the reactor's thread, one after the other.
+pub service Door {
+    fn put(flight: u64, move a: Arrival);
+    fn take(flight: u64) -> Option<Arrival>;
+    /// A client's WebSocket after its handshake.
+    fn seat(move g: Guest);
+    fn guest() -> Option<Guest>;
+    /// Whether a guest waits.
+    fn waiting() -> bool;
+}
+
+pub linear struct Guest { conn: http.DetachedConn, trace: Trace, headers: wire.Headers }
+
+priv struct Lobby { arrivals: Map<u64, Arrival> = Map.new(), guests: Vec<Guest> = Vec.new_linear<Guest>() }
+priv fn lobby() -> Mutex<Lobby> from {} { Mutex.new<Lobby>(Lobby {}) }
+
+/// Whoever never reached the lane is let go with the server.
+priv fn leave_lobby(move cell: Mutex<Lobby>) needs { std.sys.Net } {
+    let Lobby { guests, .. } = Mutex.into_inner<Lobby>(move cell)
+    for g in move guests { g.drop() }
+}
+
+priv fn Guest.drop(move g: Guest) needs { std.sys.Net } {
+    let Guest { conn, .. } = move g
+    conn.close()
+}
+
+pub layer Door.Local: Door needs { std.sys.Net } {
+    let cell: Mutex<Lobby> = lobby()
+    defer leave_lobby(move cell)
+    fn put(flight: u64, move a: Arrival) {
+        let slot: Option<Arrival> = .Some(move a)
+        cell.with { mut l => if move std.mem.replace<Option<Arrival>>(mut slot, .None) is .Some(x) { l.arrivals.insert(flight, move x) } }
+    }
+    fn take(flight: u64) -> Option<Arrival> { cell.with { mut l => l.arrivals.remove(flight) } }
+    fn seat(move g: Guest) {
+        let slot: Option<Guest> = .Some(move g)
+        cell.with { mut l => if move std.mem.replace<Option<Guest>>(mut slot, .None) is .Some(x) { l.guests.push_linear(move x) } }
+        if move slot is .Some(left) { left.drop() }
+    }
+    fn guest() -> Option<Guest> { cell.with { mut l => (try l.guests.pop_linear()).ok() } }
+    fn waiting() -> bool { cell.with { l => l.guests.len_linear() > 0 } }
+}
+
+/// Steps the turn, saves its record when it changed, and returns what it wants done.
+priv fn advance(mut t: Turn, move input: Input, now: Now, mut out: Vec<Action>) needs { Hub, auth.Sessions, px.Settings, px.Journal } {
+    step(mut t, move input, now, mut out)
+    t.trace.save()
+}
+
+/// Splits off work the actions end with. A turn has at most one task at a time, and nothing follows it.
+priv fn task_of(mut actions: Vec<Action>) -> Option<Task> {
+    let n = actions.len()
+    if n == 0 || !(actions[n - 1] is .Work(_)) { return .None }
+    let last = actions.pop() ?? return .None
+    if move last is .Work(task) { .Some(move task) } else { .None }
+}
+
+/// Up to `n` workers. Each is hired when the one before it gets its first job, so a quiet server has one and keeps no threads
+/// that wait for nothing. A fork can't take a linear value from outside, so they share what they need.
+pub fn work(n: u64, jobs: Crew, results: std.sync.Channel<Done>, wake: http.ServerHandle, proxies: net.Proxies)
+    needs { Hub, auth.Sessions, px.Settings, px.Upstream, px.Journal, px.Ids, net.Codecs, http.HostLookup, std.Log, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    if n == 0 { return }
+    let .Some(first) = jobs.next(n - 1) else { return }
+    scope {
+        let others = fork { work(n - 1, jobs, results, wake, proxies) }
+        let job: Option<Job> = .Some(move first)
+        while move std.mem.replace<Option<Job>>(mut job, .None) is .Some(mine) {
+            if results.send(carry_out(move mine, proxies)) is .Err(_) { break }
+            wake.wake()
+            job = jobs.next(n - 1)
+        }
+        others.join_ok()
+    }
+}
+
+/// On its own, so its large frame is not part of a waiting worker's stack.
+@inline(never)
+priv fn carry_out(move j: Job, proxies: net.Proxies) -> Done
+    needs { Hub, auth.Sessions, px.Settings, px.Upstream, px.Journal, px.Ids, net.Codecs, http.HostLookup, std.Log, std.sys.Clock, std.sys.Fs } {
+    let Job { work } = move j
+    let news: Return = match move Box.into_inner(move work) {
+        .Turn { id, turn, task } => finish_turn(id, move turn, .Some(move task), .None, proxies),
+        .Heavy { id, turn, input } => finish_turn(id, move turn, .None, .Some(move input), proxies),
+        .Chore { id, socket, chore } => finish_socket(id, move socket, .Some(move chore), .None, proxies),
+        .HeavySocket { id, socket, heard } => finish_socket(id, move socket, .None, .Some(move heard), proxies),
+    }
+    Done { news: Box.new(move news) }
+}
+
+/// Takes a step or a task, and carries out the tasks that follow from it, such as trying the next account.
+pub fn finish_turn(id: u64, move turn: Box<Turn>, move task: Option<Task>, move input: Option<Input>, proxies: net.Proxies) -> Return
+    needs { Hub, auth.Sessions, px.Settings, px.Upstream, px.Journal, px.Ids, net.Codecs, http.HostLookup, std.Log, std.sys.Clock, std.sys.Fs } {
+    let held = turn
+    let t = held.view_of_mut()
+    let actions: Vec<Action> = []
+    let todo = task
+    let next = input
+    loop {
+        if move std.mem.replace<Option<Task>>(mut todo, .None) is .Some(work_) { next = .Some(perform(mut t[0], move work_, proxies)) }
+        let .Some(heard) = std.mem.replace<Option<Input>>(mut next, .None) else { break }
+        advance(mut t[0], move heard, clock(), mut actions)
+        todo = task_of(mut actions)
+    }
+    .Turn { id, turn: move held, actions }
+}
+
+priv fn chore_of(mut wants: Vec<Do>) -> Option<Chore> {
+    let n = wants.len()
+    if n == 0 || !(wants[n - 1] is .Work(_)) { return .None }
+    let last = wants.pop() ?? return .None
+    if move last is .Work(chore) { .Some(move chore) } else { .None }
+}
+
+pub fn finish_socket(id: u64, move socket: Socket, move chore: Option<Chore>, move heard: Option<Heard>, proxies: net.Proxies) -> Return
+    needs { Hub, auth.Sessions, px.Settings, px.Upstream, px.Journal, px.Ids, net.Codecs, http.HostLookup, std.Log, std.sys.Clock, std.sys.Fs } {
+    let s = socket
+    let wants: Vec<Do> = []
+    let todo = chore
+    let next = heard
+    loop {
+        if move std.mem.replace<Option<Chore>>(mut todo, .None) is .Some(work_) { next = .Some(labour(mut s, move work_, proxies, mut wants)) }
+        let .Some(news) = std.mem.replace<Option<Heard>>(mut next, .None) else { break }
+        listen(mut s, move news, clock(), mut wants)
+        todo = chore_of(mut wants)
+    }
+    .Socket { id, socket: move s, wants }
+}
+
+/// One client connection with a turn on it.
+priv struct Seat {
+    conn: http.ConnId
+    socket: i32
+    meta: http.RequestMeta
+    flight: http.FlightId
+    minor: u8
+    head_only: bool
+    /// The request's ID in the log.
+    request: str
+    /// `None` while a worker has it. A turn is large, so it stays in its box and only the pointer moves.
+    turn: Option<Box<Turn>>
+    /// The current exchange, and whether it is open.
+    attempt: u64 = 0
+    open: bool = false
+    /// The head went out, so more is read only as the client takes it.
+    started: bool = false
+    /// The turn wants the next piece and waits for the client.
+    waits: bool = false
+    /// The client left while a worker had the turn.
+    gone: bool = false
+    /// What arrived while a worker had the turn.
+    held: Vec<Input> = []
+    /// Exchanges nothing more is needed from, for the floor to see out.
+    spare: Vec<u64> = []
+}
+
+/// The end of an exchange whose turn is done with it. An HTTP/1.1 connection can only be used again once the whole answer was
+/// read, and the last chunk often comes a moment after the last event. Reference: hyper's `poll_drain_or_close_read`.
+@derive(Copy)
+priv struct Rest { until: u64, bytes: u64 = 0 }
+
+/// How long, in nanoseconds, and for how many bytes the rest of an answer is read. Then the exchange is closed.
+const REST_WAIT: u64 = 1_000_000_000
+const REST_BYTES: u64 = 65_536
+
+priv fn Seat.wakes(s: Seat) -> Option<u64> { if s.turn is .Some(t) { t.view().deadline } else { .None } }
+priv fn Seat.thirsty(s: Seat) -> bool { s.waits && s.open }
+priv fn Seat.expects(s: Seat, attempt: u64) -> bool { s.open && s.attempt == attempt }
+
+linear struct Floor {
+    owner: Option<u64> = .None
+    /// Turns get even numbers and WebSocket connections odd ones, which name their exchanges.
+    seq: u64 = 0
+    rooms: Rooms = Rooms {}
+    seats: Map<u64, Seat> = Map.new()
+    /// Seats by connection.
+    by_conn: Map<u64, u64> = Map.new()
+    /// Connections the server closed since the last step.
+    left: Vec<u64> = []
+    /// Output made between steps, for the next one.
+    owed: Vec<http.PipeAction> = []
+    rests: Map<net.Ticket, Rest> = Map.new()
+}
+
+priv fn floor() -> Mutex<Floor> from {} { Mutex.new<Floor>(Floor {}) }
+
+priv fn clear_floor(move cell: Mutex<Floor>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Floor { rooms, .. } = Mutex.into_inner<Floor>(move cell)
+    rooms.abandon()
+}
+
+priv fn client_headers(h: wire.Headers) -> http.ClientHeaders {
+    let out = http.ClientHeaders.new()
+    // The server frames the body itself.
+    // A value HTTP can't carry is left out, as Rust leaves it out.
+    for e in h.entries { out.append(e.name, e.value) ?? () }
+    out
+}
+
+/// Carries out a turn's actions. Returns inputs that follow at once, as when a connection can't be opened.
+priv fn Seat.carry(mut s: Seat, id: u64, move actions: Vec<Action>, now: u64, mut poll: std.sys.Poller, jobs: Crew, mut out: Vec<http.PipeAction>)
+    -> Vec<Input> needs { net.Transport, Peers } {
+    let more: Vec<Input> = []
+    let body: Vec<u8> = []
+    let finish = false
+    let begins = false
+    for action in move actions {
+        match move action {
+            .Work(task) => if move std.mem.replace<Option<Box<Turn>>>(mut s.turn, .None) is .Some(turn) { let _ = jobs.send(job(.Turn { id, turn: move turn, task: move task })) },
+            .Open(request) => {
+                s.attempt += 1
+                s.open = true
+                net.Transport.open(mut poll, net.Ticket { request: id, attempt: s.attempt }, move request, now) catch { b => { s.open = false; more.push(.Broken(b)) } }
+            },
+            .More => if s.started { s.waits = true } else if s.open { s.read(id, mut poll, mut more) },
+            .Cancel => {
+                if s.open { net.Transport.cancel(mut poll, net.Ticket { request: id, attempt: s.attempt }) }
+                s.open = false
+                s.waits = false
+            },
+            .Release => {
+                if s.open && (try net.Transport.refill(mut poll, net.Ticket { request: id, attempt: s.attempt })).is_ok() { s.spare.push(s.attempt) }
+                s.open = false
+                s.waits = false
+            },
+            .Head { status, headers, .. } => {
+                s.started = true
+                begins = true
+                out.push(.OpenedHead { conn: s.conn, meta: s.meta, status, headers: client_headers(headers), head_only: s.head_only, minor: s.minor, has_body: true })
+            },
+            .Write(bytes) => if body.is_empty() { body = move bytes } else { body.push_bytes(bytes) },
+            .Finish => finish = true,
+        }
+    }
+    if begins && !s.head_only && (finish || !body.is_empty()) { Peers.join(s.socket) }
+    if finish || !body.is_empty() { out.push(.Chunk { conn: s.conn, meta: s.meta, flight: s.flight, chunk: move body, done: finish, minor: s.minor }) }
+    more
+}
+
+/// Asks the exchange for its next piece.
+priv fn Seat.read(s: Seat, id: u64, mut poll: std.sys.Poller, mut more: Vec<Input>) needs { net.Transport } {
+    net.Transport.refill(mut poll, net.Ticket { request: id, attempt: s.attempt }) catch { b => more.push(.Broken(b)) }
+}
+
+/// Feeds a turn what happened, and whatever follows from that at once.
+priv fn Floor.feed(mut f: Floor, id: u64, move input: Input, now: Now, mut poll: std.sys.Poller, jobs: Crew, mut out: Vec<http.PipeAction>)
+    needs { Hub, Peers, auth.Sessions, px.Settings, px.Journal, net.Transport } {
+    let .Some(seat) = f.seats.remove(id) else { return }
+    let s = seat
+    let slot: Option<Input> = .Some(move input)
+    let later: Vec<Input> = []
+    while true {
+        // A step asks for at most one thing that can fail at once, so there is rarely a second input.
+        if slot.is_none() { slot = later.try_remove(0) }
+        let .Some(next) = std.mem.replace<Option<Input>>(mut slot, .None) else { break }
+        let .Some(turn) = std.mem.replace<Option<Box<Turn>>>(mut s.turn, .None) else {
+            s.held.push(move next)
+            continue
+        }
+        if turn.view().heavy(next) { let _ = jobs.send(job(.Heavy { id, turn: move turn, input: move next })); continue }
+        let held = turn
+        let t = held.view_of_mut()
+        let actions: Vec<Action> = []
+        advance(mut t[0], move next, now, mut actions)
+        s.turn = .Some(move held)
+        for follow in move s.carry(id, move actions, now.mono, mut poll, jobs, mut out) { later.push(move follow) }
+    }
+    f.keep(id, move s, now)
+}
+
+/// Reads on in an exchange whose turn is done with it, until it ends or has taken too much.
+priv fn Floor.rest(mut f: Floor, id: net.Ticket, event: net.Event, mut poll: std.sys.Poller) needs { net.Transport } {
+    let .Some(found) = f.rests.remove(id) else { return }
+    let .Data(more) = event else { return }
+    let r = found
+    r.bytes += more.len()
+    if r.bytes <= REST_BYTES && (try net.Transport.refill(mut poll, id)).is_ok() { f.rests.insert(id, r) } else { net.Transport.cancel(mut poll, id) }
+}
+
+/// Puts a seat back unless its turn is over.
+priv fn Floor.keep(mut f: Floor, id: u64, move s: Seat, now: Now) {
+    for attempt in std.mem.take(mut s.spare) { f.rests.insert(net.Ticket { request: id, attempt }, Rest { until: now.mono + REST_WAIT }) }
+    let over = if s.turn is .Some(t) { t.view().phase == .Done } else { false }
+    if over { if f.by_conn.lookup(s.conn.raw()) == .Some(id) { let _ = f.by_conn.remove(s.conn.raw()) } }
+    else { f.seats.insert(id, move s) }
+}
+
+/// A worker is done with a turn.
+priv fn Floor.settle(mut f: Floor, id: u64, move turn: Box<Turn>, move actions: Vec<Action>, now: Now, mut poll: std.sys.Poller, jobs: Crew, mut out: Vec<http.PipeAction>)
+    needs { Hub, Peers, auth.Sessions, px.Settings, px.Journal, net.Transport } {
+    let .Some(seat) = f.seats.remove(id) else { return }
+    let s = seat
+    s.turn = .Some(move turn)
+    if s.gone {
+        Hub.core { mut c => let _ = c.jobs.departed.remove(s.request) }
+        // The client left meanwhile. Nothing the worker asked for is done.
+        f.seats.insert(id, move s)
+        f.feed(id, .ClientGone, now, mut poll, jobs, mut out)
+        return
+    }
+    let queue = s.carry(id, move actions, now.mono, mut poll, jobs, mut out)
+    queue.append_move(std.mem.take(mut s.held))
+    f.keep(id, move s, now)
+    for input in move queue { f.feed(id, move input, now, mut poll, jobs, mut out) }
+}
+
+/// The client's connection closed.
+priv fn Floor.leave(mut f: Floor, conn: u64, now: Now, mut poll: std.sys.Poller, jobs: Crew)
+    needs { Hub, Peers, auth.Sessions, px.Settings, px.Journal, net.Transport } {
+    let .Some(id) = f.by_conn.remove(conn) else { return }
+    let .Some(seat) = f.seats.remove(id) else { return }
+    let s = seat
+    if s.open { net.Transport.cancel(mut poll, net.Ticket { request: id, attempt: s.attempt }) }
+    s.open = false
+    s.gone = true
+    let away = s.turn.is_none()
+    if away { Hub.core { mut c => let _ = c.jobs.departed.insert(s.request.clone()) } }
+    f.seats.insert(id, move s)
+    let none: Vec<http.PipeAction> = []
+    if !away { f.feed(id, .ClientGone, now, mut poll, jobs, mut none) }
+}
+
+/// When the next wait of a turn or connection ends.
+priv fn Floor.due(f: Floor) -> Option<u64> {
+    let soonest = f.rooms.due()
+    f.rests.for_each { _, r => if r.until < (soonest ?? std.u64.MAX) { soonest = .Some(r.until) } }
+    f.seats.for_each { _, s => if s.wakes() is .Some(at) { if at < (soonest ?? std.u64.MAX) { soonest = .Some(at) } } }
+    soonest
+}
+
+priv fn Floor.pump(mut f: Floor, mut poll: std.sys.Poller, ready: [std.sys.PollEvent], jobs: Crew, results: std.sync.Channel<Done>, mut out: Vec<http.PipeAction>) -> bool
+    needs { Door, Peers, Hub, auth.Sessions, px.Settings, px.Journal, px.Ids, net.Transport, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let now = clock()
+    out.append_move(std.mem.take(mut f.owed))
+    for conn in move std.mem.take(mut f.left) { f.leave(conn, now, mut poll, jobs) }
+    for _ in 0..64 {
+        let .Ok(done) = results.try_recv() else { break }
+        let Done { news } = move done
+        match move Box.into_inner(move news) {
+            .Turn { id, turn, actions } => f.settle(id, move turn, move actions, now, mut poll, jobs, mut out),
+            .Socket { id, socket, wants } => f.rooms.settle(id, move socket, move wants, now, mut poll, jobs),
+        }
+    }
+    while move Door.guest() is .Some(guest) {
+        f.seq += 1
+        f.rooms.admit(f.seq * 2 + 1, move guest, now)
+    }
+    f.rooms.serve(ready, now, mut poll, jobs)
+    let news: Vec<net.Delivery> = []
+    let again = net.Transport.step(mut poll, ready, now.mono, mut news)
+    for d in move news {
+        let net.Delivery { id: ticket, event } = move d
+        if ticket.request % 2 == 1 && !f.rests.contains(ticket) { f.rooms.deliver(ticket, move event, now, mut poll, jobs); continue }
+        let current = if f.seats.get_view(ticket.request) is .Some(s) { s.expects(ticket.attempt) } else { false }
+        if !current { f.rest(ticket, event, mut poll); continue }
+        let input: Input = match move event {
+            .Head(status, headers) => .Head { status, headers },
+            .Data(bytes) => .Bytes(move bytes),
+            .End => { f.shut(ticket.request); .Eof },
+            .Fault(b) => { f.shut(ticket.request); .Broken(move b) },
+        }
+        f.feed(ticket.request, move input, now, mut poll, jobs, mut out)
+    }
+    let late: Vec<u64> = []
+    f.seats.for_each { id, s => if s.wakes() is .Some(at) { if at <= now.mono { late.push(id) } } }
+    for id in late { f.feed(id, .Tick, now, mut poll, jobs, mut out) }
+    let over: Vec<net.Ticket> = []
+    f.rests.for_each { id, r => if r.until <= now.mono { over.push(id) } }
+    for id in over { net.Transport.cancel(mut poll, id); let _ = f.rests.remove(id) }
+    f.rooms.serve([], now, mut poll, jobs)
+    for id in std.mem.take(mut f.rooms.spare) { f.rests.insert(id, Rest { until: now.mono + REST_WAIT }) }
+    again || results.len() > 0
+}
+
+/// The exchange ended by itself.
+priv fn Floor.shut(mut f: Floor, id: u64) {
+    if move f.seats.remove(id) is .Some(seat) { let s = seat; s.open = false; f.seats.insert(id, move s) }
+}
+
+pub layer PipeLane.Gateway(jobs: Crew, results: std.sync.Channel<Done>): http.PipeLane
+    needs { Door, Peers, Hub, auth.Sessions, px.Settings, px.Journal, px.Ids, net.Transport, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random }
+{
+    let cell: Mutex<Floor> = floor()
+    defer clear_floor(move cell)
+    fn is_active() -> bool { true }
+    fn claim_reactor(id: u64) -> bool {
+        cell.with { mut f => if f.owner.is_none() { f.owner = .Some(id) }; f.owner == .Some(id) }
+    }
+    fn release_reactor(_id: u64, mut poll: std.sys.Poller) {
+        cell.with { mut f =>
+            let conns: Vec<u64> = []
+            f.by_conn.for_each { conn, _ => conns.push(conn) }
+            for conn in conns { f.leave(conn, clock(), mut poll, jobs) }
+            f.rooms.close(clock(), mut poll)
+            net.Transport.close(mut poll)
+            f.owner = .None
+        }
+    }
+    fn next_deadline_ns(_id: u64) -> Option<u64> {
+        cell.with { f =>
+            if !f.left.is_empty() || !f.owed.is_empty() || results.len() > 0 || Door.waiting() { return Option.Some(0u64) }
+            let mine = f.due()
+            let theirs = net.Transport.next_deadline_ns()
+            if mine is .Some(a) { if theirs is .Some(b) { Option.Some(std.num.min<u64>(a, b)) } else { mine } } else { theirs }
+        }
+    }
+    fn enqueue(_id: u64, conn: http.ConnId, meta: http.RequestMeta, move _upstream: http.ClientRequest, flight: http.FlightId, head_only: bool, minor: u8) -> bool {
+        let .Some(.Turn { trace, raw }) = Door.take(flight.raw()) else { return false }
+        let seed = px.Ids.uuid()
+        cell.with { mut f =>
+            f.seq += 1
+            let id = f.seq * 2
+            f.by_conn.insert(conn.raw(), id)
+            f.seats.insert(id, Seat { conn, socket: Peers.socket(conn.raw()), meta, flight, minor, head_only, request: trace.request.id.clone(), turn: .None })
+            jobs.send(job(.Turn { id, turn: Box.new(turn(trace, raw, seed)), task: .Begin }))
+        }
+    }
+    fn cancel(_id: u64, conn: http.ConnId) { cell.with { mut f => f.left.push(conn.raw()) } }
+    fn step(_id: u64, mut poll: std.sys.Poller, ready: [std.sys.PollEvent], _now: u64, mut out: Vec<http.PipeAction>) -> bool {
+        cell.with { mut f => f.pump(mut poll, ready, jobs, results, mut out) }
+    }
+    fn refill(_id: u64, mut poll: std.sys.Poller, ids: [http.ConnId], _now: u64, mut _aborts: Vec<http.ConnId>) -> bool {
+        // The server has sent what `step` gave it.
+        Peers.joined()
+        cell.with { mut f =>
+            for conn in ids {
+                let .Some(id) = f.by_conn.lookup(conn.raw()) else { continue }
+                if !(if f.seats.get_view(id) is .Some(s) { s.thirsty() } else { false }) { continue }
+                let .Some(seat) = f.seats.remove(id) else { continue }
+                let s = seat
+                let more: Vec<Input> = []
+                if s.waits && s.open { s.waits = false; s.read(id, mut poll, mut more) }
+                f.seats.insert(id, move s)
+                let made: Vec<http.PipeAction> = []
+                for input in move more { f.feed(id, move input, clock(), mut poll, jobs, mut made) }
+                f.owed.append_move(move made)
+            }
+            !f.owed.is_empty()
+        }
+    }
+    fn finish_conn(_id: u64, mut poll: std.sys.Poller, conn: http.ConnId, _abort: bool, _now: u64) {
+        cell.with { mut f => f.leave(conn.raw(), clock(), mut poll, jobs) }
+    }
+}
+
+/// What the server does with a request that `gate` let through; `None` when the path is not the gateway's.
+pub fn outcome(meta: http.RequestMeta, req: http.Request, peer: Option<std.sys.IpAddr>) -> Option<http.Outcome>
+    needs { Door, Hub, auth.Sessions, px.Settings, px.Journal, px.Ids, std.sys.Clock } {
+    let .Some(reply) = answer(req, peer, meta.start_ns) else { return .None }
+    match move reply {
+        .Now(response) => .Some(.Reply(move response)),
+        .Later(arrival) => {
+            let flight = http.FlightId.new(meta.request_id)
+            let id: Option<str> = if arrival is .Socket { trace, .. } { .Some(trace.request.id.clone()) } else { .None }
+            Door.put(meta.request_id, move arrival)
+            let .Some(request_id) = id else { return .Some(.Pipe { upstream: http.ClientRequest.get("http://turn"), flight }) }
+            // `answer` checked the handshake, so this makes its 101, unless the key is no key.
+            let made: http.Outcome = net.upgrade(req) catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => .Reply(http.Response.empty(400)) }
+            match move made {
+                .Upgrade { head, .. } => {
+                    head.headers.append("x-proxi-request-id", request_id) ?? ()
+                    .Some(.Upgrade { head: move head, flight })
+                },
+                other => { let _ = Door.take(meta.request_id); .Some(move other) },
+            }
+        },
+    }
+}
+
+/// Takes a connection whose WebSocket handshake was answered.
+pub fn upgraded(flight: http.FlightId, move conn: http.DetachedConn) -> Option<http.DetachedConn> needs { Door, px.Journal, std.sys.Clock } {
+    let .Some(.Socket { trace, headers }) = Door.take(flight.raw()) else { return .Some(move conn) }
+    let t = trace
+    t.request.status = .Some(101)
+    t.sent(clock())
+    t.save()
+    Door.seat(guest(move conn, move t, move headers))
+    .None
+}
+
+priv fn guest(move conn: http.DetachedConn, move trace: Trace, move headers: wire.Headers) -> Guest { Guest { conn, trace, headers } }

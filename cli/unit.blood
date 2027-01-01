@@ -1,0 +1,65 @@
+/// The files that hand the server to launchd or systemd. Rust writes the same bytes. Ported from src/cli/service.rs.
+namespace unit
+
+/// The launchd label and systemd unit name. One per user: installing again replaces it, even from another home.
+pub const NAME: str = "proxi"
+
+priv fn string(text: str) -> str { "<string>${xml(text)}</string>" }
+
+pub fn xml(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+
+/// A launchd agent that runs `program` at login and again whenever it exits. `Interactive` spares the server the
+/// throttling launchd applies to background jobs, which would slow streamed responses.
+pub fn property_list(program: Vec<str>, home: str) -> str {
+    let arguments = std.text.join([("\n\t\t${string(a)}") for a in program], "")
+    """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0">
+    <dict>
+    \t<key>Label</key>
+    \t<string>$NAME</string>
+    \t<key>ProgramArguments</key>
+    \t<array>$arguments
+    \t</array>
+    \t<key>EnvironmentVariables</key>
+    \t<dict>
+    \t\t<key>PROXI_HOME</key>
+    \t\t${string(home)}
+    \t</dict>
+    \t<key>RunAtLoad</key>
+    \t<true/>
+    \t<key>KeepAlive</key>
+    \t<true/>
+    \t<key>ProcessType</key>
+    \t<string>Interactive</string>
+    </dict>
+    </plist>
+
+    """
+}
+
+/// A systemd user service that runs `program` and restarts it whenever it exits. What it prints goes to the journal,
+/// which keeps its own size in check.
+pub fn service(program: Vec<str>, home: str) -> str {
+    """
+    [Unit]
+    Description=proxi API gateway
+
+    [Service]
+    ExecStart=${std.text.join([quoted(a) for a in program], " ")}
+    Environment=${quoted("PROXI_HOME=$home")}
+    Restart=always
+    RestartSec=5
+
+    [Install]
+    WantedBy=default.target
+
+    """
+}
+
+pub fn quoted(text: str) -> str { "\"${text.replace("\\", "\\\\").replace("\"", "\\\"").replace("%", "%%")}\"" }
+
+/// Whether an installed file serves `home`.
+pub fn property_list_serves(text: str, home: str) -> bool { text.contains(string(home)) }
+pub fn service_serves(text: str, home: str) -> bool { text.contains("Environment=${quoted("PROXI_HOME=$home")}") }

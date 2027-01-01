@@ -1,0 +1,91 @@
+/// Requested reasoning, independent of wire format, and what a model supports. `formats.thinking` fits and writes it.
+/// Reference: CLIProxyAPI internal/thinking.
+namespace thinking
+
+@derive(Copy, Eq, Ord, Show)
+pub enum Level { Minimal, Low, Medium, High, XHigh, Max }
+
+const ALL: [Level; 6] = [.Minimal, .Low, .Medium, .High, .XHigh, .Max]
+
+@derive(Copy, Eq, Show)
+pub enum Thinking { Off, Auto, Level(Level), Budget(u64) }
+
+pub fn Level.name(l: Level) -> str {
+    match l { .Minimal => "minimal", .Low => "low", .Medium => "medium", .High => "high", .XHigh => "xhigh", .Max => "max" }
+}
+
+pub fn Level.budget(l: Level) -> u64 {
+    match l { .Minimal => 512, .Low => 1024, .Medium => 8192, .High => 24576, .XHigh => 32768, .Max => 128000 }
+}
+
+/// Effort level for level-only models. Budgets above the high threshold are `xhigh`.
+pub fn level_of(budget: u64) -> Level {
+    if budget <= 512 { .Minimal } else if budget <= 1024 { .Low } else if budget <= 8192 { .Medium }
+    else if budget <= 24576 { .High } else { .XHigh }
+}
+
+/// An OpenAI `reasoning.effort` or `reasoning_effort` value.
+pub fn from_effort(text: str) -> Option<Thinking> {
+    let name = trim.both(text)
+    if std.text.eq_ignore_ascii_case(name, "none") { return .Some(.Off) }
+    if std.text.eq_ignore_ascii_case(name, "auto") { return .Some(.Auto) }
+    for level in ALL { if std.text.eq_ignore_ascii_case(name, level.name()) { return .Some(.Level(level)) } }
+    .None
+}
+
+/// A model's reasoning controls, from the `thinking` object of its catalog entry.
+pub struct Support {
+    pub min: u64 = 0
+    pub max: u64 = 0
+    pub zero_allowed: bool = false
+    pub dynamic_allowed: bool = false
+    pub budget_allowed: bool = false
+    pub between_tools: bool = false
+    /// Effort levels, lowest first. Empty for budget-only models.
+    pub levels: Vec<Level> = []
+}
+
+pub enum Model { Unknown, Unsupported, Known(Support) }
+
+pub fn model_of(entry: json.Ref) -> Model {
+    let value = entry.at("thinking")
+    if value.bool() is .Some(false) { return .Unsupported }
+    if !value.is_object() { return .Unknown }
+    let levels: Vec<Level> = []
+    for item in value.at("levels").items() {
+        for level in ALL { if std.text.eq_ignore_ascii_case(trim.both(item.text), level.name()) { levels.push(level) } }
+    }
+    levels.sort()
+    .Known(Support {
+        min: std.num.min<u64>(value.at("min").u64() ?? 0, 4294967295),
+        max: std.num.min<u64>(value.at("max").u64() ?? 0, 4294967295),
+        zero_allowed: value.at("zero_allowed").is_true(),
+        dynamic_allowed: value.at("dynamic_allowed").is_true(),
+        budget_allowed: value.at("budget_allowed").is_true(),
+        between_tools: value.at("disable_type").is("between_tools"),
+        levels,
+    })
+}
+
+/// A model-name suffix: a level, `none`, `auto`, `-1`, or a token budget.
+pub fn from_suffix(text: str) -> Option<Thinking> {
+    let name = trim.both(text)
+    if name == "-1" { return .Some(.Auto) }
+    if name == "0" { return .Some(.Off) }
+    // Rust parses a u32, which takes a leading `+`.
+    let digits: view str = if name.starts_with("+") { name[1..] } else { name }
+    let plain = !digits.is_empty()
+    for i in 0..digits.len() { if !std.text.is_ascii_digit(digits.byte(i)) { plain = false } }
+    if plain { if (try std.num.parse_u64(digits)).ok() is .Some(n) { if n <= 4294967295 { return .Some(.Budget(n)) } } }
+    from_effort(name)
+}
+
+/// Strips a trailing `(effort)` or `(budget)`: `gpt-6-astra(high)`. An unknown suffix goes without setting reasoning.
+pub fn split_suffix(model: str) -> (str, Option<Thinking>) {
+    let name = trim.both(model)
+    let open = name.rfind("(") ?? 0
+    if open > 0 && name.ends_with(")") {
+        return (name[0..open].clone(), from_suffix(name[open + 1..name.len() - 1]))
+    }
+    (name.to_owned(), .None)
+}

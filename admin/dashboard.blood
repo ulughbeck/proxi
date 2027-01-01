@@ -1,0 +1,253 @@
+/// The whole of `/admin`, `/v0/management` and the page behind one service, for whichever server mounts it. Requests
+/// come in buffered and answers go out buffered. Ported from src/management/mod.rs.
+namespace admin
+
+/// `handle` may read files, the log database and upstreams, so it belongs on a worker, except for the page's own files.
+pub shareable service Dashboard {
+    /// Whether this path is answered here. Any other path is the gateway's, or a 404.
+    fn owns(path: str) -> bool;
+    /// Whether `handle` answers this path from memory, so the reactor may call it itself.
+    fn instant(path: str) -> bool;
+    fn handle(call: Call) -> Answer;
+    /// Gives a sign-in its place behind the others, as a ticket. `ready` has its reply, and `gone` takes the place back.
+    fn join(claim: Claim) -> u64;
+    /// When the next waiting sign-in is due, on the monotonic clock.
+    fn next_ready() -> Option<u64>;
+    /// The replies of sign-ins whose turn is over, by ticket.
+    fn ready() -> Vec<(u64, Reply)>;
+    /// The client behind a ticket hung up.
+    fn gone(ticket: u64);
+    /// Runs the sign-ins the dashboard started. Blocks until `stop`; fork it beside the server.
+    fn run();
+    /// Cancels every sign-in and ends `run`.
+    fn stop();
+}
+
+/// `at` is where each provider's requests go, in `provider.ALL` order: `auth.release()`, or a mock's. `places` is
+/// `admin.places()`, read once, since a worker cannot read the environment.
+pub layer Dashboard.Live(move files: Bundle, move at: Vec<provider.Endpoints>, move places: Places): Dashboard
+    needs {
+        px.Accounts, px.Settings, px.Reports, px.Control, px.Journal, px.Upstream, px.Ids
+        home.Sections, auth.Sessions, auth.Interfaces
+        std.sys.Clock, std.sys.Fs, std.sys.Net, std.Log, std.tasks.Tasks
+    }
+{
+    let desk: Shared<Mutex<Desk>> = open()
+    let jobs: std.sync.Channel<Job> = queue()
+    defer close_queue(move jobs)
+
+    fn owns(path: str) -> bool { route(path, files).is_some() }
+    fn instant(path: str) -> bool { files.find(path).is_some() }
+    fn handle(call: Call) -> Answer { answer(desk, jobs, files, at, places, call) }
+    fn join(claim: Claim) -> u64 {
+        let now = std.sys.Clock.now()
+        Shared.with_mutex(desk) { mut d => d.turns.join(claim, now) }
+    }
+    fn next_ready() -> Option<u64> { Shared.with_mutex(desk) { mut d => d.turns.next_end() } }
+    fn ready() -> Vec<(u64, Reply)> { finished_turns(desk) }
+    fn gone(ticket: u64) {
+        let now = std.sys.Clock.now()
+        Shared.with_mutex(desk) { mut d => d.turns.leave(ticket, now) }
+    }
+    fn run() { run_jobs(desk, jobs, at) }
+    fn stop() {
+        Shared.with_mutex(desk) { mut d => for f in mut d.logins.all { if f.stage is .Pending { f.stage = .Cancelled } } }
+        jobs.close()
+    }
+}
+
+priv fn queue() -> std.sync.Channel<Job> { std.sync.Channel.new<Job>(64) }
+priv fn close_queue(move jobs: std.sync.Channel<Job>) needs { std.sys.Net } { jobs.close_drain { move job => drop_job(move job) } }
+
+/// One task for each sign-in, since each waits up to a quarter hour for a person. There are at most sixteen.
+priv fn run_jobs(desk: Shared<Mutex<Desk>>, jobs: std.sync.Channel<Job>, at: [provider.Endpoints])
+    needs { px.Accounts, px.Control, px.Upstream, px.Ids, home.Sections, std.sys.Clock, std.sys.Net, std.Log, std.tasks.Tasks }
+{
+    sit(LOGIN_LIMIT, desk, jobs, at)
+}
+
+/// Waits for a sign-in, and has someone else wait for the next one meanwhile.
+priv fn sit(n: u64, desk: Shared<Mutex<Desk>>, jobs: std.sync.Channel<Job>, at: [provider.Endpoints])
+    needs { px.Accounts, px.Control, px.Upstream, px.Ids, home.Sections, std.sys.Clock, std.sys.Net, std.Log, std.tasks.Tasks }
+{
+    if n == 0 { return }
+    let .Ok(first) = try jobs.recv() else { return }
+    scope {
+        let others = fork { sit(n - 1, desk, jobs, at) }
+        run_job(desk, move first, at)
+        while (try jobs.recv()) is .Ok(job) { run_job(desk, move job, at) }
+        others.join_ok()
+    }
+}
+
+/// The answer to a request, with the headers and `allow` list that axum's router adds.
+priv fn answer(desk: Shared<Mutex<Desk>>, jobs: std.sync.Channel<Job>, files: Bundle, at: [provider.Endpoints], places: Places, call: Call) -> Answer
+    needs { px.Accounts, px.Settings, px.Reports, px.Control, px.Journal, px.Upstream, px.Ids, home.Sections, auth.Sessions, auth.Interfaces, std.sys.Clock, std.sys.Fs, std.sys.Net, std.Log, std.tasks.Tasks }
+{
+    let .Some(r) = route(call.path, files) else { return .Reply(Reply { status: 404 }) }
+    let taken = r.takes(call.method)
+    let out = Reply { status: 405 }
+    if r is .File(index) {
+        if taken { return .Reply(files.reply(index, call.headers)) }
+        out.headers.append("allow", r.allow())
+        return .Reply(out)
+    }
+    let c = px.Settings.current()
+    if r is .HubFiles | .HubCall {
+        if !hub_client(c, call.headers) { out = hub_refusal() }
+        else if taken {
+            out = if r is .HubFiles { auth_files(c) } else { try { api_call(c, call)? } catch { e => error_reply(e) } }
+        }
+    } else {
+        match try guarded(desk, jobs, at, places, call, c, r, taken) {
+            .Ok(.Later(claim)) => return .Later(claim),
+            .Ok(.Reply(reply)) => out = reply.clone(),
+            .Err(e) => out = error_reply(e),
+        }
+    }
+    guard_headers(mut out)
+    if !taken { out.headers.append("allow", r.allow()) }
+    .Reply(out)
+}
+
+priv fn guard_headers(mut r: Reply) {
+    r.headers.append("cache-control", "no-store")
+    r.headers.append("x-content-type-options", "nosniff")
+}
+
+/// What `/admin` answers once the site, the session and the page's token are in order.
+priv fn guarded(desk: Shared<Mutex<Desk>>, jobs: std.sync.Channel<Job>, at: [provider.Endpoints], places: Places, call: Call, c: config.Config, r: Route, taken: bool) -> Answer
+    needs { px.Accounts, px.Settings, px.Reports, px.Control, px.Journal, px.Upstream, px.Ids, home.Sections, auth.Sessions, auth.Interfaces, std.sys.Clock, std.sys.Fs, std.sys.Net, std.Log, std.tasks.Tasks }
+    fails { Refused }
+{
+    check_site(call, network(px.Control.listening()))?
+    if r is .Session && call.method == "POST" { return sign_in(desk, call, c)? }
+    let bootstrap = r is .Bootstrap && call.method == "GET"
+    let now = std.sys.Clock.now()
+    let current = password(c)
+    let refused: Option<Refused> = Shared.with_mutex(desk) { mut d =>
+        try { check_session(call, mut d.sessions, d.token, current, bootstrap, now)?; Option<Refused>.None } catch { e => Option.Some(e) }
+    }
+    if refused is .Some(e) {
+        if !(bootstrap && e.status == 401) { fail e.clone() }
+        // The page asks this first, to know whether signing in is possible at all.
+        return .Reply(json_reply(401, json.object().with_str("error", e.message).with("password_configured", json.bool(current.is_some())).encode()))
+    }
+    if !taken { return .Reply(Reply { status: 405 }) }
+    let write = call.method != "GET" && call.method != "HEAD"
+    .Reply(match r {
+        .Bootstrap => token_reply(desk),
+        .Session => sign_out(desk, call),
+        .Overview => overview(desk, call, c)?,
+        .Doctor => doctor(call, c, at)?,
+        .Providers => list_providers(c, at)?,
+        .Accounts => add_key(call)?,
+        .Import => import_account(call, places)?,
+        .Account(raw) => {
+            let .Some(id) = segment(raw) else { return .Reply(bad_segment()) }
+            if call.method == "DELETE" { remove_account(id)? } else { save_account(id, call)? }
+        },
+        .Logins => start_login(desk, jobs, call, at)?,
+        .Login(raw) => {
+            let .Some(id) = segment(raw) else { return .Reply(bad_segment()) }
+            if write { cancel_login(desk, id)? } else { login_status(desk, id)? }
+        },
+        .Complete(raw) => {
+            let .Some(id) = segment(raw) else { return .Reply(bad_segment()) }
+            complete_login(desk, jobs, id, call)?
+        },
+        .Config => if write { put_config(call)? } else { get_config()? },
+        .Quota => get_quota()?,
+        .Refresh => { px.Control.read_usage(); get_quota()? },
+        .History => quota_history(call, c)?,
+        .Logs => log_lines(call)?,
+        .Requests => list_requests(desk, call)?,
+        .Updates => update_requests(desk, call)?,
+        .Request(raw) => {
+            let .Some(id) = segment(raw) else { return .Reply(bad_segment()) }
+            request_detail(desk, id)?
+        },
+        .File(_) | .HubFiles | .HubCall => Reply { status: 404 },
+    })
+}
+
+/// axum's words for a path segment that is not UTF-8.
+priv fn bad_segment() -> Reply { typed_reply(400, "text/plain; charset=utf-8", "Invalid URL: Invalid UTF-8 in `id`") }
+
+// ---------------------------------------------------------------- the session
+
+priv fn token_reply(desk: Shared<Mutex<Desk>>) -> Reply {
+    let token: str = Shared.with_mutex(desk) { mut d => d.token.clone() }
+    ok(Bootstrap { token })
+}
+
+priv fn sign_in(desk: Shared<Mutex<Desk>>, call: Call, c: config.Config) -> Answer needs { px.Ids, std.sys.Clock } fails { Refused } {
+    let given = try { body(call, ["password"])?.text("password")? } catch { _ => fail bad("Invalid sign-in request") }
+    let configured = password(c) ?? fail refuse(503, "Set password under [dashboard] in config.toml to enable dashboard sign-in.")
+    // A page served over HTTPS, as through a reverse proxy, keeps the session off plain HTTP.
+    let secure = if call.headers.get("origin") is .Some(o) { o.starts_with("https://") } else { false }
+    let right = same_digest(configured, digest(given))
+    let claim = Claim { right, password: configured, secure }
+    // The right password answers at once, unless somebody is ahead.
+    let free = Shared.with_mutex(desk) { mut d => d.turns.waiting.is_empty() }
+    if right && free { return .Reply(signed_in(desk, claim)) }
+    .Later(claim)
+}
+
+/// Starts a session for the right password.
+priv fn signed_in(desk: Shared<Mutex<Desk>>, claim: Claim) -> Reply needs { px.Ids, std.sys.Clock } {
+    let token = secret()
+    let now = std.sys.Clock.now()
+    Shared.with_mutex(desk) { mut d => d.sessions.add(token, claim.password, now) }
+    let reply = token_reply(desk)
+    reply.headers.append("set-cookie", "proxi_session=$token; HttpOnly; SameSite=Strict; Path=/admin; Max-Age=604800${if claim.secure { "; Secure" } else { "" }}")
+    reply
+}
+
+/// The replies whose turn is over, in the order they ended.
+priv fn finished_turns(desk: Shared<Mutex<Desk>>) -> Vec<(u64, Reply)> needs { px.Ids, std.sys.Clock } {
+    let out: Vec<(u64, Reply)> = []
+    loop {
+        let now = std.sys.Clock.now()
+        let turn: Option<Turn> = Shared.with_mutex(desk) { mut d => d.turns.next_over(now) }
+        let .Some(t) = turn else { break out }
+        let reply = if t.claim.right { signed_in(desk, t.claim) } else { error_reply(refuse(401, "Incorrect password.")) }
+        guard_headers(mut reply)
+        out.push((t.ticket, reply))
+    }
+}
+
+priv fn sign_out(desk: Shared<Mutex<Desk>>, call: Call) -> Reply {
+    if session_cookie(call.headers) is .Some(token) { Shared.with_mutex(desk) { mut d => d.sessions.drop_token(token) } }
+    let r = Reply { status: 204 }
+    r.headers.append("set-cookie", "proxi_session=; HttpOnly; SameSite=Strict; Path=/admin; Max-Age=0")
+    r
+}
+
+// ---------------------------------------------------------------- doctor
+
+/// POST `/admin/doctor`: the checks of `proxi doctor`, against the running server.
+priv fn doctor(call: Call, c: config.Config, at: [provider.Endpoints]) -> Reply
+    needs { px.Accounts, px.Control, px.Upstream, auth.Sessions, auth.Interfaces, std.sys.Clock, std.Log, std.tasks.Tasks }
+    fails { Refused }
+{
+    let listen = config.Listen {}
+    // Behind a reverse proxy the Host names the proxy, so the address the server listens on decides when known.
+    let known = px.Control.listening()
+    if known is .Some(l) { listen = l } else {
+        let named = authority(call.headers, .Http) ?? fail bad("Invalid gateway address")
+        if !named.host.is_local() { fail bad("Invalid gateway address") }
+        listen = config.Listen { ip: if named.host is .Address(ip) { ip } else { listen.ip }, port: named.port ?? 80 }
+    }
+    let key: Option<str> = if c.keys.first_key_value_cloned() is .Some(pair) { .Some(pair.1.expose().to_owned()) } else { .None }
+    let report = auth.check_all(at, reachable(listen), key) catch { e => fail from_error(e) }
+    ok(report)
+}
+
+/// Where this machine reaches a server: a server on every interface also answers on loopback.
+priv fn reachable(l: config.Listen) -> config.Listen {
+    match l.ip {
+        .V4(a) => if a.addr == 0 { config.Listen { ip: .V4(std.sys.Ipv4Addr.LOCALHOST), ..l } } else { l },
+        .V6(a) => if a.hi == 0 && a.lo == 0 { config.Listen { ip: .V6(std.sys.Ipv6Addr.LOCALHOST), ..l } } else { l },
+    }
+}

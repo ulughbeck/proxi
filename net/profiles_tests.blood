@@ -1,0 +1,15 @@
+namespace net
+
+test "configure all profiles" {
+    provide { Boring } {
+        for name in ["node", "chrome", "standard", "http1"] {
+            let .Some(ctx) = Boring.init(Boring.method()) else {
+                assert false
+                return
+            }
+            defer Boring.release(ctx)
+            assert profile(ctx, name)
+            assert Boring.trust(ctx) == 1
+        }
+    }
+}

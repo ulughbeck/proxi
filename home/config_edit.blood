@@ -1,0 +1,85 @@
+/// The file a first run writes, and the account sections `proxi` keeps in it. Ported from src/config.rs.
+namespace home
+
+/// Its values are the defaults.
+pub const DEFAULT_FILE: str = r#"# proxi settings. Every setting is optional; removing one uses its default.
+
+[dashboard]
+password = ""  # set a password to enable dashboard sign-in
+
+[server]
+listen = "127.0.0.1:7769"  # address for `up` and `doctor`; outside loopback needs a client key and serves the dashboard too
+log = "info"               # off | error | warn | info | debug | trace
+
+[routing]
+strategy = "use-expiring"  # use-expiring | balanced | fill-first | round-robin
+avoid-above = 0.90         # new sessions avoid an account past this much of any limit
+weekly-pacing = true       # rank lower an account using its week faster than the week passes
+extra-usage = "never"      # never | fallback: Claude extra usage and ChatGPT credits
+api-keys = "fallback"      # fallback | off
+max-attempts = 3           # accounts one request tries, counted separately for subscriptions and API keys
+
+[banked-resets]
+when-usage-exhausted = true            # spend when a subscription hits 100% used and no other subscription has room
+redeem-if-reset-farther-than = "24h"
+when-reset-expiring = true             # spend a banked reset in the last minutes before it expires
+before-expiry-above = 0.0              # minimum usage (0-1) to spend an expiring reset; 0 spends whenever any usage exists
+
+[claude]
+compress-requests = false  # gzip request bodies of 4 KiB or more, as Claude Code does
+
+# Keys clients send as `Authorization: Bearer` or `x-api-key`, by client name. Without any, only this machine is served.
+# [keys]
+# laptop = "choose-a-long-random-key"
+
+[observability]
+capture-content = false
+retention-days = 30
+max-requests = 100000
+trusted-proxies = []  # CIDRs of reverse proxies, or 127.0.0.1/32 for `tailscale serve`, allowed to set X-Forwarded-For
+"#
+
+/// Written above the first account section.
+const ACCOUNTS_NOTE: str = r#"
+# Each saved account has a section, named as in `proxi doctor`. Removing the account removes it.
+#   weight = 4       relative plan size, such as Max 20x next to Max 5x
+#   order = 1        position for fill-first
+#   disabled = true  kept but not used
+#   image-generation = 'off'  ChatGPT's image tool: auto (on paid plans), client (when the request asks), or off
+"#
+
+/// The file with its account sections brought up to date. `text` is none when nothing had to change.
+pub struct Synced { pub text: Option<str> = .None, pub added: Vec<str> = [], pub removed: Vec<str> = [] }
+
+/// Gives each saved account a section with the default settings, and removes the sections of accounts that are gone. Only
+/// those sections change; the rest of the file keeps its text, comments included.
+pub fn sync_text(text: str, names: [str]) -> Synced fails { failure.Error } {
+    let d = tomledit.parse(text) catch { tomledit.Bad { at } => fail .Configuration("invalid TOML${place(text, at)}") }
+    let accounts = d.table_with(tomledit.ROOT, "accounts", true) ?? fail .Configuration("accounts must be a table")
+    let removed = [n.clone() for n in d.keys(accounts) if !among(n, names)]
+    for n in removed { let _ = d.remove(accounts, n) }
+    let added = [n.clone() for n in names if d.find(accounts, n).is_none()]
+    for n in added {
+        let section = d.table(accounts, n) ?? continue
+        d.set(section, "weight", .Int(1))
+        d.set(section, "disabled", .Bool(false))
+    }
+    if added.is_empty() && removed.is_empty() { return Synced {} }
+    keep_note_first(mut d, accounts)
+    Synced { text: .Some(d.print()), added, removed }
+}
+
+/// The note stays above whichever account section comes first.
+priv fn keep_note_first(mut d: tomledit.Document, accounts: u64) {
+    let sections: Vec<u64> = []
+    for n in d.keys(accounts) { if d.find(accounts, n) is .Some(id) { if d.is_table(id) { sections.push(id) } } }
+    for id in sections { if d.above(id) == .Some(ACCOUNTS_NOTE) { d.set_above(id, "\n") } }
+    let first: Option<u64> = .None
+    for id in sections {
+        let earlier = if first is .Some(f) { (d.place(id) ?? std.u64.MAX) < (d.place(f) ?? std.u64.MAX) } else { true }
+        if earlier { first = .Some(id) }
+    }
+    if first is .Some(id) {
+        if trim.both(d.above(id) ?? "").is_empty() { d.set_above(id, ACCOUNTS_NOTE) }
+    }
+}

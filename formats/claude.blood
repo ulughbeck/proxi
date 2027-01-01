@@ -1,0 +1,466 @@
+/// Anthropic Messages, the request direction out. Ported from src/formats/claude.rs `build_request`.
+namespace formats.claude
+
+/// Foreign reasoning state rides in the thinking `signature` so Claude clients (Claude Code) send it back on the next
+/// turn. The last marks thinking that was GPT's commentary. Reference: CLIProxyAPI's `cpa:commentary:v1`.
+const CHAT_SIG: str = "cpx-chat:"
+const CODEX_SIG: str = "cpx-codex:"
+const GEMINI_SIG: str = "cpx-gemini:"
+pub const COMMENTARY_SIG: str = "cpx-commentary:"
+
+pub fn sig_from_signature(s: view str) -> ir.Sig {
+    if s.starts_with(CHAT_SIG) {
+        let details: Option<json.Value> = try json.parse(s[CHAT_SIG.len()..])
+        if details is .Some(list) { if list.is_array() { return .Chat(list.kids.clone()) } }
+    }
+    if s == COMMENTARY_SIG { return .Commentary }
+    if s.starts_with(CODEX_SIG) { return .Codex(s[CODEX_SIG.len()..].clone()) }
+    if s.starts_with(GEMINI_SIG) { return .Gemini(s[GEMINI_SIG.len()..].clone()) }
+    .Claude(s.to_owned())
+}
+
+pub fn sig_to_signature(sig: ir.Sig) -> str {
+    match sig {
+        .Chat(details) => "$CHAT_SIG${json.array(details.clone()).encode()}", .Claude(s) => s.clone(), .Codex(s) => "$CODEX_SIG$s",
+        .Gemini(s) => "$GEMINI_SIG$s", .Commentary => COMMENTARY_SIG.clone(),
+    }
+}
+
+/// `entry` is the model's catalog entry, missing when no upstream lists it.
+pub fn build_request(req: ir.Request, model: str, entry: json.Ref, mut ids: ir.Fresh) -> json.Value {
+    let out = json.object().with_str("model", model)
+    // Other formats let a client ask for more than the model can write, which Claude refuses. Reference: CLIProxyAPI
+    // ConvertOpenAIResponsesRequestToClaude.
+    let limit = entry.at("max_completion_tokens").u64()
+    let max_tokens = if req.max_tokens is .Some(asked) { std.num.min<u64>(asked, limit ?? asked) }
+        else { formats.thinking.default_max_tokens(entry) }
+    out.set("max_tokens", json.uint(max_tokens))
+    if req.thinking is .Some(t) { formats.thinking.write_claude(mut out, t, entry) }
+    let mode = out.at("thinking").at("type").owned() ?? ""
+    let thinking_on = mode == "enabled" || mode == "adaptive" || mode == "between_tools"
+    // The newest models omit thinking text unless asked. Reference: CLIProxyAPI ApplyTranslatedSummaryToClaude.
+    if req.summary is .Some(summary) && (mode == "enabled" || mode == "adaptive") {
+        out.edit("thinking") { t => t.set("display", json.string(if summary { "summarized" } else { "omitted" })) }
+    }
+    // Only manual thinking requires a signed thinking block on the last tool turn.
+    if mode == "enabled" && unsigned_tool_turn(req.messages) {
+        out.set("thinking", json.typed("disabled"))
+        let _ = out.swap_remove("output_config")
+        thinking_on = false
+    }
+
+    // Claude rejects blank text blocks, and a cache breakpoint on one. Reference: CLIProxyAPI df07b1e5.
+    let system = [text_block(t) for t in req.system if !blank(t)]
+    if !system.is_empty() { out.set("system", json.array(move system)) }
+
+    let (messages, late) = conversation(req.messages, mut ids)
+    let inline = messages.any { m => m.at("role").is("system") }
+    out.set("messages", json.array(move messages))
+
+    let added: std.BTreeSet<str> = std.BTreeSet.new()
+    for m in req.messages { for p in m.parts { if p is .ToolAddition(tool) { let _ = added.insert(tool.name.clone()) } } }
+    let tools = [tool_json(t) for t in req.tools if !added.contains(t.name)]
+    // A later definition of a tool that joins `tools` replaces the earlier one.
+    for l in late {
+        let tool = tool_json(l.tool)
+        if tools.find_index({ t => t.at("name").is(l.tool.name) }) is .Some(i) { tools[i] = move tool } else { tools.push(move tool) }
+    }
+    if req.web_search is .Some(search) { tools = with_search(search, move tools) }
+    let offered = !tools.is_empty() || inline
+    if !tools.is_empty() { out.set("tools", json.array(move tools)) }
+    if offered {
+        // Tools stay declared when calls are off, so tool_use and tool_result history remains valid.
+        let choice = match req.tool_choice {
+            .None => json.typed("none"),
+            // Forced tool use is incompatible with thinking. Let the model choose instead, keeping any limit on parallel calls.
+            .Required => json.typed(if thinking_on { "auto" } else { "any" }),
+            .Tool(name) => if thinking_on { json.typed("auto") } else { json.typed("tool").with_str("name", name) },
+            .Auto => json.typed("auto"),
+        }
+        if req.parallel_tool_calls is .Some(false) && !(req.tool_choice is .None) {
+            choice.set("disable_parallel_tool_use", json.bool(true))
+        }
+        out.set("tool_choice", move choice)
+    }
+    if !thinking_on {
+        if req.temperature is .Some(t) { out.set("temperature", json.float(std.num.clamp<f64>(t, 0.0, 1.0))) }
+        else if req.top_p is .Some(p) { out.set("top_p", json.float(p)) }
+    }
+    if !req.stop.is_empty() { out.set("stop_sequences", json.array([json.string(s) for s in req.stop])) }
+    if req.response_format is .Some(format) {
+        if format is .JsonSchema { schema, .. } {
+            let fitted = json.typed("json_schema").with("schema", output_schema(schema))
+            out.set_in("output_config", "format", move fitted)
+        }
+    }
+    out.set("stream", json.bool(true))
+    cache_breakpoints(mut out)
+    if req.responses_tools.searches() { tool_search(mut out, req.responses_tools) }
+    out
+}
+
+/// The hosted search goes first, so the tool-list cache breakpoint stays on a client tool.
+priv fn with_search(search: ir.SearchTool, move tools: Vec<json.Value>) -> Vec<json.Value> {
+    let tool = json.typed("web_search_20250305").with_str("name", "web_search")
+    if search.allowed_domains is .Some(v) { tool.set("allowed_domains", v.clone()) }
+    if search.blocked_domains is .Some(v) { tool.set("blocked_domains", v.clone()) }
+    if search.user_location is .Some(v) { tool.set("user_location", v.clone()) }
+    if search.max_uses is .Some(n) { tool.set("max_uses", json.uint(n)) }
+    let out = [move tool]
+    let all: Vec<json.Value> = out.to_vec()
+    all.append_move(move tools)
+    all
+}
+
+priv fn blank(t: str) -> bool { trim.both(t).is_empty() }
+priv fn text_block(t: str) -> json.Value { json.typed("text").with_str("text", t) }
+
+priv fn unsigned_tool_turn(messages: Vec<ir.Message>) -> bool {
+    let i = messages.len()
+    while i > 0 {
+        i -= 1
+        if messages[i].role != .Assistant { continue }
+        let tool = false
+        let signed = false
+        for p in messages[i].parts {
+            match p {
+                .ToolCall { .. } => tool = true,
+                .RedactedReasoning(_) => signed = true,
+                .Reasoning { sig, .. } => if sig is .Some(s) { if s is .Claude(_) { signed = true } },
+                _ => (),
+            }
+        }
+        return tool && !signed
+    }
+    false
+}
+
+/// A tool that joins `tools` after all, with the number of messages its earlier declarations in place sit within.
+priv struct Late { tool: ir.Tool, before: u64 }
+
+/// The messages, and the tools whose place in them can't be kept.
+///
+/// A tool added mid-conversation is declared where it appeared, in a system turn (inline-tools-2026-09-15), so the tool list
+/// and the history before it stay the cached prefix. Anthropic takes a system turn only after a user turn and before the
+/// next assistant turn or the end, so an addition waits for the next user turn to close. One the model calls before then, or
+/// one no user turn closes, joins `tools` instead, and its earlier declarations in place go. The provider moves them all into
+/// `tools` for a model or account without inline tools. Reference: CLIProxyAPI 4f105a70,
+/// convertOpenAIResponsesRequestToClaude.
+priv fn conversation(turns: Vec<ir.Message>, mut ids: ir.Fresh) -> (Vec<json.Value>, Vec<Late>) {
+    let messages: Vec<json.Value> = []
+    let pending: Vec<ir.Tool> = []
+    let late: Vec<Late> = []
+    for m in turns {
+        for p in m.parts { if p is .ToolAddition(tool) { pending.push(tool.clone()) } }
+        let blocks: Vec<json.Value> = []
+        let results: Vec<json.Value> = []
+        for p in m.parts { push_part(p, m.role, mut blocks, mut results, mut ids) }
+        if results.is_empty() && blocks.is_empty() { continue }
+        if m.role == .Assistant && !pending.is_empty() {
+            if closed(messages) { messages.push(tool_additions(mut pending)) } else {
+                for p in m.parts {
+                    if p is .ToolCall { name, .. } {
+                        if pending.find_index({ t => t.name == name }) is .Some(i) {
+                            if pending.try_remove(i) is .Some(tool) { late.push(Late { tool: tool.clone(), before: messages.len() }) }
+                        }
+                    }
+                }
+            }
+        }
+        push_turn(if m.role == .Assistant { "assistant" } else { "user" }, move blocks, move results, mut messages)
+    }
+    if !pending.is_empty() {
+        if closed(messages) { messages.push(tool_additions(mut pending)) }
+        else { for tool in std.mem.take(mut pending) { late.push(Late { tool: tool.clone(), before: messages.len() }) } }
+    }
+    if !late.is_empty() { drop_superseded(mut messages, late) }
+    (messages, late)
+}
+
+/// Whether the last turn is one a system turn may follow.
+priv fn closed(messages: Vec<json.Value>) -> bool { !messages.is_empty() && !messages[messages.len() - 1].at("role").is("assistant") }
+
+/// Takes the declarations in place of tools that joined `tools` later, and the system turns that leaves empty.
+priv fn drop_superseded(mut messages: Vec<json.Value>, late: Vec<Late>) {
+    let kept: Vec<json.Value> = Vec.with_capacity(messages.len())
+    let index: u64 = 0
+    for m in move std.mem.take(mut messages) {
+        if m.at("role").is("system") {
+            m.edit("content") { content =>
+                content.kids.retain { block =>
+                    let name = block.at("tool").at("definition").at("name")
+                    !late.any({ l => index < l.before && name.is(l.tool.name) })
+                }
+            }
+            index += 1
+            if m.at("content").items().len() == 0 { continue }
+        } else { index += 1 }
+        kept.push(move m)
+    }
+    messages = move kept
+}
+
+/// A system turn that declares the waiting tools.
+priv fn tool_additions(mut pending: Vec<ir.Tool>) -> json.Value {
+    let content = [json.typed("tool_addition").with("tool", json.typed("tool_definition").with("definition", tool_json(t))) for t in pending]
+    pending.clear()
+    json.object().with_str("role", "system").with("content", json.array(move content))
+}
+
+/// Consecutive turns with the same role merge; for user turns, tool_result blocks must lead.
+priv fn push_turn(role: str, move blocks: Vec<json.Value>, move results: Vec<json.Value>, mut messages: Vec<json.Value>) {
+    let n = messages.len()
+    if n > 0 && messages[n - 1].at("role").is(role) {
+        messages[n - 1].edit("content") { content =>
+            let at = content.kids.len()
+            if role == "user" {
+                at = 0
+                while at < content.kids.len() && content.kids[at].at("type").is("tool_result") { at += 1 }
+            }
+            let rest: Vec<json.Value> = []
+            while content.kids.len() > at { if content.kids.try_pop() is .Some(x) { rest.push(x.clone()) } }
+            rest.reverse()
+            content.kids.append_move(std.mem.take(mut results))
+            content.kids.append_move(move rest)
+            content.kids.append_move(std.mem.take(mut blocks))
+        }
+        return
+    }
+    results.append_move(move blocks)
+    messages.push(json.object().with_str("role", role).with("content", json.array(move results)))
+}
+
+priv fn push_part(p: ir.Part, role: ir.Role, mut blocks: Vec<json.Value>, mut results: Vec<json.Value>, mut ids: ir.Fresh) {
+    match p {
+        // Mid-conversation instructions become a reminder in the user turn, which every model accepts.
+        .Text(t) => if !blank(t) {
+            blocks.push(if role == .System { text_block("<system-reminder>\n${trim.end(t)}\n</system-reminder>") } else { text_block(t) })
+        },
+        .Image(i) => blocks.push(image_block(i)),
+        .Document(d) => blocks.push(d.claude()),
+        .Reasoning { text, sig } => if role == .Assistant {
+            if sig is .Some(s) {
+                match s {
+                    // GPT's narration stays in the history as text. Reference: CLIProxyAPI 531721bf.
+                    .Commentary => if !blank(text) { blocks.push(text_block(text)) },
+                    .Claude(signature) => blocks.push(json.typed("thinking").with_str("thinking", text).with_str("signature", signature)),
+                    .Chat(_) | .Gemini(_) | .Codex(_) => (),
+                }
+            }
+        },
+        .RedactedReasoning(d) => if role == .Assistant { blocks.push(json.typed("redacted_thinking").with_str("data", d)) },
+        .ToolCall { id, name, args } => blocks.push(json.typed("tool_use").with_str("id", sanitize_tool_id(id, mut ids))
+            .with_str("name", name).with("input", ir.parse_args(args))),
+        .ToolResult { id, content, is_error } => {
+            let inner: Vec<json.Value> = []
+            for c in content {
+                match c {
+                    .Text(t) => if !blank(t) { inner.push(text_block(t)) },
+                    .Image(i) => inner.push(image_block(i)),
+                    .Document(d) => inner.push(d.claude()),
+                    _ => (),
+                }
+            }
+            let r = json.typed("tool_result").with_str("tool_use_id", sanitize_tool_id(id, mut ids)).with("content", json.array(move inner))
+            if is_error { r.set("is_error", json.bool(true)) }
+            results.push(move r)
+        },
+        .WebSearch(search) => blocks.push(text_block(search.text())),
+        .Refusal(_) | .Audio { .. } | .CacheBreakpoint | .ToolAddition(_) => (),
+    }
+}
+
+/// Claude takes only letters, digits, `_` and `-` in a tool ID. An empty one gets a fresh ID.
+pub fn sanitize_tool_id(id: str, mut ids: ir.Fresh) -> str {
+    let out = ""
+    for c in id.chars() {
+        let u: u32 = c
+        if u < 128 && (std.text.is_ascii_alnum(u.to_u8()) || u == '_' || u == '-') { out.push_scalar(u) } else { out.push("_") }
+    }
+    if out.is_empty() { ids.next("toolu_") } else { out }
+}
+
+priv fn image_block(image: ir.Image) -> json.Value {
+    let source = match image {
+        .Base64 { mime, data } => json.typed("base64").with_str("media_type", mime).with_str("data", data),
+        .Url(url) => json.typed("url").with_str("url", url),
+    }
+    json.typed("image").with("source", move source)
+}
+
+priv fn tool_json(t: ir.Tool) -> json.Value {
+    let tool = json.object().with_str("name", t.name).with_str("description", t.description)
+        .with("input_schema", input_schema(t.parameters))
+    if t.strict { tool.set("strict", json.bool(true)) }
+    tool
+}
+
+const FORMATS: [str; 10] = ["date-time", "time", "date", "duration", "email", "hostname", "uri", "ipv4", "ipv6", "uuid"]
+
+priv fn known_format(name: str) -> bool { for f in FORMATS { if f == name { return true } }; false }
+
+/// Moves member `key` of `from` to the end of `to`.
+priv fn carry(mut from: json.Value, mut to: json.Value, key: str) {
+    if from.swap_remove(key) is .Some(x) { to.set(key, x.clone()) }
+}
+
+priv fn branches(v: Option<json.Value>) -> Option<json.Value> {
+    if v is .Some(list) { if list.is_array() { return .Some(json.array([output_schema(b) for b in list.kids])) } }
+    .None
+}
+
+priv fn members(v: json.Value) -> json.Value {
+    json.Value { kind: .Object, keys: v.keys.clone(), kids: [output_schema(kid) for kid in v.kids] }
+}
+
+/// Fits an output schema to what Claude's structured output accepts: objects are closed, `oneOf` becomes `anyOf`, and
+/// constraints it cannot enforce move into the description. Reference: the Anthropic SDKs' transform_schema.
+/// Members leave `rest` as serde_json's `Map::remove` takes them, so the constraints keep the order Rust writes.
+pub fn output_schema(schema: json.Value) -> json.Value {
+    if !schema.is_object() { return schema.clone() }
+    if schema.has("$$ref") { return json.object().with("$$ref", schema.at("$$ref").to_value()) }
+    let rest = schema.clone()
+    let fitted = json.object()
+    for keyword in ["$$defs", "definitions"] {
+        if rest.swap_remove(keyword) is .Some(defs) { if defs.is_object() { fitted.set(keyword, members(defs)) } }
+    }
+    let any_of = branches(rest.swap_remove("anyOf"))
+    let one_of = branches(rest.swap_remove("oneOf"))
+    if any_of is .Some(b) { fitted.set("anyOf", b.clone()) } else if one_of is .Some(b) { fitted.set("anyOf", b.clone()) }
+    if branches(rest.swap_remove("allOf")) is .Some(b) { fitted.set("allOf", b.clone()) }
+    for keyword in ["type", "title", "description", "enum", "const", "default"] { carry(mut rest, mut fitted, keyword) }
+    if has_kind(fitted, "object") || rest.has("properties") {
+        let properties = if rest.swap_remove("properties") is .Some(p) { if p.is_object() { members(p) } else { json.object() } }
+            else { json.object() }
+        fitted.set("properties", move properties)
+        let _ = rest.swap_remove("additionalProperties")
+        fitted.set("additionalProperties", json.bool(false))
+        carry(mut rest, mut fitted, "required")
+    }
+    if has_kind(fitted, "string") {
+        // An unsupported format goes back in at the end, as a constraint.
+        if rest.swap_remove("format") is .Some(f) {
+            if f.kind == .String && known_format(f.text) { fitted.set("format", f.clone()) } else { rest.set("format", f.clone()) }
+        }
+    }
+    if has_kind(fitted, "array") {
+        if rest.swap_remove("items") is .Some(items) { fitted.set("items", output_schema(items)) }
+        if rest.swap_remove("minItems") is .Some(min) {
+            if min.kind == .Number && (min.text == "0" || min.text == "1") { fitted.set("minItems", min.clone()) } else { rest.set("minItems", min.clone()) }
+        }
+    }
+    if !rest.kids.is_empty() {
+        let limits = "{"
+        for i in 0..rest.keys.len() {
+            if i > 0 { limits.push(", ") }
+            limits.push(rest.keys[i])
+            limits.push(": ")
+            limits.push(rest.kids[i].encode())
+        }
+        limits.push("}")
+        let old = fitted.at("description").owned() ?? ""
+        fitted.set("description", json.take(if old.is_empty() { limits } else { "$old\n\n$limits" }))
+    }
+    fitted
+}
+
+priv fn has_kind(v: json.Value, kind: str) -> bool {
+    let t = v.at("type")
+    if t.is(kind) { return true }
+    for item in t.items() { if item.is(kind) { return true } }
+    false
+}
+
+/// Claude takes only an object schema with no union at its root. Each object branch's properties join the root; only
+/// `allOf` makes its branches' required properties required. Reference: CLIProxyAPI NormalizeClaudeToolInputSchema.
+pub fn input_schema(schema: json.Value) -> json.Value {
+    if !schema.is_object() { return json.typed("object").with("properties", json.object()) }
+    let root = schema.clone()
+    let properties = if root.at("properties").is_object() { root.at("properties").to_value() } else { json.object() }
+    for union in ["anyOf", "oneOf", "allOf"] {
+        let .Some(list) = root.swap_remove(union) else { continue }
+        for branch in list.items() {
+            if !branch.at("type").is_null() && !has_kind(branch, "object") { continue }
+            let more = branch.at("properties").to_value()
+            for i in 0..more.keys.len() { if !properties.has(more.keys[i]) { properties.set(more.keys[i], more.kids[i].clone()) } }
+            if union != "allOf" { continue }
+            if !root.has("required") { root.set("required", json.array([])) }
+            root.edit("required") { required =>
+                if required.is_array() {
+                    for name in branch.at("required").items() {
+                        if !required.kids.any({ have => json.same(have, name) }) { required.push(name.clone()) }
+                    }
+                }
+            }
+        }
+    }
+    if root.at("required").is_array() && root.at("required").items().len() == 0 { let _ = root.swap_remove("required") }
+    root.set("type", json.string("object"))
+    root.set("properties", move properties)
+    root
+}
+
+const ANCHOR: str = "tool_search_deferred_anchor"
+
+/// A Responses client's tool search becomes Anthropic's: tools it has not loaded are deferred, and each search result refers
+/// to the tools it found.
+priv fn tool_search(mut body: json.Value, tools: ir.ResponsesTools) {
+    let declared: Vec<json.Value> = []
+    let deferred: Vec<json.Value> = []
+    for t in body.at("tools").items() {
+        let tool = t.clone()
+        let waits = tool.at("name").str().is_some() && tools.deferred.contains(tool.at("name").text().to_owned())
+        if !waits { declared.push(move tool); continue }
+        tool.set("defer_loading", json.bool(true))
+        let _ = tool.swap_remove("cache_control")
+        deferred.push(move tool)
+    }
+    // Deferred tools can't hold the tool-list cache breakpoint, so the last loaded tool does.
+    let n = declared.len()
+    if n > 0 { declared[n - 1].set("cache_control", json.typed("ephemeral")) }
+    // A client tool of that name, in `tools` or added mid-conversation, keeps it and the request goes without the anchor.
+    let taken = declared.any({ t => t.at("name").is(ANCHOR) }) || deferred.any({ t => t.at("name").is(ANCHOR) })
+    for m in body.at("messages").items() {
+        for block in m.at("content").items() { if block.at("tool").at("definition").at("name").is(ANCHOR) { taken = true } }
+    }
+    if !taken {
+        declared.push(json.object().with_str("name", ANCHOR)
+            .with_str("description", "Placeholder that is never loaded; tool search returns the real tools.")
+            .with("input_schema", json.typed("object").with("properties", json.object())).with("defer_loading", json.bool(true)))
+    }
+    declared.append_move(move deferred)
+    body.set("tools", json.array(move declared))
+    body.edit_if("messages") { messages =>
+        for m in mut messages.kids {
+            m.edit_if("content") { content =>
+                for block in mut content.kids {
+                    if !block.at("type").is("tool_result") { continue }
+                    let names = tools.search_results.get_cloned(block.at("tool_use_id").text().to_owned()) ?? []
+                    if names.is_empty() { continue }
+                    block.set("content", json.array([json.typed("tool_reference").with_str("tool_name", name) for name in names]))
+                }
+            }
+        }
+    }
+}
+
+/// Marks the stable prefix the way Claude Code does: the tool list, the system prompt, and the conversation so far.
+/// Reference: CLIProxyAPI injectMessagesCacheControl.
+priv fn cache_breakpoints(mut body: json.Value) {
+    for field in ["tools", "system"] { body.edit_if(field) { list => mark_last(mut list) } }
+    body.edit_if("messages") { messages =>
+        let i = messages.kids.len()
+        while i > 0 {
+            i -= 1
+            if messages.kids[i].at("role").is("user") {
+                messages.kids[i].edit_if("content") { content => mark_last(mut content) }
+                break
+            }
+        }
+    }
+}
+
+priv fn mark_last(mut list: json.Value) {
+    let n = list.kids.len()
+    if list.is_array() && n > 0 { list.kids[n - 1].set("cache_control", json.typed("ephemeral")) }
+}
