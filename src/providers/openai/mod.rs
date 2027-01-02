@@ -23,8 +23,8 @@ mod usage;
 pub use siwc::OpenAiSiwc;
 
 /// The Codex version proxi presents as. ChatGPT lists only the models this version may use. Reference: CLIProxyAPI
-/// ffe3be24, where gpt-6.3-astra needs 0.177.0.
-pub const CODEX_VERSION: &str = "0.177.1";
+/// c56f8f37.
+pub const CODEX_VERSION: &str = "0.180.0";
 
 pub struct OpenAiOAuth {
     clock: persistent::Clock,
@@ -628,30 +628,25 @@ impl Provider for OpenAiOAuth {
     }
 
     /// Names the reset to spend, or the backend picks one itself and the reset about to expire could still lapse.
-    /// Reference: CLIProxyAPI Management Center 80a3727e, consumeCodexRateLimitResetCredit.
+    /// Reference: CLIProxyAPI Management Center 80a3727e, consumeCodexRateLimitResetCredit. The refusals are those of
+    /// Codex (codex-rs/backend-client/src/client/rate_limit_resets.rs).
     fn redeem_reset<'a>(
         &'a self,
         client: &'a wreq::Client,
         credentials: &'a Credentials,
         id: &'a str,
-    ) -> BoxFuture<'a, Result<()>> {
+        _request: &'a str,
+    ) -> BoxFuture<'a, Result<super::Spent>> {
         Box::pin(async move {
             // Derive a deterministic UUID from the credit ID so multiple proxi hosts racing on the same expiring
-            // reset stay idempotent instead of consuming a second credit.
+            // reset stay idempotent instead of consuming a second credit. It is the same after a lost answer, too.
             let request_id =
                 uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, format!("proxi:codex-reset:{id}").as_bytes());
             let request = self
                 .backend(client, wreq::Method::POST, self.wham("rate-limit-reset-credits/consume"), credentials)
                 .json(&json!({"redeem_request_id": request_id.to_string(), "credit_id": id}));
-            let value = super::json(request.send().await.map_err(Error::Transport)?).await?;
-            match value["code"].as_str() {
-                Some("reset" | "already_redeemed") => Ok(()),
-                code => Err(Error::Upstream {
-                    status: 502,
-                    message: format!("the reset was not confirmed: {}", code.unwrap_or("no answer")),
-                    retry_after: None,
-                }),
-            }
+            let refusals = ["nothing_to_reset", "no_credit"];
+            super::spend(request, "code", ["reset", "already_redeemed"], &refusals, "the reset was not confirmed").await
         })
     }
 

@@ -9,11 +9,12 @@ use serde_json::{Value, json};
 use super::{Failure, Kind, Operation, PreparedRequest, Provider, Request, Scope, insert};
 use crate::auth::oauth::{self, Encoding, OAuthConfig};
 use crate::auth::{Credentials, Secret, parse_tokens, string, timestamp};
-use crate::ir::Upstream;
+use crate::ir::{Format, Upstream};
 use crate::thinking::Level;
 use crate::{Error, Result};
 
 mod schema;
+mod transient;
 
 const CLIENT_ID: &str = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
 // Reference: CLIProxyAPI internal/auth/antigravity/constants.go. This is an embedded installed-client credential.
@@ -74,15 +75,15 @@ fn imported_unified(value: &Value) -> bool {
 }
 
 // The Antigravity release proxi presents as, and that release's changelist. Each release has its own changelist, so
-// they change together. Reference: CLIProxyAPI antigravityFallbackVersion and its changelist map, commit 78cea79d.
+// they change together. Reference: CLIProxyAPI antigravityFallbackVersion and its changelist map, commit 1db26aa9.
 macro_rules! release {
     () => {
-        "2.40.0"
+        "2.43.1"
     };
 }
 macro_rules! changelist {
     () => {
-        "1042482837"
+        "1051944599"
     };
 }
 pub const ANTIGRAVITY_VERSION: &str = release!();
@@ -122,7 +123,15 @@ impl Provider for GeminiApi {
         gemini_model(model)
     }
     fn handles(&self, operation: Operation) -> bool {
-        matches!(operation, Operation::Generate | Operation::CountTokens)
+        matches!(operation, Operation::Generate | Operation::CountTokens | Operation::Compact)
+    }
+    /// A Responses compaction asks for a summary, which `output` seals into a capsule. Reference: CLIProxyAPI 760ed40e.
+    fn upstream_operation(&self, operation: Operation) -> Operation {
+        if operation == Operation::Compact { Operation::Generate } else { operation }
+    }
+    fn input(&self, source: Format, operation: Operation, body: &Value) -> Result<Option<Value>> {
+        let compact = source == Format::Responses && operation == Operation::Compact;
+        compact.then(|| crate::compaction::summary(body.clone())).transpose()
     }
 
     fn prepare(&self, request: Request<'_>, credentials: &Credentials) -> Result<PreparedRequest> {
@@ -181,8 +190,12 @@ impl Provider for GeminiApi {
         without_signatures(status, error, body)
     }
 
-    fn output(&self, operation: Operation, value: Value, _model: &str, _body: &Value) -> Result<Value> {
-        if operation == Operation::CountTokens { count_tokens_output(value) } else { Ok(value) }
+    fn output(&self, operation: Operation, value: Value, model: &str, _body: &Value) -> Result<Value> {
+        match operation {
+            Operation::CountTokens => count_tokens_output(value),
+            Operation::Compact => crate::compaction::finish(value, model),
+            _ => Ok(value),
+        }
     }
 
     fn list_models<'a>(
@@ -476,7 +489,15 @@ impl Provider for GeminiOAuth {
         gemini_model(model)
     }
     fn handles(&self, operation: Operation) -> bool {
-        matches!(operation, Operation::Generate | Operation::CountTokens)
+        matches!(operation, Operation::Generate | Operation::CountTokens | Operation::Compact)
+    }
+    /// A Responses compaction asks for a summary, which `output` seals into a capsule. Reference: CLIProxyAPI 760ed40e.
+    fn upstream_operation(&self, operation: Operation) -> Operation {
+        if operation == Operation::Compact { Operation::Generate } else { operation }
+    }
+    fn input(&self, source: Format, operation: Operation, body: &Value) -> Result<Option<Value>> {
+        let compact = source == Format::Responses && operation == Operation::Compact;
+        compact.then(|| crate::compaction::summary(body.clone())).transpose()
     }
 
     fn prepare(&self, request: Request<'_>, credentials: &Credentials) -> Result<PreparedRequest> {
@@ -600,18 +621,20 @@ impl Provider for GeminiOAuth {
         Ok(PreparedRequest { url: format!("{}/v1internal:{action}", self.base_url), headers, body, restore: None })
     }
 
-    fn output(&self, operation: Operation, mut value: Value, _model: &str, _body: &Value) -> Result<Value> {
-        if operation == Operation::Generate {
-            Ok(value.get_mut("response").map(Value::take).unwrap_or(value))
-        } else if operation == Operation::CountTokens {
-            count_tokens_output(value)
-        } else {
-            Ok(value)
+    fn output(&self, operation: Operation, mut value: Value, model: &str, _body: &Value) -> Result<Value> {
+        match operation {
+            Operation::Generate => Ok(value.get_mut("response").map(Value::take).unwrap_or(value)),
+            Operation::CountTokens => count_tokens_output(value),
+            Operation::Compact => crate::compaction::finish(value, model),
+            _ => Ok(value),
         }
     }
 
     fn classify(&self, status: u16, headers: &HeaderMap, body: &Value) -> Failure {
         classify(status, headers, body, true)
+    }
+    fn asks_again(&self, status: u16, headers: &HeaderMap, body: &Value, tried: u32) -> Option<Duration> {
+        transient::Missing::read(status, headers, body)?.again(tried)
     }
     fn denied(&self, _status: u16, body: &Value) -> Option<super::Denied> {
         denied(body)
@@ -1293,6 +1316,10 @@ fn classify(status: u16, headers: &HeaderMap, body: &Value, body_first: bool) ->
     {
         return Failure::account(401, None);
     }
+    // Antigravity sometimes answers a model it has with a bare 404.
+    if body_first && let Some(missing) = transient::Missing::read(status, headers, body) {
+        return Failure { retry_after: missing.stated, ..Failure::unsupported_model(status) };
+    }
     if status == 404 || (status == 400 && error["status"] == "NOT_FOUND") {
         return Failure::unsupported_model(status);
     }
@@ -1360,7 +1387,9 @@ fn without_signatures(status: u16, error: &Value, body: &Value) -> Option<Value>
     // turn and in the system instruction. Reference: CLIProxyAPI scrubAntigravityPartDoc and
     // scrubAntigravityNestedFunctionResponsePartsDoc, commit 99eb4a3b.
     for key in ["systemInstruction", "system_instruction"] {
-        for part in repaired[key]["parts"].as_array_mut().into_iter().flatten() {
+        // Indexing would add a missing instruction, and the repair would then always look like a change.
+        let parts = repaired.get_mut(key).and_then(|instruction| instruction.get_mut("parts"));
+        for part in parts.and_then(Value::as_array_mut).into_iter().flatten() {
             scrub_nested_signatures(part, 0);
         }
     }
@@ -1779,31 +1808,25 @@ fn error_of(body: &Value) -> &Value {
 /// Reference: CLIProxyAPI 251c401d.
 fn structured_delay(body: &Value) -> Option<Duration> {
     let details = error_of(body)["details"].as_array()?;
-    let find = |kind: &str, field: &dyn Fn(&Value) -> [&Value; 2]| {
-        details.iter().find_map(|detail| {
-            (detail["@type"] == kind)
-                .then(|| field(detail).into_iter().find_map(|value| value.as_str().and_then(google_duration)))
-                .flatten()
-        })
+    let of = |kind: &str| details.iter().filter(|detail| detail["@type"] == kind).find_map(detail_delay);
+    of("type.googleapis.com/google.rpc.RetryInfo").or_else(|| of("type.googleapis.com/google.rpc.ErrorInfo"))
+}
+
+/// The wait a RetryInfo or ErrorInfo detail states.
+fn detail_delay(detail: &Value) -> Option<Duration> {
+    let fields = match detail["@type"].as_str()? {
+        "type.googleapis.com/google.rpc.RetryInfo" => [&detail["retryDelay"], &detail["retry_delay"]],
+        "type.googleapis.com/google.rpc.ErrorInfo" => {
+            [&detail["metadata"]["quotaResetDelay"], &detail["metadata"]["quota_reset_delay"]]
+        }
+        _ => return None,
     };
-    find("type.googleapis.com/google.rpc.RetryInfo", &|detail| [&detail["retryDelay"], &detail["retry_delay"]]).or_else(
-        || {
-            find("type.googleapis.com/google.rpc.ErrorInfo", &|detail| {
-                [&detail["metadata"]["quotaResetDelay"], &detail["metadata"]["quota_reset_delay"]]
-            })
-        },
-    )
+    fields.into_iter().find_map(|value| value.as_str().and_then(google_duration))
 }
 
 /// A wait the error message states in words, such as "Please retry in 41.2s" or "Resets in 3h", or else one a
 /// LocalizedMessage detail states. Reference: CLIProxyAPI parseGoogleMessageRetryDelay, commit 60be7d9e.
 fn message_delay(body: &Value) -> Option<Duration> {
-    static WAIT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(
-            r"(?i)\b(?:after|retry\s+in|resets?\s+in)\s+(\d+(?:\.\d+)?(?:h|ms|m|s)(?:\d+(?:\.\d+)?(?:ms|m|s))*)\b",
-        )
-        .expect("valid pattern")
-    });
     let error = error_of(body);
     let localized = error["details"]
         .as_array()
@@ -1814,7 +1837,18 @@ fn message_delay(body: &Value) -> Option<Duration> {
     std::iter::once(&error["message"])
         .chain(localized)
         .filter_map(Value::as_str)
-        .find_map(|message| WAIT.captures_iter(message).find_map(|captures| google_duration(&captures[1])))
+        .find_map(|message| worded_delays(message).next())
+}
+
+/// Every wait a message states in words.
+fn worded_delays(message: &str) -> impl Iterator<Item = Duration> {
+    static WAIT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)\b(?:after|retry\s+in|resets?\s+in)\s+(\d+(?:\.\d+)?(?:h|ms|m|s)(?:\d+(?:\.\d+)?(?:ms|m|s))*)\b",
+        )
+        .expect("valid pattern")
+    });
+    WAIT.captures_iter(message).filter_map(|captures| google_duration(&captures[1]))
 }
 
 /// Whether Google ran out of capacity for the model, in an ErrorInfo under `error`, `response.error`, or the body's

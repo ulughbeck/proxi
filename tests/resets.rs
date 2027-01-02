@@ -3,7 +3,7 @@
 
 mod common;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
@@ -31,6 +31,10 @@ struct Upstream {
     /// Readings of the banked reset list.
     lists: Arc<AtomicUsize>,
     spent: Arc<AtomicUsize>,
+    /// Answers the next spend with an error that leaves open whether it went through, although it did.
+    lost: Arc<AtomicBool>,
+    /// Banked resets no longer listed.
+    gone: Arc<AtomicUsize>,
     /// The bodies of the requests that spent one.
     redeemed: Arc<Mutex<Vec<Value>>>,
 }
@@ -73,7 +77,8 @@ async fn server(upstream: Upstream) -> Server {
             "/wham/rate-limit-reset-credits",
             get(|State(upstream): State<Upstream>| async move {
                 upstream.lists.fetch_add(1, Ordering::SeqCst);
-                // As many resets as the usage reading counts. Only `credit-0`, listed last, has the configured expiry.
+                // As many resets as the usage reading counts. Only the first, `credit-0`, which is listed last, has the
+                // configured expiry.
                 let banked = upstream
                     .usage
                     .lock()
@@ -81,10 +86,11 @@ async fn server(upstream: Upstream) -> Server {
                     .as_ref()
                     .map_or(0, |usage| usage["rate_limit_reset_credits"]["available_count"].as_u64().unwrap_or(0));
                 let first = Utc::now() + upstream.expires_in.lock().unwrap().unwrap_or(Duration::days(10));
-                let credits = (0..banked.max(1))
+                let gone = upstream.gone.load(Ordering::SeqCst) as u64;
+                let credits = (gone..gone + banked.max(1))
                     .rev()
                     .map(|index| {
-                        let expires = if index == 0 { first } else { Utc::now() + Duration::days(20) };
+                        let expires = if index == gone { first } else { Utc::now() + Duration::days(20) };
                         json!({"id":format!("credit-{index}"),"status":"available","expires_at":expires.to_rfc3339()})
                     })
                     .collect::<Vec<_>>();
@@ -96,8 +102,12 @@ async fn server(upstream: Upstream) -> Server {
             post(|State(upstream): State<Upstream>, Json(body): Json<Value>| async move {
                 upstream.spent.fetch_add(1, Ordering::SeqCst);
                 upstream.redeemed.lock().unwrap().push(body);
+                if upstream.lost.swap(false, Ordering::SeqCst) {
+                    upstream.gone.fetch_add(1, Ordering::SeqCst);
+                    return (StatusCode::BAD_GATEWAY, "cut off").into_response();
+                }
                 upstream.answer(Some(week(0, 0)));
-                Json(json!({"code":"reset","windows_reset":1}))
+                Json(json!({"code":"reset","windows_reset":1})).into_response()
             }),
         )
         .with_state(upstream);
@@ -115,8 +125,17 @@ fn gateway(server: &Server, settings: &str) -> (Arc<Gateway>, tempfile::TempDir)
     let path = dir.path().join("config.toml");
     std::fs::write(&path, settings).unwrap();
     let config = proxi::config::Config::load(&path).unwrap();
-    let settings = Settings { config, config_path: Some(path), ..Settings::default() };
+    let resets = Some(dir.path().join("resets.json"));
+    let settings = Settings { config, config_path: Some(path), resets, ..Settings::default() };
     (Gateway::load(registry, store, settings).unwrap(), dir)
+}
+
+/// The gateway that runs after the one in `dir` stopped.
+fn restarted(server: &Server, dir: &tempfile::TempDir) -> Arc<Gateway> {
+    let mut registry = Registry::default();
+    registry.register(Arc::new(OpenAiOAuth::with_endpoints(&server.url, format!("{}/token", server.url)))).unwrap();
+    let settings = Settings { resets: Some(dir.path().join("resets.json")), ..Settings::default() };
+    Gateway::load(registry, Store::new(dir.path().join("auth")), settings).unwrap()
 }
 
 const SPEND: &str = "";
@@ -304,4 +323,33 @@ async fn the_reset_list_is_read_again_only_when_its_count_changes_or_a_reset_is_
     gateway.tend_resets().await;
     assert_eq!(upstream.spent.load(Ordering::SeqCst), 1);
     assert!(upstream.lists.load(Ordering::SeqCst) >= 4);
+}
+
+#[tokio::test]
+async fn a_spend_whose_answer_was_lost_is_asked_for_again_and_no_other_is_spent_also_after_a_restart() {
+    let upstream = Upstream::default();
+    let server = server(upstream.clone()).await;
+    *upstream.expires_in.lock().unwrap() = Some(Duration::minutes(3));
+    upstream.answer(Some(week(80, 2)));
+    upstream.lost.store(true, Ordering::SeqCst);
+    let (first, dir) = gateway(&server, SPEND);
+    first.read_usage(std::time::Duration::ZERO).await;
+    first.tend_resets().await;
+    drop(first);
+
+    // `credit-0` is gone from the list, and `credit-1` now expires as soon. Only `credit-0` may be asked for.
+    let second = restarted(&server, &dir);
+    second.read_usage(std::time::Duration::ZERO).await;
+    second.tend_resets().await;
+    let asked = upstream.redeemed.lock().unwrap().clone();
+    assert_eq!(asked.iter().map(|body| body["credit_id"].as_str().unwrap()).collect::<Vec<_>>(), ["credit-0"; 2]);
+    assert_eq!(asked[0]["redeem_request_id"], asked[1]["redeem_request_id"]);
+    drop(second);
+
+    // The second answer settled it. The reading may still lag, so the next reset waits.
+    upstream.answer(Some(week(80, 1)));
+    let third = restarted(&server, &dir);
+    third.read_usage(std::time::Duration::ZERO).await;
+    third.tend_resets().await;
+    assert_eq!(upstream.spent.load(Ordering::SeqCst), 2);
 }

@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
+use tracing::Instrument;
 use wreq::ws::message::Message as UpstreamMessage;
 
 pub(crate) async fn upgrade(
@@ -31,12 +32,16 @@ pub(crate) async fn upgrade(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let limit = crate::gateway::MAX_BODY;
-    ws.max_message_size(limit).max_frame_size(limit).on_upgrade(move |mut socket| async move {
-        if let Err(error) = serve(&gateway, &headers, &mut socket, &connection).await {
-            let _ = socket.send(Message::Text(error_frame(error).to_string().into())).await;
-        }
-        let _ = socket.close().await;
+    let (limit, span) = (crate::gateway::MAX_BODY, tracing::Span::current());
+    ws.max_message_size(limit).max_frame_size(limit).on_upgrade(move |mut socket| {
+        let relay = async move {
+            if let Err(error) = serve(&gateway, &headers, &mut socket, &connection).await {
+                let _ = socket.send(Message::Text(error_frame(error).to_string().into())).await;
+            }
+            let _ = socket.close().await;
+        };
+        // The connection outlives its upgrade request, whose ID its log lines keep.
+        relay.instrument(span)
     })
 }
 

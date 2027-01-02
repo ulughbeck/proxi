@@ -370,3 +370,13 @@ fn dashboard_password_uses_its_exact_key_and_redacted_secret_debug() {
     assert!(Config::load(&path).unwrap().dashboard.password.is_none());
     assert!(!format!("{:?}", Secret::new("secret")).contains("secret"));
 }
+
+#[tokio::test]
+async fn hanging_up_after_a_wrong_password_does_not_shorten_the_wait() {
+    let fixture = Fixture::new(Some("right"));
+    let hung_up = tokio::time::timeout(std::time::Duration::from_millis(100), fixture.login("wrong")).await;
+    assert!(hung_up.is_err());
+    let start = std::time::Instant::now();
+    assert_eq!(fixture.login("right").await.0, StatusCode::OK);
+    assert!(start.elapsed() > std::time::Duration::from_millis(600), "{:?}", start.elapsed());
+}

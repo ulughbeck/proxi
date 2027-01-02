@@ -116,7 +116,13 @@ impl Server {
         let result = axum::serve(listener, gateway.router().into_make_service_with_connect_info::<SocketAddr>())
             .with_graceful_shutdown(shutdown)
             .await;
-        background.shutdown().await;
+        // A refresh whose client left runs by itself. It ends within the fifteen seconds `proxi down` waits, or is lost.
+        let settled =
+            futures_util::future::join_all(gateway.accounts().into_iter().map(|a| async move { a.settled().await }));
+        let (_, settled) = tokio::join!(background.shutdown(), tokio::time::timeout(Duration::from_secs(12), settled));
+        if settled.is_err() {
+            tracing::warn!("a token refresh did not finish within twelve seconds; its account may need a new sign-in");
+        }
         result
     }
 }

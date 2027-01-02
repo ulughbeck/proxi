@@ -429,7 +429,8 @@ impl Database {
             GroupBy::Account => (
                 "a.account",
                 ",a.account",
-                "a.account IS (SELECT account FROM attempts WHERE request_id=r.id ORDER BY number DESC LIMIT 1)",
+                // The index holds the numbers too. The table itself would be read with every attempt's large details.
+                "MAX(a.number) IS (SELECT MAX(number) FROM attempts INDEXED BY attempts_totals WHERE request_id=r.id)",
             ),
         };
         // Grouping by time first keeps SQLite on the time index instead of walking every stored request by ID.

@@ -32,7 +32,7 @@ pub(super) struct Plan {
     pub(super) target: Upstream,
     /// What this provider is asked to do. A compaction trigger becomes `Compact` on an upstream that does not compact
     /// by itself.
-    requested: Operation,
+    pub(super) requested: Operation,
     /// The provider answers a trigger with a separate compaction instead of a generated turn.
     separate_compaction: bool,
     /// What is sent upstream for it.
@@ -299,13 +299,26 @@ pub(crate) fn upstream_message(body: &Value) -> Option<String> {
     Some(text[..end].to_string())
 }
 
+/// How one try on an account ended without an answer.
+enum Halt {
+    /// The same account is asked again after this pause.
+    Again(Duration),
+    Over(Attempt),
+}
+
+impl<T: Into<Attempt>> From<T> for Halt {
+    fn from(attempt: T) -> Self {
+        Self::Over(attempt.into())
+    }
+}
+
 impl Gateway {
     /// The account's token. An authentication failure (such as a dead refresh token) keeps the account out of
     /// rotation until its login changes so clients see 401 rather than a fake 429 cooldown; a temporary failure rests
     /// the account for as long as the upstream asked, or a minute.
     pub(crate) async fn credentials(
         &self,
-        account: &Account,
+        account: &Arc<Account>,
         client: &wreq::Client,
         rejected: Option<&str>,
     ) -> std::result::Result<Credentials, Attempt> {
@@ -338,7 +351,7 @@ impl Gateway {
     /// provider compress the body. The result says whether it did.
     async fn send(
         &self,
-        account: &Account,
+        account: &Arc<Account>,
         client: &wreq::Client,
         plan: &Plan,
         body: &Value,
@@ -460,7 +473,11 @@ impl Gateway {
         call: &Call<'_>,
         plan: &Plan,
         refusal: Refusal,
-    ) -> Attempt {
+        tried: u32,
+    ) -> Halt {
+        if let Some(pause) = account.provider.asks_again(refusal.status, &refusal.headers, &refusal.body, tried) {
+            return Halt::Again(pause);
+        }
         // An in-stream error has headers only when the event carries them. The response's headers came with its HTTP 200.
         let failure = account.provider.classify(refusal.status, &refusal.headers, &refusal.body);
         let error = denial(account.provider.as_ref(), &failure, refusal.status, &refusal.body, call.source).unwrap_or(
@@ -470,9 +487,9 @@ impl Gateway {
         // than the account resting, unless the 401 is a policy denial that no refresh fixes. Reference: CLIProxyAPI
         // 0a9e8414, which redials the same account at once; proxi fails over instead.
         if refusal.status == 401 && failure.scope != Scope::Credentials && self.token_rejected(account, 401) {
-            return Attempt::Next(error);
+            return Attempt::Next(error).into();
         }
-        self.failed(account, dispatch, call.model, &failure, error, keeps(call, plan))
+        self.failed(account, dispatch, call.model, &failure, error, keeps(call, plan)).into()
     }
 
     /// Serves one client request. `session_key` is the request's [`session_identity`], which the caller has already
@@ -700,13 +717,35 @@ impl Gateway {
         }
     }
 
-    /// One account's try at a request: send it, then relay, collect, or translate the answer.
+    /// One account's turn at a request, which asks it again after an answer that usually passes in a moment.
     async fn attempt(
         self: &Arc<Self>,
         account: &Arc<Account>,
         plan: &Plan,
         call: &Call<'_>,
     ) -> std::result::Result<Response, Attempt> {
+        let mut tried = 0;
+        loop {
+            match self.ask(account, plan, call, tried).await {
+                Ok(response) => return Ok(response),
+                Err(Halt::Over(attempt)) => return Err(attempt),
+                Err(Halt::Again(pause)) => {
+                    call.trace.event("retry", json!({"reason":"not_found", "account":account.id}));
+                    tokio::time::sleep(pause).await;
+                    tried += 1;
+                }
+            }
+        }
+    }
+
+    /// Sends the request, then relays, collects, or translates the answer.
+    async fn ask(
+        self: &Arc<Self>,
+        account: &Arc<Account>,
+        plan: &Plan,
+        call: &Call<'_>,
+        tried: u32,
+    ) -> std::result::Result<Response, Halt> {
         let provider = account.provider.as_ref();
         if let Some(value) = provider.local_response(plan.operation, &plan.body, &plan.model)? {
             return Ok(Json(value).into_response());
@@ -734,6 +773,11 @@ impl Gateway {
                 call.trace.event("retry", json!({"reason":"uncompressed", "account":account.id}));
                 continue;
             }
+            if let Some(pause) = provider.asks_again(rejection.0, &rejection.1, &rejection.2, tried) {
+                attempt.error(rejected_message(provider.id(), &rejection));
+                attempt.finish(Outcome::Repair);
+                return Err(Halt::Again(pause));
+            }
             if repaired.is_none()
                 && let Some(body) = provider.repair(rejection.0, &rejection.2, &plan.body)
             {
@@ -746,7 +790,7 @@ impl Gateway {
             }
             attempt.error(rejected_message(provider.id(), &rejection));
             attempt.finish(Outcome::Rejected);
-            return Err(self.rejected(account, dispatch, call, plan, rejection));
+            return Err(self.rejected(account, dispatch, call, plan, rejection).into());
         };
         if !streams(plan.operation) {
             let mut value = json_body(response).await?;
@@ -760,12 +804,12 @@ impl Gateway {
                     attempt.error(&error);
                     attempt.finish(Outcome::UpstreamError);
                     let failure = Failure::from_status(error.status(), &HeaderMap::new());
-                    return Err(self.failed(account, dispatch, call.model, &failure, error, keeps(call, plan)));
+                    return Err(self.failed(account, dispatch, call.model, &failure, error, keeps(call, plan)).into());
                 }
                 Err(error) => {
                     attempt.error(&error);
                     attempt.finish(Outcome::UpstreamError);
-                    return Err(Attempt::Stop(error));
+                    return Err(Attempt::Stop(error).into());
                 }
             };
             attempt.terminal(Outcome::Completed);
@@ -793,17 +837,24 @@ impl Gateway {
                 .restoring(restore)
                 .filtering(codex_client(call.headers));
             if let Some(refusal) = state.bootstrap().await {
-                return Err(self.refused(account, dispatch, call, plan, refusal));
+                return Err(self.refused(account, dispatch, call, plan, refusal, tried));
             }
             self.succeeded(account, call.model, call.binding, dispatch);
             return Ok(state.into_response());
         }
+        // Why the upstream stopped, for a compaction summary.
+        let ending;
         let (value, attempt, outcome) = if is_sse {
             match collect(response, plan, call.source, attempt, restore).await? {
-                Collected::Done { value, attempt, outcome } => (value, attempt, outcome),
-                Collected::Refused(refusal) => return Err(self.refused(account, dispatch, call, plan, refusal)),
+                Collected::Done { value, attempt, outcome, stop } => {
+                    ending = stop;
+                    (value, attempt, outcome)
+                }
+                Collected::Refused(refusal) => return Err(self.refused(account, dispatch, call, plan, refusal, tried)),
                 Collected::Failed(refusal) => {
-                    return Err(Attempt::Stop(self.failed_late(account, dispatch, call.model, refusal, call.alone)));
+                    return Err(
+                        Attempt::Stop(self.failed_late(account, dispatch, call.model, refusal, call.alone)).into()
+                    );
                 }
             }
         } else {
@@ -835,11 +886,16 @@ impl Gateway {
                 // A failed response with output stops here, as a stream would after its first output: the upstream
                 // already did that work, and a server-side tool it ran would run again on another account.
                 return Err(if produced(&value) || events.iter().any(is_output) {
-                    Attempt::Stop(self.failed_late(account, dispatch, call.model, refusal, call.alone))
+                    Attempt::Stop(self.failed_late(account, dispatch, call.model, refusal, call.alone)).into()
                 } else {
-                    self.refused(account, dispatch, call, plan, refusal)
+                    self.refused(account, dispatch, call, plan, refusal, tried)
                 });
             }
+            ending = if plan.requested == Operation::Compact {
+                crate::compaction::check_ending(plan.target, &value)
+            } else {
+                Ok(())
+            };
             let value = if plan.native {
                 value
             } else {
@@ -858,7 +914,7 @@ impl Gateway {
             };
             (value, Some(attempt), outcome)
         };
-        let value = match provider.output(plan.requested, value, &plan.model, call.body) {
+        let value = match ending.and_then(|()| provider.output(plan.requested, value, &plan.model, call.body)) {
             Ok(value) => value,
             // The upstream finished the turn, but it holds no usable compaction summary. That says nothing against the
             // account, and another try would pay for the same work again. Reference: CLIProxyAPI ba140c4d, which does
@@ -868,7 +924,7 @@ impl Gateway {
                     attempt.error(&error);
                     attempt.finish(Outcome::UpstreamError);
                 }
-                return Err(Attempt::Stop(error));
+                return Err(Attempt::Stop(error).into());
             }
         };
         if let Some(attempt) = &attempt {

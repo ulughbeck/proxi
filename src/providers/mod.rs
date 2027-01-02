@@ -257,6 +257,17 @@ pub trait Provider: Send + Sync {
     fn classify(&self, status: u16, headers: &HeaderMap, _body: &Value) -> Failure {
         Failure::from_status(status, headers)
     }
+    /// How long to wait before the same account is asked the same again, after `tried` such tries, when the answer is
+    /// one that usually passes in a moment.
+    fn asks_again(
+        &self,
+        _status: u16,
+        _headers: &HeaderMap,
+        _body: &Value,
+        _tried: u32,
+    ) -> Option<std::time::Duration> {
+        None
+    }
     /// A refusal of the account that the client should read as it is, such as a terms-of-service suspension with
     /// its appeal link, when no other account is left to take the request.
     fn denied(&self, _status: u16, _body: &Value) -> Option<Denied> {
@@ -303,13 +314,15 @@ pub trait Provider: Send + Sync {
     ) -> BoxFuture<'a, Result<Option<crate::usage::Usage>>> {
         Box::pin(async { Ok(None) })
     }
-    /// Spends a banked reset. It cannot be undone.
+    /// Spends a banked reset. It cannot be undone. `request` names the spend: asking again under it is the same spend.
+    /// An error means that nothing was sent.
     fn redeem_reset<'a>(
         &'a self,
         _client: &'a wreq::Client,
         _credentials: &'a Credentials,
         _id: &'a str,
-    ) -> BoxFuture<'a, Result<()>> {
+        _request: &'a str,
+    ) -> BoxFuture<'a, Result<Spent>> {
         Box::pin(async { Err(Error::InvalidRequest("this provider cannot spend banked resets".into())) })
     }
     fn import_credentials(&self, value: Value) -> Result<Credentials>;
@@ -431,6 +444,43 @@ pub(crate) fn error_message(body: &Value) -> Option<&str> {
         .or_else(|| body["message"].as_str())
         .map(str::trim)
         .filter(|text| !text.is_empty())
+}
+
+/// What the upstream said about a banked reset it was asked to spend.
+pub enum Spent {
+    Confirmed,
+    /// The upstream said that it spent nothing.
+    Refused(Error),
+    /// It may have been spent: the answer was lost or settles nothing.
+    Unknown(Error),
+}
+
+/// Sends a request that spends a banked reset, once. Only the answers in `refusals`, and the statuses for a rejected
+/// login and a rate limit, prove that nothing was spent. Reference: CLIProxyAPI Management Center
+/// claimClaudeResetGrant.
+pub(crate) async fn spend(
+    request: wreq::RequestBuilder,
+    field: &str,
+    done: [&str; 2],
+    refusals: &[&str],
+    complaint: &str,
+) -> Result<Spent> {
+    let response = match request.send().await {
+        Ok(response) => response,
+        Err(error) if error.is_connect() => return Err(Error::Transport(error)),
+        Err(error) => return Ok(Spent::Unknown(Error::Transport(error))),
+    };
+    let value = match json(response).await {
+        Ok(value) => value,
+        Err(error) if matches!(error.status(), 401 | 403 | 429) => return Ok(Spent::Refused(error)),
+        Err(error) => return Ok(Spent::Unknown(error)),
+    };
+    let said = value[field].as_str().unwrap_or("no answer");
+    if done.contains(&said) {
+        return Ok(Spent::Confirmed);
+    }
+    let error = Error::Upstream { status: 502, message: format!("{complaint}: {said}"), retry_after: None };
+    Ok(if refusals.contains(&said) { Spent::Refused(error) } else { Spent::Unknown(error) })
 }
 
 /// Reads a JSON response, or the upstream's error for it.

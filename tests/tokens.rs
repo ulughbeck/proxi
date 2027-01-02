@@ -84,8 +84,8 @@ async fn concurrent_account_instances_do_not_refresh_the_same_rotating_token_twi
     expired.expires_at = Some(Utc::now() - chrono::Duration::hours(1));
     let record = store.insert("openai-oauth", expired, Some("account")).unwrap();
     let provider = Arc::new(OpenAiOAuth::with_endpoints(&server.url, format!("{}/token", server.url)));
-    let first = Account::new(record.clone(), provider.clone(), store.clone());
-    let second = Account::new(record, provider, store.clone());
+    let first = Arc::new(Account::new(record.clone(), provider.clone(), store.clone()));
+    let second = Arc::new(Account::new(record, provider, store.clone()));
     let client = proxi::gateway::http_client().unwrap();
     let (first, second) = tokio::join!(first.credentials(&client, None), second.credentials(&client, None));
     assert_eq!(first.unwrap().access_token.expose(), "new");
@@ -102,7 +102,7 @@ async fn native_claude_import_resolves_account_identity_without_spending_a_refre
     let provider = Arc::new(AnthropicOAuth::with_endpoints(&server.url, format!("{}/token", server.url)));
     let credentials = provider.import_credentials(json!({"claudeAiOauth":{"accessToken":"ready","refreshToken":"refresh","expiresAt":(Utc::now() + chrono::Duration::hours(1)).timestamp_millis()}})).unwrap();
     let record = store.insert(provider.id(), credentials, Some("claude")).unwrap();
-    let account = Account::new(record, provider, store.clone());
+    let account = Arc::new(Account::new(record, provider, store.clone()));
     let updated = account.credentials(&proxi::gateway::http_client().unwrap(), None).await.unwrap();
     assert_eq!(updated.account_id.as_deref(), Some("resolved-account"));
     assert_eq!(updated.access_token.expose(), "ready");
@@ -255,7 +255,7 @@ async fn a_refresh_token_rejected_for_good_is_not_sent_again_until_the_login_cha
     let store = Store::new(dir.path());
     let record = store.insert("openai-oauth", ending("ready"), Some("ready")).unwrap();
     let provider: Arc<dyn Provider> = registry(&upstream.url).get("openai-oauth").unwrap();
-    let account = Account::new(record, provider, store.clone());
+    let account = Arc::new(Account::new(record, provider, store.clone()));
     let client = proxi::gateway::http_client().unwrap();
     let lead = Duration::from_secs(3600);
 

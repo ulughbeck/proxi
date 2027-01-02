@@ -231,4 +231,22 @@ async fn client_keys_come_from_the_settings_file_and_apply_without_a_restart() {
     };
     assert_eq!(proxied("100.64.0.7").await, StatusCode::UNAUTHORIZED);
     assert_eq!(proxied("127.0.0.1").await, StatusCode::OK);
+    // A proxy that appends to what the client sent, as nginx does, passes its garbage on.
+    for garbage in ["garbage, 100.64.0.7", "garbage, 127.0.0.1", "127.0.0.1:80", ""] {
+        assert_eq!(proxied(garbage).await, StatusCode::UNAUTHORIZED, "{garbage:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_entry_that_is_not_an_object_is_refused() {
+    let upstream = common::start(vec![("token", common::claude())]).await;
+    let (gateway, _dir) = common::gateway(&upstream, &[("anthropic-oauth", "token")], "");
+    for field in ["messages", "system", "tools"] {
+        let mut body = json!({"model":"claude-sonnet-4-6","max_tokens":10,"messages":[{"role":"user","content":"Hi"}]});
+        body[field] = json!(["text"]);
+        let (status, _, text) = common::call(&gateway, "/v1/messages", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{field}: {text}");
+        assert!(text.contains(&format!("each {field} entry must be an object")), "{text}");
+    }
+    assert!(upstream.calls().is_empty());
 }

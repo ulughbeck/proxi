@@ -444,17 +444,19 @@ impl Provider for AnthropicOAuth {
         })
     }
 
-    /// Claims a reset grant for the account's organization. Reference: CLIProxyAPI Management Center
+    /// Claims a reset grant for the account's organization. `request` stays the same when a claim whose answer was lost
+    /// is made again, so the two are one. Reference: CLIProxyAPI Management Center
     /// claimClaudeResetGrant.
     fn redeem_reset<'a>(
         &'a self,
         client: &'a wreq::Client,
         credentials: &'a Credentials,
         id: &'a str,
-    ) -> BoxFuture<'a, Result<()>> {
+        request: &'a str,
+    ) -> BoxFuture<'a, Result<super::Spent>> {
         Box::pin(async move {
-            let request = self.profile_request(client, credentials);
-            let profile = super::json(request.send().await.map_err(Error::Transport)?).await?;
+            let profile = self.profile_request(client, credentials);
+            let profile = super::json(profile.send().await.map_err(Error::Transport)?).await?;
             let organization = profile["organization"]["uuid"]
                 .as_str()
                 .and_then(|uuid| uuid::Uuid::parse_str(uuid).ok())
@@ -464,20 +466,13 @@ impl Provider for AnthropicOAuth {
                     retry_after: None,
                 })?;
             let path = format!("/api/organizations/{organization}/reset_rate_limits");
-            let request = self.account_request(client, wreq::Method::POST, &path, credentials).json(&json!({
+            let claim = self.account_request(client, wreq::Method::POST, &path, credentials).json(&json!({
                 "program": "cedar_ember",
                 "grant_id": id,
-                "request_id": uuid::Uuid::new_v4().to_string(),
+                "request_id": request,
             }));
-            let value = super::json(request.send().await.map_err(Error::Transport)?).await?;
-            match value["result"].as_str() {
-                Some("reset" | "already_used") => Ok(()),
-                result => Err(Error::Upstream {
-                    status: 502,
-                    message: format!("Claude did not reset the limits: {}", result.unwrap_or("no answer")),
-                    retry_after: None,
-                }),
-            }
+            let refusals = ["not_limited", "cooldown", "ineligible", "unavailable"];
+            super::spend(claim, "result", ["reset", "already_used"], &refusals, "Claude did not reset the limits").await
         })
     }
 

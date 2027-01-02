@@ -1,14 +1,18 @@
 //! Usage readings, and when proxi spends a subscription's banked resets.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
 use super::Gateway;
-use super::routing::routable;
+use super::routing::{routable, write_json};
 use crate::auth::Account;
 use crate::observability::Trace;
-use crate::providers::{Kind, Operation};
-use crate::usage::ResetKind;
+use crate::providers::{Kind, Operation, Spent};
+use crate::usage::{BankedReset, ResetKind};
 use crate::{Error, Result};
 
 /// The least time between readings of one account's usage before spending a banked reset, so requests that arrive
@@ -18,6 +22,8 @@ const RESET_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 /// How long after spending a reset on an account proxi spends no other on it for its own reasons. The vendor's usage
 /// endpoint can lag a spend by minutes and keep reporting the limit as used up. Without this wait, the next check
 /// would take that reading for a limit the first reset did not clear and spend a second grant on the same limit.
+/// It is also how long a spend whose answer was lost may be asked for again. Reference: Management Center
+/// RETRY_WINDOW_MS.
 const RESET_SETTLE: Duration = Duration::from_secs(10 * 60);
 
 /// How long a provider may keep a banked reset list between readings, so a reset granted and another spent between
@@ -28,6 +34,35 @@ const RESET_LIST_STALE: Duration = Duration::from_secs(6 * 3600);
 /// every minute, so each minute of this lead is another try if a reading or the redeem fails, and a Mac that wakes
 /// inside it still spends the reset.
 pub(crate) const EXPIRY_LEAD: Duration = Duration::from_secs(5 * 60);
+
+/// A banked reset proxi asked for, kept in `resets.json` too: a restart must not forget that one may already be spent.
+/// It is noted before the request goes out, so a request dropped with its client leaves it behind.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Claim {
+    #[serde(rename = "reset")]
+    id: String,
+    kind: ResetKind,
+    expires_at: Option<DateTime<Utc>>,
+    /// Names the spend upstream, so asking again is the same one.
+    request: String,
+    /// While it is unknown whether the reset was spent, only that one may be asked for, until this time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry: Option<DateTime<Utc>>,
+    /// No other reset is spent on the account until this time.
+    until: DateTime<Utc>,
+}
+
+/// How a spend ended.
+enum Ended {
+    Confirmed,
+    Unspent,
+    Unknown,
+}
+
+/// Whether a wait noted earlier still runs. A clock set back does not make it longer.
+fn runs(until: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    (until - now).to_std().is_ok_and(|left| !left.is_zero() && left <= RESET_SETTLE)
+}
 
 /// Why proxi would spend a banked reset.
 #[derive(Clone, Copy)]
@@ -111,13 +146,13 @@ impl Gateway {
     /// Reads the account's usage endpoint and keeps the reading. A failed read leaves the previous reading in place
     /// and returns the error, so the old reading is never taken for a new one. `fresh` lists the banked resets
     /// again, as a spend must.
-    async fn poll_usage(&self, account: &Account, fresh: bool) -> Result<crate::usage::Usage> {
+    async fn poll_usage(&self, account: &Arc<Account>, fresh: bool) -> Result<crate::usage::Usage> {
         let _reading = account.reading_usage.lock().await;
         self.fetch_usage(account, fresh).await
     }
 
     /// Hub readers share a five-minute snapshot, including failed reads, instead of polling for every endpoint.
-    pub(crate) async fn quota_report(&self, account: &Account) -> Result<crate::usage::QuotaReport> {
+    pub(crate) async fn quota_report(&self, account: &Arc<Account>) -> Result<crate::usage::QuotaReport> {
         let _reading = account.reading_usage.lock().await;
         if !self.loaded(account) {
             return Err(Error::InvalidRequest("account is no longer loaded".into()));
@@ -139,7 +174,7 @@ impl Gateway {
         })
     }
 
-    async fn fetch_usage(&self, account: &Account, fresh: bool) -> Result<crate::usage::Usage> {
+    async fn fetch_usage(&self, account: &Arc<Account>, fresh: bool) -> Result<crate::usage::Usage> {
         // Reference: Management Center fetchClaudeQuota at 64b4f5ae drops Retry-After; this wait is proxi's.
         // Every caller holds reading_usage, so a queued refresh must also respect the previous response's wait.
         if let Some(wait) = self.usage(&account.id).and_then(|usage| usage.poll_retry_after(chrono::Utc::now())) {
@@ -267,18 +302,26 @@ impl Gateway {
         config: &crate::config::Config,
     ) -> Option<crate::usage::BankedReset> {
         let settings = &config.banked_resets;
-        if account.provider.kind() == Kind::ApiKey
-            || !routable(config, account)
-            || usage.resets.is_empty()
-            || self.routing().reset_spent.get(&account.id).is_some_and(|at| at.elapsed() < RESET_SETTLE)
-        {
+        if account.provider.kind() == Kind::ApiKey || !routable(config, account) {
             return None;
         }
         let wall = chrono::Utc::now();
-        let spendable = usage.resets.iter().filter(|reset| reset.usable);
+        // While it is unknown whether a reset was spent, only that one may be asked for, listed or not. Reference:
+        // Management Center createResetGrantOperations, which blocks an unsettled claim until the session ends; proxi
+        // has nobody to ask and goes on after ten minutes.
+        let claim = self.routing().claims.get(&account.id).cloned();
+        let pending = match claim {
+            Some(claim) if claim.retry.is_some_and(|retry| runs(retry, wall)) => {
+                Some([BankedReset { id: claim.id, expires_at: claim.expires_at, kind: claim.kind, usable: true }])
+            }
+            Some(claim) if runs(claim.until, wall) => return None,
+            _ => None,
+        };
+        let spendable =
+            pending.as_ref().map_or(usage.resets.as_slice(), |only| only).iter().filter(|reset| reset.usable);
         match why {
             Spend::UsedUp => {
-                if !settings.when_usage_exhausted || usage.redeemable == Some(0) {
+                if !settings.when_usage_exhausted || (pending.is_none() && usage.redeemable == Some(0)) {
                     return None;
                 }
                 let now = Instant::now();
@@ -326,7 +369,7 @@ impl Gateway {
     /// Spends the account's next banked reset, if a reading taken now still calls for it. Every reset proxi spends
     /// goes through here, one at a time. A spent reset cannot be undone, so a failed reading keeps it, and an account
     /// is read at most once per [`RESET_CHECK_INTERVAL`].
-    async fn spend_reset(&self, account: &Account, why: Spend) -> bool {
+    async fn spend_reset(&self, account: &Arc<Account>, why: Spend) -> bool {
         let _spending = self.redeeming.lock().await;
         {
             let mut routing = self.routing();
@@ -343,6 +386,14 @@ impl Gateway {
                 return false;
             }
         };
+        let client = self.clients.get(account.provider.http_profile());
+        let credentials = match account.credentials(client, None).await {
+            Ok(credentials) => credentials,
+            Err(error) => {
+                tracing::warn!(account = %account.id, "could not spend a banked reset: {error}");
+                return false;
+            }
+        };
         // The settings and accounts may have changed during the reading.
         let config = self.config();
         let due = if self.loaded(account) { self.reset_due(account, &usage, why, &config) } else { None };
@@ -352,21 +403,28 @@ impl Gateway {
             }
             return false;
         };
-        let client = self.clients.get(account.provider.http_profile());
-        let result = match account.credentials(client, None).await {
-            Ok(credentials) => account.provider.redeem_reset(client, &credentials, &reset.id).await,
-            Err(error) => Err(error),
+        let (request, again) = self.begin_claim(account, &reset).await;
+        let result = account.provider.redeem_reset(client, &credentials, &reset.id, &request).await;
+        // A refusal the second time does not say whether the first request spent it, so the claim stays.
+        let unspent = if again { Ended::Unknown } else { Ended::Unspent };
+        let (ended, error) = match result {
+            Ok(Spent::Confirmed) => (Ended::Confirmed, None),
+            Ok(Spent::Unknown(error)) => (Ended::Unknown, Some(error)),
+            Ok(Spent::Refused(error)) | Err(error) => (unspent, Some(error)),
         };
-        if let Err(error) = result {
+        if matches!(ended, Ended::Unknown) {
+            tracing::warn!(
+                account = %account.id,
+                "it is unknown whether a banked reset was spent, so no other is spent for now"
+            );
+        }
+        self.end_claim(account, ended).await;
+        if let Some(error) = error {
             tracing::warn!(account = %account.id, "could not spend a banked reset: {error}");
             return false;
         }
-        {
-            let _usage = self.usage.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !self.loaded(account) {
-                return true;
-            }
-            self.routing().reset_spent.insert(account.id.clone(), Instant::now());
+        if !self.loaded(account) {
+            return true;
         }
         let reason = why.reason();
         // Only the limits this grant refreshes end. A weekly grant leaves a used-up session in place, and a model's
@@ -405,6 +463,87 @@ impl Gateway {
         true
     }
 
+    /// Notes the spend, in memory and on disk, before anything is sent. Returns its request ID and whether the reset was
+    /// asked for before.
+    async fn begin_claim(&self, account: &Account, reset: &BankedReset) -> (String, bool) {
+        let now = Utc::now();
+        let until = now + RESET_SETTLE;
+        let (request, again) = {
+            let mut routing = self.routing();
+            let old = routing.claims.get(&account.id).filter(|old| old.retry.is_some_and(|retry| runs(retry, now)));
+            let (request, retry, again) = match old {
+                Some(old) => (old.request.clone(), old.retry, true),
+                None => (uuid::Uuid::new_v4().to_string(), Some(until), false),
+            };
+            let claim = Claim {
+                id: reset.id.clone(),
+                kind: reset.kind,
+                expires_at: reset.expires_at,
+                request: request.clone(),
+                retry,
+                until,
+            };
+            routing.claims.insert(account.id.clone(), claim);
+            (request, again)
+        };
+        self.save_claims().await;
+        (request, again)
+    }
+
+    async fn end_claim(&self, account: &Account, ended: Ended) {
+        // An account removed meanwhile was forgotten, and its name may be another's now.
+        if !self.loaded(account) {
+            return;
+        }
+        {
+            let mut routing = self.routing();
+            match ended {
+                Ended::Unspent => {
+                    routing.claims.remove(&account.id);
+                }
+                Ended::Confirmed | Ended::Unknown => {
+                    if let Some(claim) = routing.claims.get_mut(&account.id) {
+                        if matches!(ended, Ended::Confirmed) {
+                            claim.retry = None;
+                        }
+                        // The vendor's reading can lag from now on.
+                        claim.until = Utc::now() + RESET_SETTLE;
+                    }
+                }
+            }
+        }
+        self.save_claims().await;
+    }
+
+    /// Reads what an earlier run saved. Waits that ended, and accounts that are gone, are left out.
+    pub(super) fn load_claims(&self) {
+        let Some(path) = &self.settings.resets else { return };
+        let Ok(bytes) = std::fs::read(path) else { return };
+        let saved: HashMap<String, Claim> = serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+            tracing::warn!("ignoring the banked reset file {}: {error}", path.display());
+            HashMap::new()
+        });
+        let now = Utc::now();
+        let accounts = self.accounts();
+        let known = |id: &str| accounts.iter().any(|account| account.id == id);
+        self.routing().claims.extend(saved.into_iter().filter(|(id, claim)| known(id) && runs(claim.until, now)));
+    }
+
+    /// The caller holds `redeeming`, so an older copy never replaces a newer one. A failure is only logged: the reset may
+    /// be about to expire.
+    async fn save_claims(&self) {
+        let Some(path) = self.settings.resets.clone() else { return };
+        let now = Utc::now();
+        let mut claims = self.routing().claims.clone();
+        claims.retain(|_, claim| runs(claim.until, now));
+        let saving = tokio::task::spawn_blocking(move || {
+            if let Err(error) = write_json(&path, &claims) {
+                tracing::warn!("could not save the banked reset file {}: {error}", path.display());
+            }
+        });
+        let _ = saving.await;
+    }
+
     /// Spends a banked reset within [`EXPIRY_LEAD`] of expiring on an account already this full, rather than lose
     /// it, and logs a daily reminder of resets proxi keeps. It runs every minute on the readings already taken, so
     /// it reads nothing from the upstream until a reset is about to expire, and a reset spent by hand or for a
@@ -415,13 +554,14 @@ impl Gateway {
         let mut lapsing = std::collections::HashSet::new();
         for account in self.accounts() {
             let Some(usage) = self.usage(&account.id) else { continue };
-            if usage.resets.is_empty() {
-                continue;
-            }
             let config = self.config();
+            // One whose answer was lost may be gone from the list and still has to be asked for.
             if self.reset_due(&account, &usage, Spend::Expiring, &config).is_some()
                 && self.spend_reset(&account, Spend::Expiring).await
             {
+                continue;
+            }
+            if usage.resets.is_empty() {
                 continue;
             }
             // A reset that lapses while proxi keeps it should never go unnoticed, but one note per reset is enough.
@@ -491,15 +631,25 @@ mod tests {
             assert!(gateway.reset_due(&account, &usage, why, &config).is_some());
         }
 
-        gateway.routing().reset_spent.insert(account.id.clone(), Instant::now());
+        let claim = |until| Claim {
+            id: "other".into(),
+            kind: ResetKind::Any,
+            expires_at: None,
+            request: "request".into(),
+            retry: None,
+            until,
+        };
+        gateway.routing().claims.insert(account.id.clone(), claim(Utc::now() + RESET_SETTLE));
         for why in [Spend::UsedUp, Spend::Expiring] {
             assert!(gateway.reset_due(&account, &usage, why, &config).is_none());
         }
 
-        gateway
-            .routing()
-            .reset_spent
-            .insert(account.id.clone(), Instant::now() - RESET_SETTLE - Duration::from_secs(1));
+        // A wait that ended holds nothing back, and neither does one a clock set back has made longer.
+        gateway.routing().claims.insert(account.id.clone(), claim(Utc::now()));
+        for why in [Spend::UsedUp, Spend::Expiring] {
+            assert!(gateway.reset_due(&account, &usage, why, &config).is_some());
+        }
+        gateway.routing().claims.insert(account.id.clone(), claim(Utc::now() + RESET_SETTLE * 2));
         for why in [Spend::UsedUp, Spend::Expiring] {
             assert!(gateway.reset_due(&account, &usage, why, &config).is_some());
         }

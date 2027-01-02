@@ -11,6 +11,7 @@ use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
+use futures_util::FutureExt;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tracing::Instrument;
@@ -87,11 +88,19 @@ pub(crate) fn constant_time_equal(left: &[u8; 32], right: &[u8; 32]) -> bool {
 async fn observe_request(State(gateway): State<Arc<Gateway>>, mut request: Request<Body>, next: Next) -> Response {
     let peer = request.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|info| info.0);
     let caller = Caller::new(peer, request.headers(), &gateway.config().observability.trusted_proxies);
-    let trace = Trace::new(gateway.settings.logs.clone(), caller, request.uri().path().into(), None);
+    let path = request.uri().path().to_string();
+    let trace = Trace::new(gateway.settings.logs.clone(), caller, path.clone(), None);
     let span = tracing::info_span!("request", request_id = %trace.id());
     request.extensions_mut().insert(trace.clone());
     let mut guard = crate::observability::RequestGuard(Some(trace.clone()));
-    let response = next.run(request).instrument(span.clone()).await;
+    // A body no client of ours sends, such as one whose messages are not objects, can meet code that indexes it. The
+    // client still gets an answer, where a panic would only close its connection.
+    let answer = std::panic::AssertUnwindSafe(next.run(request).instrument(span.clone())).catch_unwind().await;
+    let response = answer.unwrap_or_else(|_| {
+        let message = "proxi could not handle this request, which may be malformed";
+        let error = Error::Upstream { status: 500, message: message.into(), retry_after: None };
+        error_response(source_format(&path), error)
+    });
     trace.edit(|record| record.status = Some(response.status().as_u16()));
     let (mut parts, body) = response.into_parts();
     if let Ok(id) = HeaderValue::from_str(&trace.id()) {
@@ -137,6 +146,17 @@ pub(crate) fn still_authorized(config: &crate::config::Config, headers: &HeaderM
     config.keys.is_empty() || client_name(config, headers).is_some()
 }
 
+/// The format a client of this path reads errors in.
+fn source_format(path: &str) -> Format {
+    if path.starts_with("/v1/messages") {
+        Format::Claude
+    } else if path.starts_with("/v1beta/") {
+        Format::Gemini
+    } else {
+        Format::Responses
+    }
+}
+
 async fn authenticate(State(gateway): State<Arc<Gateway>>, request: Request<Body>, next: Next) -> Response {
     let config = gateway.config();
     let client = client_name(&config, request.headers());
@@ -153,8 +173,9 @@ async fn authenticate(State(gateway): State<Arc<Gateway>>, request: Request<Body
         || request
             .extensions()
             .get::<Trace>()
-            .and_then(|trace| trace.edit(|record| record.caller.client_ip))
-            .is_some_and(remote);
+            .map(|trace| trace.edit(|record| (record.caller.peer_ip, record.caller.client_ip)))
+            // A trusted proxy whose forwarded address cannot be read has an unknown caller, who may be anyone.
+            .is_some_and(|(peer, client)| peer.is_some() && client.is_none_or(remote));
     let refused = if client.is_some() {
         None
     } else if remote || !config.keys.is_empty() {
@@ -165,15 +186,7 @@ async fn authenticate(State(gateway): State<Arc<Gateway>>, request: Request<Body
         None
     };
     if let Some(reason) = refused {
-        let path = request.uri().path();
-        let format = if path.starts_with("/v1/messages") {
-            Format::Claude
-        } else if path.starts_with("/v1beta/") {
-            Format::Gemini
-        } else {
-            Format::Responses
-        };
-        return error_response(format, Error::Authentication(reason.into()));
+        return error_response(source_format(request.uri().path()), Error::Authentication(reason.into()));
     }
     next.run(request).await
 }
@@ -238,6 +251,11 @@ async fn serve(
     for field in ["reasoning", "output_config", "metadata"] {
         if body.get(field).is_some_and(|value| !value.is_null() && !value.is_object()) {
             return error_response(format, Error::InvalidRequest(format!("{field} must be an object")));
+        }
+    }
+    for field in ["messages", "contents", "system", "tools"] {
+        if body[field].as_array().is_some_and(|entries| !entries.iter().all(Value::is_object)) {
+            return error_response(format, Error::InvalidRequest(format!("each {field} entry must be an object")));
         }
     }
     if body.get("stream").is_some_and(|value| !value.is_boolean()) {

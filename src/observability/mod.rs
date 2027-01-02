@@ -114,7 +114,12 @@ impl Caller {
                     _ => valid = false,
                 }
             }
-            if valid {
+            if !valid {
+                // Nobody knows who called. Taking the proxy's own address would make a caller behind a proxy on this
+                // machine look local, and a local caller needs no key.
+                client_ip = None;
+                ip_source = "unknown";
+            } else {
                 for ip in chain.into_iter().rev() {
                     if !client_ip.is_some_and(is_trusted) {
                         break;

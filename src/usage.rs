@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 
 use crate::config::Strategy;
 
@@ -52,7 +53,8 @@ impl Window {
 }
 
 /// Which limits a banked reset refreshes, as the vendor labels the grant.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum ResetKind {
     /// The vendor does not say, so the reset may refresh any shared limit.
     #[default]

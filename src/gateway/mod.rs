@@ -42,6 +42,8 @@ pub struct Settings {
     pub models: Option<std::path::PathBuf>,
     /// Where the accounts that wrote ChatGPT compactions are kept between runs. `None` keeps them in memory only.
     pub compactions: Option<std::path::PathBuf>,
+    /// Where the banked resets proxi asked for lately are kept between runs. `None` keeps them in memory only.
+    pub resets: Option<std::path::PathBuf>,
     pub logs: Option<LogStore>,
 }
 
@@ -126,6 +128,7 @@ impl Gateway {
         }
         *gateway.accounts.write().unwrap_or_else(std::sync::PoisonError::into_inner) = accounts;
         gateway.load_compactions();
+        gateway.load_claims();
         Ok(Arc::new(gateway))
     }
 

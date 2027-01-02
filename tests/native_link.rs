@@ -87,7 +87,7 @@ async fn a_shared_claude_login_is_refreshed_under_claude_codes_lock_and_written_
             std::fs::remove_dir(&lock).unwrap();
         })
     };
-    let account = Account::new(record, provider, store.clone());
+    let account = Arc::new(Account::new(record, provider, store.clone()));
     let client = proxi::gateway::http_client().unwrap();
     let started = std::time::Instant::now();
     let credentials = account.credentials(&client, None).await.unwrap();
@@ -133,7 +133,7 @@ async fn a_shared_login_is_not_refreshed_while_its_file_cannot_be_read() {
     let store = Store::new(auth.path());
     let provider: Arc<dyn Provider> = Arc::new(AnthropicOAuth::with_endpoints(&url, format!("{url}/token")));
     let record = store.import(provider.as_ref(), &file, Some("claude")).unwrap();
-    let account = Account::new(record, provider, store.clone());
+    let account = Arc::new(Account::new(record, provider, store.clone()));
     let client = proxi::gateway::http_client().unwrap();
 
     // Half a file, as while Claude Code writes it. Proxi cannot tell whether Claude Code has refreshed.
@@ -170,7 +170,7 @@ async fn a_shared_codex_login_is_written_back_for_codex_to_reload() {
     let store = Store::new(auth.path());
     let provider: Arc<dyn Provider> = Arc::new(OpenAiOAuth::with_endpoints(&url, format!("{url}/token")));
     let record = store.import(provider.as_ref(), &file, Some("chatgpt")).unwrap();
-    let account = Account::new(record, provider.clone(), store.clone());
+    let account = Arc::new(Account::new(record, provider.clone(), store.clone()));
     let client = proxi::gateway::http_client().unwrap();
 
     // The token expires within the renewal lead, so proxi refreshes it and hands the result to Codex.
@@ -263,7 +263,7 @@ async fn tokens_the_client_wrote_during_a_refresh_are_not_overwritten() {
     let store = Store::new(auth.path());
     let provider: Arc<dyn Provider> = Arc::new(OpenAiOAuth::with_endpoints(&url, format!("{url}/token")));
     let record = store.import(provider.as_ref(), &file, Some("chatgpt")).unwrap();
-    let account = Account::new(record, provider, store.clone());
+    let account = Arc::new(Account::new(record, provider, store.clone()));
     let client = proxi::gateway::http_client().unwrap();
     account.credentials(&client, Some("access-first")).await.unwrap();
     assert_eq!(read(&file), login("from-codex"));
@@ -295,7 +295,7 @@ async fn a_failed_profile_lookup_keeps_the_rotated_claude_tokens() {
     let provider: Arc<dyn Provider> = Arc::new(AnthropicOAuth::with_endpoints(&url, format!("{url}/token")));
     let record = store.import(provider.as_ref(), &file, Some("claude")).unwrap();
     assert!(record.credentials.account_id.is_none());
-    let account = Account::new(record, provider, store.clone());
+    let account = Arc::new(Account::new(record, provider, store.clone()));
     let client = proxi::gateway::http_client().unwrap();
 
     let credentials = account.credentials(&client, None).await.unwrap();

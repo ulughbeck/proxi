@@ -222,6 +222,7 @@ async fn serve(
             config_path: Some(config_path.to_path_buf()),
             models: Some(path("models.json")),
             compactions: Some(path("compactions.json")),
+            resets: Some(path("resets.json")),
             logs: Some(logs.clone()),
         },
         listen,

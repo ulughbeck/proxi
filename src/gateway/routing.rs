@@ -47,6 +47,17 @@ fn compaction_key(body: &serde_json::Value) -> Option<String> {
 }
 
 /// Keeps a session on an account, forgetting the least recently used session past a bound.
+/// Replaces a state file as a whole. Its data is on the disk before it takes the old one's place.
+pub(super) fn write_json(path: &std::path::Path, value: &impl serde::Serialize) -> Result<()> {
+    let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer(&mut temp, value)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
 fn pin(bindings: &mut HashMap<String, Binding>, key: &str, account: &str) {
     if bindings.len() >= 2048
         && !bindings.contains_key(key)
@@ -149,8 +160,8 @@ pub(super) struct Routing {
     pub(super) reminded: HashMap<String, Instant>,
     /// When each account's usage was last read to decide on spending a banked reset.
     pub(super) reset_checked: HashMap<String, Instant>,
-    /// When proxi last spent a banked reset on each account.
-    pub(super) reset_spent: HashMap<String, Instant>,
+    /// The banked reset proxi last asked for on each account.
+    pub(super) claims: HashMap<String, super::resets::Claim>,
     /// Banked resets about to expire that proxi has said it is not spending.
     pub(super) lapse_noted: HashSet<String>,
     /// Requests in flight on each account, by account ID.
@@ -215,7 +226,7 @@ impl Routing {
         self.renewals.remove(id);
         self.reminded.remove(id);
         self.reset_checked.remove(id);
-        self.reset_spent.remove(id);
+        self.claims.remove(id);
         self.busy.remove(id);
         self.bindings.retain(|_, binding| binding.account != id);
         self.threads.retain(|_, binding| binding.account != id);
@@ -343,6 +354,9 @@ impl Drop for Busy {
     }
 }
 
+/// A generic 404 this long after the last rest ended starts the ladder over.
+const NOT_FOUND_IDLE: Duration = Duration::from_secs(30 * 60);
+
 /// Defaults when the upstream gives no reset time. Reference: CLIProxyAPI MarkResult at 905e70c4.
 fn default_cooldown(status: u16, strikes: u32) -> Duration {
     const MAX_BACKOFF: Duration = Duration::from_secs(30 * 60);
@@ -350,6 +364,11 @@ fn default_cooldown(status: u16, strikes: u32) -> Duration {
         401..=403 => MAX_BACKOFF,
         // Repeated rate limits back off exponentially: 1 s, 2 s, 4 s, and so on.
         429 => Duration::from_secs(1 << strikes.saturating_sub(1).min(11)).min(MAX_BACKOFF),
+        // A model Antigravity answered with a generic 404, which usually has it again soon. Reference: CLIProxyAPI
+        // 49b2593c, antigravityTransientNotFoundBackoffSteps. An unsupported model names its own wait.
+        404 => {
+            Duration::from_secs([30, 60, 120, 240, 900, 3600, 12 * 3600][(strikes.saturating_sub(1) as usize).min(6)])
+        }
         status if transient(status) => Duration::from_secs(10),
         _ => Duration::from_secs(60),
     }
@@ -494,15 +513,7 @@ impl Gateway {
                     (key.clone(), (pin.account.clone(), now.saturating_sub(age)))
                 })
                 .collect();
-            let write = || -> Result<()> {
-                let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
-                std::fs::create_dir_all(dir)?;
-                let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-                serde_json::to_writer(&mut temp, &saved)?;
-                temp.persist(&path).map_err(|error| error.error)?;
-                Ok(())
-            };
-            if let Err(error) = write() {
+            if let Err(error) = write_json(&path, &saved) {
                 tracing::warn!("could not save the compaction file {}: {error}", path.display());
             }
         })
@@ -981,6 +992,10 @@ impl Gateway {
         // subagents all hit the same rate limit, so they share one strike. Reference: CLIProxyAPI
         // quotaCooldownAfterFailure.
         if cooldown.active(now).is_none() {
+            // Reference: CLIProxyAPI antigravityTransientNotFoundBackoffIdleReset.
+            if failure.status == 404 && cooldown.until.is_some_and(|until| now - until >= NOT_FOUND_IDLE) {
+                cooldown.strikes = 0;
+            }
             cooldown.recovered = cooldown.recovered.max(cooldown.until);
             cooldown.strikes = cooldown.strikes.saturating_add(1);
         }
@@ -1008,11 +1023,15 @@ impl Gateway {
     /// Clears the backoff for this account and model, and keeps the client session on the account. `dispatch` is
     /// the successful request's number from `dispatch()`.
     pub(super) fn succeeded(&self, account: &Account, model: &str, binding: Option<&str>, dispatch: Dispatch) {
-        let _usage = self.usage.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Before the locks: a request that waits for the terminal while it holds one holds up every other.
+        if self.loaded(account) && account.login() == dispatch.login {
+            tracing::info!(account = %account.id, model, "account accepted request");
+        }
+        // A removal takes this lock to write, so the account cannot go away meanwhile.
+        let _usage = self.usage.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         if !self.loaded(account) || account.login() != dispatch.login {
             return;
         }
-        tracing::info!(account = %account.id, model, "account accepted request");
         let now = Instant::now();
         let mut routing = self.routing();
         if let Some(cooldowns) = routing.cooldowns.get_mut(&account.id) {

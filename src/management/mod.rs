@@ -45,7 +45,7 @@ pub(crate) struct Admin {
     /// The address the server listens on. Outside loopback, the dashboard serves other machines too.
     listen: OnceLock<SocketAddr>,
     /// Taken by each sign-in, and held through the delay after a wrong password.
-    sign_in: tokio::sync::Mutex<()>,
+    sign_in: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Default for Admin {
@@ -58,7 +58,7 @@ impl Default for Admin {
             sessions: session::Sessions::default(),
             device_names: Mutex::new(std::collections::HashMap::new()),
             listen: OnceLock::new(),
-            sign_in: tokio::sync::Mutex::new(()),
+            sign_in: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 }
@@ -304,12 +304,17 @@ async fn login(
         )
         .into_response();
     };
-    // Sign-ins take turns, and a wrong password keeps the turn through the delay, so concurrent guesses wait too.
-    let _turn = gateway.admin.sign_in.lock().await;
+    // Sign-ins take turns, and a wrong password keeps the turn through the delay, so concurrent guesses wait too. The
+    // delay runs by itself: one that ended with its connection would let a guesser hang up and try again at once.
+    let turn = gateway.admin.sign_in.clone().lock_owned().await;
     let configured_digest = session::password_digest(configured.expose());
     let provided_digest = session::password_digest(&password);
     if !session::constant_time_equal(&configured_digest, &provided_digest) {
-        tokio::time::sleep(FAILED_SIGN_IN_DELAY).await;
+        let delay = tokio::spawn(async move {
+            tokio::time::sleep(FAILED_SIGN_IN_DELAY).await;
+            drop(turn);
+        });
+        let _ = delay.await;
         return ApiError(StatusCode::UNAUTHORIZED, "Incorrect password.".into()).into_response();
     }
     let token = gateway.admin.sessions.create(configured_digest);

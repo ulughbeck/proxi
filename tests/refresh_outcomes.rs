@@ -50,11 +50,11 @@ fn tokens(access: &str, extra: Value) -> axum::response::Response {
     axum::Json(body).into_response()
 }
 
-fn account(url: &str, dir: &tempfile::TempDir, credentials: Credentials) -> Account {
+fn account(url: &str, dir: &tempfile::TempDir, credentials: Credentials) -> Arc<Account> {
     let provider = Arc::new(OpenAiSiwc::with_endpoints(url, format!("{url}/token")));
     let store = store(dir);
     let record = store.insert(provider.id(), credentials, Some("plan")).unwrap();
-    Account::new(record, provider, store)
+    Arc::new(Account::new(record, provider, store))
 }
 
 /// The user signs in again: the saved login is replaced.
@@ -204,4 +204,35 @@ async fn expires_in_may_be_a_string_or_a_whole_float() {
             (at, _) => panic!("{value}: expires_at {at:?}"),
         }
     }
+}
+
+#[tokio::test]
+async fn a_refresh_nobody_waits_for_any_more_still_saves_its_tokens() {
+    let asked = Arc::new(tokio::sync::Notify::new());
+    let answer = Arc::new(tokio::sync::Notify::new());
+    let router = Router::new().route(
+        "/token",
+        post({
+            let (asked, answer) = (asked.clone(), answer.clone());
+            move || async move {
+                asked.notify_one();
+                answer.notified().await;
+                tokens("renewed", json!({}))
+            }
+        }),
+    );
+    let server = serve(router).await;
+    let dir = tempfile::tempdir().unwrap();
+    let account = account(&server.url, &dir, expired("refresh"));
+    let client = proxi::gateway::http_client().unwrap();
+
+    // The client hangs up once the token endpoint has the request, which drops the future of its request.
+    tokio::select! {
+        _ = account.credentials(&client, None) => panic!("the endpoint has not answered yet"),
+        () = asked.notified() => {}
+    }
+    answer.notify_one();
+    assert_eq!(account.credentials(&client, None).await.unwrap().access_token.expose(), "renewed");
+    let saved = store(&dir).read("plan").unwrap().credentials;
+    assert_eq!(saved.refresh_token.unwrap().expose(), "rotated");
 }

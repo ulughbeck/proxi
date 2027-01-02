@@ -1,5 +1,6 @@
 //! CLIProxyAPI-compatible context capsules. The fixed key is a wire encoding, not a user secret.
 
+use crate::ir::Upstream;
 use crate::{Error, Result};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use btls::symm::{Cipher, decrypt_aead, encrypt_aead};
@@ -157,6 +158,34 @@ pub fn summary(mut body: Value) -> Result<Value> {
     }
     body["stream"] = false.into();
     Ok(body)
+}
+
+/// Refuses a summary the upstream did not finish, which the translated answer no longer shows: a Gemini candidate that
+/// ended with anything but STOP, even with no reason at all, and a Claude message that ended in a refusal. Reference:
+/// CLIProxyAPI validateGeminiRawCompactionSummaryFinishReason, commits 41681e2a and ace29b6a.
+pub(crate) fn check_ending(upstream: Upstream, body: &Value) -> Result<()> {
+    let error = |message: String| Err(Error::Upstream { status: 502, message, retry_after: None });
+    let reason = |value: &Value| value.as_str().unwrap_or_default().trim().to_string();
+    match upstream {
+        Upstream::Claude if reason(&body["stop_reason"]).eq_ignore_ascii_case("refusal") => {
+            error("the model refused to write a compaction summary".into())
+        }
+        Upstream::Gemini => {
+            let candidates = if body["candidates"].is_array() { body } else { &body["response"] };
+            let candidate = &candidates["candidates"][0];
+            let camel = reason(&candidate["finishReason"]);
+            let reason = if camel.is_empty() { reason(&candidate["finish_reason"]) } else { camel };
+            if candidate.is_null() {
+                error("Gemini returned no compaction summary".into())
+            } else if !reason.eq_ignore_ascii_case("STOP") {
+                let reason = if reason.is_empty() { "no finish reason" } else { &reason };
+                error(format!("Gemini's compaction summary ended with {reason}, not STOP"))
+            } else {
+                Ok(())
+            }
+        }
+        _ => Ok(()),
+    }
 }
 
 pub fn finish(value: Value, model: &str) -> Result<Value> {

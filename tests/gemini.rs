@@ -45,7 +45,7 @@ fn api_key_prepares_native_generate_stream_and_count_requests() {
         assert!(prepared.headers.get("authorization").is_none());
         assert_eq!(prepared.headers["accept"], if stream { "text/event-stream" } else { "application/json" });
     }
-    assert!(!provider.handles(Operation::Compact));
+    assert!(provider.handles(Operation::Compact) && !provider.handles(Operation::Search));
     assert_eq!(
         provider.output(Operation::CountTokens, json!({"totalTokens":42}), "gemini-3-flash", &json!({})).unwrap(),
         json!({"input_tokens":42})

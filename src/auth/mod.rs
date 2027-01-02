@@ -6,6 +6,7 @@ pub mod oauth;
 
 use std::fmt;
 use std::fs::{File, OpenOptions};
+use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,6 +17,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::Mutex;
+use tracing::Instrument;
 
 use crate::providers::Provider;
 use crate::{Error, Result};
@@ -287,7 +289,11 @@ impl Store {
 
     pub fn read(&self, id: &str) -> Result<AccountRecord> {
         validate_name(id)?;
-        let record: AccountRecord = serde_json::from_slice(&std::fs::read(self.path(id))?)?;
+        // Serde's message for a value of the wrong type quotes it, and here that can be a token.
+        let record: AccountRecord = serde_json::from_slice(&std::fs::read(self.path(id))?).map_err(|error| {
+            let (line, column) = (error.line(), error.column());
+            Error::Configuration(format!("the account file is damaged at line {line} column {column}"))
+        })?;
         if record.version != 1 || record.id != id {
             return Err(Error::Configuration(format!("unsupported or mismatched account record: {id}")));
         }
@@ -517,13 +523,18 @@ impl Account {
         Ok(())
     }
 
-    pub async fn credentials(&self, client: &wreq::Client, rejected: Option<&str>) -> Result<Credentials> {
+    pub async fn credentials(self: &Arc<Self>, client: &wreq::Client, rejected: Option<&str>) -> Result<Credentials> {
         let marked = self.rejected.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-        let rejected = rejected.or(marked.as_deref());
+        let rejected = rejected.map(String::from).or(marked);
         let current = self.current.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-        if self.usable(&current, rejected) {
+        if self.usable(&current, rejected.as_deref()) {
             return Ok(current);
         }
+        let (account, client) = (self.clone(), client.clone());
+        detached(async move { account.replace_rejected(&client, rejected.as_deref()).await }).await
+    }
+
+    async fn replace_rejected(&self, client: &wreq::Client, rejected: Option<&str>) -> Result<Credentials> {
         let mut record = self.record.lock().await;
         // Another request may have refreshed while this one waited.
         if self.usable(&record.credentials, rejected) {
@@ -568,7 +579,17 @@ impl Account {
 
     /// Refreshes a token that is [due](Credentials::due) under `lead`, so requests rarely wait for a refresh. Returns
     /// whether it refreshed.
-    pub async fn renew(&self, client: &wreq::Client, lead: std::time::Duration) -> Result<bool> {
+    pub async fn renew(self: &Arc<Self>, client: &wreq::Client, lead: std::time::Duration) -> Result<bool> {
+        let (account, client) = (self.clone(), client.clone());
+        detached(async move { account.replace_due(&client, lead).await }).await
+    }
+
+    /// Waits for a refresh in progress, which ends with the new tokens saved.
+    pub(crate) async fn settled(&self) {
+        drop(self.record.lock().await);
+    }
+
+    async fn replace_due(&self, client: &wreq::Client, lead: std::time::Duration) -> Result<bool> {
         let mut record = self.record.lock().await;
         if !record.credentials.due(lead) {
             return Ok(false);
@@ -738,6 +759,15 @@ impl Account {
         saved?;
         Ok(record.credentials.clone())
     }
+}
+
+/// Runs work that may refresh a token to its end, even when nobody waits for it any more. A request's future is dropped
+/// when its client disconnects, and a refresh cut off between the provider's rotation and the save leaves the account,
+/// and the client it shares its login with, holding a spent token.
+async fn detached<T: Send + 'static>(work: impl Future<Output = Result<T>> + Send + 'static) -> Result<T> {
+    tokio::spawn(work.in_current_span())
+        .await
+        .unwrap_or_else(|_| Err(Error::Configuration("the token refresh ended unexpectedly".into())))
 }
 
 /// Whether two credentials hold identical persisted fields, so an unchanged refresh skips disk writes.

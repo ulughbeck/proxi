@@ -262,10 +262,16 @@ async fn check(
     let label = format!("{}{}", provider.label(), if provider.kind() == Kind::ApiKey { " [API key]" } else { "" });
     let client = clients.get(provider.http_profile());
     let result = async {
-        let credentials = tokio::time::timeout(TIMEOUT, account.credentials(client, None))
-            .await
-            .map_err(|_| "token refresh timed out".to_string())?
-            .map_err(|error| format!("cannot load or refresh credentials: {}", describe(&error)))?;
+        let credentials = match tokio::time::timeout(TIMEOUT, account.credentials(client, None)).await {
+            Ok(credentials) => credentials,
+            Err(_) => {
+                // The refresh goes on by itself, and this process must not end before its tokens are saved.
+                let _ = tokio::time::timeout(TIMEOUT, account.settled()).await;
+                return Err("token refresh timed out".to_string());
+            }
+        };
+        let credentials =
+            credentials.map_err(|error| format!("cannot load or refresh credentials: {}", describe(&error)))?;
         let mut lines = tokio::time::timeout(TIMEOUT, provider.check(client, &credentials))
             .await
             .map_err(|_| "no answer within 30 seconds".to_string())?

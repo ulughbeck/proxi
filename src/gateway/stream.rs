@@ -724,6 +724,8 @@ pub(super) enum Collected {
         value: Value,
         attempt: Option<AttemptTrace>,
         outcome: Outcome,
+        /// Whether a compaction summary is refused for how the upstream ended it.
+        stop: Result<()>,
     },
     /// The upstream failed before any output, so another account can take the request.
     Refused(Refusal),
@@ -743,6 +745,7 @@ pub(super) async fn collect(
 ) -> Result<Collected> {
     let mut reader = Reader::new(response, plan.target, true, false, Some(attempt), restore).for_request(&plan.request);
     let mut aggregate = Aggregate::default();
+    let mut stop = Ok(());
     let mut total = 0usize;
     loop {
         let chunk = if reader.received {
@@ -768,6 +771,14 @@ pub(super) async fn collect(
                         }
                         return Ok(Collected::Failed(refusal));
                     }
+                    // Only Claude, of the upstreams that compact through a summary, can refuse one.
+                    if plan.requested == crate::providers::Operation::Compact
+                        && plan.target == Upstream::Claude
+                        && let Ok(value) = serde_json::from_str::<Value>(&raw.data)
+                        && value["type"] == "message_delta"
+                    {
+                        stop = crate::compaction::check_ending(plan.target, &value["delta"]);
+                    }
                     for event in &events {
                         aggregate.push(event);
                     }
@@ -786,6 +797,7 @@ pub(super) async fn collect(
                         value,
                         attempt: reader.attempt.take(),
                         outcome: reader.deferred_outcome.unwrap_or(Outcome::Completed),
+                        stop,
                     });
                 }
                 Step::Refused(refusal) => return Ok(Collected::Refused(refusal)),

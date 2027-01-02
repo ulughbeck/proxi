@@ -114,7 +114,7 @@ async fn mock(assigned_project: bool, free_tier: bool) -> (GeminiOAuth, Arc<Call
             "/v1internal:retrieveUserQuotaSummary",
             post(|headers: HeaderMap, Json(body): Json<Value>| async move {
                 assert_eq!(body["project"], "project");
-                assert!(headers["user-agent"].to_str().unwrap().starts_with("antigravity/hub/2.40.0 "));
+                assert!(headers["user-agent"].to_str().unwrap().starts_with("antigravity/hub/2.43.1 "));
                 Json(json!({"groups":[
                     {"displayName":"Claude and GPT Models","buckets":[
                         {"bucketId":"claude-weekly","window":"weekly","remainingFraction":0.0,
@@ -614,10 +614,10 @@ fn the_antigravity_user_agent_names_the_release_and_its_changelist() {
         .unwrap();
     assert_eq!(
         prepared.headers["user-agent"],
-        "antigravity/hub/2.40.0 (aidev_client; os_type=darwin; arch=arm64; cl=1042482837)"
+        "antigravity/hub/2.43.1 (aidev_client; os_type=darwin; arch=arm64; cl=1051944599)"
     );
-    assert_eq!(proxi::providers::ANTIGRAVITY_VERSION, "2.40.0");
-    assert_eq!(provider.client_version().as_deref(), Some("2.40.0+1042482837"));
+    assert_eq!(proxi::providers::ANTIGRAVITY_VERSION, "2.43.1");
+    assert_eq!(provider.client_version().as_deref(), Some("2.43.1+1051944599"));
 }
 
 #[test]
@@ -779,6 +779,8 @@ fn a_refused_thought_signature_is_retried_with_placeholders() {
             {"role":"model","parts":[{"text":"Done"}]},
             {"role":"user","parts":[{"text":"Again"}]}])
     );
+    // The repair adds no field the request did not have.
+    assert_eq!(repaired.as_object().unwrap().len(), 1, "{repaired}");
     // Other refusals, and a body with nothing to remove, are not repaired.
     assert!(provider.repair(400, &json!({"error":{"message":"bad schema"}}), &body).is_none());
     assert!(provider.repair(400, &error, &repaired).is_none());

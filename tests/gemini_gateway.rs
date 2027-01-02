@@ -1121,3 +1121,90 @@ async fn a_policy_refusal_sent_as_401_never_refreshes_the_token() {
     assert_eq!(status, StatusCode::OK, "{text}");
     assert_eq!(refreshes.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
+
+fn not_found(in_band: bool) -> Response {
+    let error = json!({"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}});
+    if in_band { events(&[error]) } else { (StatusCode::NOT_FOUND, Json(error)).into_response() }
+}
+
+#[tokio::test]
+async fn a_generic_antigravity_404_is_asked_again_three_times_and_then_goes_to_another_account() {
+    for (in_band, failures, asked) in
+        [(false, 2, vec!["a"; 3]), (true, 2, vec!["a"; 3]), (false, 9, vec!["a", "a", "a", "a", "b"])]
+    {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (gateway, _server, _dir, _logs, _refreshes) = antigravity(&["a", "b"], {
+            let seen = seen.clone();
+            move |token| {
+                let mut seen = seen.lock().unwrap();
+                seen.push(token.trim_end_matches("-token").to_string());
+                if token == "a-token" && seen.len() <= failures {
+                    return not_found(in_band);
+                }
+                events(&[json!({"response":answer()})])
+            }
+        })
+        .await;
+        let body =
+            json!({"model":"gemini-test","max_tokens":20,"stream":true,"messages":[{"role":"user","content":"Hi"}]});
+        let (status, _, text) = call(&gateway, "/v1/messages", body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(*seen.lock().unwrap(), asked);
+        // Only an account that kept answering so rests, and the next request goes around it.
+        seen.lock().unwrap().clear();
+        call(&gateway, "/v1/messages", body).await;
+        let next = seen.lock().unwrap()[0].clone();
+        assert_eq!(next, if failures > 4 { "b" } else { "a" });
+    }
+}
+
+#[tokio::test]
+async fn a_compaction_summary_gemini_did_not_finish_is_an_error_and_not_repeated() {
+    for (reason, accepted) in [(json!("STOP"), true), (json!("SAFETY"), false), (Value::Null, false)] {
+        let (gateway, _server, _dir, script) = fixture(&["first", "second"], {
+            let reason = reason.clone();
+            move |_, _, _| {
+                Json(json!({"candidates":[{"content":{"role":"model","parts":[{"text":"The summary"}]},
+                    "finishReason":reason}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":2}}))
+                .into_response()
+            }
+        })
+        .await;
+        let body = json!({"model":"gemini-test","input":"Summarize this conversation"});
+        let (status, _, text) = call(&gateway, "/v1/responses/compact", body).await;
+        assert_eq!(status, if accepted { StatusCode::OK } else { StatusCode::BAD_GATEWAY }, "{reason}: {text}");
+        assert_eq!(script.received.lock().unwrap().len(), 1, "{reason}");
+    }
+}
+
+#[tokio::test]
+async fn codex_can_compact_a_conversation_on_gemini_and_go_on_from_the_capsule() {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let (gateway, _server, _dir, _script) = fixture(&["only"], {
+        let sent = sent.clone();
+        move |_, _, body| {
+            sent.lock().unwrap().push(body.clone());
+            Json(answer()).into_response()
+        }
+    })
+    .await;
+    let tools = json!([{"type":"function","name":"look","parameters":{"type":"object","properties":{}}}]);
+    let trigger = json!({"model":"gemini-test","stream":true,"tools":tools,
+        "input":[{"role":"user","content":"history"},{"type":"compaction_trigger"}]});
+    let (status, _, text) = call(&gateway, "/v1/responses", trigger).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let done = text.lines().rev().find_map(|line| line.strip_prefix("data: ")).unwrap();
+    let done: Value = serde_json::from_str(done).unwrap();
+    assert_eq!(done["type"], "response.completed", "{text}");
+    let item = done["response"]["output"][0].clone();
+    assert_eq!(item["type"], "compaction");
+    // The summary calls no tools, and the last turn asks for it.
+    let asked = sent.lock().unwrap()[0].clone();
+    assert_eq!(asked["toolConfig"]["functionCallingConfig"]["mode"], "NONE", "{asked}");
+    assert!(asked["contents"].as_array().unwrap().last().unwrap().to_string().contains("comprehensive summary"));
+
+    let next = json!({"model":"gemini-test","input":[item, {"role":"user","content":"go on"}]});
+    let (status, _, text) = call(&gateway, "/v1/responses", next).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(sent.lock().unwrap()[1].to_string().contains("Context summary from previous turns"));
+}

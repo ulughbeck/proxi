@@ -298,7 +298,8 @@ fn forwarded_ip_requires_a_trusted_peer_and_walks_the_chain_from_the_right() {
     assert_eq!(Caller::new(peer, &headers, &[]).client_ip.unwrap().to_string(), "10.0.0.2");
     assert_eq!(Caller::new(peer, &headers, &trusted).client_ip.unwrap().to_string(), "192.168.1.5");
     headers.insert("x-forwarded-for", "203.0.113.1, invalid".parse().unwrap());
-    assert_eq!(Caller::new(peer, &headers, &trusted).client_ip.unwrap().to_string(), "10.0.0.2");
+    // An address the proxy forwards but nobody can read leaves the caller unknown.
+    assert!(Caller::new(peer, &headers, &trusted).client_ip.is_none());
     assert!(Caller::new(None, &headers, &trusted).client_ip.is_none());
     headers.insert("tailscale-user-login", "someone@example.com".parse().unwrap());
     assert!(Caller::new(peer, &headers, &[]).tailscale_user.is_none());
